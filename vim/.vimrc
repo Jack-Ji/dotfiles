@@ -9,7 +9,7 @@ Plug 'skanehira/vsession'                       " session manager
 Plug 'tpope/vim-fugitive'                       " git command wrapper
 Plug 'rust-lang/rust.vim'                       " rust language support
 Plug 'https://codeberg.org/ziglang/zig.vim'     " zig language support
-Plug 'auwsmit/odin4vim'                         " odin language support
+Plug 'jack-ji/odin.vim'                         " odin language support
 Plug 'fatih/vim-go'                             " go language support
 Plug 'joerdav/templ.vim'                        " go templ support
 Plug 'dart-lang/dart-vim-plugin'                " dart language support
