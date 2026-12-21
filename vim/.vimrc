@@ -1,6 +1,5 @@
 " import plugings
 call plug#begin('~/.vim/plugged')
-Plug 'joshdick/onedark.vim'                     " colorscheme
 Plug 'vim-airline/vim-airline'                  " fabulous status bar
 Plug 'ctrlpvim/ctrlp.vim'                       " easy file finding
 Plug 'scrooloose/nerdtree'                      " nerd tree
@@ -20,9 +19,20 @@ Plug 'neoclide/coc.nvim', {'branch':'release'}  " vscode-like auto-completion us
 call plug#end()
 
 " basic settings
+set nocompatible
 filetype plugin indent on
 syntax on
-set nocompatible
+
+" colorscheme & ANSI terminal capabilities
+set background=dark
+if has('termguicolors') && ($COLORTERM ==# 'truecolor' || $COLORTERM ==# '24bit' || &term =~# '\%(kitty\|alacritty\|wezterm\|ghostty\|foot\|rio\)')
+  if empty(&t_8f) || empty(&t_8b)
+    let &t_8f = "\<Esc>[38;2;%lu;%lu;%lum"
+    let &t_8b = "\<Esc>[48;2;%lu;%lu;%lum"
+  endif
+  set termguicolors
+endif
+colorscheme inkstone
 set number
 set laststatus=2
 set incsearch
@@ -39,9 +49,6 @@ set shiftwidth=4
 " c/c++ language auto-indent settings
 set autoindent
 set cinoptions+=:0,g0,N-s
-
-" customized colorscheme
-colorscheme onedark
 
 " ctrlp settings
 let g:ctrlp_map = '<c-p>'

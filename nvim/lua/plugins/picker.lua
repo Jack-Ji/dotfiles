@@ -1,0 +1,1005 @@
+-- Floating fuzzy finder (replaces ctrlp.vim & CocList).
+-- Zero external dependencies required; prefers fd/rg if installed.
+local platform = require("core.platform")
+local M = {}
+
+local ns = vim.api.nvim_create_namespace("InkstonePicker")
+local last_state = nil
+local active = nil
+
+local ignore_dirs = {
+  [".git"] = true,
+  [".hg"] = true,
+  [".svn"] = true,
+  ["node_modules"] = true,
+  ["zig-out"] = true,
+  ["zig-cache"] = true,
+  ["target"] = true,
+}
+
+local ignore_exts = {
+  exe = true,
+  pdb = true,
+  so = true,
+  dll = true,
+  o = true,
+  obj = true,
+  dylib = true,
+  a = true,
+}
+
+local function is_ignored_file(path)
+  local ext = path:match("%.([^./\\]+)$")
+  return ext ~= nil and ignore_exts[ext:lower()] == true
+end
+
+local function close_win(win)
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_close, win, true)
+  end
+end
+
+local function close_active()
+  if not active then
+    return
+  end
+  local s = active
+  active = nil
+  if s.timer then
+    s.timer:stop()
+    s.timer:close()
+    s.timer = nil
+  end
+  if s.job then
+    pcall(function() s.job:kill(15) end)
+    s.job = nil
+  end
+  close_win(s.prompt_win)
+  close_win(s.results_win)
+  close_win(s.preview_win)
+  pcall(vim.cmd.stopinsert)
+  if s.origin_win and vim.api.nvim_win_is_valid(s.origin_win) then
+    pcall(vim.api.nvim_set_current_win, s.origin_win)
+  end
+end
+
+local function default_format(item)
+  if type(item) == "string" then
+    return item
+  end
+  return item.display or item.text or item.path or tostring(item)
+end
+
+local function open_target(item, split_cmd)
+  if not item then
+    return
+  end
+  if type(item) == "table" and item.bufnr and vim.api.nvim_buf_is_valid(item.bufnr) then
+    if split_cmd then
+      vim.cmd(split_cmd)
+    end
+    vim.api.nvim_set_current_buf(item.bufnr)
+    if item.lnum then
+      pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), math.max(0, (item.col or 1) - 1) })
+      vim.cmd("normal! zz")
+    end
+    return
+  end
+  local path = type(item) == "string" and item or item.path
+  if not path or path == "" then
+    return
+  end
+  vim.cmd((split_cmd or "edit") .. " " .. vim.fn.fnameescape(path))
+  if type(item) == "table" and item.lnum then
+    pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), math.max(0, (item.col or 1) - 1) })
+    vim.cmd("normal! zz")
+  end
+end
+
+local function read_preview(item)
+  if type(item) == "table" then
+    if item.preview_lines then
+      return item.preview_lines, item.lnum, item.preview_ft
+    end
+    if item.bufnr and vim.api.nvim_buf_is_valid(item.bufnr) then
+      local lines = vim.api.nvim_buf_get_lines(item.bufnr, 0, 200, false)
+      return lines, item.lnum, vim.bo[item.bufnr].filetype
+    end
+  end
+  local path = type(item) == "string" and item or (item and item.path)
+  if not path or path == "" or vim.fn.filereadable(path) == 0 then
+    return { "(no preview)" }, nil, nil
+  end
+  local ok, lines = pcall(vim.fn.readfile, path, "", 400)
+  if not ok or type(lines) ~= "table" then
+    return { "(unreadable file)" }, nil, nil
+  end
+  local ft = vim.filetype.match({ filename = path }) or nil
+  local lnum = type(item) == "table" and item.lnum or nil
+  return lines, lnum, ft
+end
+
+local function update_preview(s)
+  if not s.preview_win or not vim.api.nvim_win_is_valid(s.preview_win) then
+    return
+  end
+  local item = s.filtered[s.cursor]
+  if not item then
+    vim.bo[s.preview_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, { "" })
+    vim.bo[s.preview_buf].modifiable = false
+    return
+  end
+  local lines, lnum, ft = read_preview(item)
+  vim.bo[s.preview_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, lines)
+  vim.bo[s.preview_buf].modifiable = false
+  vim.bo[s.preview_buf].filetype = ft or ""
+  vim.api.nvim_buf_clear_namespace(s.preview_buf, ns, 0, -1)
+
+  if lnum and lnum >= 1 and lnum <= #lines then
+    vim.api.nvim_buf_add_highlight(s.preview_buf, ns, "CursorLine", lnum - 1, 0, -1)
+    pcall(vim.api.nvim_win_set_cursor, s.preview_win, { lnum, 0 })
+    vim.api.nvim_win_call(s.preview_win, function()
+      vim.cmd("normal! zz")
+    end)
+  else
+    pcall(vim.api.nvim_win_set_cursor, s.preview_win, { 1, 0 })
+  end
+end
+
+local function render_results(s)
+  if not s.results_buf or not vim.api.nvim_buf_is_valid(s.results_buf) then
+    return
+  end
+  local max_render = math.min(#s.filtered, 200)
+  local lines = {}
+  for i = 1, max_render do
+    local item = s.filtered[i]
+    lines[i] = s.format(item)
+  end
+  if #lines == 0 then
+    lines = { s.loading and "  Loading..." or "  (no matches)" }
+  end
+
+  vim.bo[s.results_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(s.results_buf, 0, -1, false, lines)
+  vim.bo[s.results_buf].modifiable = false
+  vim.api.nvim_buf_clear_namespace(s.results_buf, ns, 0, -1)
+
+  if #s.filtered > 0 then
+    s.cursor = math.max(1, math.min(s.cursor, max_render))
+    for i = 1, max_render do
+      local pos = s.match_pos[i]
+      if pos then
+        for _, col in ipairs(pos) do
+          pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstonePickerMatch", i - 1, col, col + 1)
+        end
+      end
+    end
+    pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstonePickerCursor", s.cursor - 1, 0, -1)
+    if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
+      pcall(vim.api.nvim_win_set_cursor, s.results_win, { s.cursor, 0 })
+    end
+  else
+    s.cursor = 1
+  end
+
+  local title = string.format(" %s (%d/%d) ", s.title, #s.filtered, #s.items)
+  if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
+    pcall(vim.api.nvim_win_set_config, s.results_win, { title = title, title_pos = "center" })
+  end
+
+  update_preview(s)
+end
+
+local function apply_filter(s, query)
+  s.query = query or ""
+  s.match_pos = {}
+
+  if s.dynamic_query then
+    s.dynamic_query(s, s.query)
+    return
+  end
+
+  if s.query == "" then
+    s.filtered = s.items
+  else
+    local texts = {}
+    for i, item in ipairs(s.items) do
+      texts[i] = s.format(item)
+    end
+    local ok, res = pcall(vim.fn.matchfuzzypos, texts, s.query, { limit = 200 })
+    if ok and type(res) == "table" and type(res[1]) == "table" then
+      local matched_texts = res[1]
+      local positions = res[2] or {}
+      local lookup = {}
+      for idx, item in ipairs(s.items) do
+        local t = texts[idx]
+        if not lookup[t] then
+          lookup[t] = {}
+        end
+        lookup[t][#lookup[t] + 1] = item
+      end
+      local used = {}
+      local filtered = {}
+      for i, t in ipairs(matched_texts) do
+        local u = (used[t] or 0) + 1
+        used[t] = u
+        local bucket = lookup[t]
+        if bucket and bucket[u] then
+          filtered[#filtered + 1] = bucket[u]
+          s.match_pos[#filtered] = positions[i]
+        end
+      end
+      s.filtered = filtered
+    else
+      local q = s.query:lower()
+      local filtered = {}
+      for _, item in ipairs(s.items) do
+        if s.format(item):lower():find(q, 1, true) then
+          filtered[#filtered + 1] = item
+        end
+      end
+      s.filtered = filtered
+    end
+  end
+  s.cursor = 1
+  render_results(s)
+end
+
+local function move_cursor(s, delta)
+  local max_render = math.min(#s.filtered, 200)
+  if max_render == 0 then
+    return
+  end
+  s.cursor = s.cursor + delta
+  if s.cursor < 1 then
+    s.cursor = max_render
+  elseif s.cursor > max_render then
+    s.cursor = 1
+  end
+  render_results(s)
+end
+
+local function scroll_preview(s, delta)
+  if not s.preview_win or not vim.api.nvim_win_is_valid(s.preview_win) then
+    return
+  end
+  vim.api.nvim_win_call(s.preview_win, function()
+    local view = vim.fn.winsaveview()
+    view.topline = math.max(1, view.topline + delta)
+    view.lnum = math.max(1, math.min(vim.api.nvim_buf_line_count(s.preview_buf), view.lnum + delta))
+    vim.fn.winrestview(view)
+  end)
+end
+
+local function confirm(s, split_cmd)
+  local choice = s.filtered[s.cursor]
+  local on_choice = s.on_choice
+  last_state = {
+    spec = s.spec,
+    query = s.query,
+  }
+  close_active()
+  if choice ~= nil then
+    if on_choice then
+      on_choice(choice, split_cmd)
+    else
+      open_target(choice, split_cmd)
+    end
+  end
+end
+
+--- Open a floating fuzzy picker.
+---@param spec table
+---@return table state
+function M.open(spec)
+  close_active()
+
+  local origin_win = vim.api.nvim_get_current_win()
+  local show_preview = spec.preview ~= false and vim.o.columns >= 80
+  local total_w = math.min(math.floor(vim.o.columns * 0.88), 140)
+  local total_h = math.min(math.floor(vim.o.lines * 0.78), 38)
+  local start_col = math.floor((vim.o.columns - total_w) / 2)
+  local start_row = math.floor((vim.o.lines - total_h) / 2) - 1
+
+  local left_w = show_preview and math.floor(total_w * 0.48) or total_w
+  local right_w = total_w - left_w - 2
+  local results_h = math.max(5, total_h - 4)
+
+  local prompt_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[prompt_buf].bufhidden = "wipe"
+
+  local results_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[results_buf].bufhidden = "wipe"
+  vim.bo[results_buf].modifiable = false
+
+  local results_win = vim.api.nvim_open_win(results_buf, false, {
+    relative = "editor",
+    row = start_row + 3,
+    col = start_col,
+    width = left_w,
+    height = results_h,
+    style = "minimal",
+    border = "rounded",
+    title = " " .. (spec.title or "Picker") .. " ",
+    title_pos = "center",
+  })
+  vim.wo[results_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+
+  local preview_buf, preview_win
+  if show_preview then
+    preview_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[preview_buf].bufhidden = "wipe"
+    vim.bo[preview_buf].modifiable = false
+    preview_win = vim.api.nvim_open_win(preview_buf, false, {
+      relative = "editor",
+      row = start_row,
+      col = start_col + left_w + 2,
+      width = right_w,
+      height = results_h + 3,
+      style = "minimal",
+      border = "rounded",
+      title = " Preview ",
+      title_pos = "center",
+    })
+    vim.wo[preview_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+    vim.wo[preview_win].number = true
+  end
+
+  local prompt_win = vim.api.nvim_open_win(prompt_buf, true, {
+    relative = "editor",
+    row = start_row,
+    col = start_col,
+    width = left_w,
+    height = 1,
+    style = "minimal",
+    border = "rounded",
+    title = " > " .. (spec.prompt_title or spec.title or "Filter") .. " ",
+    title_pos = "left",
+  })
+  vim.wo[prompt_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+
+  local s = {
+    spec = spec,
+    title = spec.title or "Picker",
+    origin_win = origin_win,
+    prompt_buf = prompt_buf,
+    prompt_win = prompt_win,
+    results_buf = results_buf,
+    results_win = results_win,
+    preview_buf = preview_buf,
+    preview_win = preview_win,
+    items = spec.items or {},
+    filtered = spec.items or {},
+    match_pos = {},
+    cursor = 1,
+    query = spec.initial_query or "",
+    format = spec.format or default_format,
+    on_choice = spec.on_choice,
+    dynamic_query = spec.dynamic_query,
+    loading = spec.loading == true,
+  }
+  active = s
+
+  if s.query ~= "" then
+    vim.api.nvim_buf_set_lines(prompt_buf, 0, -1, false, { s.query })
+  end
+
+  local map_opts = { buffer = prompt_buf, silent = true, nowait = true }
+  vim.keymap.set({ "i", "n" }, "<Esc>", function()
+    last_state = { spec = s.spec, query = s.query }
+    close_active()
+  end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-c>", function()
+    last_state = { spec = s.spec, query = s.query }
+    close_active()
+  end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-j>", function() move_cursor(s, 1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-n>", function() move_cursor(s, 1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<Down>", function() move_cursor(s, 1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-k>", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-p>", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<Up>", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-d>", function() scroll_preview(s, 8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-u>", function() scroll_preview(s, -8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<CR>", function() confirm(s, nil) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-s>", function() confirm(s, "split") end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-x>", function() confirm(s, "split") end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-v>", function() confirm(s, "vsplit") end, map_opts)
+
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    buffer = prompt_buf,
+    callback = function()
+      if active ~= s then
+        return
+      end
+      local line = vim.api.nvim_buf_get_lines(prompt_buf, 0, 1, false)[1] or ""
+      apply_filter(s, line)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufLeave", {
+    buffer = prompt_buf,
+    once = true,
+    callback = function()
+      if active == s then
+        vim.schedule(function()
+          if active == s then
+            close_active()
+          end
+        end)
+      end
+    end,
+  })
+
+  apply_filter(s, s.query)
+  if #vim.api.nvim_list_uis() > 0 then
+    vim.cmd.startinsert({ bang = true })
+  end
+  return s
+end
+
+function M.set_items(s, items)
+  if active ~= s then
+    return
+  end
+  s.items = items or {}
+  s.loading = false
+  apply_filter(s, s.query)
+end
+
+--- Close active picker (public helper for tests & commands).
+function M.close()
+  close_active()
+end
+
+--- Exposed helper for testing fuzzy filtering logic directly.
+function M._active()
+  return active
+end
+
+-- ---------------------------------------------------------------------------
+-- Pure-Lua recursive directory walk fallback (capped at 20,000 entries)
+-- ---------------------------------------------------------------------------
+local function lua_walk_files(root, limit)
+  limit = limit or 20000
+  local results = {}
+  local stack = { "" }
+  while #stack > 0 and #results < limit do
+    local rel_dir = table.remove(stack)
+    local abs_dir = rel_dir == "" and root or platform.join(root, rel_dir)
+    local iter = vim.fs.dir(abs_dir)
+    if iter then
+      for name, ftype in iter do
+        if ftype == "directory" then
+          if not ignore_dirs[name] then
+            local sub = rel_dir == "" and name or (rel_dir .. "/" .. name)
+            stack[#stack + 1] = sub
+          end
+        elseif ftype == "file" or ftype == "link" then
+          local rel = rel_dir == "" and name or (rel_dir .. "/" .. name)
+          if not is_ignored_file(rel) then
+            results[#results + 1] = rel
+            if #results >= limit then
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+  table.sort(results)
+  return results
+end
+
+-- ---------------------------------------------------------------------------
+-- Built-in Pickers
+-- ---------------------------------------------------------------------------
+function M.files()
+  local cwd = vim.fn.getcwd()
+  local s = M.open({
+    title = "Files",
+    items = {},
+    loading = true,
+  })
+
+  local cmd
+  if vim.fn.executable("fd") == 1 then
+    cmd = { "fd", "--type", "f", "--hidden", "--exclude", ".git", "--exclude", "node_modules", "--exclude", "zig-out", "--exclude", "zig-cache" }
+  elseif vim.fn.executable("rg") == 1 then
+    cmd = { "rg", "--files", "--hidden", "--glob", "!.git", "--glob", "!node_modules", "--glob", "!zig-out", "--glob", "!zig-cache" }
+  elseif vim.fn.executable("git") == 1 and platform.is_git_repo(cwd) then
+    cmd = { "git", "ls-files", "--cached", "--others", "--exclude-standard" }
+  end
+
+  if cmd then
+    vim.system(cmd, { cwd = cwd, text = true }, function(res)
+      vim.schedule(function()
+        if active ~= s then return end
+        local items = {}
+        if res.code == 0 and res.stdout then
+          for line in res.stdout:gmatch("[^\r\n]+") do
+            if line ~= "" and not is_ignored_file(line) then
+              items[#items + 1] = line
+            end
+          end
+        else
+          items = lua_walk_files(cwd)
+        end
+        M.set_items(s, items)
+      end)
+    end)
+  else
+    local items = lua_walk_files(cwd)
+    M.set_items(s, items)
+  end
+end
+
+local function parse_grep_lines(stdout)
+  local out = {}
+  for line in (stdout or ""):gmatch("[^\r\n]+") do
+    -- Handle Windows drive-letter paths (e.g. C:\dir\file.c:12:4:text) before POSIX paths.
+    local path, lnum, col, text = line:match("^(%a:[^:]+):(%d+):(%d+):(.*)$")
+    if not path then
+      path, lnum, text = line:match("^(%a:[^:]+):(%d+):(.*)$")
+      col = "1"
+    end
+    if not path then
+      path, lnum, col, text = line:match("^([^:]+):(%d+):(%d+):(.*)$")
+    end
+    if not path then
+      path, lnum, text = line:match("^([^:]+):(%d+):(.*)$")
+      col = "1"
+    end
+    if path and lnum then
+      out[#out + 1] = {
+        path = path,
+        lnum = tonumber(lnum) or 1,
+        col = tonumber(col) or 1,
+        display = string.format("%s:%s  %s", path, lnum, vim.trim(text or "")),
+      }
+      if #out >= 400 then
+        break
+      end
+    end
+  end
+  return out
+end
+
+-- Pure-Lua literal case-insensitive grep fallback (works on stock Windows without rg/git/grep).
+local function lua_live_grep(cwd, query, limit)
+  limit = limit or 400
+  local max_file_bytes = 512 * 1024
+  local needle = query:lower()
+  local out = {}
+  local files = lua_walk_files(cwd, 5000)
+
+  for _, rel in ipairs(files) do
+    local abs = platform.join(cwd, rel)
+    local stat = vim.uv.fs_stat(abs)
+    if stat and stat.type == "file" and stat.size <= max_file_bytes then
+      local fh = io.open(abs, "rb")
+      if fh then
+        local content = fh:read("*a")
+        fh:close()
+        -- Skip likely binary files containing NUL bytes.
+        if content and not content:find("\0", 1, true) then
+          local lnum = 0
+          for line in (content .. "\n"):gmatch("([^\n]*)\n") do
+            lnum = lnum + 1
+            local clean = line:gsub("\r$", "")
+            local col = clean:lower():find(needle, 1, true)
+            if col then
+              out[#out + 1] = {
+                path = abs,
+                lnum = lnum,
+                col = col,
+                display = string.format("%s:%d  %s", rel, lnum, vim.trim(clean)),
+              }
+              if #out >= limit then
+                return out
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return out
+end
+
+M._parse_grep_lines = parse_grep_lines
+M._lua_live_grep = lua_live_grep
+
+function M.live_grep()
+  local cwd = vim.fn.getcwd()
+  local req_id = 0
+
+  M.open({
+    title = "Live Grep",
+    items = {},
+    dynamic_query = function(s, query)
+      if s.timer then
+        s.timer:stop()
+        s.timer:close()
+        s.timer = nil
+      end
+      if s.job then
+        pcall(function() s.job:kill(15) end)
+        s.job = nil
+      end
+      if #query < 2 then
+        s.items = {}
+        s.filtered = {}
+        s.loading = false
+        render_results(s)
+        return
+      end
+
+      s.loading = true
+      render_results(s)
+      req_id = req_id + 1
+      local my_id = req_id
+
+      s.timer = vim.uv.new_timer()
+      s.timer:start(120, 0, vim.schedule_wrap(function()
+        if s.timer then
+          s.timer:stop()
+          s.timer:close()
+          s.timer = nil
+        end
+        if active ~= s or my_id ~= req_id then
+          return
+        end
+        local cmd
+        if vim.fn.executable("rg") == 1 then
+          cmd = { "rg", "--vimgrep", "--smart-case", "--max-count", "50", "--glob", "!.git", query }
+        elseif vim.fn.executable("git") == 1 and platform.is_git_repo(cwd) then
+          cmd = { "git", "grep", "-n", "--column", "-i", "-I", "-F", "--", query }
+        elseif vim.fn.executable("grep") == 1 then
+          cmd = { "grep", "-rnI", "-i", "-F", "--exclude-dir=.git", "--exclude-dir=node_modules", "--", query, "." }
+        end
+
+        if not cmd then
+          s.loading = false
+          local items = lua_live_grep(cwd, query)
+          s.items = items
+          s.filtered = items
+          s.cursor = 1
+          render_results(s)
+          return
+        end
+
+        s.job = vim.system(cmd, { cwd = cwd, text = true }, function(res)
+          vim.schedule(function()
+            if active ~= s or my_id ~= req_id then
+              return
+            end
+            s.job = nil
+            s.loading = false
+            local items = parse_grep_lines(res.stdout)
+            s.items = items
+            s.filtered = items
+            s.cursor = 1
+            render_results(s)
+          end)
+        end)
+      end))
+    end,
+  })
+end
+
+function M.buffers()
+  local cur = vim.api.nvim_get_current_buf()
+  local items = {}
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.bo[bufnr].buflisted then
+      local name = vim.api.nvim_buf_get_name(bufnr)
+      local rel = name ~= "" and vim.fn.fnamemodify(name, ":.") or "[No Name]"
+      local mod = vim.bo[bufnr].modified and " [+]" or ""
+      local mark = bufnr == cur and "*" or " "
+      items[#items + 1] = {
+        bufnr = bufnr,
+        path = name,
+        display = string.format("%s %3d  %s%s", mark, bufnr, rel, mod),
+      }
+    end
+  end
+  M.open({
+    title = "Buffers",
+    items = items,
+  })
+end
+
+function M.recent()
+  local items = {}
+  for _, path in ipairs(vim.v.oldfiles or {}) do
+    if vim.fn.filereadable(path) == 1 then
+      items[#items + 1] = {
+        path = path,
+        display = vim.fn.fnamemodify(path, ":~"),
+      }
+    end
+  end
+  M.open({
+    title = "Recent Files",
+    items = items,
+  })
+end
+
+function M.diagnostics()
+  local sev_labels = {
+    [vim.diagnostic.severity.ERROR] = "E",
+    [vim.diagnostic.severity.WARN] = "W",
+    [vim.diagnostic.severity.INFO] = "I",
+    [vim.diagnostic.severity.HINT] = "H",
+  }
+  local items = {}
+  for _, d in ipairs(vim.diagnostic.get(nil)) do
+    local name = vim.api.nvim_buf_get_name(d.bufnr)
+    local rel = name ~= "" and vim.fn.fnamemodify(name, ":.") or "[No Name]"
+    local sev = sev_labels[d.severity] or "?"
+    local msg = (d.message or ""):gsub("\n", " ")
+    items[#items + 1] = {
+      bufnr = d.bufnr,
+      path = name,
+      lnum = (d.lnum or 0) + 1,
+      col = (d.col or 0) + 1,
+      display = string.format("[%s] %s:%d  %s", sev, rel, (d.lnum or 0) + 1, msg),
+    }
+  end
+  M.open({
+    title = "Diagnostics",
+    items = items,
+  })
+end
+
+local function flatten_symbols(symbols, bufnr, out, prefix)
+  out = out or {}
+  prefix = prefix or ""
+  for _, sym in ipairs(symbols or {}) do
+    local range = sym.selectionRange or sym.range or (sym.location and sym.location.range)
+    local uri = sym.location and sym.location.uri
+    local path = uri and vim.uri_to_fname(uri) or vim.api.nvim_buf_get_name(bufnr)
+    local kind = vim.lsp.protocol.SymbolKind[sym.kind] or "Sym"
+    local name = (prefix ~= "" and (prefix .. ".") or "") .. (sym.name or "?")
+    local lnum = range and (range.start.line + 1) or 1
+    local col = range and (range.start.character + 1) or 1
+    out[#out + 1] = {
+      path = path,
+      lnum = lnum,
+      col = col,
+      display = string.format("[%-8s] %s  (%s:%d)", kind, name, vim.fn.fnamemodify(path, ":t"), lnum),
+    }
+    if sym.children then
+      flatten_symbols(sym.children, bufnr, out, name)
+    end
+  end
+  return out
+end
+
+function M.lsp_symbols()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local clients = vim.lsp.get_clients({ bufnr = bufnr, method = "textDocument/documentSymbol" })
+  if #clients == 0 then
+    vim.notify("No attached LSP supports documentSymbol.", vim.log.levels.INFO)
+    return
+  end
+  local s = M.open({ title = "Document Symbols", items = {}, loading = true })
+  local params = { textDocument = vim.lsp.util.make_text_document_params(bufnr) }
+  vim.lsp.buf_request(bufnr, "textDocument/documentSymbol", params, function(err, result)
+    vim.schedule(function()
+      if active ~= s then return end
+      if err or not result then
+        M.set_items(s, {})
+        return
+      end
+      M.set_items(s, flatten_symbols(result, bufnr))
+    end)
+  end)
+end
+
+function M.lsp_workspace_symbols()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local clients = vim.lsp.get_clients({ bufnr = bufnr, method = "workspace/symbol" })
+  if #clients == 0 then
+    vim.notify("No attached LSP supports workspace/symbol.", vim.log.levels.INFO)
+    return
+  end
+  M.open({
+    title = "Workspace Symbols",
+    items = {},
+    dynamic_query = function(s, query)
+      s.loading = true
+      render_results(s)
+      vim.lsp.buf_request(bufnr, "workspace/symbol", { query = query }, function(err, result)
+        vim.schedule(function()
+          if active ~= s then return end
+          s.loading = false
+          local items = (not err and result) and flatten_symbols(result, bufnr) or {}
+          s.items = items
+          s.filtered = items
+          s.cursor = 1
+          render_results(s)
+        end)
+      end)
+    end,
+  })
+end
+
+function M.commands()
+  local cmds = vim.api.nvim_get_commands({ builtin = true })
+  local items = {}
+  for name, info in pairs(cmds) do
+    local desc = info.definition or ""
+    if #desc > 50 then
+      desc = desc:sub(1, 50) .. "..."
+    end
+    items[#items + 1] = {
+      cmd = name,
+      display = desc ~= "" and string.format("%-24s %s", name, desc) or name,
+    }
+  end
+  table.sort(items, function(a, b) return a.cmd < b.cmd end)
+  M.open({
+    title = "Commands",
+    items = items,
+    preview = false,
+    on_choice = function(choice)
+      vim.cmd(choice.cmd)
+    end,
+  })
+end
+
+function M.keymaps()
+  local items = {}
+  for _, mode in ipairs({ "n", "i", "v" }) do
+    for _, km in ipairs(vim.api.nvim_get_keymap(mode)) do
+      items[#items + 1] = {
+        display = string.format("[%s] %-16s %s", mode, km.lhs, km.desc or km.rhs or ""),
+      }
+    end
+  end
+  M.open({
+    title = "Keymaps",
+    items = items,
+    preview = false,
+    on_choice = function() end,
+  })
+end
+
+function M.help()
+  local tags = {}
+  local ok, res = pcall(vim.fn.getcompletion, "", "help")
+  if ok and type(res) == "table" then
+    tags = res
+  end
+  M.open({
+    title = "Help Tags",
+    items = tags,
+    preview = false,
+    on_choice = function(tag)
+      vim.cmd("help " .. tag)
+    end,
+  })
+end
+
+function M.resume()
+  if not last_state then
+    vim.notify("No previous picker session to resume.", vim.log.levels.INFO)
+    return
+  end
+  local spec = vim.deepcopy(last_state.spec)
+  spec.initial_query = last_state.query
+  M.open(spec)
+end
+
+--- vim.ui.select compatible backend.
+function M.select(items, opts, on_choice)
+  opts = opts or {}
+  local format_item = opts.format_item or tostring
+  local wrapped = {}
+  for i, item in ipairs(items) do
+    wrapped[i] = {
+      idx = i,
+      raw = item,
+      display = format_item(item),
+    }
+  end
+  local chosen = false
+  local s = M.open({
+    title = vim.trim((opts.prompt or "Select"):gsub(":%s*$", "")),
+    items = wrapped,
+    preview = false,
+    on_choice = function(entry)
+      chosen = true
+      on_choice(entry.raw, entry.idx)
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(s.prompt_win),
+    once = true,
+    callback = function()
+      vim.schedule(function()
+        if not chosen then
+          on_choice(nil, nil)
+        end
+      end)
+    end,
+  })
+end
+
+--- Helper used by lsp.lua to pick among multiple locations cleanly.
+function M.locations(title, locations)
+  local items = {}
+  for _, loc in ipairs(locations) do
+    local uri = loc.targetUri or loc.uri
+    local range = loc.targetSelectionRange or loc.targetRange or loc.range
+    local path = uri and vim.uri_to_fname(uri) or ""
+    local rel = path ~= "" and vim.fn.fnamemodify(path, ":.") or ""
+    local lnum = range and (range.start.line + 1) or 1
+    local col = range and (range.start.character + 1) or 1
+    items[#items + 1] = {
+      path = path,
+      lnum = lnum,
+      col = col,
+      display = string.format("%s:%d:%d", rel, lnum, col),
+    }
+  end
+  M.open({
+    title = title,
+    items = items,
+  })
+end
+
+local subcommands = {
+  files = M.files,
+  grep = M.live_grep,
+  buffers = M.buffers,
+  recent = M.recent,
+  diagnostics = M.diagnostics,
+  symbols = M.lsp_symbols,
+  workspace_symbols = M.lsp_workspace_symbols,
+  commands = M.commands,
+  keymaps = M.keymaps,
+  help = M.help,
+  resume = M.resume,
+}
+
+function M.setup()
+  vim.api.nvim_create_user_command("Picker", function(args)
+    local name = args.args ~= "" and args.args or "files"
+    local fn = subcommands[name]
+    if fn then
+      fn()
+    else
+      vim.notify("Unknown picker: " .. name, vim.log.levels.WARN)
+    end
+  end, {
+    nargs = "?",
+    complete = function()
+      local keys = vim.tbl_keys(subcommands)
+      table.sort(keys)
+      return keys
+    end,
+    desc = "Open floating fuzzy picker",
+  })
+
+  local map = vim.keymap.set
+  map("n", "<C-p>", M.files, { desc = "Picker: find files" })
+  map("n", "<leader>ff", M.files, { desc = "Picker: find files" })
+  map("n", "<leader>fg", M.live_grep, { desc = "Picker: live grep" })
+  map("n", "<leader>fb", M.buffers, { desc = "Picker: buffers" })
+  map("n", "<leader>fr", M.recent, { desc = "Picker: recent files" })
+  map("n", "<leader>fd", M.diagnostics, { desc = "Picker: diagnostics" })
+  map("n", "<leader>fs", M.lsp_symbols, { desc = "Picker: document symbols" })
+  map("n", "<leader>fS", M.lsp_workspace_symbols, { desc = "Picker: workspace symbols" })
+  map("n", "<leader>fc", M.commands, { desc = "Picker: commands" })
+  map("n", "<leader>fk", M.keymaps, { desc = "Picker: keymaps" })
+  map("n", "<leader>fh", M.help, { desc = "Picker: help tags" })
+  map("n", "<leader>fp", M.resume, { desc = "Picker: resume last picker" })
+end
+
+return M

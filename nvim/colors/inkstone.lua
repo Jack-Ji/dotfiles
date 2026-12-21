@@ -1,0 +1,464 @@
+-- Name:         inkstone
+-- Description:  Balanced dark colorscheme inspired by Tokyo Night, Catppuccin Mocha,
+--               Kanagawa Wave, and Gruvbox Material, with adaptive TrueColor,
+--               256-color, and 16/8-color ANSI terminal support.
+-- Ported & upgraded to native Neovim Lua with Diagnostics, Semantic Tokens,
+-- Treesitter, and Inkstone plugin UI highlight groups.
+
+vim.o.background = "dark"
+vim.cmd("highlight clear")
+if vim.fn.exists("syntax_on") == 1 then
+  vim.cmd("syntax reset")
+end
+
+vim.g.colors_name = "inkstone"
+
+local ok_plat, platform = pcall(require, "core.platform")
+local gui_running = vim.fn.has("gui_running") == 1
+local termguicolors = vim.o.termguicolors or gui_running
+-- Always populate 256-color cterm fallbacks when not in GUI so terminals
+-- like macOS Apple_Terminal render accurately even without TrueColor.
+local t_co = gui_running and -1 or 256
+local transparent = vim.g.inkstone_transparent == true or vim.g.inkstone_transparent == 1
+
+-- Italics support: GUI, Unix, and modern TrueColor Windows terminals.
+local italics = ok_plat and platform.supports_italics() or (gui_running or vim.fn.has("win32") == 0)
+
+if termguicolors then
+  local ansi = {
+    "#1c1e26", "#f7768e", "#9ece6a", "#e5c07b",
+    "#7aa2f7", "#bb9af7", "#4fd6be", "#d8dee9",
+    "#525a70", "#ff8da1", "#b5e383", "#f2cf8d",
+    "#94b8ff", "#cfaeff", "#6ee8d2", "#ffffff",
+  }
+  for i, hex in ipairs(ansi) do
+    vim.g["terminal_color_" .. (i - 1)] = hex
+  end
+end
+
+local function map_8color(val, is_bg)
+  if val == nil or val == "NONE" then
+    return val
+  end
+  local n = tonumber(val)
+  if n and n >= 8 and n <= 15 then
+    if not is_bg and n == 8 then
+      return 7
+    end
+    return n - 8
+  end
+  return n or val
+end
+
+local function normalize_color(val)
+  if val == nil or val == "" or val == "NONE" then
+    return nil
+  end
+  local n = tonumber(val)
+  if n then
+    return n
+  end
+  return val
+end
+
+---@param group string
+---@param gfg string|nil
+---@param gbg string|nil
+---@param c256fg number|string|nil
+---@param c256bg number|string|nil
+---@param c16fg number|string|nil
+---@param c16bg number|string|nil
+---@param attr string|table|nil
+---@param sp string|nil
+local function hi(group, gfg, gbg, c256fg, c256bg, c16fg, c16bg, attr, sp)
+  local spec = {}
+  local fg = normalize_color(gfg)
+  local bg = normalize_color(gbg)
+  if fg then spec.fg = fg end
+  if bg then spec.bg = bg end
+  if sp and sp ~= "" and sp ~= "NONE" then spec.sp = sp end
+
+  local use_c256 = t_co >= 256
+  local use_c16 = (not use_c256) and t_co >= 16
+  local use_c8 = (not use_c256) and (not use_c16) and t_co >= 8
+
+  if use_c256 then
+    local cfg = normalize_color(c256fg)
+    local cbg = normalize_color(c256bg)
+    if cfg then spec.ctermfg = cfg end
+    if cbg then spec.ctermbg = cbg end
+  elseif use_c16 then
+    local cfg = normalize_color(c16fg)
+    local cbg = normalize_color(c16bg)
+    if cfg then spec.ctermfg = cfg end
+    if cbg then spec.ctermbg = cbg end
+  elseif use_c8 then
+    local cfg = map_8color(normalize_color(c16fg), false)
+    local cbg = map_8color(normalize_color(c16bg), true)
+    if cfg then spec.ctermfg = cfg end
+    if cbg then spec.ctermbg = cbg end
+  end
+
+  local cterm_flags = {}
+  local attr_list = {}
+  if type(attr) == "string" and attr ~= "" and attr ~= "NONE" then
+    for part in attr:gmatch("[^,]+") do
+      attr_list[#attr_list + 1] = part
+    end
+  elseif type(attr) == "table" then
+    attr_list = attr
+  end
+
+  for _, part in ipairs(attr_list) do
+    if part == "italic" and not italics then
+      -- skip italic when unsupported
+    elseif part == "undercurl" then
+      spec.undercurl = true
+      cterm_flags.underline = true
+    else
+      spec[part] = true
+      cterm_flags[part] = true
+    end
+  end
+
+  if next(cterm_flags) ~= nil then
+    spec.cterm = cterm_flags
+  end
+
+  vim.api.nvim_set_hl(0, group, spec)
+end
+
+local function link(group, target)
+  vim.api.nvim_set_hl(0, group, { link = target })
+end
+
+-- ---------------------------------------------------------------------------
+-- Core UI
+-- ---------------------------------------------------------------------------
+local normal_gbg = transparent and "NONE" or "#1c1e26"
+local normal_c256bg = transparent and "NONE" or 234
+
+hi("Normal",         "#d8dee9", normal_gbg, 253, normal_c256bg, 7, "NONE", "NONE")
+link("NormalNC",     "Normal")
+link("Terminal",     "Normal")
+
+hi("NormalFloat",    "#d8dee9", "#252936",  253, 236, 7,  0, "NONE")
+hi("FloatBorder",    "#4c566a", "#252936",  240, 236, 8,  0, "NONE")
+hi("FloatTitle",     "#7aa2f7", "#252936",  111, 236, 12, 0, "bold")
+hi("FloatFooter",    "#7c86a6", "#252936",  103, 236, 8,  0, "NONE")
+
+hi("CursorLine",     "NONE",    "#242734",  "NONE", 235, "NONE", "NONE", "NONE")
+hi("CursorColumn",   "NONE",    "#242734",  "NONE", 235, "NONE", "NONE", "NONE")
+hi("ColorColumn",    "NONE",    "#242734",  "NONE", 235, "NONE", 0,      "NONE")
+hi("LineNr",         "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("LineNrAbove",    "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("LineNrBelow",    "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("CursorLineNr",   "#e5c07b", "#242734",  222,    235,    11, "NONE", "bold")
+hi("SignColumn",     "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("FoldColumn",     "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("Folded",         "#828bb8", "#232635",  103,    235,    8,  0,      "NONE")
+hi("VertSplit",      "#3b4259", "NONE",     238,    "NONE", 8,  "NONE", "NONE")
+hi("WinSeparator",   "#3b4259", "NONE",     238,    "NONE", 8,  "NONE", "NONE")
+hi("NonText",        "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
+hi("Whitespace",     "#3b4259", "NONE",     238,    "NONE", 8,  "NONE", "NONE")
+hi("EndOfBuffer",    "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
+hi("SpecialKey",     "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
+hi("Conceal",        "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
+
+hi("StatusLine",     "#d8dee9", "#2b3040",  253, 237, 15, 0, "bold")
+hi("StatusLineNC",   "#7c86a6", "#212430",  103, 235, 8,  0, "NONE")
+link("StatusLineTerm",   "StatusLine")
+link("StatusLineTermNC", "StatusLineNC")
+
+hi("WinBar",         "#9aa5ce", normal_gbg, 146, normal_c256bg, 7, "NONE", "bold")
+hi("WinBarNC",       "#7c86a6", normal_gbg, 103, normal_c256bg, 8, "NONE", "NONE")
+
+hi("TabLine",        "#7c86a6", "#212430",  103, 235, 8,  0, "NONE")
+hi("TabLineFill",    "#525a70", "#181a21",  240, 233, 8,  0, "NONE")
+hi("TabLineSel",     "#ffffff", "#33467c",  231, 24,  15, 4, "bold")
+
+if t_co < 0 or t_co >= 256 or termguicolors then
+  hi("Visual",       "NONE",    "#2e3f6e",  "NONE", 24, "NONE", "NONE", "NONE")
+else
+  hi("Visual",       "NONE",    "#2e3f6e",  "NONE", 24, "NONE", "NONE", "reverse")
+end
+link("VisualNOS",    "Visual")
+
+hi("Search",         "#1c1e26", "#e5c07b",  234, 222, 0,  11, "NONE")
+hi("IncSearch",      "#1c1e26", "#ff9e64",  234, 215, 0,  3,  "bold")
+hi("CurSearch",      "#1c1e26", "#ff9e64",  234, 215, 0,  3,  "bold")
+hi("Substitute",     "#1c1e26", "#f7768e",  234, 211, 0,  9,  "bold")
+hi("MatchParen",     "#ff9e64", "#353b52",  215, 238, 11, 8,  "bold")
+hi("WildMenu",       "#ffffff", "#33467c",  231, 24,  15, 4,  "bold")
+hi("QuickFixLine",   "NONE",    "#2b3552",  "NONE", 237, "NONE", 4, "bold")
+
+hi("Directory",      "#7aa2f7", "NONE",     111, "NONE", 12, "NONE", "bold")
+hi("Title",          "#7aa2f7", "NONE",     111, "NONE", 12, "NONE", "bold")
+hi("ErrorMsg",       "#f7768e", "NONE",     211, "NONE", 9,  "NONE", "bold")
+hi("WarningMsg",     "#e5c07b", "NONE",     222, "NONE", 11, "NONE", "bold")
+hi("ModeMsg",        "#9ece6a", "NONE",     114, "NONE", 10, "NONE", "bold")
+hi("MoreMsg",        "#4fd6be", "NONE",     79,  "NONE", 14, "NONE", "bold")
+hi("Question",       "#4fd6be", "NONE",     79,  "NONE", 14, "NONE", "bold")
+
+-- Diff
+hi("DiffAdd",        "NONE",    "#20303b",  "NONE", 23, 0,  2, "NONE")
+hi("DiffChange",     "NONE",    "#1f283d",  "NONE", 17, 7,  4, "NONE")
+hi("DiffDelete",     "#f7768e", "#3a222b",  211,    52, 15, 1, "NONE")
+hi("DiffText",       "NONE",    "#33467c",  "NONE", 24, 15, 4, "bold")
+hi("Added",          "#9ece6a", "NONE",     114, "NONE", 10, "NONE", "NONE")
+hi("Changed",        "#e5c07b", "NONE",     222, "NONE", 11, "NONE", "NONE")
+hi("Removed",        "#f7768e", "NONE",     211, "NONE", 9,  "NONE", "NONE")
+
+-- Spelling
+hi("SpellBad",       "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#f7768e")
+hi("SpellCap",       "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#e5c07b")
+hi("SpellLocal",     "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#4fd6be")
+hi("SpellRare",      "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#bb9af7")
+
+-- ---------------------------------------------------------------------------
+-- Native Popup Menu & Completion
+-- ---------------------------------------------------------------------------
+hi("Pmenu",          "#d8dee9", "#252936",  253, 236, 7,  0, "NONE")
+hi("PmenuSel",       "#ffffff", "#33467c",  231, 24,  15, 4, "bold")
+hi("PmenuSbar",      "NONE",    "#1f222e",  "NONE", 235, "NONE", 0, "NONE")
+hi("PmenuThumb",     "NONE",    "#565f89",  "NONE", 60,  "NONE", 8, "NONE")
+hi("PmenuKind",      "#4fd6be", "#252936",  79,  236, 14, 0, "NONE")
+hi("PmenuKindSel",   "#6ee8d2", "#33467c",  79,  24,  14, 4, "bold")
+hi("PmenuExtra",     "#9aa5ce", "#252936",  146, 236, 8,  0, "NONE")
+hi("PmenuExtraSel",  "#d8dee9", "#33467c",  253, 24,  7,  4, "NONE")
+hi("PmenuMatch",     "#ff9e64", "#252936",  215, 236, 3,  0, "bold")
+hi("PmenuMatchSel",  "#ffd787", "#33467c",  222, 24,  11, 4, "bold")
+
+link("MessageWindow",     "Pmenu")
+link("PopupNotification", "Pmenu")
+link("PopupSelected",     "PmenuSel")
+
+-- ---------------------------------------------------------------------------
+-- Standard Syntax Groups (always bg=NONE so floats/CursorLine blend cleanly)
+-- ---------------------------------------------------------------------------
+hi("Comment",        "#7c86a6", "NONE", 103, "NONE", 8,  "NONE", "italic")
+hi("Constant",       "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+hi("Number",         "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+hi("Float",          "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+hi("Boolean",        "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+hi("String",         "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("Character",      "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("Identifier",     "#a9d1e8", "NONE", 153, "NONE", 6,  "NONE", "NONE")
+hi("Function",       "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "NONE")
+hi("Statement",      "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Keyword",        "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Conditional",    "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Repeat",         "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Exception",      "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Label",          "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Structure",      "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("StorageClass",   "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "NONE")
+hi("Operator",       "#89b4d8", "NONE", 110, "NONE", 6,  "NONE", "NONE")
+hi("Delimiter",      "#89b4d8", "NONE", 110, "NONE", 6,  "NONE", "NONE")
+hi("Include",        "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "NONE")
+hi("PreProc",        "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("Define",         "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("Macro",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("PreCondit",      "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("Type",           "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "NONE")
+hi("Typedef",        "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "NONE")
+hi("Special",        "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("SpecialChar",    "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("Tag",            "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("Debug",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+hi("SpecialComment", "#7c86a6", "NONE", 103, "NONE", 8,  "NONE", "bold")
+hi("Underlined",     "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "underline")
+hi("Ignore",         "#434a61", "NONE", 239, "NONE", 8,  "NONE", "NONE")
+hi("Error",          "#f7768e", "#3a222b", 211, 52,  15, 1,  "bold")
+hi("Todo",           "#1c1e26", "#e5c07b", 234, 222, 0,  11, "bold")
+
+-- ---------------------------------------------------------------------------
+-- Markdown (hover docs & notes)
+-- ---------------------------------------------------------------------------
+for i = 1, 6 do
+  hi("markdownH" .. i, "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+end
+hi("markdownHeadingDelimiter", "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+hi("markdownCode",             "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("markdownCodeBlock",        "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("markdownCodeDelimiter",    "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("markdownUrl",              "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "underline")
+hi("markdownBold",             "#d8dee9", "NONE", 253, "NONE", 15, "NONE", "bold")
+hi("markdownItalic",           "#d8dee9", "NONE", 253, "NONE", 7,  "NONE", "italic")
+hi("markdownListMarker",       "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+hi("markdownRule",             "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+
+-- ---------------------------------------------------------------------------
+-- Odin refinements
+-- ---------------------------------------------------------------------------
+link("odinTagNote",   "PreProc")
+link("odinAttribute", "PreProc")
+
+-- ---------------------------------------------------------------------------
+-- Native Diagnostics
+-- ---------------------------------------------------------------------------
+hi("DiagnosticError",            "#f7768e", "NONE",    211, "NONE", 9,  "NONE", "NONE")
+hi("DiagnosticWarn",             "#e5c07b", "NONE",    222, "NONE", 11, "NONE", "NONE")
+hi("DiagnosticInfo",             "#7aa2f7", "NONE",    111, "NONE", 12, "NONE", "NONE")
+hi("DiagnosticHint",             "#4fd6be", "NONE",    79,  "NONE", 14, "NONE", "NONE")
+hi("DiagnosticOk",               "#9ece6a", "NONE",    114, "NONE", 10, "NONE", "NONE")
+
+hi("DiagnosticVirtualTextError", "#f7768e", "#281e28", 211, "NONE", 9,  "NONE", "NONE")
+hi("DiagnosticVirtualTextWarn",  "#e5c07b", "#292623", 222, "NONE", 11, "NONE", "NONE")
+hi("DiagnosticVirtualTextInfo",  "#7aa2f7", "#1e2433", 111, "NONE", 12, "NONE", "NONE")
+hi("DiagnosticVirtualTextHint",  "#4fd6be", "#1c282b", 79,  "NONE", 14, "NONE", "NONE")
+
+hi("DiagnosticUnderlineError",   "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#f7768e")
+hi("DiagnosticUnderlineWarn",    "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#e5c07b")
+hi("DiagnosticUnderlineInfo",    "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#7aa2f7")
+hi("DiagnosticUnderlineHint",    "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl", "#4fd6be")
+
+hi("DiagnosticSignError",        "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bold")
+hi("DiagnosticSignWarn",         "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bold")
+hi("DiagnosticSignInfo",         "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+hi("DiagnosticSignHint",         "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "bold")
+
+hi("DiagnosticFloatingError",    "#f7768e", "#252936", 211, 236, 9,  0, "NONE")
+hi("DiagnosticFloatingWarn",     "#e5c07b", "#252936", 222, 236, 11, 0, "NONE")
+hi("DiagnosticFloatingInfo",     "#7aa2f7", "#252936", 111, 236, 12, 0, "NONE")
+hi("DiagnosticFloatingHint",     "#4fd6be", "#252936", 79,  236, 14, 0, "NONE")
+
+-- ---------------------------------------------------------------------------
+-- Native LSP UI & References
+-- ---------------------------------------------------------------------------
+hi("LspReferenceText",           "NONE", "#2c3247", "NONE", 237, "NONE", 8, "NONE")
+hi("LspReferenceRead",           "NONE", "#2c3247", "NONE", 237, "NONE", 8, "NONE")
+hi("LspReferenceWrite",          "NONE", "#333b56", "NONE", 238, "NONE", 8, "NONE")
+hi("LspInlayHint",               "#6c7693", "#20232e", 243, 235, 8, "NONE", "italic")
+hi("LspCodeLens",                "#6c7693", "NONE", 243, "NONE", 8, "NONE", "italic")
+hi("LspCodeLensSeparator",       "#434a61", "NONE", 239, "NONE", 8, "NONE", "NONE")
+hi("LspSignatureActiveParameter","#ff9e64", "#2c3247", 215, 237, 3, 8, "bold")
+
+-- ---------------------------------------------------------------------------
+-- Native LSP Semantic Tokens
+-- ---------------------------------------------------------------------------
+link("@lsp.type.namespace",     "Include")
+link("@lsp.type.struct",        "Type")
+link("@lsp.type.type",          "Type")
+link("@lsp.type.enum",          "Type")
+link("@lsp.type.interface",     "Type")
+link("@lsp.type.class",         "Type")
+link("@lsp.type.typeParameter", "Type")
+link("@lsp.type.function",      "Function")
+link("@lsp.type.method",        "Function")
+link("@lsp.type.enumMember",    "Constant")
+link("@lsp.type.macro",         "Macro")
+link("@lsp.type.decorator",     "PreProc")
+link("@lsp.type.keyword",       "Keyword")
+link("@lsp.type.modifier",      "StorageClass")
+link("@lsp.type.string",        "String")
+link("@lsp.type.number",        "Number")
+link("@lsp.type.boolean",       "Boolean")
+link("@lsp.type.regexp",        "String")
+link("@lsp.type.operator",      "Operator")
+link("@lsp.type.comment",       "Comment")
+
+hi("@lsp.type.variable",        "#d8dee9", "NONE", 253, "NONE", 7, "NONE", "NONE")
+hi("@lsp.type.parameter",       "#d4be98", "NONE", 187, "NONE", 7, "NONE", "NONE")
+hi("@lsp.type.property",        "#a9d1e8", "NONE", 153, "NONE", 6, "NONE", "NONE")
+
+-- ---------------------------------------------------------------------------
+-- Treesitter Groups
+-- ---------------------------------------------------------------------------
+hi("@variable",                 "#d8dee9", "NONE", 253, "NONE", 7,  "NONE", "NONE")
+hi("@variable.parameter",       "#d4be98", "NONE", 187, "NONE", 7,  "NONE", "NONE")
+hi("@variable.member",          "#a9d1e8", "NONE", 153, "NONE", 6,  "NONE", "NONE")
+hi("@variable.builtin",         "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "NONE")
+
+link("@constant",               "Constant")
+link("@constant.builtin",       "Constant")
+link("@constant.macro",         "Macro")
+link("@module",                 "Include")
+link("@module.builtin",         "Include")
+link("@label",                  "Label")
+
+link("@string",                 "String")
+link("@string.documentation",   "Comment")
+link("@string.escape",          "SpecialChar")
+link("@string.regexp",          "SpecialChar")
+link("@string.special",         "Special")
+link("@character",              "Character")
+link("@number",                 "Number")
+link("@number.float",           "Float")
+link("@boolean",                "Boolean")
+
+link("@type",                   "Type")
+link("@type.builtin",           "Type")
+link("@type.definition",        "Typedef")
+link("@attribute",              "PreProc")
+hi("@property",                 "#a9d1e8", "NONE", 153, "NONE", 6,  "NONE", "NONE")
+
+link("@function",               "Function")
+link("@function.builtin",       "Function")
+link("@function.call",          "Function")
+link("@function.macro",         "Macro")
+link("@function.method",        "Function")
+link("@function.method.call",   "Function")
+link("@constructor",            "Type")
+
+link("@operator",               "Operator")
+link("@keyword",                "Keyword")
+link("@keyword.function",       "Keyword")
+link("@keyword.operator",       "Operator")
+link("@keyword.import",         "Include")
+link("@keyword.return",         "Keyword")
+link("@keyword.conditional",    "Conditional")
+link("@keyword.repeat",         "Repeat")
+link("@keyword.exception",      "Exception")
+link("@keyword.directive",      "PreProc")
+
+link("@punctuation.delimiter",  "Delimiter")
+link("@punctuation.bracket",    "Delimiter")
+link("@punctuation.special",    "Special")
+
+link("@comment",                "Comment")
+link("@comment.documentation",  "SpecialComment")
+link("@comment.error",          "ErrorMsg")
+link("@comment.warning",        "WarningMsg")
+link("@comment.todo",           "Todo")
+link("@comment.note",           "MoreMsg")
+
+hi("@markup.heading",           "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+hi("@markup.strong",            "#d8dee9", "NONE", 253, "NONE", 15, "NONE", "bold")
+hi("@markup.italic",            "#d8dee9", "NONE", 253, "NONE", 7,  "NONE", "italic")
+hi("@markup.raw",               "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("@markup.link",              "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "underline")
+hi("@markup.link.url",          "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "underline")
+hi("@markup.list",              "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "NONE")
+
+link("@diff.plus",              "Added")
+link("@diff.minus",             "Removed")
+link("@diff.delta",             "Changed")
+
+-- ---------------------------------------------------------------------------
+-- Custom Inkstone Plugin UI Groups
+-- ---------------------------------------------------------------------------
+hi("InkstoneStatusNormal",       "#1c1e26", "#7aa2f7", 234, 111, 0,  12, "bold")
+hi("InkstoneStatusInsert",       "#1c1e26", "#9ece6a", 234, 114, 0,  10, "bold")
+hi("InkstoneStatusVisual",       "#1c1e26", "#bb9af7", 234, 141, 0,  13, "bold")
+hi("InkstoneStatusReplace",      "#1c1e26", "#f7768e", 234, 211, 0,  9,  "bold")
+hi("InkstoneStatusCommand",      "#1c1e26", "#e5c07b", 234, 222, 0,  11, "bold")
+hi("InkstoneStatusTerminal",     "#1c1e26", "#4fd6be", 234, 79,  0,  14, "bold")
+hi("InkstoneStatusMuted",        "#9aa5ce", "#2b3040", 146, 237, 7,  0,  "NONE")
+hi("InkstoneStatusSection",      "#d8dee9", "#343b50", 253, 238, 15, 0,  "NONE")
+
+hi("InkstoneGitAdd",             "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "bold")
+hi("InkstoneGitChange",          "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bold")
+hi("InkstoneGitDelete",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bold")
+
+hi("InkstonePickerMatch",        "#ff9e64", "NONE",    215, "NONE", 3,  "NONE", "bold")
+hi("InkstonePickerPrompt",       "#7aa2f7", "#252936", 111, 236,    12, 0,      "bold")
+hi("InkstonePickerCursor",       "#ffffff", "#33467c", 231, 24,     15, 4,      "bold")
+
+hi("InkstoneExplorerDir",          "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+hi("InkstoneExplorerGitModified",  "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "NONE")
+hi("InkstoneExplorerGitAdded",     "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
+hi("InkstoneExplorerGitUntracked", "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "NONE")
+
+hi("InkstoneOutlineKind",        "#4fd6be", "NONE",    79,  "NONE", 14, "NONE", "NONE")
+hi("InkstoneOutlineCurrent",     "#e5c07b", "#2b3552", 222, 237,    11, 4,      "bold")

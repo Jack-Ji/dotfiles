@@ -1,0 +1,341 @@
+-- Right-side LSP symbol outline (replaces tagbar) with ctags fallback.
+local M = {}
+
+local ns = vim.api.nvim_create_namespace("InkstoneOutline")
+
+local state = {
+  buf = nil,
+  win = nil,
+  src_buf = nil,
+  src_win = nil,
+  symbols = {},
+  rows = {},
+  collapsed = {},
+  width = 34,
+  cursor_timer = nil,
+}
+
+local kind_abbrev = {
+  File = "File",
+  Module = "Mod",
+  Namespace = "NS",
+  Package = "Pkg",
+  Class = "Cls",
+  Method = "Mth",
+  Property = "Prp",
+  Field = "Fld",
+  Constructor = "Ctor",
+  Enum = "Enum",
+  Interface = "If",
+  Function = "Fn",
+  Variable = "Var",
+  Constant = "Cst",
+  String = "Str",
+  Number = "Num",
+  Boolean = "Bool",
+  Array = "Arr",
+  Object = "Obj",
+  Struct = "Strt",
+  TypeParameter = "TPar",
+}
+
+local function normalize_lsp_tree(items, out, depth, parent_id)
+  out = out or {}
+  depth = depth or 0
+  for _, sym in ipairs(items or {}) do
+    local range = sym.selectionRange or sym.range or (sym.location and sym.location.range)
+    local lnum = range and (range.start.line + 1) or 1
+    local col = range and (range.start.character + 1) or 1
+    local full_range = sym.range or range
+    local end_lnum = full_range and (full_range["end"].line + 1) or lnum
+    local kind_name = vim.lsp.protocol.SymbolKind[sym.kind] or "Sym"
+    local id = string.format("%s:%s:%d", parent_id or "", sym.name or "?", lnum)
+    local node = {
+      id = id,
+      name = sym.name or "?",
+      kind = kind_abbrev[kind_name] or kind_name,
+      lnum = lnum,
+      end_lnum = end_lnum,
+      col = col,
+      depth = depth,
+      children = {},
+    }
+    if sym.children and #sym.children > 0 then
+      normalize_lsp_tree(sym.children, node.children, depth + 1, id)
+    end
+    out[#out + 1] = node
+  end
+  return out
+end
+
+local function flatten_rows(nodes, out)
+  out = out or {}
+  for _, n in ipairs(nodes or {}) do
+    out[#out + 1] = n
+    if #n.children > 0 and not state.collapsed[n.id] then
+      flatten_rows(n.children, out)
+    end
+  end
+  return out
+end
+
+local function find_current_row(src_lnum)
+  local best = nil
+  for idx, node in ipairs(state.rows) do
+    if node.lnum <= src_lnum and src_lnum <= math.max(node.lnum, node.end_lnum) then
+      best = idx
+    end
+  end
+  return best
+end
+
+local function render()
+  if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then
+    return
+  end
+  state.rows = flatten_rows(state.symbols)
+
+  local title = "Outline"
+  if state.src_buf and vim.api.nvim_buf_is_valid(state.src_buf) then
+    local name = vim.api.nvim_buf_get_name(state.src_buf)
+    if name ~= "" then
+      title = "Outline: " .. vim.fn.fnamemodify(name, ":t")
+    end
+  end
+  local lines = { " " .. title }
+  local highlights = {}
+
+  if #state.rows == 0 then
+    lines[#lines + 1] = "  (no symbols)"
+  else
+    for _, n in ipairs(state.rows) do
+      local indent = string.rep("  ", n.depth)
+      local fold = #n.children > 0 and (state.collapsed[n.id] and "▸ " or "▾ ") or "  "
+      local kind_str = string.format("[%s]", n.kind)
+      local line = string.format(" %s%s%-6s %s", indent, fold, kind_str, n.name)
+      local lidx = #lines
+      lines[#lines + 1] = line
+      local kstart = 1 + #indent + #fold
+      highlights[#highlights + 1] = { lidx, "InkstoneOutlineKind", kstart, kstart + #kind_str }
+    end
+  end
+
+  vim.bo[state.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
+  vim.bo[state.buf].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(state.buf, ns, 0, -1)
+  vim.api.nvim_buf_add_highlight(state.buf, ns, "Title", 0, 0, -1)
+  for _, h in ipairs(highlights) do
+    vim.api.nvim_buf_add_highlight(state.buf, ns, h[2], h[1], h[3], h[4])
+  end
+
+  if state.src_win and vim.api.nvim_win_is_valid(state.src_win) and #state.rows > 0 then
+    local src_lnum = vim.api.nvim_win_get_cursor(state.src_win)[1]
+    local cur_row = find_current_row(src_lnum)
+    if cur_row then
+      vim.api.nvim_buf_add_highlight(state.buf, ns, "InkstoneOutlineCurrent", cur_row, 0, -1)
+    end
+  end
+end
+
+local function fetch_ctags(src_buf)
+  local file = vim.api.nvim_buf_get_name(src_buf)
+  if file == "" or vim.fn.executable("ctags") == 0 then
+    state.symbols = {}
+    render()
+    return
+  end
+  vim.system({ "ctags", "-x", "--sort=no", file }, { text = true }, function(res)
+    local nodes = {}
+    if res.code == 0 and res.stdout then
+      for line in res.stdout:gmatch("[^\r\n]+") do
+        local name, kind, lnum = line:match("^(%S+)%s+(%S+)%s+(%d+)")
+        if name and lnum then
+          local ln = tonumber(lnum) or 1
+          nodes[#nodes + 1] = {
+            id = name .. ":" .. ln,
+            name = name,
+            kind = kind:sub(1, 4),
+            lnum = ln,
+            end_lnum = ln,
+            col = 1,
+            depth = 0,
+            children = {},
+          }
+        end
+      end
+    end
+    vim.schedule(function()
+      if state.src_buf == src_buf then
+        state.symbols = nodes
+        render()
+      end
+    end)
+  end)
+end
+
+function M.refresh(src_buf)
+  src_buf = src_buf or state.src_buf
+  if not src_buf or not vim.api.nvim_buf_is_valid(src_buf) then
+    state.symbols = {}
+    render()
+    return
+  end
+  local clients = vim.lsp.get_clients({ bufnr = src_buf, method = "textDocument/documentSymbol" })
+  if #clients == 0 then
+    fetch_ctags(src_buf)
+    return
+  end
+  local params = { textDocument = vim.lsp.util.make_text_document_params(src_buf) }
+  vim.lsp.buf_request(src_buf, "textDocument/documentSymbol", params, function(err, result)
+    vim.schedule(function()
+      if state.src_buf ~= src_buf then
+        return
+      end
+      if err or not result then
+        state.symbols = {}
+      else
+        state.symbols = normalize_lsp_tree(result)
+      end
+      render()
+    end)
+  end)
+end
+
+local function jump(keep_focus)
+  if not state.win or not vim.api.nvim_win_is_valid(state.win) then
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(state.win)[1]
+  local node = state.rows[row - 1]
+  if not node or not state.src_win or not vim.api.nvim_win_is_valid(state.src_win) then
+    return
+  end
+  pcall(vim.api.nvim_win_set_cursor, state.src_win, { node.lnum, math.max(0, node.col - 1) })
+  vim.api.nvim_win_call(state.src_win, function()
+    vim.cmd("normal! zz")
+  end)
+  if not keep_focus then
+    vim.api.nvim_set_current_win(state.src_win)
+  end
+end
+
+local function toggle_fold()
+  local row = vim.api.nvim_win_get_cursor(state.win)[1]
+  local node = state.rows[row - 1]
+  if not node or #node.children == 0 then
+    return
+  end
+  state.collapsed[node.id] = not state.collapsed[node.id]
+  render()
+end
+
+local function setup_keymaps(buf)
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("n", "<CR>", function() jump(false) end, o)
+  vim.keymap.set("n", "o", function() jump(true) end, o)
+  vim.keymap.set("n", "za", toggle_fold, o)
+  vim.keymap.set("n", "<Space>", toggle_fold, o)
+  vim.keymap.set("n", "R", function() M.refresh() end, o)
+  vim.keymap.set("n", "q", function() M.close() end, o)
+end
+
+function M.is_open()
+  return state.win ~= nil and vim.api.nvim_win_is_valid(state.win)
+end
+
+function M.close()
+  if state.win and vim.api.nvim_win_is_valid(state.win) then
+    vim.api.nvim_win_close(state.win, true)
+  end
+  state.win = nil
+end
+
+function M.open()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local cur_win = vim.api.nvim_get_current_win()
+  if vim.bo[cur_buf].filetype ~= "inkstone_outline" and vim.bo[cur_buf].filetype ~= "inkstone_explorer" then
+    state.src_buf = cur_buf
+    state.src_win = cur_win
+  end
+
+  if M.is_open() then
+    vim.api.nvim_set_current_win(state.win)
+    M.refresh()
+    return
+  end
+
+  if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then
+    state.buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[state.buf].filetype = "inkstone_outline"
+    vim.bo[state.buf].buftype = "nofile"
+    vim.bo[state.buf].bufhidden = "hide"
+    vim.bo[state.buf].swapfile = false
+    vim.bo[state.buf].buflisted = false
+    setup_keymaps(state.buf)
+  end
+
+  vim.cmd("botright vertical " .. state.width .. "split")
+  state.win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(state.win, state.buf)
+  vim.wo[state.win].number = false
+  vim.wo[state.win].relativenumber = false
+  vim.wo[state.win].signcolumn = "no"
+  vim.wo[state.win].cursorline = true
+  vim.wo[state.win].wrap = false
+  vim.wo[state.win].winfixwidth = true
+  vim.wo[state.win].winbar = " Outline"
+
+  M.refresh(state.src_buf)
+end
+
+function M.toggle()
+  if M.is_open() then
+    M.close()
+  else
+    M.open()
+  end
+end
+
+function M.setup()
+  local group = vim.api.nvim_create_augroup("InkstoneOutline", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
+    group = group,
+    callback = function(ev)
+      if not M.is_open() then return end
+      if vim.bo[ev.buf].buftype ~= "" then return end
+      local ft = vim.bo[ev.buf].filetype
+      if ft == "inkstone_outline" or ft == "inkstone_explorer" then return end
+      state.src_buf = ev.buf
+      state.src_win = vim.api.nvim_get_current_win()
+      M.refresh(ev.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = group,
+    callback = function(ev)
+      if not M.is_open() or ev.buf ~= state.src_buf then return end
+      if state.cursor_timer then
+        state.cursor_timer:stop()
+        state.cursor_timer:close()
+      end
+      state.cursor_timer = vim.uv.new_timer()
+      state.cursor_timer:start(150, 0, vim.schedule_wrap(function()
+        if state.cursor_timer then
+          state.cursor_timer:stop()
+          state.cursor_timer:close()
+          state.cursor_timer = nil
+        end
+        if M.is_open() then
+          render()
+        end
+      end))
+    end,
+  })
+
+  vim.api.nvim_create_user_command("Outline", M.toggle, { desc = "Toggle LSP symbol outline" })
+  vim.keymap.set("n", "<leader>o", M.toggle, { desc = "Outline: toggle" })
+end
+
+return M

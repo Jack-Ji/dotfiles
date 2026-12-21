@@ -1,0 +1,385 @@
+-- Declarative native vim.lsp manager (0.10+ / 0.11+ compatible).
+-- Replaces coc.nvim's LSP layer with zero Node.js / extension downloads.
+local platform = require("core.platform")
+local M = {}
+
+M.servers = {
+  gopls = {
+    cmd = { "gopls" },
+    filetypes = { "go", "gomod", "gowork", "gotmpl" },
+    root_markers = { "go.work", "go.mod", ".git" },
+    settings = {
+      gopls = {
+        hints = {
+          assignVariableTypes = true,
+          compositeLiteralFields = true,
+          constantValues = true,
+          functionTypeParameters = true,
+          parameterNames = true,
+          rangeVariableTypes = true,
+        },
+      },
+    },
+  },
+  templ = {
+    cmd = { "templ", "lsp" },
+    filetypes = { "templ" },
+    root_markers = { "go.work", "go.mod", ".git" },
+  },
+  rust_analyzer = {
+    cmd = { "rust-analyzer" },
+    filetypes = { "rust" },
+    root_markers = { "Cargo.toml", "rust-project.json", ".git" },
+  },
+  clangd = {
+    cmd = { "clangd", "--background-index", "--clang-tidy" },
+    filetypes = { "c", "cpp", "objc", "objcpp" },
+    root_markers = { "compile_commands.json", ".clangd", "CMakeLists.txt", "Makefile", ".git" },
+  },
+  phpactor = {
+    cmd = { "phpactor", "language-server" },
+    filetypes = { "php" },
+    root_markers = { "composer.json", ".phpactor.json", ".git" },
+  },
+  zls = {
+    cmd = { "zls" },
+    filetypes = { "zig" },
+    root_markers = { "build.zig", "build.zig.zon", ".git" },
+  },
+  ols = {
+    cmd = { "ols" },
+    filetypes = { "odin" },
+    root_markers = { "ols.json", ".git" },
+  },
+  dartls = {
+    cmd = { "dart", "language-server", "--client-id", "neovim", "--client-version", "0.10" },
+    filetypes = { "dart" },
+    root_markers = { "pubspec.yaml", ".git" },
+  },
+  goose = {
+    cmd = { "goose", "lsp" },
+    filetypes = { "goose" },
+    root_markers = { ".git" },
+  },
+  -- Optional extras (auto-attach whenever installed in PATH).
+  lua_ls = {
+    cmd = { "lua-language-server" },
+    filetypes = { "lua" },
+    root_markers = { ".luarc.json", ".luarc.jsonc", ".stylua.toml", ".git" },
+    settings = {
+      Lua = {
+        diagnostics = { globals = { "vim" } },
+      },
+    },
+  },
+  pyright = {
+    cmd = { "pyright-langserver", "--stdio" },
+    filetypes = { "python" },
+    root_markers = { "pyproject.toml", "setup.py", "requirements.txt", ".git" },
+  },
+  ts_ls = {
+    cmd = { "typescript-language-server", "--stdio" },
+    filetypes = { "javascript", "javascriptreact", "typescript", "typescriptreact" },
+    root_markers = { "package.json", "tsconfig.json", "jsconfig.json", ".git" },
+  },
+}
+
+local function build_capabilities()
+  local caps = vim.lsp.protocol.make_client_capabilities()
+  caps.textDocument.completion.completionItem.snippetSupport = true
+  caps.textDocument.completion.completionItem.insertReplaceSupport = true
+  caps.textDocument.completion.completionItem.resolveSupport = {
+    properties = { "documentation", "detail", "additionalTextEdits" },
+  }
+  return caps
+end
+
+local function diag_jump(dir)
+  if vim.diagnostic.jump then
+    vim.diagnostic.jump({ count = dir, float = true })
+  elseif dir < 0 then
+    vim.diagnostic.goto_prev({ float = true })
+  else
+    vim.diagnostic.goto_next({ float = true })
+  end
+end
+
+local function smart_list_handler(title)
+  return {
+    on_list = function(options)
+      local items = options.items or {}
+      if #items == 0 then
+        vim.notify(title .. ": no results.", vim.log.levels.INFO)
+        return
+      end
+      if #items == 1 then
+        local it = items[1]
+        if it.filename and it.filename ~= "" then
+          vim.cmd("edit " .. vim.fn.fnameescape(it.filename))
+        elseif it.bufnr and vim.api.nvim_buf_is_valid(it.bufnr) then
+          vim.api.nvim_set_current_buf(it.bufnr)
+        end
+        pcall(vim.api.nvim_win_set_cursor, 0, { it.lnum or 1, math.max(0, (it.col or 1) - 1) })
+        vim.cmd("normal! zz")
+        return
+      end
+      local picker_ok, picker = pcall(require, "plugins.picker")
+      if picker_ok and type(picker.open) == "function" and #vim.api.nvim_list_uis() > 0 then
+        local list = {}
+        for _, it in ipairs(items) do
+          local path = it.filename or (it.bufnr and vim.api.nvim_buf_get_name(it.bufnr)) or ""
+          local rel = path ~= "" and vim.fn.fnamemodify(path, ":.") or ""
+          list[#list + 1] = {
+            path = path,
+            lnum = it.lnum or 1,
+            col = it.col or 1,
+            display = string.format("%s:%d  %s", rel, it.lnum or 1, vim.trim(it.text or "")),
+          }
+        end
+        picker.open({ title = title, items = list })
+      else
+        vim.fn.setqflist({}, " ", options)
+        vim.cmd.copen()
+      end
+    end,
+  }
+end
+
+local function organize_imports(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local params = vim.lsp.util.make_range_params()
+  params.context = { only = { "source.organizeImports" }, diagnostics = {} }
+  local res = vim.lsp.buf_request_sync(bufnr, "textDocument/codeAction", params, 2000)
+  for cid, resp in pairs(res or {}) do
+    for _, action in ipairs(resp.result or {}) do
+      if action.edit then
+        local client = vim.lsp.get_client_by_id(cid)
+        local enc = (client and client.offset_encoding) or "utf-16"
+        vim.lsp.util.apply_workspace_edit(action.edit, enc)
+      end
+      if type(action.command) == "table" then
+        vim.lsp.buf.execute_command(action.command)
+      end
+    end
+  end
+end
+
+local function scroll_lsp_float(direction)
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local cfg = vim.api.nvim_win_get_config(win)
+    if cfg.relative ~= "" and vim.api.nvim_win_is_valid(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      local ft = vim.bo[buf].filetype
+      if ft == "markdown" or ft == "" then
+        local line_count = vim.api.nvim_buf_line_count(buf)
+        if line_count > cfg.height then
+          vim.api.nvim_win_call(win, function()
+            local key = direction > 0 and "<C-d>" or "<C-u>"
+            vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
+          end)
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function start_for_buf(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "" then
+    return
+  end
+  local ft = vim.bo[bufnr].filetype
+  if ft == "" then
+    return
+  end
+  local caps = build_capabilities()
+  for name, cfg in pairs(M.servers) do
+    if vim.tbl_contains(cfg.filetypes, ft) and vim.fn.executable(cfg.cmd[1]) == 1 then
+      local root_dir = vim.fs.root(bufnr, cfg.root_markers)
+      if not root_dir then
+        local fname = vim.api.nvim_buf_get_name(bufnr)
+        root_dir = fname ~= "" and vim.fn.fnamemodify(fname, ":p:h") or vim.fn.getcwd()
+      end
+      vim.lsp.start({
+        name = name,
+        cmd = platform.resolve_cmd(cfg.cmd),
+        root_dir = root_dir,
+        settings = cfg.settings,
+        capabilities = caps,
+      }, { bufnr = bufnr })
+    end
+  end
+end
+
+function M.show_info()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local clients = vim.lsp.get_clients({ bufnr = bufnr })
+  local lines = {
+    "LSP Status for current buffer (" .. (vim.bo[bufnr].filetype ~= "" and vim.bo[bufnr].filetype or "none") .. ")",
+    string.rep("-", 54),
+    "",
+    "Attached clients: " .. #clients,
+  }
+  for _, c in ipairs(clients) do
+    lines[#lines + 1] = string.format("  * %s (id=%d, root=%s)", c.name, c.id, c.config.root_dir or "?")
+  end
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = "Configured servers (availability in PATH):"
+  local names = vim.tbl_keys(M.servers)
+  table.sort(names)
+  for _, name in ipairs(names) do
+    local cfg = M.servers[name]
+    local avail = vim.fn.executable(cfg.cmd[1]) == 1 and "OK" or "missing"
+    lines[#lines + 1] = string.format("  [%-7s] %-14s cmd=%-26s ft=%s", avail, name, cfg.cmd[1], table.concat(cfg.filetypes, ","))
+  end
+  require("plugins.ui").float_win(lines, {
+    title = "LSP Info",
+    filetype = "lspinfo",
+  })
+end
+
+function M.setup()
+  -- Diagnostics UI matching inkstone palette without requiring Nerd Fonts.
+  vim.diagnostic.config({
+    virtual_text = { prefix = "●", spacing = 2 },
+    severity_sort = true,
+    update_in_insert = false,
+    float = { border = "rounded", source = "if_many" },
+    signs = {
+      text = {
+        [vim.diagnostic.severity.ERROR] = "E",
+        [vim.diagnostic.severity.WARN] = "W",
+        [vim.diagnostic.severity.INFO] = "I",
+        [vim.diagnostic.severity.HINT] = "H",
+      },
+    },
+  })
+
+  -- Rounded borders on hover & signature help.
+  vim.lsp.handlers["textDocument/hover"] = vim.lsp.with(vim.lsp.handlers.hover, { border = "rounded" })
+  vim.lsp.handlers["textDocument/signatureHelp"] = vim.lsp.with(vim.lsp.handlers.signature_help, { border = "rounded" })
+
+  local group = vim.api.nvim_create_augroup("InkstoneLsp", { clear = true })
+  vim.api.nvim_create_autocmd("FileType", {
+    group = group,
+    desc = "Start matching native LSP servers",
+    callback = function(ev)
+      start_for_buf(ev.buf)
+    end,
+  })
+
+  -- Global diagnostic & float scroll bindings.
+  vim.keymap.set("n", "[d", function() diag_jump(-1) end, { desc = "Diagnostic: previous" })
+  vim.keymap.set("n", "]d", function() diag_jump(1) end, { desc = "Diagnostic: next" })
+  vim.keymap.set("n", "[g", function() diag_jump(-1) end, { desc = "Diagnostic: previous" })
+  vim.keymap.set("n", "]g", function() diag_jump(1) end, { desc = "Diagnostic: next" })
+  vim.keymap.set("n", "<leader>d", function()
+    vim.diagnostic.open_float(nil, { focus = false, border = "rounded" })
+  end, { desc = "Diagnostic: show line float" })
+
+  vim.api.nvim_create_autocmd("LspAttach", {
+    group = group,
+    desc = "Configure LSP buffer features and keymaps",
+    callback = function(ev)
+      local bufnr = ev.buf
+      local client = vim.lsp.get_client_by_id(ev.data.client_id)
+      if not client then
+        return
+      end
+
+      -- Inlay hints (guarded for 0.10/0.11 safety).
+      if client.supports_method("textDocument/inlayHint") and vim.lsp.inlay_hint then
+        pcall(vim.lsp.inlay_hint.enable, true, { bufnr = bufnr })
+      end
+
+      -- Document highlight on CursorHold.
+      if client.supports_method("textDocument/documentHighlight") then
+        local hl_group = vim.api.nvim_create_augroup("InkstoneLspHighlight_" .. bufnr, { clear = true })
+        vim.api.nvim_create_autocmd({ "CursorHold", "CursorHoldI" }, {
+          group = hl_group,
+          buffer = bufnr,
+          callback = vim.lsp.buf.document_highlight,
+        })
+        vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+          group = hl_group,
+          buffer = bufnr,
+          callback = vim.lsp.buf.clear_references,
+        })
+      end
+
+      local map = function(mode, lhs, rhs, desc)
+        vim.keymap.set(mode, lhs, rhs, { buffer = bufnr, silent = true, desc = desc })
+      end
+
+      -- Core navigation (preserving gd/gD/gy/gi/gr/K muscle memory + 0.11 gr* aliases).
+      map("n", "gd", function() vim.lsp.buf.definition(smart_list_handler("Definitions")) end, "LSP: definition")
+      map("n", "gD", vim.lsp.buf.declaration, "LSP: declaration")
+      map("n", "gy", function() vim.lsp.buf.type_definition(smart_list_handler("Type Definitions")) end, "LSP: type definition")
+      map("n", "grt", function() vim.lsp.buf.type_definition(smart_list_handler("Type Definitions")) end, "LSP: type definition")
+      map("n", "gi", function() vim.lsp.buf.implementation(smart_list_handler("Implementations")) end, "LSP: implementation")
+      map("n", "gri", function() vim.lsp.buf.implementation(smart_list_handler("Implementations")) end, "LSP: implementation")
+      map("n", "gr", function() vim.lsp.buf.references(nil, smart_list_handler("References")) end, "LSP: references")
+      map("n", "grr", function() vim.lsp.buf.references(nil, smart_list_handler("References")) end, "LSP: references")
+      map("n", "K", vim.lsp.buf.hover, "LSP: hover docs")
+
+      -- Refactor, actions, formatting.
+      map("n", "<leader>rn", vim.lsp.buf.rename, "LSP: rename")
+      map("n", "grn", vim.lsp.buf.rename, "LSP: rename")
+      map({ "n", "v" }, "<leader>ca", vim.lsp.buf.code_action, "LSP: code action")
+      map({ "n", "v" }, "gra", vim.lsp.buf.code_action, "LSP: code action")
+      map({ "n", "v" }, "<leader>lf", function() vim.lsp.buf.format({ async = true }) end, "LSP: format")
+      map("n", "<leader>lo", function() organize_imports(bufnr) end, "LSP: organize imports")
+      map("n", "<leader>cl", vim.lsp.codelens.run, "LSP: run code lens")
+      map("n", "<leader>th", function()
+        if vim.lsp.inlay_hint then
+          local enabled = vim.lsp.inlay_hint.is_enabled({ bufnr = bufnr })
+          vim.lsp.inlay_hint.enable(not enabled, { bufnr = bufnr })
+        end
+      end, "LSP: toggle inlay hints")
+      map("i", "<C-k>", vim.lsp.buf.signature_help, "LSP: signature help")
+
+      -- Smart scroll for LSP floats.
+      map("n", "<C-f>", function()
+        if not scroll_lsp_float(1) then
+          vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-f>", true, false, true), "n", false)
+        end
+      end, "Scroll LSP float down or page down")
+      map("n", "<C-b>", function()
+        if not scroll_lsp_float(-1) then
+          vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "n", false)
+        end
+      end, "Scroll LSP float up or page up")
+    end,
+  })
+
+  -- User commands.
+  vim.api.nvim_create_user_command("Format", function()
+    vim.lsp.buf.format({ async = true })
+  end, { desc = "Format current buffer via LSP" })
+
+  vim.api.nvim_create_user_command("OR", function()
+    organize_imports(vim.api.nvim_get_current_buf())
+  end, { desc = "Organize imports via LSP" })
+
+  vim.api.nvim_create_user_command("LspInfo", M.show_info, { desc = "Show LSP client and server status" })
+
+  vim.api.nvim_create_user_command("LspRestart", function()
+    local bufnr = vim.api.nvim_get_current_buf()
+    for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
+      client.stop()
+    end
+    vim.defer_fn(function()
+      start_for_buf(bufnr)
+    end, 250)
+  end, { desc = "Restart LSP clients for current buffer" })
+
+  -- Attach to any buffer already loaded when setup runs.
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(bufnr) then
+      start_for_buf(bufnr)
+    end
+  end
+end
+
+return M
