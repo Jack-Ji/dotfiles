@@ -84,7 +84,7 @@ local function git_segment(bufnr)
     return ""
   end
   local parts = { " git:" .. branch }
-  local ok, git_mod = pcall(require, "plugins.git")
+  local ok, git_mod = pcall(require, "inkstone.plugins.git")
   if ok and type(git_mod.status_summary) == "function" then
     local sum = git_mod.status_summary(bufnr)
     if sum then
@@ -153,6 +153,18 @@ local function lsp_segment(bufnr)
   return "%#InkstoneStatusMuted# LSP:" .. table.concat(names, ",") .. " %#StatusLine#"
 end
 
+local function ai_segment(bufnr)
+  local ok, ai = pcall(require, "inkstone.plugins.ai")
+  if not ok or type(ai.status_badge) ~= "function" then
+    return ""
+  end
+  local badge = ai.status_badge(bufnr)
+  if not badge then
+    return ""
+  end
+  return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
+end
+
 function M.render()
   local bufnr = vim.api.nvim_get_current_buf()
   local m = vim.api.nvim_get_mode().mode
@@ -171,6 +183,7 @@ function M.render()
 
   local right = table.concat({
     diagnostics_segment(bufnr),
+    ai_segment(bufnr),
     lsp_segment(bufnr),
     "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",
     "%#InkstoneStatusSection# %l:%c ",
@@ -181,7 +194,7 @@ function M.render()
 end
 
 function M.setup()
-  vim.o.statusline = "%!v:lua.require('plugins.statusline').render()"
+  vim.o.statusline = "%!v:lua.require('inkstone.plugins.statusline').render()"
 
   local group = vim.api.nvim_create_augroup("InkstoneStatusline", { clear = true })
   vim.api.nvim_create_autocmd({ "BufEnter", "FocusGained", "DirChanged" }, {

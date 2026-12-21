@@ -1,6 +1,6 @@
 -- Fast async native-PUM completion (LSP + path + buffer words) for Neovim 0.10+.
 -- Includes debounced doc preview float, additionalTextEdits (auto-imports), and vim.snippet expansion.
-local platform = require("core.platform")
+local platform = require("inkstone.core.platform")
 local M = {}
 
 local req_id = 0
@@ -71,7 +71,7 @@ local function close_doc()
     doc_timer:close()
     doc_timer = nil
   end
-  local ui_ok, ui = pcall(require, "plugins.ui")
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   local w = doc_win
   doc_win = nil
   doc_buf = nil
@@ -152,7 +152,7 @@ local function show_doc(doc_text, expected_req_id)
       vim.wo[doc_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder"
       vim.wo[doc_win].wrap = true
     end
-    local ui_ok, ui = pcall(require, "plugins.ui")
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
     if ui_ok then
       ui.update_scrollbar(doc_win)
     end
@@ -406,7 +406,7 @@ M._open_doc_for_test = function(doc_text)
     doc_win = vim.api.nvim_open_win(doc_buf, false, win_opts)
   end
   vim.wo[doc_win].wrap = true
-  local ui_ok, ui = pcall(require, "plugins.ui")
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.update_scrollbar(doc_win)
   end
@@ -592,7 +592,7 @@ function M.setup()
     if vim.fn.pumvisible() == 1 and vim.fn.complete_info({ "selected" }).selected ~= -1 then
       return "<C-y>"
     end
-    local ok, editing = pcall(require, "plugins.editing")
+    local ok, editing = pcall(require, "inkstone.plugins.editing")
     if ok and type(editing.smart_cr) == "function" then
       return editing.smart_cr()
     end
@@ -620,7 +620,7 @@ function M.setup()
           local key = direction > 0 and "<C-d>" or "<C-u>"
           vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
         end)
-        local ui_ok, ui = pcall(require, "plugins.ui")
+        local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
         if ui_ok then
           ui.update_scrollbar(doc_win)
         end

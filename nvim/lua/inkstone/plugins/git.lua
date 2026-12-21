@@ -1,5 +1,5 @@
 -- Real-time inline git gutter (vim.diff), hunk actions, blame float, and :Git panel.
-local platform = require("core.platform")
+local platform = require("inkstone.core.platform")
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstoneGitGutter")
@@ -220,7 +220,7 @@ function M.preview_hunk()
       diff_lines[#diff_lines + 1] = "+" .. new_lines[i]
     end
   end
-  require("plugins.ui").float_win(diff_lines, {
+  require("inkstone.plugins.ui").float_win(diff_lines, {
     title = "Git Hunk",
     filetype = "diff",
   })
@@ -313,7 +313,7 @@ function M.blame_line()
       local summary = out:match("\nsummary ([^\n]+)") or ""
       local atime = tonumber(out:match("\nauthor%-time (%d+)") or "0") or 0
       local date = atime > 0 and os.date("%Y-%m-%d %H:%M", atime) or ""
-      require("plugins.ui").float_win({
+      require("inkstone.plugins.ui").float_win({
         string.format("Commit:  %s", (sha or ""):sub(1, 10)),
         string.format("Author:  %s", author),
         string.format("Date:    %s", date),
@@ -424,7 +424,7 @@ function M.status_panel()
           vim.schedule(function()
             local dlines = split_lines(dres.stdout)
             if #dlines == 0 then dlines = { "(no unstaged diff)" } end
-            require("plugins.ui").float_win(dlines, { title = "Diff: " .. rel, filetype = "diff" })
+            require("inkstone.plugins.ui").float_win(dlines, { title = "Diff: " .. rel, filetype = "diff" })
           end)
         end)
       end, o)

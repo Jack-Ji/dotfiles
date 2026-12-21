@@ -463,7 +463,7 @@ local function install_ui_select()
     if is_headless then
       return fallback(items, opts, on_choice)
     end
-    local ok, picker = pcall(require, "plugins.picker")
+    local ok, picker = pcall(require, "inkstone.plugins.picker")
     if ok and type(picker.select) == "function" then
       return picker.select(items, opts, on_choice)
     end
@@ -517,6 +517,7 @@ function M.show_keymaps_help()
     "  <C-Space> (insert) Trigger completion",
     "  <Tab> / <S-Tab>    Next/prev completion or snippet jump",
     "  <C-f> / <C-b>      Scroll hover / LSP float",
+    "  <C-o> / <C-i>      Jump back / forward (centered)",
     "  Commands:          :LspInfo  :LspRestart  :Format  :OR",
     "",
     "Git  (:Git [args])",
@@ -525,6 +526,16 @@ function M.show_keymaps_help()
     "  <leader>gs / gr    Stage / reset hunk",
     "  <leader>gd         Vertical diff against index",
     "  <leader>gg         Interactive Git status panel",
+    "",
+    "AI (ACP)",
+    "  <leader>aa (n/v)   Analyze buffer / selection",
+    "  <leader>af         Preview Diff & apply fix at cursor",
+    "  <leader>al         List AI suggestions in Picker",
+    "  <leader>ar (n/v)   Refactor block / selection (Diff preview)",
+    "  <leader>ac (n/v)   Ask AI (streaming markdown float)",
+    "  <leader>at / ax    Toggle auto-analysis / clear diagnostics",
+    "  <leader>as         Show ACP server status",
+    "  Commands:          :AiAnalyze :AiFix :AiRefactor :AiAsk :AiStatus",
     "",
     "Sessions & Languages",
     "  <leader>ss / sl    Save / load session",

@@ -11,7 +11,7 @@ vim.g.loaded_ruby_provider = 0
 local opt = vim.opt
 
 -- Adaptive TrueColor support across Linux, macOS, and Windows terminals.
-if require("core.platform").supports_truecolor() then
+if require("inkstone.core.platform").supports_truecolor() then
   opt.termguicolors = true
 end
 

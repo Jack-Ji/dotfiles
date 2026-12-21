@@ -13,7 +13,7 @@ end
 
 vim.g.colors_name = "inkstone"
 
-local ok_plat, platform = pcall(require, "core.platform")
+local ok_plat, platform = pcall(require, "inkstone.core.platform")
 local gui_running = vim.fn.has("gui_running") == 1
 local termguicolors = vim.o.termguicolors or gui_running
 -- Always populate 256-color cterm fallbacks when not in GUI so terminals
@@ -465,3 +465,6 @@ hi("InkstoneOutlineCurrent",     "#e5c07b", "#2b3552", 222, 237,    11, 4,      
 
 hi("InkstoneFloatSbar",          "#3b4259", "#252936", 238, 236, 8,  0, "NONE")
 hi("InkstoneFloatThumb",         "#7aa2f7", "#252936", 111, 236, 12, 0, "bold")
+
+hi("InkstoneAiBadge",            "#4fd6be", "#343b50", 79,  238, 14, 0, "bold")
+hi("InkstoneAiBusy",             "#e5c07b", "#343b50", 222, 238, 11, 0, "bold")

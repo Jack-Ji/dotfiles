@@ -1,6 +1,6 @@
 -- Declarative native vim.lsp manager (0.10+ / 0.11+ compatible).
 -- Replaces coc.nvim's LSP layer with zero Node.js / extension downloads.
-local platform = require("core.platform")
+local platform = require("inkstone.core.platform")
 local M = {}
 
 M.servers = {
@@ -114,16 +114,24 @@ local function smart_list_handler(title)
       end
       if #items == 1 then
         local it = items[1]
-        if it.filename and it.filename ~= "" then
-          vim.cmd("edit " .. vim.fn.fnameescape(it.filename))
-        elseif it.bufnr and vim.api.nvim_buf_is_valid(it.bufnr) then
-          vim.api.nvim_set_current_buf(it.bufnr)
+        local cur_buf = vim.api.nvim_get_current_buf()
+        local cur_name = vim.api.nvim_buf_get_name(cur_buf)
+        local target_name = it.filename or ""
+        local same_buf = (it.bufnr and it.bufnr == cur_buf)
+          or (target_name ~= "" and cur_name ~= "" and platform.path_key(target_name) == platform.path_key(cur_name))
+        vim.cmd("normal! m'")
+        if not same_buf then
+          if it.bufnr and vim.api.nvim_buf_is_valid(it.bufnr) then
+            vim.api.nvim_set_current_buf(it.bufnr)
+          elseif target_name ~= "" then
+            vim.cmd("edit " .. vim.fn.fnameescape(target_name))
+          end
         end
         pcall(vim.api.nvim_win_set_cursor, 0, { it.lnum or 1, math.max(0, (it.col or 1) - 1) })
         vim.cmd("normal! zz")
         return
       end
-      local picker_ok, picker = pcall(require, "plugins.picker")
+      local picker_ok, picker = pcall(require, "inkstone.plugins.picker")
       if picker_ok and type(picker.open) == "function" and #vim.api.nvim_list_uis() > 0 then
         local list = {}
         for _, it in ipairs(items) do
@@ -182,7 +190,7 @@ local function scroll_lsp_float(direction)
                 local key = direction > 0 and "<C-d>" or "<C-u>"
                 vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
               end)
-              local ui_ok, ui = pcall(require, "plugins.ui")
+              local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
               if ui_ok then
                 ui.update_scrollbar(win)
               end
@@ -197,6 +205,7 @@ local function scroll_lsp_float(direction)
   return false
 end
 
+M._smart_list_handler = smart_list_handler
 M._scroll_lsp_float = scroll_lsp_float
 
 local function start_for_buf(bufnr)
@@ -247,7 +256,7 @@ function M.show_info()
     local avail = vim.fn.executable(cfg.cmd[1]) == 1 and "OK" or "missing"
     lines[#lines + 1] = string.format("  [%-7s] %-14s cmd=%-26s ft=%s", avail, name, cfg.cmd[1], table.concat(cfg.filetypes, ","))
   end
-  require("plugins.ui").float_win(lines, {
+  require("inkstone.plugins.ui").float_win(lines, {
     title = "LSP Info",
     filetype = "lspinfo",
   })
@@ -289,7 +298,11 @@ function M.setup()
   vim.keymap.set("n", "[g", function() diag_jump(-1) end, { desc = "Diagnostic: previous" })
   vim.keymap.set("n", "]g", function() diag_jump(1) end, { desc = "Diagnostic: next" })
   vim.keymap.set("n", "<leader>d", function()
-    vim.diagnostic.open_float(nil, { focus = false, border = "rounded" })
+    vim.diagnostic.open_float(nil, {
+      focus = false,
+      border = "rounded",
+      max_width = math.min(80, math.max(30, vim.o.columns - 8)),
+    })
   end, { desc = "Diagnostic: show line float" })
 
   -- Smart float scrolling (globally available for hover, diagnostic, and preview floats).
@@ -340,7 +353,7 @@ function M.setup()
 
       -- Core navigation (preserving gd/gD/gy/gi/gr/K muscle memory + 0.11 gr* aliases).
       map("n", "gd", function() vim.lsp.buf.definition(smart_list_handler("Definitions")) end, "LSP: definition")
-      map("n", "gD", vim.lsp.buf.declaration, "LSP: declaration")
+      map("n", "gD", function() vim.lsp.buf.declaration(smart_list_handler("Declarations")) end, "LSP: declaration")
       map("n", "gy", function() vim.lsp.buf.type_definition(smart_list_handler("Type Definitions")) end, "LSP: type definition")
       map("n", "grt", function() vim.lsp.buf.type_definition(smart_list_handler("Type Definitions")) end, "LSP: type definition")
       map("n", "gi", function() vim.lsp.buf.implementation(smart_list_handler("Implementations")) end, "LSP: implementation")

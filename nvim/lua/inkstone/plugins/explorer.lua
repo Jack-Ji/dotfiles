@@ -1,5 +1,5 @@
 -- Side-panel file explorer replacing nerdtree with async git status overlay.
-local platform = require("core.platform")
+local platform = require("inkstone.core.platform")
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstoneExplorer")
@@ -184,7 +184,13 @@ local function open_entry(split_cmd)
   if split_cmd then
     vim.cmd(split_cmd)
   end
-  vim.cmd("edit " .. vim.fn.fnameescape(e.path))
+  local cur_name = vim.api.nvim_buf_get_name(0)
+  local same_buf = (not split_cmd)
+    and cur_name ~= ""
+    and platform.path_key(e.path) == platform.path_key(cur_name)
+  if not same_buf then
+    vim.cmd("edit " .. vim.fn.fnameescape(e.path))
+  end
 end
 
 local function collapse_or_parent()

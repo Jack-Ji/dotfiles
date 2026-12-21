@@ -1,6 +1,6 @@
 -- Floating fuzzy finder (replaces ctrlp.vim & CocList).
 -- Zero external dependencies required; prefers fd/rg if installed.
-local platform = require("core.platform")
+local platform = require("inkstone.core.platform")
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstonePicker")
@@ -34,7 +34,7 @@ local function is_ignored_file(path)
 end
 
 local function close_win(win)
-  local ui_ok, ui = pcall(require, "plugins.ui")
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.close_scrollbar(win)
   end
@@ -82,7 +82,10 @@ local function open_target(item, split_cmd)
     if split_cmd then
       vim.cmd(split_cmd)
     end
-    vim.api.nvim_set_current_buf(item.bufnr)
+    vim.cmd("normal! m'")
+    if vim.api.nvim_get_current_buf() ~= item.bufnr then
+      vim.api.nvim_set_current_buf(item.bufnr)
+    end
     if item.lnum then
       pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), math.max(0, (item.col or 1) - 1) })
       vim.cmd("normal! zz")
@@ -93,7 +96,14 @@ local function open_target(item, split_cmd)
   if not path or path == "" then
     return
   end
-  vim.cmd((split_cmd or "edit") .. " " .. vim.fn.fnameescape(path))
+  local cur_name = vim.api.nvim_buf_get_name(0)
+  local same_buf = (not split_cmd)
+    and cur_name ~= ""
+    and platform.path_key(path) == platform.path_key(cur_name)
+  vim.cmd("normal! m'")
+  if not same_buf then
+    vim.cmd((split_cmd or "edit") .. " " .. vim.fn.fnameescape(path))
+  end
   if type(item) == "table" and item.lnum then
     pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), math.max(0, (item.col or 1) - 1) })
     vim.cmd("normal! zz")
@@ -150,7 +160,7 @@ local function update_preview(s)
   else
     pcall(vim.api.nvim_win_set_cursor, s.preview_win, { 1, 0 })
   end
-  local ui_ok, ui = pcall(require, "plugins.ui")
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.update_scrollbar(s.preview_win)
   end
@@ -196,7 +206,7 @@ local function render_results(s)
   local title = string.format(" %s (%d/%d) ", s.title, #s.filtered, #s.items)
   if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
     pcall(vim.api.nvim_win_set_config, s.results_win, { title = title, title_pos = "center" })
-    local ui_ok, ui = pcall(require, "plugins.ui")
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
     if ui_ok then
       ui.update_scrollbar(s.results_win)
     end
@@ -284,7 +294,7 @@ local function scroll_preview(s, delta)
     view.lnum = math.max(1, math.min(vim.api.nvim_buf_line_count(s.preview_buf), view.lnum + delta))
     vim.fn.winrestview(view)
   end)
-  local ui_ok, ui = pcall(require, "plugins.ui")
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.update_scrollbar(s.preview_win)
   end

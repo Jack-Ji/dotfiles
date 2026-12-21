@@ -1,5 +1,5 @@
 -- Session manager replacing vsession, storing files in stdpath("state")/sessions.
-local platform = require("core.platform")
+local platform = require("inkstone.core.platform")
 local M = {}
 
 local side_fts = {

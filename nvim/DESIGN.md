@@ -1,0 +1,203 @@
+# Inkstone Neovim 工具集技术设计文档
+
+本文档记录 **Inkstone**（本仓库 `nvim/` 下整套纯内置、零外部插件下载的现代 Neovim 工具集）的架构决策、命名空间规范、跨平台工程设计、Neovim 0.10/0.11 兼容策略及已踩坑点，作为后续持续改进与重构的核心依据。
+
+---
+
+## 1. 设计定位与核心约束
+
+| 原则 | 说明 |
+| --- | --- |
+| **零二次下载 / 100% 离线** | 不依赖 `lazy.nvim`、`vim-plug`、`coc.nvim`、Node.js 或任何 GitHub 插件拉取；clone 后软链即可使用。 |
+| **尽可能依托 Neovim 原生能力** | 使用内置 Lua、`vim.lsp`、`vim.diagnostic`、`vim.snippet`、`vim.diff`、`vim.system`、`vim.fs`、`vim.ui` 与 Treesitter。 |
+| **无强制外部 CLI / 字体依赖** | 不强制要求 `rg`、`fd`、`fzf` 或 Nerd Font；UI 使用通用 Unicode 符号（`▸` `▾` `▎` `┃` `│` `●`），搜索有则优先加速、无则自动回退。 |
+| **跨平台一致体验** | 同时支持 Linux、macOS（含 Bash 3.2 与 `Apple_Terminal`）及 Windows（PowerShell 5.1/7+、NTFS、CRLF、`.cmd`/`.bat` 包装器）。 |
+| **默认目录权限 `0755`** | 仓库内及代码运行时新建目录均显式保证 `0755`（`umask 022` / `mkdir -m 0755` / `vim.fn.mkdir(..., "p", 0x1ed)`）。 |
+| **高可维护、故障隔离** | 全部自研代码统一收敛在 `inkstone` 命名空间，模块独立且通过 `pcall` 隔离加载，单点故障不阻塞启动。 |
+| **个人专用 / 无历史包袱** | 面向单人自用，不保留向后兼容层或旧名称别名；重构时直接清理到位，保持实现简洁。 |
+
+---
+
+## 2. `inkstone` 统一命名空间规范
+
+整套自研 Neovim 工具集统称为 **Inkstone**，所有对外/全局标识符必须遵循下表：
+
+| 类别 | 规范 | 示例 |
+| --- | --- | --- |
+| **Lua 根模块** | `require("inkstone")` | `nvim/lua/inkstone/init.lua` |
+| **核心模块** | `inkstone.core.*` | `inkstone.core.platform` / `options` / `filetypes` / `keymaps` / `autocmds` |
+| **插件模块** | `inkstone.plugins.*` | `inkstone.plugins.ui` / `picker` / `lsp` / `completion` / `acp` / `ai` ... |
+| **高亮组** | `Inkstone*` | `InkstoneStatusNormal`, `InkstoneGitAdd`, `InkstoneFloatSbar`, `InkstoneAiBadge` |
+| **Augroup** | `Inkstone*` | `InkstoneCore`, `InkstoneLsp`, `InkstoneCompletion`, `InkstoneFloatScrollbar`, `InkstoneAi` |
+| **Namespace** | `Inkstone*` | `InkstonePicker`, `InkstoneExplorer`, `InkstoneOutline`, `InkstoneGitGutter`, `InkstoneAi` |
+| **自定义 Filetype** | `inkstone_*` | `inkstone_explorer`, `inkstone_outline`, `inkstone_git`, `inkstone_blame`, `inkstone_help` |
+| **Buffer/Window 变量** | `inkstone_*` | `vim.b.inkstone_completion_doc`, `vim.b.inkstone_scrollbar`, `vim.w.inkstone_scroll_hint` |
+| **全局配置项** | `vim.g.inkstone_*` | 见下方清单 |
+
+### 全局配置项（`vim.g.inkstone_*`）
+
+- `vim.g.inkstone_transparent`（`boolean`）：透明背景开关（需在加载主题前设置）。
+- `vim.g.inkstone_acp_cmd`（`string[] | string`）：ACP 启动命令，默认 `{ "agy", "acp", "--stdio" }`。
+- `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
+- `vim.g.inkstone_ai_debounce_ms`（`number`）：编辑停顿防抖延迟（毫秒），默认 `3000`。
+- `vim.g.inkstone_ai_headless`（`boolean`）：仅用于无头测试，允许在无 UI 环境下触发自动分析。
+
+> 后续扩展建议：如需在 `nvim/init.lua` 中做精细化开关/配置，可优先向 `require("inkstone").setup({ plugins = { <name> = false | { ... } } })` 传参，尽量减少新增 `vim.g.*`。
+
+---
+
+## 3. 系统分层与模块职责
+
+```text
+nvim/
+├── init.lua                        # 极简入口：require("inkstone").setup()
+├── install.sh / install.ps1        # 跨平台幂等安装/卸载与环境检测脚本
+├── colors/inkstone.lua             # 原生 nvim_set_hl 主题（TrueColor + 256/16/8 色回退）
+├── ftplugin/{c,cpp,dart,go,php}.lua# 语言专属行为（缩进、保存格式化、Go 运行）
+├── syntax/ indent/                 # 仅内嵌 Neovim 未自带的 templ / kage / glsl / hlsl
+└── lua/inkstone/
+    ├── init.lua                    # 统一编排器：版本检查、core、主题、plugins（pcall 隔离）
+    ├── core/
+    │   ├── platform.lua            # 跨平台抽象层（OS/路径/命令包装/终端能力/Git 探测）
+    │   ├── options.lua             # 基础选项、Leader（<Space>）、自适应 TrueColor
+    │   ├── filetypes.lua           # vim.filetype.add 自定义后缀映射
+    │   ├── keymaps.lua             # 保留 jk 等习惯与现代窗口/Buffer/Quickfix 键位
+    │   └── autocmds.lua            # Yank 高亮、光标恢复、q 关闭面板、自动 Treesitter
+    └── plugins/
+        ├── ui.lua                  # 浮窗构建器、自动右边框滚动条、头部翻页提示、vim.ui、速查表
+        ├── editing.lua             # 轻量智能括号配对与 smart_cr()
+        ├── statusline.lua          # 全局状态栏（laststatus=3），零渲染期子进程
+        ├── picker.lua              # 浮窗模糊查找 + 预览（fd/rg/git/grep/纯 Lua 多级回退）
+        ├── explorer.lua            # 左侧文件树 + 异步 Git 状态徽标
+        ├── outline.lua             # 右侧 LSP 符号大纲 + ctags 回退
+        ├── git.lua                 # vim.diff 行内 Diff 槽、Hunk 操作、Blame、:Git 面板
+        ├── lsp.lua                 # 声明式原生 vim.lsp 多语言管理与诊断 UI
+        ├── completion.lua          # 异步原生 PUM 补全 + 文档预览 + 自动导入 + Snippet
+        ├── session.lua             # stdpath("state")/sessions 会话管理
+        ├── acp.lua                 # 标准 ACP NDJSON JSON-RPC 2.0 双向客户端
+        └── ai.lua                  # 实时 AI 代码分析、Bug 提示、状态栏动画、Diff 重构与流式问答
+```
+
+### 关键架构不变量
+
+1. **状态栏渲染期零子进程**：`statusline.render()` 只能读取内存缓存（Git 分支异步更新、AI 徽标读取 `buf_state`），严禁同步执行外部命令。
+2. **懒启动原则**：`lsp.lua` 按 `FileType` 且可执行文件存在时启动；`acp.lua` 仅在首次请求时启动子进程，保证冷启动 `< 100ms`。
+3. **无孤儿浮窗**：所有辅助浮窗（补全文档、滚动条）必须使用 `close_win_safe` 并在父窗口销毁或状态切换时清理。
+4. **可撤销修改**：AI 修复与重构必须先经 `vim.diff` 预览确认，并通过 `nvim_buf_set_lines` 写入缓冲区（支持 `u` 单步撤销），绝不在后台直接改磁盘。
+
+---
+
+## 4. Neovim 0.10 / 0.11 API 兼容矩阵
+
+基线目标为 **Neovim 0.10.4**，同时前向兼容 **0.11+**：
+
+| 能力 | 0.10.x 现状 | 兼容实现策略 |
+| --- | --- | --- |
+| LSP 启动 | 无 `vim.lsp.config` / `enable` | 声明式 `M.servers` 表 + `FileType` autocmd 调用 `vim.lsp.start()` |
+| LSP 补全 | 无 `vim.lsp.completion` | 自研 `completion.lua`：`buf_request("textDocument/completion")` + `vim.fn.complete()` |
+| 诊断跳转 | 无 `vim.diagnostic.jump` | 优先 `vim.diagnostic.jump`，否则回退 `goto_prev` / `goto_next` |
+| Yank 高亮 | 无 `vim.hl` | `(vim.hl or vim.highlight).on_yank(...)` |
+| 终端运行 | `termopen`（0.11 弃用） | `has("nvim-0.11") == 1` 用 `jobstart(..., { term = true })`，否则 `termopen` |
+| Inlay Hints | `vim.lsp.inlay_hint` 已可用 | 通过 `pcall(vim.lsp.inlay_hint.enable, ...)` 守护 |
+| Snippet | `vim.snippet` 已内置 | `CompleteDone` 中 `pcall(vim.snippet.expand, ...)` |
+| 注释 | `gc` / `gcc` 已内置 | 直接复用原生，不额外实现 |
+
+---
+
+## 5. 跨平台工程设计（Linux / macOS / Windows）
+
+全部平台差异集中封装在 `inkstone.core.platform`：
+
+- **路径规范化与比较**：
+  - `normalize(path)`：Windows 将 `\` 统一为 `/`；保留 POSIX 根 `/` 与盘符根 `C:/`。
+  - `path_key(path)`：Windows NTFS 下统一转小写，用于 `git_status`、`fs/read_text_file`、`explorer.reveal` 等匹配。
+  - `join(...)`：封装 `vim.fs.joinpath`，避免根目录拼接出现 `//`。
+  - `relative_to(path, root)`：返回 Git 兼容的正斜杠相对路径。
+- **Windows 命令包装**：
+  - `resolve_cmd(cmd)`：通过 `vim.fn.exepath` 定位后，若为 `.cmd`/`.bat`（如 `dart.bat`、`pyright-langserver.cmd`、`typescript-language-server.cmd`），自动包装为 `{ "cmd.exe", "/c", exe, ... }`，防止 `libuv` 报 `ENOENT`。
+- **终端 TrueColor 与斜体**：
+  - 识别 `gui_running`、`COLORTERM=truecolor|24bit`、`WT_SESSION`（Windows Terminal）、iTerm2、WezTerm、Ghostty、Alacritty、VS Code 等。
+  - macOS `Apple_Terminal` 默认返回 `false`（除非显式设置 `COLORTERM`），并确保 `inkstone.lua` 在非 GUI 下始终填充 256 色 `ctermfg`/`ctermbg`。
+- **CRLF 兼容**：
+  - `git.lua` 对 `git show :<rel>` 与 `vim.diff` 输入统一规范化 `\r\n -> \n`，防止 Windows 仓库整文件误报 diff。
+- **搜索与文件遍历零依赖回退**：
+  - `files`：`fd` → `rg --files` → `git ls-files` → 纯 Lua `vim.fs.dir`（上限 20,000）。
+  - `live_grep`：`rg --vimgrep` → `git grep` → `grep` → 纯 Lua `lua_live_grep`（跳过二进制与 `> 512KB` 文件，支持 Windows 盘符路径解析 `^(%a:[^:]+):(%d+):...`）。
+- **安装脚本**：
+  - `install.sh`（Linux / macOS，权限 `0755`）：设置 `umask 022` 与 `mkdir -p -m 0755`，使用可移植 `resolve_path()` 兼容 macOS Bash 3.2 与旧版 BSD `readlink`。
+  - `install.ps1`（Windows PowerShell 5.1 / 7+）：使用 **Directory Junction**（免管理员/开发者模式），优先尊重 `XDG_CONFIG_HOME`，卸载时使用 `[System.IO.Directory]::Delete($Target, $false)` 确保绝不递归删除仓库源文件。
+
+---
+
+## 6. 关键子系统技术要点与已踩坑点
+
+### 6.1 浮窗滚动条与头部翻页提示（`ui.lua` / `lsp.lua` / `picker.lua`）
+
+- **坑点 1：`relative = "win"` 叠加浮窗在翻转锚点下偏移**
+  - Neovim 0.10.4 在 `NE`/`SW`/`SE` 锚点翻转和屏幕边缘裁剪时，`relative = "win"` 相对另一个浮窗会产生明显偏移。
+  - **方案**：改用 `relative = "editor"`，根据实际渲染后的 `nvim_win_get_position` / `width` / `height` 精确覆盖右边框列。
+- **坑点 2：Neovim 两遍布局（2-pass layout）**
+  - `NE`/`SW`/`SE` 浮窗在第一次 `redraw` 后仍可能停留在旧 `wpos`，第二次 `update_screen` 才落位。
+  - **方案**：注册 `nvim_set_decoration_provider` 的 `on_end` 回调 + `checked_sig`（位置/尺寸/`w0`/`changedtick`）缓存，仅在签名变化时合并调度一次 `sync_all_scrollbars()`，无重绘死循环。
+- **坑点 3：`nvim_win_set_config` 拒绝 `noautocmd = true`**
+  - 传入已有窗口会报 `'noautocmd' cannot be used with existing windows`，被 `pcall` 吞掉后会导致重定位静默失效。
+  - **方案**：`win_opts.noautocmd = true` 仅在 `nvim_open_win` 分支设置。
+- **坑点 4：清空浮窗标题时不可同时传 `title_pos`**
+  - 恢复无标题窗口时传 `{ title = "" }`（不带 `title_pos`），且须在 `M.close_scrollbar(win)` 清空 `title_state[win]` **之前** 调用 `update_scroll_hint(..., false)`。
+- **坑点 5：短弹窗 `<C-f>` / `<C-b>` 误穿透滚动编辑区**
+  - 只要存在被动预览浮窗（普通模式 `lsp.lua` 全局绑定）或补全文档浮窗/补全菜单（插入模式 `completion.lua`），即使内容无需滚动也**消费按键**返回 `true`。
+- **提示约定**：默认 `<C-f>/<C-b>`；Picker 结果窗 `<C-j>/<C-k>`、预览窗 `<C-d>/<C-u>`；可通过 `vim.w[win].inkstone_scroll_hint` 自定义或设为 `false` 禁用。
+
+### 6.2 异步原生 PUM 补全与 `textlock`（`completion.lua`）
+
+- **坑点 1：`CompleteDone` 后同 `changedtick` 延迟 `TextChangedI` 导致菜单重弹**
+  - `<C-n>` 浏览后按 `<CR>`/`<C-y>`/`<C-e>`，Neovim 会先触发 `CompleteDone`，紧接着在相同 `b:changedtick` 触发 `TextChangedI`。
+  - **方案**：`on_complete_done` 记录 `last_done_buf` / `last_done_tick`，`TextChangedI` 遇到相同 tick 直接跳过；自动触发严格要求 `mode(1) == "i"` 且 `pumvisible() == 0`。
+- **坑点 2：`CompleteChanged` / `CompleteDonePre` 下 `textlock` 报 `E565`**
+  - 直接调用 `nvim_win_close` 会失败，若随后将 `doc_win = nil` 会永久遗留孤儿文档浮窗。
+  - **方案**：为文档 buffer 打标 `vim.b[doc_buf].inkstone_completion_doc = true`，统一经 `close_win_safe` 关闭（遇 `E565` 自动 `vim.schedule` 延迟关闭），并在 `close_doc()` 中扫描清扫所有带标浮窗。
+- **坑点 3：异步回调竞态**
+  - 使用递增 `req_id` 与 `doc_req_id` 丢弃过期响应；`completionItem/resolve` 的 `vim.schedule` 回调内二次校验 `doc_req_id` 与 `pumvisible() == 1`。
+
+### 6.3 原生 LSP 与语法（`lsp.lua`）
+
+- 优先复用 Neovim 0.10.4 内置语法（`rust`/`zig`/`odin`/`go`/`dart`/`php`/`c`/`cpp`/`lua`），仅内嵌缺失的 `templ`/`kage`/`glsl`/`hlsl`。
+- `LspAttach` 自动开启 Inlay Hints 与 `CursorHold` Document Highlight；多跳转结果自动接入 `picker.open`，单结果直接跳转。
+- 内置 `:LspInfo` / `:LspRestart` / `:Format` / `:OR` 命令；`PATH` 中存在对应二进制即自动挂载。
+
+### 6.4 实时 Git Diff（`git.lua`）
+
+- 异步 `git show :<rel>` 缓存 index 文本，编辑时在进程内用 `vim.diff(..., { result_type = "indices" })` 防抖计算 Hunk，通过 extmark `sign_text` 渲染边栏。
+- 支持 `]h`/`[h` 跳转、`<leader>gp` 预览、`<leader>gs` 通过 `git apply --cached --unidiff-zero -` 暂存单块、`<leader>gr` 重置、`<leader>gb` 单行 Blame、`<leader>gd` 对比 Index、`:Git` 交互状态面板。
+
+### 6.5 标准 ACP 协议与实时 AI 助手（`acp.lua` / `ai.lua`）
+
+- **协议与命名解耦**：`acp.lua` 与 `ai.lua` 完全面向开放标准 **Agent Client Protocol (ACP)**，命令统一为 `:Ai*`（诊断源 `"ai"`、高亮 `InkstoneAi*`）；切换其他 ACP Agent 只需修改 `vim.g.inkstone_acp_cmd`。
+- **工作状态动画**：`acp.lua` 通过 `M.is_busy()` / `M.on_busy_change()` 广播活跃状态；`ai.lua` 仅在工作期间启动 `120ms` 定时器驱动状态栏 Spinner（Braille 动画，非 TrueColor Windows 终端回退 ASCII `|/-\`），空闲立即停止零开销。
+- **长输出光标提示**：`CursorMoved`（120ms 防抖）检测当前行 AI 诊断是否会被截断或含修复建议，通过 `nvim_echo(..., false, {})` 在命令行提示 `<Space>d` / `<Space>af` / `<Space>al`（不污染 `:messages`），移开自动清除。
+- **双形状兼容**：同时解析 `params.update`（`sessionUpdate` 字段）与 `params.sessionUpdate`（`type` 字段）通知结构。
+- **安全边界**：`fs/read_text_file` 优先返回内存中未保存缓冲区内容；`session/request_permission` 在后台分析/重构模式下自动拒绝写盘/危险工具调用。
+- **分析防抖与去重**：`TextChanged`/`InsertLeave` 默认 3s 防抖 + `BufWritePost` 即时触发，基于 `sha256` 哈希去重、取消同 buffer 在途请求、写入诊断前校验 `changedtick`。
+- **会话隔离与轮次上限**：分析会话与问答/重构会话分离；分析会话每 6 轮自动轮换，避免上下文膨胀影响延迟与配额。
+- **居中跳转**：`gd`/`gD`/`gy`/`gi`/`gr` 经 `smart_list_handler` 跳过同文件 `:edit`、写入 jumplist `m'` 并居中 `zz`；`<C-o>`/`<C-i>`/`<C-t>` 同样自动居中。
+
+---
+
+## 7. 持续改进与回归验证指南
+
+### 常见扩展方式
+
+- **新增自研模块**：在 `nvim/lua/inkstone/plugins/` 新建 `<name>.lua` 暴露 `M.setup(opts)`，并加入 `nvim/lua/inkstone/init.lua` 的 `plugin_modules`。
+- **新增 LSP 语言**：在 `nvim/lua/inkstone/plugins/lsp.lua` 的 `M.servers` 表追加条目；如 Neovim 未自带后缀或语法，补充 `core/filetypes.lua` 与 `syntax/`。
+- **切换其他 ACP Agent**：设置 `vim.g.inkstone_acp_cmd = { "<agent>", "acp", "--stdio" }`。
+
+### 推荐回归验证清单（每次重大修改后）
+
+在隔离的 `XDG_{CONFIG,STATE,DATA,CACHE}_HOME` 临时目录下运行无头测试：
+
+1. **命名空间与权限**：无残留 `require("core.*")` / `require("plugins.*")`；`nvim/` 下所有目录权限均为 `0755`。
+2. **冷启动检查**：`nvim --headless -c 'qa'` 零报错/零 `v:errmsg`。
+3. **核心与跨平台回归**：主题/高亮、15 种后缀 filetype、4 套内嵌 syntax、`picker`/`explorer`/`outline`/`git`/`session`（含目录 `0755`）/真实 `clangd` 挂载、Windows 路径与 CRLF 单测。
+4. **浮窗与补全回归**：四象限（`NW`/`NE`/`SW`/`SE`）滚动条对齐、无重绘循环、短弹窗 `<C-f>`/`<C-b>` 不穿透、头部提示显示与恢复、`textlock` 下文档浮窗及滚动条同步销毁、实时 `clangd` `<C-n>` + `<CR>`/`<C-e>` 不重弹。
+5. **ACP 回归**：真实 `agy acp --stdio` `initialize` 握手 + Mock ACP 端到端链路（双向读未保存内存、权限拒绝、诊断渲染、Diff 预览应用与 `u` 撤销、流式问答、状态栏徽标、进程退出清理）。
+6. **安装脚本**：`bash -n nvim/install.sh`、`./nvim/install.sh --dry-run`、临时目录安装/幂等/卸载往返及 `install.ps1` 语法校验。
