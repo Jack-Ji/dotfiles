@@ -3,8 +3,16 @@
 local acp = require("inkstone.plugins.acp")
 local ai_context = require("inkstone.plugins.ai_context")
 local ai_chat = require("inkstone.plugins.ai_chat")
+local ai_store = require("inkstone.plugins.ai_store")
 local platform = require("inkstone.core.platform")
 local M = {}
+
+local function telemetry_call(fn_name, ...)
+  local ok, tel = pcall(require, "inkstone.plugins.telemetry")
+  if ok and type(tel[fn_name]) == "function" then
+    pcall(tel[fn_name], ...)
+  end
+end
 
 local diag_ns = vim.api.nvim_create_namespace("InkstoneAi")
 local popup_ns = vim.api.nvim_create_namespace("InkstoneAiPopup")
@@ -47,6 +55,7 @@ local review_session = { cwd = nil, sid = nil, turns = 0 }
 local chat_session = { cwd = nil, sid = nil }
 local rules_injected_sids = {} -- sid -> true
 local review_findings = { root = nil, mode = nil, items = {} } -- workspace multi-file review store
+local review_loaded_roots = {} -- path_key(root) -> true
 
 local spinner_timer = nil
 local spinner_idx = 1
@@ -119,6 +128,7 @@ local function get_state(bufnr)
       in_flight_opts = nil,
       seen_suspend = false,
       retry_on_resume = nil,
+      restored_from_store = false,
       req_seq = 0,
       suggestions = {},
     }
@@ -629,6 +639,119 @@ local function sync_all_loaded_diagnostics()
   refresh_statusline()
 end
 
+local function load_lines_for_path(abs_path, fallback_bufnr)
+  if abs_path and abs_path ~= "" then
+    local loaded = find_loaded_buf_by_path(abs_path)
+    if loaded then
+      return vim.api.nvim_buf_get_lines(loaded, 0, -1, false)
+    end
+  end
+  if fallback_bufnr and vim.api.nvim_buf_is_valid(fallback_bufnr) then
+    local bname = vim.api.nvim_buf_get_name(fallback_bufnr)
+    if not abs_path or abs_path == "" or (bname ~= "" and platform.path_key(bname) == platform.path_key(abs_path)) then
+      return vim.api.nvim_buf_get_lines(fallback_bufnr, 0, -1, false)
+    end
+  end
+  if abs_path and abs_path ~= "" and vim.fn.filereadable(abs_path) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, abs_path)
+    if ok and type(lines) == "table" then
+      return lines
+    end
+  end
+  return nil
+end
+
+local function ensure_review_loaded(root)
+  local norm_root = platform.normalize(root or vim.fn.getcwd())
+  local rkey = platform.path_key(norm_root)
+  if review_loaded_roots[rkey] then
+    return
+  end
+  review_loaded_roots[rkey] = true
+  if #review_findings.items > 0 then
+    return
+  end
+  local rev = ai_store.get_review(norm_root)
+  if rev and type(rev.items) == "table" and #rev.items > 0 then
+    local valid = {}
+    for _, f in ipairs(rev.items) do
+      local lines = load_lines_for_path(f.file, nil)
+      if lines then
+        local ok_list = ai_store.validate_restored_findings({ f }, lines)
+        if #ok_list > 0 then
+          valid[#valid + 1] = ok_list[1]
+        end
+      end
+    end
+    if #valid > 0 then
+      review_findings = {
+        root = norm_root,
+        mode = rev.mode,
+        items = valid,
+      }
+      sync_all_loaded_diagnostics()
+    end
+  end
+end
+
+local function restore_buf_from_store(bufnr)
+  bufnr = resolve_bufnr(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "" then
+    return
+  end
+  local bname = vim.api.nvim_buf_get_name(bufnr)
+  if bname == "" then
+    return
+  end
+  local abs_path = platform.normalize(bname)
+  local root = find_root(bufnr)
+  ensure_review_loaded(root)
+  local s = get_state(bufnr)
+  if s.restored_from_store or #s.suggestions > 0 or s.in_flight then
+    return
+  end
+  s.restored_from_store = true
+  local rec = ai_store.get_file_record(root, abs_path)
+  if not rec or type(rec.suggestions) ~= "table" or #rec.suggestions == 0 then
+    return
+  end
+  local cur_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local cur_hash = ai_store.lines_hash(cur_lines)
+  if rec.hash and rec.hash == cur_hash then
+    s.suggestions = vim.deepcopy(rec.suggestions)
+    s.last_hash = vim.fn.sha256(string.format("1:%d:%s", #cur_lines, table.concat(cur_lines, "\n")))
+  else
+    s.suggestions = ai_store.validate_restored_findings(rec.suggestions, cur_lines)
+    s.last_hash = nil
+  end
+  sync_diagnostics_for_buf(bufnr)
+  refresh_statusline()
+end
+
+local function persist_after_mutation(bufnr, root)
+  local norm_root = platform.normalize(root or (bufnr and vim.api.nvim_buf_is_valid(bufnr) and find_root(bufnr)) or vim.fn.getcwd())
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) and buf_state[bufnr] ~= nil then
+    local bname = vim.api.nvim_buf_get_name(bufnr)
+    if bname ~= "" then
+      local abs_path = platform.normalize(bname)
+      local s = buf_state[bufnr]
+      if #s.suggestions > 0 then
+        local cur_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+        ai_store.set_file_record(norm_root, abs_path, ai_store.lines_hash(cur_lines), s.suggestions)
+      else
+        ai_store.clear_file_record(norm_root, abs_path)
+      end
+    end
+  end
+  if review_findings.root then
+    if #review_findings.items > 0 then
+      ai_store.set_review(review_findings.root, review_findings.mode, review_findings.items)
+    else
+      ai_store.clear_review(review_findings.root)
+    end
+  end
+end
+
 local function apply_diagnostics(bufnr, findings)
   bufnr = resolve_bufnr(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -881,6 +1004,8 @@ local function apply_finding_fix(bufnr, finding, idx)
   local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
   shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
+  persist_after_mutation(bufnr, find_root(bufnr))
+  telemetry_call("record_ai_feedback", "applied", finding, vim.bo[bufnr].filetype)
   sync_diagnostics_for_buf(bufnr)
   refresh_statusline()
   vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
@@ -927,6 +1052,8 @@ local function revert_finding_fix(bufnr, finding)
   local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
   shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
+  persist_after_mutation(bufnr, find_root(bufnr))
+  telemetry_call("record_ai_feedback", "reverted", finding, vim.bo[bufnr].filetype)
   sync_diagnostics_for_buf(bufnr)
   refresh_statusline()
   vim.notify("AI fix reverted.", vim.log.levels.INFO)
@@ -937,6 +1064,26 @@ local function dismiss_finding(bufnr, finding, idx)
   if not finding then
     return false
   end
+  local in_review = false
+  for _, item in ipairs(review_findings.items) do
+    if item == finding then
+      in_review = true
+      break
+    end
+  end
+  local abs_p = finding.file
+  if (not abs_p or abs_p == "") and bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    local bname = vim.api.nvim_buf_get_name(bufnr)
+    if bname ~= "" then
+      abs_p = platform.normalize(bname)
+    end
+  end
+  local root = (in_review and review_findings.root)
+    or (bufnr and vim.api.nvim_buf_is_valid(bufnr) and find_root(bufnr))
+    or platform.normalize(vim.fn.getcwd())
+  local lines = load_lines_for_path(abs_p, bufnr)
+  ai_store.add_dismissed(root, abs_p, finding, lines)
+
   local removed = false
   if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     local s = get_state(bufnr)
@@ -961,6 +1108,9 @@ local function dismiss_finding(bufnr, finding, idx)
     end
   end
   if removed then
+    local ft = (bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].filetype) or ""
+    telemetry_call("record_ai_feedback", "dismissed", finding, ft)
+    persist_after_mutation(bufnr, root)
     if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
       sync_diagnostics_for_buf(bufnr)
     end
@@ -1113,6 +1263,7 @@ function M.analyze(bufnr, opts)
   s.req_seq = s.req_seq + 1
   local my_seq = s.req_seq
   local my_tick = vim.b[bufnr].changedtick
+  local req_start_hr = vim.uv.hrtime()
   s.in_flight = true
   s.in_flight_opts = { start_line = start_line, end_line = end_line, manual = opts.manual }
   s.seen_suspend = is_suspended
@@ -1165,6 +1316,7 @@ function M.analyze(bufnr, opts)
           s.seen_suspend = false
           set_activity(nil)
           if perr then
+            local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
             if was_susp then
               local ropts = { force = true, manual = opts.manual, start_line = start_line, end_line = end_line }
               if is_suspended then
@@ -1176,8 +1328,11 @@ function M.analyze(bufnr, opts)
                   end
                 end)
               end
-            elseif opts.manual then
-              notify_or_defer("AI analysis error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
+            else
+              telemetry_call("record_ai_call", "analyze", elapsed_ms, { err = perr.message or tostring(perr) })
+              if opts.manual then
+                notify_or_defer("AI analysis error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
+              end
             end
             return
           end
@@ -1192,17 +1347,35 @@ function M.analyze(bufnr, opts)
             end
           end
           s.last_hash = hash
+          s.restored_from_store = true
           local line_count = vim.api.nvim_buf_line_count(bufnr)
           local findings, ok_parsed = M._parse_findings(full_text, line_count)
+          local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
           if not ok_parsed and vim.trim(full_text or "") ~= "" then
+            telemetry_call("record_ai_call", "analyze", elapsed_ms, { parse_error = true })
             if opts.manual then
               notify_or_defer("AI analysis returned unparseable output.", vim.log.levels.WARN)
             end
             return
           end
-          apply_diagnostics(bufnr, findings)
+          telemetry_call("record_ai_call", "analyze", elapsed_ms, {})
+          local full_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+          local bname = vim.api.nvim_buf_get_name(bufnr)
+          local abs_path = bname ~= "" and platform.normalize(bname) or nil
+          local filtered, suppressed = ai_store.filter_dismissed(cwd, abs_path, findings, function()
+            return full_lines
+          end)
+          if abs_path and start_line == 1 and end_line == line_count then
+            if #filtered > 0 then
+              ai_store.set_file_record(cwd, abs_path, ai_store.lines_hash(full_lines), filtered)
+            else
+              ai_store.clear_file_record(cwd, abs_path)
+            end
+          end
+          apply_diagnostics(bufnr, filtered)
           if opts.manual then
-            notify_or_defer(string.format("AI analysis done: %d suggestion(s).", #findings), vim.log.levels.INFO)
+            local suffix = suppressed > 0 and string.format(" (%d dismissed hidden)", suppressed) or ""
+            notify_or_defer(string.format("AI analysis done: %d suggestion(s).%s", #filtered, suffix), vim.log.levels.INFO)
           elseif bufnr == vim.api.nvim_get_current_buf() then
             schedule_cursor_hint(0)
           end
@@ -1267,10 +1440,12 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
       )
     end
     local prompt = table.concat(parts, "\n")
+    local rev_start_hr = vim.uv.hrtime()
 
     ensure_session(review_session, root, 4, function(serr, sid)
       if serr then
         set_activity(nil)
+        telemetry_call("record_ai_call", "review", (vim.uv.hrtime() - rev_start_hr) / 1e6, { err = serr.message or tostring(serr) })
         notify_or_defer("AI review failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
         return
       end
@@ -1280,7 +1455,9 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
         on_done = function(perr, full_text)
           vim.schedule(function()
             set_activity(nil)
+            local rev_elapsed = (vim.uv.hrtime() - rev_start_hr) / 1e6
             if perr then
+              telemetry_call("record_ai_call", "review", rev_elapsed, { err = perr.message or tostring(perr) })
               notify_or_defer("AI review error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
               return
             end
@@ -1291,22 +1468,30 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
               default_file = default_file,
             })
             if not ok_parsed and vim.trim(full_text or "") ~= "" then
+              telemetry_call("record_ai_call", "review", rev_elapsed, { parse_error = true })
               notify_or_defer("AI review returned unparseable output.", vim.log.levels.WARN)
               return
             end
+            telemetry_call("record_ai_call", "review", rev_elapsed, {})
+            local filtered, suppressed = ai_store.filter_dismissed(root, default_file, findings, function(abs_p)
+              return load_lines_for_path(abs_p, bufnr)
+            end)
             review_findings = {
               root = root,
               mode = mode,
-              items = findings,
+              items = filtered,
             }
+            review_loaded_roots[platform.path_key(root)] = true
+            ai_store.set_review(root, mode, filtered)
             sync_all_loaded_diagnostics()
             local file_set = {}
-            for _, f in ipairs(findings) do
+            for _, f in ipairs(filtered) do
               file_set[f.file or "current"] = true
             end
+            local suffix = suppressed > 0 and string.format(" (%d dismissed hidden)", suppressed) or ""
             notify_or_defer(
-              string.format("AI %s review done: %d finding(s) across %d file(s). (<Space>al to review)",
-                mode == "diff" and "diff" or "deep", #findings, vim.tbl_count(file_set)),
+              string.format("AI %s review done: %d finding(s) across %d file(s).%s (<Space>al to review)",
+                mode == "diff" and "diff" or "deep", #filtered, vim.tbl_count(file_set), suffix),
               vim.log.levels.INFO
             )
           end)
@@ -2113,7 +2298,10 @@ end
 
 function M.list_suggestions(opts)
   opts = opts or {}
+  telemetry_call("record_feature", "ai_list")
   local bufnr = vim.api.nvim_get_current_buf()
+  restore_buf_from_store(bufnr)
+  ensure_review_loaded(find_root(bufnr))
   local s = get_state(bufnr)
   local has_ws = #review_findings.items > 0
   local scope = opts.scope
@@ -2654,6 +2842,7 @@ end
 
 function M.refactor(opts)
   opts = opts or {}
+  telemetry_call("record_feature", "ai_refactor")
   local bufnr = vim.api.nvim_get_current_buf()
   if not acp.is_available() then
     vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
@@ -2758,6 +2947,7 @@ end
 
 function M.ask(opts)
   opts = opts or {}
+  telemetry_call("record_feature", "ai_chat")
   if opts.visual and (not opts.start_line or not opts.end_line) then
     local l1, l2 = get_visual_range()
     if l1 and l2 then
@@ -2776,20 +2966,44 @@ end
 
 function M.clear(bufnr, clear_all)
   if clear_all then
+    local roots = {}
+    local seen_r = {}
+    local function add_root(r)
+      if not r or r == "" then return end
+      local nr = platform.normalize(r)
+      local rk = platform.path_key(nr)
+      if not seen_r[rk] then
+        seen_r[rk] = true
+        roots[#roots + 1] = nr
+      end
+    end
+    add_root(review_findings.root)
+    local cur_b = resolve_bufnr(bufnr)
+    if vim.api.nvim_buf_is_valid(cur_b) then
+      add_root(find_root(cur_b))
+    end
+    add_root(vim.fn.getcwd())
+
     for b, s in pairs(buf_state) do
       s.timer = stop_timer(s.timer)
       s.suggestions = {}
       s.last_hash = nil
+      s.restored_from_store = false
       if vim.api.nvim_buf_is_valid(b) then
         vim.diagnostic.reset(diag_ns, b)
       end
     end
     review_findings = { root = nil, mode = nil, items = {} }
+    review_loaded_roots = {}
+    for _, r in ipairs(roots) do
+      ai_store.clear_workspace(r, true)
+    end
     clear_echo_hint()
     refresh_statusline()
     return
   end
   bufnr = resolve_bufnr(bufnr)
+  local root = find_root(bufnr)
   local s = buf_state[bufnr]
   if s then
     s.timer = stop_timer(s.timer)
@@ -2797,6 +3011,9 @@ function M.clear(bufnr, clear_all)
     s.last_hash = nil
   end
   local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  if bname ~= "" then
+    ai_store.clear_file_record(root, platform.normalize(bname))
+  end
   if bname ~= "" and #review_findings.items > 0 then
     local bkey = platform.path_key(bname)
     local kept = {}
@@ -2806,6 +3023,13 @@ function M.clear(bufnr, clear_all)
       end
     end
     review_findings.items = kept
+    if review_findings.root then
+      if #kept > 0 then
+        ai_store.set_review(review_findings.root, review_findings.mode, kept)
+      else
+        ai_store.clear_review(review_findings.root)
+      end
+    end
   end
   vim.diagnostic.reset(diag_ns, bufnr)
   clear_echo_hint()
@@ -2813,6 +3037,7 @@ function M.clear(bufnr, clear_all)
 end
 
 function M.cancel()
+  telemetry_call("record_ai_call", "cancel", 0, { cancelled = true })
   ai_chat.cancel()
   if review_session.sid then
     acp.cancel(review_session.sid)
@@ -3181,6 +3406,7 @@ local function build_status_lines()
       ai_context.estimate_tokens(ai_context.budget_chars())
     ),
     "Review Store:   " .. tostring(#review_findings.items) .. " finding(s)",
+    "Dismissed:      " .. tostring(ai_store.dismissed_count(find_root(resolve_bufnr(0)))) .. " fingerprint(s)",
   }
 
   local u = st.usage
@@ -3556,8 +3782,11 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, {
     group = group,
     callback = function(ev)
-      if #review_findings.items > 0 and vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].buftype == "" then
-        sync_diagnostics_for_buf(ev.buf)
+      if vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].buftype == "" then
+        restore_buf_from_store(ev.buf)
+        if #review_findings.items > 0 then
+          sync_diagnostics_for_buf(ev.buf)
+        end
       end
     end,
   })
@@ -3674,18 +3903,12 @@ function M.setup()
   end, { desc = "AI: analyze selection" })
   map("n", "<leader>aA", function() M.review() end, { desc = "AI: deep review (read-only tools)" })
   map("n", "<leader>aD", function() M.review_diff() end, { desc = "AI: review git diff" })
-  map("n", "<leader>aC", function()
-    local b = resolve_bufnr(0)
-    ai_context.open_tray({ bufnr = b, root = find_root(b), diag_ns = diag_ns })
-  end, { desc = "AI: open Context Tray" })
   map("n", "<leader>af", M.fix_at_cursor, { desc = "AI: preview & apply fix" })
   map("n", "<leader>al", M.list_suggestions, { desc = "AI: list suggestions" })
   map("n", "<leader>ar", function() M.refactor({ visual = false }) end, { desc = "AI: refactor semantic block" })
   map("v", "<leader>ar", function() M.refactor({ visual = true }) end, { desc = "AI: refactor selection" })
   map("n", "<leader>ac", function() M.ask({ visual = false }) end, { desc = "AI: open persistent chat" })
   map("v", "<leader>ac", function() M.ask({ visual = true }) end, { desc = "AI: chat about selection" })
-  map("n", "<leader>aN", function() ai_chat.new_session() end, { desc = "AI: new chat session" })
-  map("n", "<leader>aS", function() ai_chat.open_sessions_manager({ reopen_chat = true }) end, { desc = "AI: manage chat sessions" })
   map("n", "<leader>at", M.toggle_auto, { desc = "AI: toggle auto-analysis" })
   map("n", "<leader>am", function() M.select_model() end, { desc = "AI: switch model" })
   map("n", "<leader>ax", function() M.clear(0, false) end, { desc = "AI: clear diagnostics" })
@@ -3702,6 +3925,33 @@ M._get_suggestions = function(bufnr) return get_state(bufnr).suggestions end
 M._review_findings = function() return review_findings.items end
 M._chat = ai_chat
 M._context = ai_context
+M._store = ai_store
+M._restore_buf = restore_buf_from_store
+M._get_buf_state = function(bufnr) return get_state(bufnr) end
+M._reset_runtime_for_test = function(bufnr, root)
+  if bufnr then
+    local b = resolve_bufnr(bufnr)
+    local s = buf_state[b]
+    if s then s.timer = stop_timer(s.timer) end
+    buf_state[b] = nil
+    if vim.api.nvim_buf_is_valid(b) then
+      vim.diagnostic.reset(diag_ns, b)
+    end
+  else
+    for b, s in pairs(buf_state) do
+      s.timer = stop_timer(s.timer)
+      if vim.api.nvim_buf_is_valid(b) then
+        vim.diagnostic.reset(diag_ns, b)
+      end
+    end
+    buf_state = {}
+  end
+  review_findings = { root = nil, mode = nil, items = {} }
+  review_loaded_roots = {}
+  if root then
+    ai_store.load_workspace(root, { reload = true })
+  end
+end
 M._close_suggestions_popup = close_suggestions_popup
 M._build_preview_data = build_preview_data
 M._short_model_label = short_model_label

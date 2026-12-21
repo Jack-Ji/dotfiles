@@ -90,8 +90,12 @@ local function on_leader_unmatched()
   end
 
   if #parts > 0 then
+    local chord = "<Space>" .. table.concat(parts, "")
+    pcall(function()
+      require("inkstone.plugins.telemetry").record_unmatched_leader(chord)
+    end)
     pcall(vim.api.nvim_echo, {
-      { "[Leader] 未匹配的快捷键: <Space>" .. table.concat(parts, ""), "WarningMsg" },
+      { "[Leader] 未匹配的快捷键: " .. chord, "WarningMsg" },
     }, false, {})
   end
 end

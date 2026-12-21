@@ -1,6 +1,7 @@
 # Inkstone Neovim 工具集
 
-**Inkstone** 是一套基于 Neovim 原生 Lua 与 `vim.lsp` 构建的**零二次下载、跨平台**个人开发工具集（兼容 Neovim 0.10+ / 0.11+，支持 Linux / macOS / Windows）。
+**Inkstone** 是一套基于 Neovim 原生 Lua 与 `vim.lsp` 构建的**零二次下载、跨平台**个人开发工具集。
+兼容 Neovim 0.10+ / 0.11+，支持 Linux / macOS / Windows。
 
 - 所有自研模块统一收拢于 `inkstone` 命名空间（`nvim/lua/inkstone/`）。
 - 完整架构决策、技术要点与踩坑记录请参阅 **[DESIGN.md](DESIGN.md)**。
@@ -8,12 +9,21 @@
 ## 核心特性
 
 - **零外部插件管理器**：不依赖 `lazy.nvim` / `coc.nvim` / Node.js，clone 后连接即可离线使用。
-- **开箱即用且不挑环境**：不强依赖 `fd` / `rg` / `fzf` / Nerd Font（本机装有 `fd`/`rg` 时自动加速，否则优雅回退）。
-- **原生现代 LSP 与补全**：多语言声明式挂载、Inlay Hints、异步原生 PUM 补全、浮窗文档预览、自动导入与 Snippet 展开。
-- **统一浮窗交互体验**：圆角浮窗、自动右边框滚动条、头部翻页快捷键提示（自动随内容显示/隐藏）、智能防误滚。
-- **集成效率面板**：模糊查找（`Picker`）、带 Git 状态标记的文件树（`Explorer`）、LSP/ctags 符号大纲（`Outline`）、实时行内 Git Diff 与 `:Git` 面板、会话管理。
-- **标准 ACP AI 助手**：内置与后端解耦的标准 ACP 客户端（默认使用 `agy acp --stdio`），支持语义块扩展、轻量 Repo Map / 项目规则自动注入、显式 `@` 上下文与 Context Tray、只读工具深度审查（`:AiReview` / `:AiReviewDiff`）、持久多轮对话面板与跨文件四窗格建议处理。
-- **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256/16/8 色终端。
+- **开箱即用且不挑环境**：不强依赖 `fd` / `rg` / `fzf` / Nerd Font；有 `fd` / `rg` 时自动加速。
+- **原生现代 LSP 与补全**：声明式多语言挂载、Inlay Hints、异步原生 PUM 补全、浮窗文档与 Snippet。
+- **统一浮窗交互体验**：圆角浮窗、自动右边框滚动条、头部翻页提示与智能防误滚。
+- **集成效率面板**：模糊查找（`Picker`）、Git 状态文件树（`Explorer`）、符号大纲（`Outline`）、行内 Diff 与会话管理。
+- **标准 ACP AI 助手**（默认 `agy acp --stdio`，后端解耦）：
+  - 上下文引擎：语义块扩展、轻量 Repo Map、项目规则自动注入、显式 `@` 引用与 Context Tray。
+  - 多层次审查：单文件实时分析（L1）、只读工具深度审查（`:AiReview` / `:AiReviewDiff`）与语义块重构。
+  - 多会话持久对话：独立草稿/模型、多选 `@file`、在线恢复与本地快照双保险。
+  - 跨文件建议弹窗：支持 Diff 预览、`Y/y` 应用、`U/u` 回退、`D/d` 忽略与范围切换（`S`）。
+  - 分析结果持久化：单文件建议、回退快照、L2 审查进度与忽略指纹跨重启保留。
+- **自我改进反馈闭环**：
+  - 静默采集异常、交互摩擦、AI 采纳/回退率及 `:InkstoneNote` 随手笔记。
+  - 严格隐私边界：仅记录脱敏元数据，**不采集业务源码正文或 AI 对话内容**。
+  - 达阈值后在空闲时段自动只读分析 Inkstone 源码，并自动更新 `nvim/FEEDBACK.md`。
+- **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256 / 16 / 8 色终端。
 
 ## 快速安装
 
@@ -33,44 +43,95 @@
 .\nvim\install.ps1 -Uninstall # 安全移除 Junction（不删除仓库源文件）
 ```
 
-## 常用键位（Leader：`<Space>`）
+## 常用键位与命令（Leader：`<Space>`）
 
-随时按 `<leader>?` 或执行 `:KeymapsHelp` 查看完整速查表。
+随时按 `<leader>?` 或执行 `:KeymapsHelp` 查看双列完整速查表。
 
-| 分类 | 快捷键 |
+### AI（ACP）与自我改进
+
+| 快捷键 / 命令 | 说明 |
 | --- | --- |
-| **基础 / 窗口** | `jk`（退出插入） · `<Esc>`（清高亮） · `<C-h/j/k/l>`（切分屏） · `<A-方向键>`（调大小） · `<leader>bn/bp/bd`（Buffer） · `<leader>q`（Quickfix） · `gcc`/`gc`（注释） |
-| **查找 / 面板** | `<C-p>` / `<leader>ff`（文件） · `<leader>fg`（全文） · `<leader>fb`（Buffer） · `<leader>fd`（诊断） · `<leader>fs/fS`（符号） · `<leader>fp`（恢复） · `<leader>e/E`（文件树） · `<leader>o`（大纲） |
-| **LSP / 补全** | `gd/gD/gy/gi/gr/K` · `<C-o>/<C-i>`（居中跳转） · `[d/ ]d` & `[g/ ]g` · `<leader>d`（行诊断） · `<leader>rn`（重命名） · `<leader>ca`（代码动作） · `<leader>lf`（格式化） · `<leader>lo`（整理导入） · `<leader>th`（Inlay Hints） · `<C-Space>`（补全） · `<C-f>/<C-b>`（滚浮窗） |
-| **Git** | `]h/ [h`（跳 Hunk） · `<leader>gp`（预览） · `<leader>gs`（暂存） · `<leader>gr`（重置） · `<leader>gb`（Blame） · `<leader>gd`（Diff） · `<leader>gg` / `:Git`（状态面板） |
-| **AI（ACP）** | `<leader>aa`（L1 分析） · `<leader>aA`（深度审查） · `<leader>aD`（Diff 审查） · `<leader>aC`（Context Tray） · `<leader>af`（应用修复） · `<leader>al`（多文件四窗格建议：`Y/y`/`U/u`/`D/d`/`S`/`/`） · `<leader>ar`（语义块重构） · `<leader>ac`（多会话持久对话，默认 Normal） · `<leader>aN`（新会话） · `<leader>aS`（会话管理：切换/分叉/导入远端） · `<leader>am`（切换模型） · `<leader>at`（自动分析） · `<leader>ax`（清诊断） · `<leader>as`（状态/配额） · 命令 `:Ai*` |
-| **会话 / 语言** | `<leader>ss/sl/sr/sd`（会话保存/加载/恢复/删除） · Go `<leader>r`（底部终端运行） · Dart（LSP 保存自动格式化） |
+| `<leader>aa`（n/v） | L1 分析当前文件或选区（强制重跑） |
+| `<leader>aA` / `:AiReview` | 深度代码审查（只读工具跨文件探索） |
+| `<leader>aD` / `:AiReviewDiff` | 审查当前未提交的 Git Diff |
+| `<leader>af` | 预览并应用光标处的 AI 修复 |
+| `<leader>al` | 多文件四窗格建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
+| `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
+| `<leader>ac`（n/v） | 多会话持久对话（`S` 会话 · `N` 新建 · `F` 文件 · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
+| `<leader>am` / `:AiModel` | 切换模型（默认 `gemini-helium-high`） |
+| `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AiClear!` 全清） |
+| `<leader>as` / `:AiStatus` | 查看 ACP 状态、Token、配额与忽略指纹计数 |
+| `:InkstoneFeedback` | 打开体验反馈与自我诊断面板（`A` 分析 · `n` 记笔记 · `x` 改状态 · `D` 删除 · `e` 导出） |
+| `:InkstoneNote [text]` | 随手记录一条体验痛点或改进想法（自动附带当前上下文） |
+
+### 基础、窗口与面板
+
+| 快捷键 / 命令 | 说明 |
+| --- | --- |
+| `jk` / `<Esc>` | 退出插入模式 / 清除搜索高亮 |
+| `<C-h/j/k/l>` / `<A-方向键>` | 切换分屏 / 调整分屏大小 |
+| `<leader>bn` / `bp` / `bd` | 下一个 / 上一个 / 删除 Buffer |
+| `<leader>q` / `gcc` / `gc` | 开关 Quickfix / 注释当前行或选区 |
+| `<C-p>` / `<leader>ff` | 查找文件（`Picker`） |
+| `<leader>fg` / `fb` / `fr` | 全文搜索 / Buffer / 最近文件 |
+| `<leader>fd` / `fs` / `fS` | 诊断 / 当前文件符号 / 工作区符号 |
+| `<leader>fc` / `fk` / `fh` / `fp` | 命令 / 键位 / 帮助 / 恢复上次查找 |
+| `<leader>e` / `<leader>E` / `<leader>o` | 开关文件树 / 定位文件 / 开关符号大纲 |
+
+### LSP 与补全
+
+| 快捷键 / 命令 | 说明 |
+| --- | --- |
+| `gd` / `gD` / `gy` / `gi` / `gr` / `K` | 定义 / 声明 / 类型 / 实现 / 引用 / 文档 |
+| `<C-o>` / `<C-i>` / `<C-t>` | 跳回 / 前进 / 弹出标签栈（自动居中） |
+| `[d` / `]d` · `[g` / `]g` · `<leader>d` | 上/下一个诊断 · 行诊断浮窗 |
+| `<leader>rn` / `ca` / `lf` / `lo` / `th` | 重命名 / 代码动作 / 格式化 / 整理导入 / 开关 Inlay Hints |
+| `<C-Space>` / `<C-k>` | 触发补全 / 函数签名帮助 |
+| `<Tab>` / `<S-Tab>` · `<C-f>` / `<C-b>` | 候选或 Snippet 跳转 · 滚动悬浮预览窗口 |
+
+### Git、会话与语言
+
+| 快捷键 / 命令 | 说明 |
+| --- | --- |
+| `]h` / `[h` | 跳转下 / 上一个 Git Hunk |
+| `<leader>gp` / `gs` / `gr` / `gb` / `gd` | 预览 / 暂存 / 重置 Hunk / Blame / 对比 Index |
+| `<leader>gg` / `:Git` | 交互式 Git 状态面板 |
+| `<leader>ss` / `sl` / `sr` / `sd` | 会话保存 / 加载 / 恢复 cwd / 删除 |
+| Go `<leader>r` / Dart 保存 | 底部终端运行 Go 文件 / LSP 自动格式化 Dart |
 
 ## 支持语言
 
-- **LSP 自动挂载**（`PATH` 中存在即可用 `:LspInfo` 查看）：Go（`gopls`）、Templ（`templ`）、Rust（`rust-analyzer`）、C/C++/ObjC（`clangd`）、PHP（`phpactor`）、Zig/Zon（`zls`）、Odin（`ols`）、Dart（`dart`）、Goose（`goose`），以及可选 Lua（`lua-language-server`）、Python（`pyright-langserver`）、JS/TS（`typescript-language-server`）。
-- **语法高亮**：内置 `rust`/`zig`/`odin`/`go`/`dart`/`php`/`c`/`cpp`/`lua` + 随仓库内嵌 `templ`/`kage`/`glsl`/`hlsl`。
+- **主力 LSP**（`PATH` 中存在自动挂载，`:LspInfo` 查看）：
+  Go（`gopls`）、Templ（`templ`）、Rust（`rust-analyzer`）、C/C++/ObjC（`clangd`）、
+  PHP（`phpactor`）、Zig/Zon（`zls`）、Odin（`ols`）、Dart（`dart`）、Goose（`goose`）。
+- **可选扩展 LSP**：
+  Lua（`lua-language-server`）、Python（`pyright-langserver`）、JS/TS（`typescript-language-server`）。
+- **语法高亮**：内置 `rust` / `zig` / `odin` / `go` / `dart` / `php` / `c` / `cpp` / `lua`，
+  并随仓库内嵌 `templ` / `kage` / `glsl` / `hlsl`。
 
 ## 常用配置项
 
 在 `nvim/init.lua` 调用 `require("inkstone").setup()` **之前** 设置：
 
 ```lua
-vim.g.inkstone_transparent = true                  -- 透明背景
-vim.g.inkstone_ai_auto = true                      -- 默认开启实时 AI 分析
-vim.g.inkstone_ai_debounce_ms = 3000               -- 编辑停顿防抖毫秒数
-vim.g.inkstone_ai_model = "gemini-helium-high"     -- 默认快速分析模型（可随时 <leader>am 切换）
-vim.g.inkstone_ai_context_budget = 100000          -- AI 上下文预算（字符数，默认 100000）
-vim.g.inkstone_ai_rules_max_chars = 10000          -- 自动注入项目规则上限（字符数，默认 10000）
+vim.g.inkstone_transparent = true                    -- 透明背景
+vim.g.inkstone_ai_auto = true                        -- 默认开启实时 AI 分析
+vim.g.inkstone_ai_debounce_ms = 3000                 -- 编辑停顿防抖毫秒数
+vim.g.inkstone_ai_model = "gemini-helium-high"       -- 默认快速分析模型（可随时 <leader>am 切换）
+vim.g.inkstone_ai_context_budget = 100000            -- AI 上下文预算（字符数）
+vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
+vim.g.inkstone_telemetry_enabled = true              -- 启用本地体验遥测与异常采集
+vim.g.inkstone_telemetry_auto_analyze = true         -- 达阈值后空闲自动分析并更新 FEEDBACK.md
 ```
 
-也可以直接传入插件开关：
+也可以直接向 `setup()` 传入模块开关：
 
 ```lua
 require("inkstone").setup({
   plugins = {
-    ai = false, -- 按需禁用单个模块
+    ai = false,        -- 按需禁用单个模块
+    telemetry = false, -- 按需禁用遥测与自我诊断
   },
 })
 ```

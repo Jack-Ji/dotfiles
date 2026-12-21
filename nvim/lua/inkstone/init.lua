@@ -9,6 +9,7 @@ local core_modules = {
 }
 
 local plugin_modules = {
+  "telemetry",
   "ui",
   "editing",
   "statusline",
@@ -35,6 +36,9 @@ function M.setup(opts)
   for _, mod_name in ipairs(core_modules) do
     local ok, err = pcall(require, mod_name)
     if not ok then
+      pcall(function()
+        require("inkstone.plugins.telemetry").record_error(mod_name, tostring(err))
+      end)
       vim.notify(
         string.format("Inkstone failed to load core module '%s': %s", mod_name, tostring(err)),
         vim.log.levels.ERROR
@@ -51,6 +55,9 @@ function M.setup(opts)
     if cfg ~= false then
       local ok, mod = pcall(require, full_name)
       if not ok then
+        pcall(function()
+          require("inkstone.plugins.telemetry").record_error(short_name, tostring(mod))
+        end)
         vim.notify(
           string.format("Inkstone failed to load module '%s': %s", full_name, tostring(mod)),
           vim.log.levels.ERROR
@@ -58,6 +65,9 @@ function M.setup(opts)
       elseif type(mod) == "table" and type(mod.setup) == "function" then
         local sok, err = pcall(mod.setup, type(cfg) == "table" and cfg or {})
         if not sok then
+          pcall(function()
+            require("inkstone.plugins.telemetry").record_error(short_name, tostring(err))
+          end)
           vim.notify(
             string.format("Inkstone failed to setup module '%s': %s", full_name, tostring(err)),
             vim.log.levels.ERROR

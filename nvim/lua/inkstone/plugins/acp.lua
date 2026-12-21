@@ -18,6 +18,7 @@ local session_read_policy = {} -- session_id -> boolean (allow read/search tools
 local exit_watchers = {}
 local busy_watchers = {}
 local last_busy = false
+local stopping_intentionally = false
 local available_models = {}
 local models_source = nil -- "available_models" | "config_options" | nil
 local current_model_id = nil
@@ -512,6 +513,7 @@ local function start_process()
     return false, last_error
   end
   local cmd = platform.resolve_cmd(raw_cmd)
+  stopping_intentionally = false
   stdout_buf = ""
   stderr_tail = {}
   last_error = nil
@@ -574,6 +576,16 @@ local function start_process()
       if code ~= 0 and code ~= 143 and code ~= 130 then
         last_error = "ACP server exited with code " .. tostring(code)
       end
+      if code ~= 0 and not stopping_intentionally then
+        local tail = stderr_tail[#stderr_tail] or ""
+        pcall(function()
+          require("inkstone.plugins.telemetry").record_error(
+            "acp",
+            "ACP exited unexpectedly (code=" .. tostring(code) .. "): " .. tostring(tail)
+          )
+        end)
+      end
+      stopping_intentionally = false
       fail_all_pending("ACP server exited (code=" .. tostring(code) .. ")")
       for _, fn in ipairs(exit_watchers) do
         pcall(fn, prev_id, code)
@@ -962,6 +974,7 @@ function M.on_exit(fn)
 end
 
 function M.stop(opts)
+  stopping_intentionally = true
   local id = job_id
   job_id = nil
   state = "stopped"

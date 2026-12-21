@@ -800,92 +800,268 @@ local function install_ui_select()
   end
 end
 
-function M.show_keymaps_help()
-  local lines = {
-    "Inkstone Neovim Keymaps  (Leader: <Space>)",
-    "==========================================",
-    "",
-    "Basic & Windows",
-    "  jk (insert)        Exit insert mode",
-    "  <Esc> (normal)     Clear search highlight",
-    "  <C-h/j/k/l>        Move between splits",
-    "  <A-Arrows>         Resize splits",
-    "  <leader>bn / bp    Next / previous buffer",
-    "  <leader>bd         Delete buffer",
-    "  <leader>q          Toggle quickfix list",
-    "  gcc / gc           Toggle comment (Neovim built-in)",
-    "",
-    "Fuzzy Picker  (:Picker <subcommand>)",
-    "  <C-p> / <leader>ff Find files",
-    "  <leader>fg         Live grep",
-    "  <leader>fb         Buffers",
-    "  <leader>fr         Recent files",
-    "  <leader>fd         Workspace diagnostics",
-    "  <leader>fs / fS    Document / workspace LSP symbols",
-    "  <leader>fc / fk    Commands / keymaps",
-    "  <leader>fh / fp    Help tags / resume last picker",
-    "  (In picker: <C-n/p> move, <M-j/k> preview, Bash readline, <CR> open, <C-s/v> split)",
-    "",
-    "Panels",
-    "  <leader>e / E      Toggle Explorer / reveal current file",
-    "  <leader>o          Toggle LSP Outline (ctags fallback)",
-    "",
-    "LSP & Completion",
-    "  gd / gD            Definition / declaration",
-    "  gy / gi / gr       Type def / implementation / references",
-    "  K                  Hover documentation",
-    "  [d / ]d  [g / ]g   Prev / next diagnostic",
-    "  <leader>d          Line diagnostic float",
-    "  <leader>rn         Rename symbol",
-    "  <leader>ca (n/v)   Code action",
-    "  <leader>lf (n/v)   Format buffer / selection",
-    "  <leader>lo         Organize imports",
-    "  <leader>cl         Run code lens",
-    "  <leader>th         Toggle inlay hints",
-    "  <C-k> (insert)     Signature help",
-    "  <C-Space> (insert) Trigger completion",
-    "  <Tab> / <S-Tab>    Next/prev completion or snippet jump",
-    "  <C-f> / <C-b>      Scroll hover / LSP float",
-    "  <C-o> / <C-i>      Jump back / forward (centered)",
-    "  Commands:          :LspInfo  :LspRestart  :Format  :OR",
-    "",
-    "Git  (:Git [args])",
-    "  ]h / [h            Next / previous hunk",
-    "  <leader>gp / gb    Preview hunk / line blame",
-    "  <leader>gs / gr    Stage / reset hunk",
-    "  <leader>gd         Vertical diff against index",
-    "  <leader>gg         Interactive Git status panel",
-    "",
-    "AI (ACP)",
-    "  <leader>aa (n/v)   Analyze buffer / selection (L1 fast)",
-    "  <leader>aA         Deep repo-aware review (read-only tools, multi-file)",
-    "  <leader>aD         Review uncommitted git diff across files",
-    "  <leader>aC         Open AI Context Tray (@file/@diff/@buffers/@refs/@diag/@tree)",
-    "  <leader>af         Preview Diff & apply fix at cursor",
-    "  <leader>al         AI suggestions (Y/y apply, U/u revert, D/d delete, S scope, /)",
-    "  <leader>ar (n/v)   Refactor semantic block / selection (Diff preview)",
-    "  <leader>ac (n/v)   Multi-session AI Chat (S/N/F/C/M per-session model, <C-x>: multi @file)",
-    "  <leader>aN / aS    New session / Manage sessions (f: fork, L: import remote)",
-    "  <leader>at / ax    Toggle auto-analysis / clear diagnostics",
-    "  <leader>am         Switch AI model (default: Helium)",
-    "  <leader>as         Show ACP status, session tokens, tray & quota",
-    "  Commands:          :AiAnalyze :AiReview :AiReviewDiff :AiContext :AiChat :AiModel",
-    "",
-    "Sessions & Languages",
-    "  <leader>ss / sl    Save / load session",
-    "  <leader>sr / sd    Restore cwd session / delete session",
-    "  <leader>r (Go)     Run current Go file in bottom terminal",
-    "  Dart               Auto-format on save via LSP",
-    "",
-    "Press q or <Esc> to close.",
+local help_ns = vim.api.nvim_create_namespace("InkstoneKeymapsHelp")
+
+local function fit_help_width(str, max_w)
+  if max_w <= 1 then
+    return ""
+  end
+  if vim.fn.strdisplaywidth(str) <= max_w then
+    return str
+  end
+  local total = vim.fn.strchars(str)
+  local target = max_w - 1
+  local lo, hi = 0, total
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if vim.fn.strdisplaywidth(vim.fn.strcharpart(str, 0, mid)) <= target then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return vim.fn.strcharpart(str, 0, lo) .. "…"
+end
+
+local function pad_help_right(str, width)
+  local clipped = fit_help_width(str, width)
+  local dw = vim.fn.strdisplaywidth(clipped)
+  if dw < width then
+    return clipped .. string.rep(" ", width - dw)
+  end
+  return clipped
+end
+
+local function keymap_sections()
+  local left = {
+    {
+      title = "Basic & Windows",
+      rows = {
+        { "jk (insert)", "Exit insert mode" },
+        { "<Esc> (normal)", "Clear search highlight" },
+        { "<C-h/j/k/l>", "Move between splits" },
+        { "<A-Arrows>", "Resize splits" },
+        { "<leader>bn / bp", "Next / previous buffer" },
+        { "<leader>bd", "Delete buffer" },
+        { "<leader>q", "Toggle quickfix list" },
+        { "gcc / gc", "Toggle comment (built-in)" },
+      },
+    },
+    {
+      title = "Fuzzy Picker  (:Picker <subcommand>)",
+      rows = {
+        { "<C-p> / <leader>ff", "Find files" },
+        { "<leader>fg", "Live grep" },
+        { "<leader>fb", "Buffers" },
+        { "<leader>fr", "Recent files" },
+        { "<leader>fd", "Workspace diagnostics" },
+        { "<leader>fs / fS", "Doc / workspace symbols" },
+        { "<leader>fc / fk", "Commands / keymaps" },
+        { "<leader>fh / fp", "Help / resume picker" },
+        { note = "  <C-n/p> move · <M-j/k> preview · Bash RL · <CR> open" },
+      },
+    },
+    {
+      title = "Git  (:Git [args])",
+      rows = {
+        { "]h / [h", "Next / previous hunk" },
+        { "<leader>gp / gb", "Preview hunk / line blame" },
+        { "<leader>gs / gr", "Stage / reset hunk" },
+        { "<leader>gd", "Vertical diff vs index" },
+        { "<leader>gg", "Interactive Git status" },
+      },
+    },
+    {
+      title = "Panels",
+      rows = {
+        { "<leader>e / E", "Toggle / reveal Explorer" },
+        { "<leader>o", "Toggle Outline (ctags)" },
+      },
+    },
+    {
+      title = "Sessions & Languages",
+      rows = {
+        { "<leader>ss / sl", "Save / load session" },
+        { "<leader>sr / sd", "Restore cwd / delete" },
+        { "<leader>r (Go)", "Run file in terminal" },
+        { "Dart", "Auto-format on save" },
+      },
+    },
   }
-  M.float_win(lines, {
+
+  local right = {
+    {
+      title = "AI (ACP)",
+      rows = {
+        { "<leader>ac (n/v)", "Multi-session AI Chat" },
+        { note = "    (S: sessions · N: new · F: files · C: tray · M: model)" },
+        { note = "    (<C-x>: multi @file · f: fork · L: import remote)" },
+        { "<leader>aa (n/v)", "Analyze buffer / sel (L1)" },
+        { "<leader>aA", "Deep repo review (read)" },
+        { "<leader>aD", "Review uncommitted diff" },
+        { "<leader>af", "Preview Diff & apply fix" },
+        { "<leader>al", "Suggestions (Y/U/D/S, /)" },
+        { "<leader>ar (n/v)", "Refactor block / sel" },
+        { "<leader>am", "Switch model (Helium)" },
+        { "<leader>at / ax", "Toggle auto / clear diag" },
+        { "<leader>as", "ACP status, tokens, quota" },
+        { note = "  :AiAnalyze :AiReview :AiReviewDiff :AiContext :AiChat" },
+        { note = "  :InkstoneFeedback :InkstoneNote" },
+      },
+    },
+    {
+      title = "LSP & Completion",
+      rows = {
+        { "gd / gD", "Definition / declaration" },
+        { "gy / gi / gr", "Type def / impl / refs" },
+        { "K", "Hover documentation" },
+        { "[d / ]d  [g / ]g", "Prev / next diagnostic" },
+        { "<leader>d", "Line diagnostic float" },
+        { "<leader>rn", "Rename symbol" },
+        { "<leader>ca (n/v)", "Code action" },
+        { "<leader>lf (n/v)", "Format buffer / selection" },
+        { "<leader>lo", "Organize imports" },
+        { "<leader>cl", "Run code lens" },
+        { "<leader>th", "Toggle inlay hints" },
+        { "<C-k> (insert)", "Signature help" },
+        { "<C-Space> (ins)", "Trigger completion" },
+        { "<Tab> / <S-Tab>", "Next/prev or snippet jump" },
+        { "<C-f> / <C-b>", "Scroll hover / LSP float" },
+        { "<C-o> / <C-i>", "Jump back / fwd (center)" },
+        { note = "  :LspInfo :LspRestart :Format :OR" },
+      },
+    },
+  }
+
+  return left, right
+end
+
+local function flatten_sections(sections, col_w)
+  local out = {}
+  local key_w = math.min(20, math.max(15, math.floor(col_w * 0.36)))
+  for si, sec in ipairs(sections) do
+    if si > 1 then
+      out[#out + 1] = { text = "", kind = "blank" }
+    end
+    out[#out + 1] = { text = sec.title, kind = "header" }
+    for _, row in ipairs(sec.rows) do
+      if row.note then
+        out[#out + 1] = { text = row.note, kind = "note" }
+      else
+        local key_part = "  " .. pad_help_right(row[1], key_w)
+        local line = key_part .. " " .. row[2]
+        out[#out + 1] = { text = line, kind = "item", key_end = #key_part }
+      end
+    end
+  end
+  return out
+end
+
+--- Build a responsive 2-column (or narrow single-column) keymap cheat sheet.
+---@param max_width integer
+---@return table { lines, highlights, two_col, width }
+function M._build_keymaps_help(max_width)
+  local left_secs, right_secs = keymap_sections()
+  local sep = " │ "
+  local sep_w = 3
+  local lines = {}
+  local hls = {}
+
+  local function push_hl(row, col_s, col_e, group)
+    hls[#hls + 1] = { row = row, col_s = col_s, col_e = col_e, group = group }
+  end
+
+  local two_col = max_width >= 104
+  if two_col then
+    local col_w = math.min(60, math.floor((max_width - sep_w) / 2))
+    local total_w = col_w * 2 + sep_w
+    local left_rows = flatten_sections(left_secs, col_w)
+    local right_rows = flatten_sections(right_secs, col_w)
+    local n = math.max(#left_rows, #right_rows)
+
+    lines[1] = "Inkstone Neovim Keymaps  (Leader: <Space>)"
+    push_hl(0, 0, -1, "Title")
+    lines[2] = string.rep("─", total_w)
+    push_hl(1, 0, -1, "FloatBorder")
+
+    for i = 1, n do
+      local lrow = left_rows[i] or { text = "", kind = "blank" }
+      local rrow = right_rows[i] or { text = "", kind = "blank" }
+      local ltext = pad_help_right(lrow.text, col_w)
+      local rtext = fit_help_width(rrow.text, col_w)
+      local full = ltext .. sep .. rtext
+      local r_idx = #lines
+      lines[#lines + 1] = full
+
+      local sep_start = #ltext
+      local right_start = sep_start + #sep
+      push_hl(r_idx, sep_start, right_start, "FloatBorder")
+
+      if lrow.kind == "header" then
+        push_hl(r_idx, 0, sep_start, "Title")
+      elseif lrow.kind == "item" then
+        push_hl(r_idx, 0, math.min(lrow.key_end, sep_start), "Special")
+      elseif lrow.kind == "note" then
+        push_hl(r_idx, 0, sep_start, "Comment")
+      end
+
+      if rrow.kind == "header" then
+        push_hl(r_idx, right_start, -1, "Title")
+      elseif rrow.kind == "item" then
+        push_hl(r_idx, right_start, right_start + math.min(rrow.key_end, #rtext), "Special")
+      elseif rrow.kind == "note" then
+        push_hl(r_idx, right_start, -1, "Comment")
+      end
+    end
+
+    lines[#lines + 1] = string.rep("─", total_w)
+    push_hl(#lines - 1, 0, -1, "FloatBorder")
+    lines[#lines + 1] = "Press q or <Esc> to close."
+    push_hl(#lines - 1, 0, -1, "FloatFooter")
+    return { lines = lines, highlights = hls, two_col = true, width = total_w }
+  end
+
+  -- Single-column fallback for narrow terminals (keep AI (ACP) near the top).
+  local ordered = { right_secs[1] }
+  for _, s in ipairs(left_secs) do ordered[#ordered + 1] = s end
+  for i = 2, #right_secs do ordered[#ordered + 1] = right_secs[i] end
+
+  local total_w = math.min(72, max_width)
+  local rows = flatten_sections(ordered, total_w)
+  lines[1] = "Inkstone Neovim Keymaps  (Leader: <Space>)"
+  push_hl(0, 0, -1, "Title")
+  lines[2] = string.rep("─", total_w)
+  push_hl(1, 0, -1, "FloatBorder")
+  for _, row in ipairs(rows) do
+    local r_idx = #lines
+    lines[#lines + 1] = fit_help_width(row.text, total_w)
+    if row.kind == "header" then
+      push_hl(r_idx, 0, -1, "Title")
+    elseif row.kind == "item" then
+      push_hl(r_idx, 0, row.key_end, "Special")
+    elseif row.kind == "note" then
+      push_hl(r_idx, 0, -1, "Comment")
+    end
+  end
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = "Press q or <Esc> to close."
+  push_hl(#lines - 1, 0, -1, "FloatFooter")
+  return { lines = lines, highlights = hls, two_col = false, width = total_w }
+end
+
+function M.show_keymaps_help()
+  local built = M._build_keymaps_help(math.max(40, vim.o.columns - 6))
+  local buf = M.float_win(built.lines, {
     title = "Keymaps Cheat Sheet",
     filetype = "inkstone_help",
-    width = math.min(76, vim.o.columns - 6),
-    height = math.min(#lines, vim.o.lines - 4),
+    width = built.width,
+    height = math.min(#built.lines, math.max(8, vim.o.lines - 4)),
     cursorline = true,
   })
+  vim.api.nvim_buf_clear_namespace(buf, help_ns, 0, -1)
+  for _, h in ipairs(built.highlights) do
+    pcall(vim.api.nvim_buf_add_highlight, buf, help_ns, h.group, h.row, h.col_s, h.col_e)
+  end
 end
 
 function M.setup()

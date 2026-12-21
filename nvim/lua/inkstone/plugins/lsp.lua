@@ -232,6 +232,15 @@ local function start_for_buf(bufnr)
         root_dir = root_dir,
         settings = cfg.settings,
         capabilities = caps,
+        on_exit = function(code, signal)
+          if code ~= 0 and vim.v.exiting == vim.NIL then
+            vim.schedule(function()
+              pcall(function()
+                require("inkstone.plugins.telemetry").record_lsp_error(name, code, signal)
+              end)
+            end)
+          end
+        end,
       }, { bufnr = bufnr })
     end
   end

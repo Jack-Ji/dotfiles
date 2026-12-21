@@ -1,0 +1,1855 @@
+-- Passive UX telemetry, bug collection, idle background AI self-diagnosis,
+-- and automatic FEEDBACK.md generation for continuous Inkstone improvement.
+local platform = require("inkstone.core.platform")
+local M = {}
+
+local MAX_EVENTS = 400
+local MAX_NOTES = 100
+local MAX_INSIGHTS = 120
+local MAX_STARTUP_SAMPLES = 20
+local MAX_LATENCY_SAMPLES = 40
+local DEDUP_WINDOW_SEC = 5
+local STORE_VERSION = 1
+
+local load_start_hr = vim.uv.hrtime()
+local loaded = false
+local dirty = false
+local events = {}
+local state = nil
+local idle_timer = nil
+local analyzing = false
+local feedback_session = { cwd = nil, sid = nil }
+local last_error_sig = nil
+local last_error_ts = 0
+local last_v_errmsg = ""
+local orig_notify = nil
+local in_notify_hook = false
+local panel_ns = vim.api.nvim_create_namespace("InkstoneTelemetryPanel")
+local panel = { buf = nil, win = nil, rows = {} } -- rows: row_idx (1-based) -> { kind = "insight"|"note", item = tbl }
+
+local function cfg_bool(key, default)
+  local v = vim.g[key]
+  if v == nil then
+    return default
+  end
+  return v == true or v == 1
+end
+
+local function cfg_num(key, default)
+  local v = tonumber(vim.g[key])
+  if v == nil then
+    return default
+  end
+  return v
+end
+
+local function get_config()
+  return {
+    enabled = cfg_bool("inkstone_telemetry_enabled", true),
+    auto_analyze = cfg_bool("inkstone_telemetry_auto_analyze", true),
+    idle_ms = math.max(20, cfg_num("inkstone_telemetry_idle_ms", 45000)),
+    cooldown_sec = math.max(0, cfg_num("inkstone_telemetry_cooldown_sec", 1800)),
+    error_threshold = math.max(1, cfg_num("inkstone_telemetry_error_threshold", 3)),
+    friction_threshold = math.max(1, cfg_num("inkstone_telemetry_friction_threshold", 8)),
+    note_threshold = math.max(1, cfg_num("inkstone_telemetry_note_threshold", 2)),
+    session_threshold = math.max(1, cfg_num("inkstone_telemetry_session_threshold", 5)),
+    headless = cfg_bool("inkstone_telemetry_headless", false),
+  }
+end
+
+local function is_active_env()
+  local c = get_config()
+  if not c.enabled then
+    return false
+  end
+  return #vim.api.nvim_list_uis() > 0 or c.headless
+end
+
+local function resolve_realpath(p)
+  if not p or p == "" then
+    return nil
+  end
+  local rp = vim.uv.fs_realpath(p)
+  if rp and rp ~= "" then
+    return platform.normalize(rp)
+  end
+  local r2 = vim.fn.resolve(p)
+  if r2 and r2 ~= "" then
+    return platform.normalize(r2)
+  end
+  return platform.normalize(p)
+end
+
+local function inkstone_root()
+  if type(vim.g.inkstone_root) == "string" and vim.trim(vim.g.inkstone_root) ~= "" then
+    return resolve_realpath(vim.trim(vim.g.inkstone_root))
+  end
+  local info = debug.getinfo(1, "S")
+  local src = info and info.source or ""
+  if src:sub(1, 1) == "@" then
+    local real = resolve_realpath(src:sub(2))
+    if real then
+      -- telemetry.lua -> plugins -> inkstone -> lua -> nvim
+      local dir = vim.fn.fnamemodify(real, ":h:h:h:h")
+      if dir and dir ~= "" then
+        return platform.normalize(dir)
+      end
+    end
+  end
+  local cfg = resolve_realpath(vim.fn.stdpath("config"))
+  return cfg or platform.normalize(vim.fn.getcwd())
+end
+
+local function feedback_path()
+  if type(vim.g.inkstone_feedback_path) == "string" and vim.trim(vim.g.inkstone_feedback_path) ~= "" then
+    return platform.normalize(vim.trim(vim.g.inkstone_feedback_path))
+  end
+  return platform.join(inkstone_root(), "FEEDBACK.md")
+end
+
+local function store_dir()
+  return platform.join(vim.fn.stdpath("state"), "inkstone_telemetry")
+end
+
+local function events_path()
+  return platform.join(store_dir(), "events.jsonl")
+end
+
+local function state_path()
+  return platform.join(store_dir(), "state.json")
+end
+
+local function ensure_dir(dir)
+  if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
+    vim.fn.mkdir(dir, "p", 0x1ed)
+  end
+end
+
+local function home_prefix()
+  local h = vim.env.HOME or vim.env.USERPROFILE or vim.fn.expand("~")
+  if type(h) == "string" and h ~= "" and h ~= "~" then
+    return platform.normalize(h)
+  end
+  return nil
+end
+
+local function utf8_truncate(str, max_bytes)
+  if #str <= max_bytes then
+    return str
+  end
+  local idx = max_bytes
+  while idx > 0 do
+    local b = str:byte(idx)
+    if b < 0x80 then
+      return str:sub(1, idx)
+    elseif b >= 0xC0 then
+      local seq_len = (b >= 0xF0 and 4) or (b >= 0xE0 and 3) or 2
+      if idx + seq_len - 1 <= max_bytes then
+        return str:sub(1, idx + seq_len - 1)
+      end
+      return str:sub(1, idx - 1)
+    end
+    idx = idx - 1
+  end
+  return ""
+end
+
+local function sanitize_text(str, max_len)
+  max_len = max_len or 300
+  local s = tostring(str or "")
+  s = s:gsub("\r\n", "\n"):gsub("[\r\n]+", " | ")
+  local hp = home_prefix()
+  if hp then
+    local esc = hp:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    s = s:gsub(esc, "~")
+    if platform.is_win then
+      local back = hp:gsub("/", "\\"):gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+      s = s:gsub(back, "~")
+    end
+  end
+  s = vim.trim(s)
+  if #s > max_len then
+    s = utf8_truncate(s, max_len) .. "..."
+  end
+  return s
+end
+
+local function safe_notify(msg, level)
+  in_notify_hook = true
+  local fn = orig_notify or vim.notify
+  pcall(fn, msg, level or vim.log.levels.INFO)
+  in_notify_hook = false
+end
+
+local function empty_state()
+  return {
+    version = STORE_VERSION,
+    next_note_id = 1,
+    next_insight_id = 1,
+    stats = {
+      sessions = 0,
+      startup_ms_samples = {},
+      unmatched_leaders = {},
+      module_errors = {},
+      feature_usage = {},
+      ai = {
+        analyses = 0,
+        reviews = 0,
+        chats = 0,
+        cancels = 0,
+        parse_failures = 0,
+        acp_errors = 0,
+        latency_ms = {},
+        applied = 0,
+        reverted = 0,
+        dismissed = 0,
+        by_category = {},
+        by_filetype = {},
+      },
+      lsp = {
+        attaches = 0,
+        exits_error = 0,
+        by_server = {},
+      },
+    },
+    notes = {},
+    insights = {},
+    meta = {
+      last_analyzed_at = 0,
+      new_errors_since = 0,
+      new_frictions_since = 0,
+      new_notes_since = 0,
+      sessions_since = 0,
+      last_auto_attempt_at = 0,
+    },
+  }
+end
+
+local function ensure_state_shape(s)
+  local base = empty_state()
+  if type(s) ~= "table" then
+    return base
+  end
+  s.version = STORE_VERSION
+  s.next_note_id = tonumber(s.next_note_id) or 1
+  s.next_insight_id = tonumber(s.next_insight_id) or 1
+  s.stats = type(s.stats) == "table" and s.stats or base.stats
+  s.stats.sessions = tonumber(s.stats.sessions) or 0
+  s.stats.startup_ms_samples = type(s.stats.startup_ms_samples) == "table" and s.stats.startup_ms_samples or {}
+  s.stats.unmatched_leaders = type(s.stats.unmatched_leaders) == "table" and s.stats.unmatched_leaders or {}
+  s.stats.module_errors = type(s.stats.module_errors) == "table" and s.stats.module_errors or {}
+  s.stats.feature_usage = type(s.stats.feature_usage) == "table" and s.stats.feature_usage or {}
+  s.stats.ai = type(s.stats.ai) == "table" and s.stats.ai or base.stats.ai
+  for _, k in ipairs({ "analyses", "reviews", "chats", "cancels", "parse_failures", "acp_errors", "applied", "reverted", "dismissed" }) do
+    s.stats.ai[k] = tonumber(s.stats.ai[k]) or 0
+  end
+  s.stats.ai.latency_ms = type(s.stats.ai.latency_ms) == "table" and s.stats.ai.latency_ms or {}
+  s.stats.ai.by_category = type(s.stats.ai.by_category) == "table" and s.stats.ai.by_category or {}
+  s.stats.ai.by_filetype = type(s.stats.ai.by_filetype) == "table" and s.stats.ai.by_filetype or {}
+  s.stats.lsp = type(s.stats.lsp) == "table" and s.stats.lsp or base.stats.lsp
+  s.stats.lsp.attaches = tonumber(s.stats.lsp.attaches) or 0
+  s.stats.lsp.exits_error = tonumber(s.stats.lsp.exits_error) or 0
+  s.stats.lsp.by_server = type(s.stats.lsp.by_server) == "table" and s.stats.lsp.by_server or {}
+  s.notes = type(s.notes) == "table" and s.notes or {}
+  s.insights = type(s.insights) == "table" and s.insights or {}
+  s.meta = type(s.meta) == "table" and s.meta or base.meta
+  for _, k in ipairs({ "last_analyzed_at", "new_errors_since", "new_frictions_since", "new_notes_since", "sessions_since", "last_auto_attempt_at" }) do
+    s.meta[k] = tonumber(s.meta[k]) or 0
+  end
+  return s
+end
+
+function M.load(opts)
+  opts = opts or {}
+  if loaded and not opts.reload and state then
+    return state
+  end
+  loaded = true
+  dirty = false
+  events = {}
+
+  local sp = state_path()
+  local loaded_state = nil
+  if vim.fn.filereadable(sp) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, sp)
+    if ok and type(lines) == "table" and #lines > 0 then
+      local dok, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
+      if dok and type(decoded) == "table" then
+        loaded_state = decoded
+      end
+    end
+  end
+  state = ensure_state_shape(loaded_state)
+
+  local ep = events_path()
+  if vim.fn.filereadable(ep) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, ep)
+    if ok and type(lines) == "table" then
+      local start_i = math.max(1, #lines - MAX_EVENTS + 1)
+      for i = start_i, #lines do
+        local line = vim.trim(lines[i] or "")
+        if line ~= "" then
+          local dok, ev = pcall(vim.json.decode, line)
+          if dok and type(ev) == "table" then
+            events[#events + 1] = ev
+          end
+        end
+      end
+    end
+  end
+
+  return state
+end
+
+local function ensure_loaded()
+  if not loaded or not state then
+    M.load()
+  end
+end
+
+local function stop_idle_timer()
+  if idle_timer then
+    pcall(function()
+      idle_timer:stop()
+      idle_timer:close()
+    end)
+    idle_timer = nil
+  end
+end
+
+function M.flush()
+  if not loaded or not state then
+    return false
+  end
+  local dir = store_dir()
+  local ok = pcall(function()
+    ensure_dir(dir)
+    if #events > MAX_EVENTS then
+      local trimmed = {}
+      for i = #events - MAX_EVENTS + 1, #events do
+        trimmed[#trimmed + 1] = events[i]
+      end
+      events = trimmed
+    end
+    local ev_lines = {}
+    for _, ev in ipairs(events) do
+      local eok, enc = pcall(vim.json.encode, ev)
+      if eok then
+        ev_lines[#ev_lines + 1] = enc
+      end
+    end
+    if #ev_lines > 0 then
+      vim.fn.writefile(ev_lines, events_path())
+    end
+    vim.fn.writefile({ vim.json.encode(state) }, state_path())
+  end)
+  if ok then
+    dirty = false
+  end
+  return ok
+end
+
+local function cap_append(list, item, max_n)
+  list[#list + 1] = item
+  while #list > max_n do
+    table.remove(list, 1)
+  end
+end
+
+local function push_event(kind, module, level, msg, code, meta)
+  ensure_loaded()
+  local ev = {
+    ts = os.time(),
+    kind = tostring(kind or "info"),
+    module = tostring(module or "core"),
+    level = tostring(level or "info"),
+    code = code,
+    msg = sanitize_text(msg, 280),
+    meta = meta,
+  }
+  cap_append(events, ev, MAX_EVENTS)
+  dirty = true
+  return ev
+end
+
+local function total_activity_count()
+  ensure_loaded()
+  local total = state.stats.ai.analyses + state.stats.ai.reviews + state.stats.ai.chats + state.stats.lsp.attaches
+  for _, v in pairs(state.stats.feature_usage) do
+    total = total + v
+  end
+  return total
+end
+
+function M.should_auto_analyze()
+  local c = get_config()
+  if not c.enabled or not c.auto_analyze or not is_active_env() then
+    return false
+  end
+  ensure_loaded()
+  local now = os.time()
+  local last_ref = math.max(state.meta.last_analyzed_at or 0, state.meta.last_auto_attempt_at or 0)
+  if c.cooldown_sec > 0 and last_ref > 0 and (now - last_ref) < c.cooldown_sec then
+    return false
+  end
+  local m = state.meta
+  if m.new_errors_since >= c.error_threshold then
+    return true
+  end
+  if m.new_frictions_since >= c.friction_threshold then
+    return true
+  end
+  if m.new_notes_since >= c.note_threshold then
+    return true
+  end
+  if m.sessions_since >= c.session_threshold then
+    if (m.new_errors_since + m.new_frictions_since + m.new_notes_since) > 0 or total_activity_count() > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function arm_idle_timer(delay_ms)
+  if not M.should_auto_analyze() then
+    stop_idle_timer()
+    return
+  end
+  stop_idle_timer()
+  local wait_ms = delay_ms or get_config().idle_ms
+  idle_timer = vim.uv.new_timer()
+  idle_timer:start(wait_ms, 0, vim.schedule_wrap(function()
+    stop_idle_timer()
+    M._trigger_idle_now()
+  end))
+end
+
+local function infer_module(msg)
+  local low = tostring(msg or ""):lower()
+  if low:find("acp", 1, true) then return "acp" end
+  if low:find("ai ", 1, true) or low:find("ai:", 1, true) or low:find("ai_", 1, true) then return "ai" end
+  if low:find("lsp", 1, true) or low:find("clangd", 1, true) or low:find("gopls", 1, true) then return "lsp" end
+  if low:find("git", 1, true) then return "git" end
+  if low:find("picker", 1, true) then return "picker" end
+  if low:find("explorer", 1, true) then return "explorer" end
+  if low:find("outline", 1, true) then return "outline" end
+  if low:find("complet", 1, true) then return "completion" end
+  if low:find("session", 1, true) then return "session" end
+  if low:find("leader", 1, true) then return "keymaps" end
+  return "core"
+end
+
+function M.record_error(module, msg, meta)
+  if not is_active_env() then
+    return
+  end
+  ensure_loaded()
+  local clean_mod = tostring(module or infer_module(msg))
+  local clean_msg = sanitize_text(msg, 280)
+  local now = os.time()
+  local sig = clean_mod .. "|" .. clean_msg
+  if sig == last_error_sig and (now - last_error_ts) < DEDUP_WINDOW_SEC then
+    return
+  end
+  last_error_sig = sig
+  last_error_ts = now
+
+  state.stats.module_errors[clean_mod] = (state.stats.module_errors[clean_mod] or 0) + 1
+  state.meta.new_errors_since = state.meta.new_errors_since + 1
+  push_event("error", clean_mod, "error", clean_msg, meta and meta.code or nil, meta)
+  arm_idle_timer()
+end
+
+function M.record_friction(kind, module, msg, meta)
+  if not is_active_env() then
+    return
+  end
+  ensure_loaded()
+  state.meta.new_frictions_since = state.meta.new_frictions_since + 1
+  push_event(kind or "friction", module or "core", "warn", msg, nil, meta)
+  arm_idle_timer()
+end
+
+function M.record_unmatched_leader(chord)
+  if not is_active_env() or type(chord) ~= "string" or chord == "" then
+    return
+  end
+  ensure_loaded()
+  state.stats.unmatched_leaders[chord] = (state.stats.unmatched_leaders[chord] or 0) + 1
+  state.meta.new_frictions_since = state.meta.new_frictions_since + 1
+  push_event("unmatched_leader", "keymaps", "warn", "Unmatched chord: " .. chord)
+  arm_idle_timer()
+end
+
+function M.record_feature(name)
+  if not is_active_env() or type(name) ~= "string" or name == "" then
+    return
+  end
+  ensure_loaded()
+  state.stats.feature_usage[name] = (state.stats.feature_usage[name] or 0) + 1
+  dirty = true
+end
+
+function M.record_ai_feedback(action, finding, ft)
+  if not is_active_env() then
+    return
+  end
+  if action ~= "applied" and action ~= "reverted" and action ~= "dismissed" then
+    return
+  end
+  ensure_loaded()
+  local ai_s = state.stats.ai
+  ai_s[action] = (ai_s[action] or 0) + 1
+
+  local cat = (type(finding) == "table" and type(finding.category) == "string" and finding.category ~= "")
+    and finding.category:lower() or "unknown"
+  ai_s.by_category[cat] = ai_s.by_category[cat] or { applied = 0, reverted = 0, dismissed = 0 }
+  ai_s.by_category[cat][action] = (ai_s.by_category[cat][action] or 0) + 1
+
+  local ft_key = (type(ft) == "string" and ft ~= "") and ft or "unknown"
+  ai_s.by_filetype[ft_key] = ai_s.by_filetype[ft_key] or { applied = 0, reverted = 0, dismissed = 0 }
+  ai_s.by_filetype[ft_key][action] = (ai_s.by_filetype[ft_key][action] or 0) + 1
+
+  local title = (type(finding) == "table" and finding.title) or ""
+  if action == "reverted" then
+    state.meta.new_frictions_since = state.meta.new_frictions_since + 1
+    push_event("ai_reverted", "ai", "warn", string.format("Reverted AI fix (%s/%s): %s", cat, ft_key, title))
+    arm_idle_timer()
+  elseif action == "dismissed" then
+    if ai_s.dismissed % 2 == 0 then
+      state.meta.new_frictions_since = state.meta.new_frictions_since + 1
+    end
+    push_event("ai_dismissed", "ai", "info", string.format("Dismissed AI finding (%s/%s): %s", cat, ft_key, title))
+    arm_idle_timer()
+  else
+    dirty = true
+  end
+end
+
+function M.record_ai_call(kind, duration_ms, opts)
+  if not is_active_env() then
+    return
+  end
+  opts = opts or {}
+  ensure_loaded()
+  local ai_s = state.stats.ai
+  if kind == "analyze" then
+    ai_s.analyses = ai_s.analyses + 1
+  elseif kind == "review" then
+    ai_s.reviews = ai_s.reviews + 1
+  elseif kind == "chat" then
+    ai_s.chats = ai_s.chats + 1
+  end
+  local ms = tonumber(duration_ms)
+  if ms and ms > 0 then
+    cap_append(ai_s.latency_ms, math.floor(ms + 0.5), MAX_LATENCY_SAMPLES)
+  end
+  if opts.err then
+    ai_s.acp_errors = ai_s.acp_errors + 1
+    state.meta.new_errors_since = state.meta.new_errors_since + 1
+    push_event("ai_error", "acp", "error", string.format("AI %s error: %s", tostring(kind), tostring(opts.err)))
+    arm_idle_timer()
+  elseif opts.parse_error then
+    ai_s.parse_failures = ai_s.parse_failures + 1
+    state.meta.new_errors_since = state.meta.new_errors_since + 1
+    push_event("ai_parse_error", "ai", "error", string.format("AI %s returned unparseable output", tostring(kind)))
+    arm_idle_timer()
+  elseif opts.cancelled then
+    ai_s.cancels = ai_s.cancels + 1
+    state.meta.new_frictions_since = state.meta.new_frictions_since + 1
+    push_event("ai_cancel", "ai", "warn", string.format("AI request cancelled (%s)", tostring(kind)))
+    arm_idle_timer()
+  else
+    dirty = true
+  end
+end
+
+function M.record_lsp_attach(server_name)
+  if not is_active_env() or type(server_name) ~= "string" or server_name == "" then
+    return
+  end
+  ensure_loaded()
+  state.stats.lsp.attaches = state.stats.lsp.attaches + 1
+  local entry = state.stats.lsp.by_server[server_name] or { attaches = 0, errors = 0 }
+  entry.attaches = entry.attaches + 1
+  state.stats.lsp.by_server[server_name] = entry
+  dirty = true
+end
+
+function M.record_lsp_error(server_name, code, signal)
+  if not is_active_env() then
+    return
+  end
+  ensure_loaded()
+  local srv = tostring(server_name or "unknown")
+  state.stats.lsp.exits_error = state.stats.lsp.exits_error + 1
+  local entry = state.stats.lsp.by_server[srv] or { attaches = 0, errors = 0 }
+  entry.errors = entry.errors + 1
+  state.stats.lsp.by_server[srv] = entry
+  state.meta.new_errors_since = state.meta.new_errors_since + 1
+  push_event("lsp_exit", "lsp", "error", string.format("LSP %s exited unexpectedly (code=%s signal=%s)", srv, tostring(code), tostring(signal)))
+  arm_idle_timer()
+end
+
+local function current_context_snapshot()
+  local bufnr = vim.api.nvim_get_current_buf()
+  local ft = (vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].filetype) or ""
+  local clients = {}
+  if vim.api.nvim_buf_is_valid(bufnr) then
+    for _, c in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
+      clients[#clients + 1] = c.name
+    end
+  end
+  local model = nil
+  local ok_acp, acp = pcall(require, "inkstone.plugins.acp")
+  if ok_acp and type(acp.models) == "function" then
+    model = acp.models().current
+  end
+  local recent = {}
+  for i = math.max(1, #events - 2), #events do
+    local e = events[i]
+    recent[#recent + 1] = string.format("[%s/%s] %s", e.module, e.kind, e.msg)
+  end
+  return {
+    ft = ft ~= "" and ft or "none",
+    model = model or "default",
+    lsp = clients,
+    recent_events = recent,
+  }
+end
+
+local refresh_panel
+
+function M.add_note(text)
+  local clean = sanitize_text(text, 400)
+  if clean == "" then
+    return nil
+  end
+  ensure_loaded()
+  local snap = current_context_snapshot()
+  local note = {
+    id = state.next_note_id,
+    ts = os.time(),
+    text = clean,
+    ft = snap.ft,
+    model = snap.model,
+    lsp = snap.lsp,
+    recent_events = snap.recent_events,
+  }
+  state.next_note_id = state.next_note_id + 1
+  cap_append(state.notes, note, MAX_NOTES)
+  state.meta.new_notes_since = state.meta.new_notes_since + 1
+  push_event("note", "user", "info", clean)
+  M.flush()
+  arm_idle_timer()
+  safe_notify("Inkstone note saved (#" .. note.id .. ").", vim.log.levels.INFO)
+  if refresh_panel then
+    refresh_panel()
+  end
+  return note
+end
+
+local function extract_balanced_arrays(text)
+  local arrays = {}
+  local len = #text
+  local i = 1
+  while i <= len do
+    if text:sub(i, i) == "[" then
+      local depth = 0
+      local in_str = false
+      local escaped = false
+      local j = i
+      while j <= len do
+        local c = text:sub(j, j)
+        if in_str then
+          if escaped then
+            escaped = false
+          elseif c == "\\" then
+            escaped = true
+          elseif c == '"' then
+            in_str = false
+          end
+        else
+          if c == '"' then
+            in_str = true
+          elseif c == "[" then
+            depth = depth + 1
+          elseif c == "]" then
+            depth = depth - 1
+            if depth == 0 then
+              arrays[#arrays + 1] = text:sub(i, j)
+              i = j
+              break
+            end
+          end
+        end
+        j = j + 1
+      end
+    end
+    i = i + 1
+  end
+  return arrays
+end
+
+local function unwrap_array(decoded)
+  if type(decoded) ~= "table" then
+    return nil
+  end
+  if vim.islist and vim.islist(decoded) then
+    return decoded
+  end
+  if decoded[1] ~= nil or next(decoded) == nil then
+    return decoded
+  end
+  for _, key in ipairs({ "insights", "findings", "suggestions", "items" }) do
+    if type(decoded[key]) == "table" then
+      return decoded[key]
+    end
+  end
+  return nil
+end
+
+local function try_decode_array(candidate)
+  if type(candidate) ~= "string" then
+    return nil
+  end
+  local trimmed = vim.trim(candidate)
+  if trimmed == "" then
+    return nil
+  end
+  local ok, decoded = pcall(vim.json.decode, trimmed)
+  if ok then
+    return unwrap_array(decoded)
+  end
+  return nil
+end
+
+function M._parse_insights(text)
+  if type(text) ~= "string" or vim.trim(text) == "" then
+    return {}, false
+  end
+  local raw = nil
+  for block in text:gmatch("```[%w_%-]*%s*\r?\n(.-)\r?\n```") do
+    raw = try_decode_array(block)
+    if raw ~= nil then
+      break
+    end
+  end
+  if raw == nil then
+    raw = try_decode_array(text)
+  end
+  if raw == nil then
+    for _, arr in ipairs(extract_balanced_arrays(text)) do
+      raw = try_decode_array(arr)
+      if raw ~= nil then
+        break
+      end
+    end
+  end
+  if raw == nil then
+    return {}, false
+  end
+  local out = {}
+  for _, item in ipairs(raw) do
+    if type(item) == "table" and (item.title or item.detail or item.suggestion) then
+      local kind = tostring(item.kind or "improvement"):lower()
+      if kind ~= "bug" and kind ~= "improvement" then
+        kind = "improvement"
+      end
+      local prio = tostring(item.priority or "P1"):upper()
+      if prio ~= "P0" and prio ~= "P1" and prio ~= "P2" then
+        prio = "P1"
+      end
+      out[#out + 1] = {
+        kind = kind,
+        priority = prio,
+        module = tostring(item.module or "core"),
+        title = sanitize_text(item.title or "Untitled", 120),
+        evidence = sanitize_text(item.evidence or "", 300),
+        detail = sanitize_text(item.detail or "", 500),
+        suggestion = sanitize_text(item.suggestion or "", 500),
+      }
+    end
+  end
+  return out, true
+end
+
+local function insight_key(item)
+  return table.concat({
+    tostring(item.kind or "improvement"):lower(),
+    tostring(item.module or "core"):lower(),
+    tostring(item.title or ""):lower(),
+  }, "|")
+end
+
+local function merge_insights(new_items)
+  ensure_loaded()
+  local by_key = {}
+  for _, existing in ipairs(state.insights) do
+    by_key[insight_key(existing)] = existing
+  end
+  local added, updated = 0, 0
+  local now = os.time()
+  for _, cand in ipairs(new_items) do
+    local k = insight_key(cand)
+    local cur = by_key[k]
+    if cur then
+      if cur.status == "open" then
+        cur.priority = cand.priority
+        cur.evidence = cand.evidence ~= "" and cand.evidence or cur.evidence
+        cur.detail = cand.detail ~= "" and cand.detail or cur.detail
+        cur.suggestion = cand.suggestion ~= "" and cand.suggestion or cur.suggestion
+        cur.updated_at = now
+        cur.seen_count = (tonumber(cur.seen_count) or 1) + 1
+        updated = updated + 1
+      end
+    else
+      local entry = {
+        id = state.next_insight_id,
+        kind = cand.kind,
+        priority = cand.priority,
+        module = cand.module,
+        title = cand.title,
+        evidence = cand.evidence,
+        detail = cand.detail,
+        suggestion = cand.suggestion,
+        status = "open",
+        created_at = now,
+        updated_at = now,
+        seen_count = 1,
+      }
+      state.next_insight_id = state.next_insight_id + 1
+      state.insights[#state.insights + 1] = entry
+      by_key[k] = entry
+      added = added + 1
+    end
+  end
+  while #state.insights > MAX_INSIGHTS do
+    table.remove(state.insights, 1)
+  end
+  return added, updated
+end
+
+local function top_entries(tbl, limit)
+  local list = {}
+  for k, v in pairs(tbl or {}) do
+    list[#list + 1] = { key = tostring(k), val = v }
+  end
+  table.sort(list, function(a, b)
+    if a.val ~= b.val then
+      return a.val > b.val
+    end
+    return a.key < b.key
+  end)
+  local out = {}
+  for i = 1, math.min(limit or 10, #list) do
+    out[i] = list[i]
+  end
+  return out
+end
+
+local function avg_max(nums)
+  if type(nums) ~= "table" or #nums == 0 then
+    return 0, 0
+  end
+  local sum, mx = 0, 0
+  for _, n in ipairs(nums) do
+    local v = tonumber(n) or 0
+    sum = sum + v
+    if v > mx then mx = v end
+  end
+  return math.floor(sum / #nums + 0.5), math.floor(mx + 0.5)
+end
+
+local function dedup_recent_events(limit)
+  local counts = {}
+  local order = {}
+  for i = #events, 1, -1 do
+    local e = events[i]
+    local sig = table.concat({ e.kind, e.module, e.msg }, "|")
+    if not counts[sig] then
+      counts[sig] = { count = 1, ev = e }
+      order[#order + 1] = sig
+      if #order >= (limit or 30) then
+        break
+      end
+    else
+      counts[sig].count = counts[sig].count + 1
+    end
+  end
+  local out = {}
+  for _, sig in ipairs(order) do
+    local item = counts[sig]
+    out[#out + 1] = {
+      kind = item.ev.kind,
+      module = item.ev.module,
+      level = item.ev.level,
+      msg = item.ev.msg,
+      count = item.count,
+      ts = item.ev.ts,
+    }
+  end
+  return out
+end
+
+local function prio_rank(p)
+  if p == "P0" then return 1 end
+  if p == "P1" then return 2 end
+  return 3
+end
+
+local function sort_insights(list)
+  table.sort(list, function(a, b)
+    local ra, rb = prio_rank(a.priority), prio_rank(b.priority)
+    if ra ~= rb then
+      return ra < rb
+    end
+    if (a.seen_count or 1) ~= (b.seen_count or 1) then
+      return (a.seen_count or 1) > (b.seen_count or 1)
+    end
+    return (a.id or 0) < (b.id or 0)
+  end)
+  return list
+end
+
+local function format_time(ts)
+  ts = tonumber(ts) or 0
+  if ts <= 0 then
+    return "never"
+  end
+  return os.date("%Y-%m-%d %H:%M", ts)
+end
+
+function M.export_markdown(path_override)
+  ensure_loaded()
+  local target = (type(path_override) == "string" and path_override ~= "") and path_override or feedback_path()
+  local c = get_config()
+
+  local open_bugs, open_imps, resolved = {}, {}, {}
+  for _, it in ipairs(state.insights) do
+    if it.status == "open" then
+      if it.kind == "bug" then
+        open_bugs[#open_bugs + 1] = it
+      else
+        open_imps[#open_imps + 1] = it
+      end
+    else
+      resolved[#resolved + 1] = it
+    end
+  end
+  sort_insights(open_bugs)
+  sort_insights(open_imps)
+  sort_insights(resolved)
+
+  local lines = {
+    "# Inkstone 体验反馈与改进清单",
+    "",
+    "> 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。",
+    "",
+    string.format("- **更新时间**：%s", os.date("%Y-%m-%d %H:%M:%S")),
+    string.format("- **累计会话**：%d 次（上次 AI 分析：%s）", state.stats.sessions, format_time(state.meta.last_analyzed_at)),
+    string.format("- **待处理项**：%d Bug / %d 改进建议（已归档 %d）", #open_bugs, #open_imps, #resolved),
+    string.format("- **自动分析阈值**：errors ≥ %d · frictions ≥ %d · notes ≥ %d · sessions ≥ %d（冷却 %ds）",
+      c.error_threshold, c.friction_threshold, c.note_threshold, c.session_threshold, c.cooldown_sec),
+    "",
+    "## 待处理 Bug",
+    "",
+  }
+
+  local function append_items(items, empty_text)
+    if #items == 0 then
+      lines[#lines + 1] = empty_text
+      lines[#lines + 1] = ""
+      return
+    end
+    for _, it in ipairs(items) do
+      local status_mark = it.status == "done" and "x" or (it.status == "wontfix" and "-" or " ")
+      lines[#lines + 1] = string.format("### [%s] #%d [%s] `%s` %s", status_mark, it.id, it.priority, it.module, it.title)
+      if it.evidence ~= "" then
+        lines[#lines + 1] = "- **依据**：" .. it.evidence
+      end
+      if it.detail ~= "" then
+        lines[#lines + 1] = "- **原因分析**：" .. it.detail
+      end
+      if it.suggestion ~= "" then
+        lines[#lines + 1] = "- **建议方案**：" .. it.suggestion
+      end
+      lines[#lines + 1] = string.format("- **状态**：`%s` · 出现 %d 次 · 更新于 %s", it.status, it.seen_count or 1, format_time(it.updated_at))
+      lines[#lines + 1] = ""
+    end
+  end
+
+  append_items(open_bugs, "_暂无待处理 Bug。_")
+
+  lines[#lines + 1] = "## 体验改进建议"
+  lines[#lines + 1] = ""
+  append_items(open_imps, "_暂无待处理改进建议。_")
+
+  lines[#lines + 1] = "## 随手体验笔记"
+  lines[#lines + 1] = ""
+  if #state.notes == 0 then
+    lines[#lines + 1] = "_暂无笔记（使用 `:InkstoneNote <一句话>` 记录）。_"
+    lines[#lines + 1] = ""
+  else
+    for i = #state.notes, 1, -1 do
+      local n = state.notes[i]
+      local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
+      lines[#lines + 1] = string.format("- `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
+        n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
+    end
+    lines[#lines + 1] = ""
+  end
+
+  local st_avg, st_max = avg_max(state.stats.startup_ms_samples)
+  local ai_avg, ai_max = avg_max(state.stats.ai.latency_ms)
+  local ai_s = state.stats.ai
+  local fb_total = ai_s.applied + ai_s.reverted + ai_s.dismissed
+  lines[#lines + 1] = "## 关键使用指标摘要"
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = string.format("- **启动耗时**：平均 `%dms` / 峰值 `%dms`（采样 %d 次）", st_avg, st_max, #state.stats.startup_ms_samples)
+  lines[#lines + 1] = string.format("- **AI 调用**：analyze=%d · review=%d · chat=%d · cancel=%d · parse_fail=%d · acp_err=%d（平均耗时 `%dms` / 峰值 `%dms`）",
+    ai_s.analyses, ai_s.reviews, ai_s.chats, ai_s.cancels, ai_s.parse_failures, ai_s.acp_errors, ai_avg, ai_max)
+  if fb_total > 0 then
+    lines[#lines + 1] = string.format("- **AI 建议采纳**：采纳 %d (%.0f%%) · 回退 %d (%.0f%%) · 忽略 %d (%.0f%%)",
+      ai_s.applied, ai_s.applied / fb_total * 100,
+      ai_s.reverted, ai_s.reverted / fb_total * 100,
+      ai_s.dismissed, ai_s.dismissed / fb_total * 100)
+  else
+    lines[#lines + 1] = "- **AI 建议采纳**：暂无反馈样本"
+  end
+  lines[#lines + 1] = string.format("- **LSP**：attach=%d · 异常退出=%d", state.stats.lsp.attaches, state.stats.lsp.exits_error)
+
+  local top_leaders = top_entries(state.stats.unmatched_leaders, 10)
+  if #top_leaders > 0 then
+    local parts = {}
+    for _, e in ipairs(top_leaders) do
+      parts[#parts + 1] = string.format("`%s`×%d", e.key, e.val)
+    end
+    lines[#lines + 1] = "- **高频未匹配 `<Space>` 组合**：" .. table.concat(parts, "、")
+  end
+
+  local top_errs = top_entries(state.stats.module_errors, 10)
+  if #top_errs > 0 then
+    local parts = {}
+    for _, e in ipairs(top_errs) do
+      parts[#parts + 1] = string.format("`%s`×%d", e.key, e.val)
+    end
+    lines[#lines + 1] = "- **模块错误分布**：" .. table.concat(parts, "、")
+  end
+
+  local top_feats = top_entries(state.stats.feature_usage, 10)
+  if #top_feats > 0 then
+    local parts = {}
+    for _, e in ipairs(top_feats) do
+      parts[#parts + 1] = string.format("`%s`×%d", e.key, e.val)
+    end
+    lines[#lines + 1] = "- **高频功能使用**：" .. table.concat(parts, "、")
+  end
+  lines[#lines + 1] = ""
+
+  if #resolved > 0 then
+    lines[#lines + 1] = "## 已处理 / 暂不处理归档"
+    lines[#lines + 1] = ""
+    append_items(resolved, "")
+  end
+
+  local parent = vim.fn.fnamemodify(target, ":h")
+  local ok = pcall(function()
+    ensure_dir(parent)
+    vim.fn.writefile(lines, target)
+  end)
+  return ok, target
+end
+
+local function build_diagnostic_prompt()
+  ensure_loaded()
+  local root = inkstone_root()
+  local design_text = ""
+  local design_path = platform.join(root, "DESIGN.md")
+  if vim.fn.filereadable(design_path) == 1 then
+    local ok, dlines = pcall(vim.fn.readfile, design_path)
+    if ok and type(dlines) == "table" then
+      design_text = table.concat(dlines, "\n")
+      if #design_text > 4000 then
+        design_text = utf8_truncate(design_text, 4000) .. "\n...(truncated)"
+      end
+    end
+  end
+
+  local existing = {}
+  for _, it in ipairs(state.insights) do
+    existing[#existing + 1] = { kind = it.kind, module = it.module, title = it.title, status = it.status }
+  end
+
+  local payload = {
+    stats = state.stats,
+    recent_events = dedup_recent_events(30),
+    notes = state.notes,
+    existing_insights = existing,
+  }
+
+  local parts = {
+    "You are the Inkstone self-improvement diagnostic analyst.",
+    "You are inspecting usage telemetry, error events, friction signals, and user notes for the Inkstone Neovim toolset (under this workspace).",
+    "You may use read-only file/search tools to inspect Inkstone's Lua source files to pinpoint root causes. Do NOT edit files, do NOT run mutating commands.",
+    "Skip issues already marked done/wontfix in existing_insights unless there is genuinely new evidence.",
+    "Return ONLY a JSON array (empty [] if nothing actionable). Each item schema:",
+    '{"kind":"bug|improvement","priority":"P0|P1|P2","module":"<module name>","title":"<short Chinese title>","evidence":"<specific metric/event/note>","detail":"<concise Chinese root-cause analysis>","suggestion":"<actionable Chinese improvement plan>"}',
+    "",
+  }
+  if design_text ~= "" then
+    parts[#parts + 1] = "--- DESIGN.md (excerpt) ---\n" .. design_text .. "\n"
+  end
+  parts[#parts + 1] = "--- Telemetry Summary (JSON) ---\n" .. vim.json.encode(payload)
+  return table.concat(parts, "\n")
+end
+
+local function pick_fast_model(available)
+  if type(available) ~= "table" then
+    return nil
+  end
+  local best_high, best_any = nil, nil
+  for _, m in ipairs(available) do
+    local id_l = tostring(m.id or ""):lower()
+    if id_l:find("helium", 1, true) then
+      if not best_any then best_any = m.id end
+      if id_l:find("%-high$") then best_high = m.id end
+    end
+  end
+  return best_high or best_any
+end
+
+function M.analyze(opts)
+  opts = opts or {}
+  ensure_loaded()
+  if analyzing then
+    if opts.manual then
+      safe_notify("Inkstone feedback analysis already running.", vim.log.levels.INFO)
+    end
+    return
+  end
+  local ok_acp, acp = pcall(require, "inkstone.plugins.acp")
+  if not ok_acp or not acp.is_available() then
+    if opts.manual then
+      safe_notify("ACP backend not available for feedback analysis.", vim.log.levels.WARN)
+    end
+    return
+  end
+  if opts.auto then
+    if vim.fn.mode(1) ~= "n" or vim.fn.pumvisible() == 1 then
+      arm_idle_timer()
+      return
+    end
+    if acp.is_busy() then
+      arm_idle_timer(math.max(150, get_config().idle_ms))
+      return
+    end
+    state.meta.last_auto_attempt_at = os.time()
+    dirty = true
+  end
+
+  analyzing = true
+  local cwd = inkstone_root()
+  local prompt = build_diagnostic_prompt()
+
+  local function finish(err, full_text)
+    analyzing = false
+    if err then
+      if opts.manual then
+        safe_notify("Inkstone feedback analysis failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
+      end
+      if opts.on_done then
+        pcall(opts.on_done, err, nil)
+      end
+      return
+    end
+    local items, parsed_ok = M._parse_insights(full_text)
+    if not parsed_ok and vim.trim(full_text or "") ~= "" then
+      if opts.manual then
+        safe_notify("Inkstone feedback analysis returned unparseable output.", vim.log.levels.WARN)
+      end
+      if opts.on_done then
+        pcall(opts.on_done, "unparseable output", nil)
+      end
+      return
+    end
+    local added, updated = merge_insights(items)
+    state.meta.last_analyzed_at = os.time()
+    state.meta.new_errors_since = 0
+    state.meta.new_frictions_since = 0
+    state.meta.new_notes_since = 0
+    state.meta.sessions_since = 0
+    M.flush()
+    local ok_exp, out_path = M.export_markdown()
+    if refresh_panel then
+      refresh_panel()
+    end
+    local msg = string.format("Inkstone feedback updated: +%d new, %d updated -> %s", added, updated, ok_exp and out_path or "(export failed)")
+    if opts.manual or (opts.auto and (added > 0 or updated > 0)) then
+      safe_notify(msg, vim.log.levels.INFO)
+    end
+    if opts.on_done then
+      pcall(opts.on_done, nil, { added = added, updated = updated, path = out_path })
+    end
+  end
+
+  local function send_prompt(sid)
+    acp.set_session_policy(sid, { allow_read_tools = true })
+    acp.prompt(sid, prompt, {
+      on_done = function(perr, full_text)
+        vim.schedule(function()
+          finish(perr, full_text)
+        end)
+      end,
+    })
+  end
+
+  if feedback_session.sid and feedback_session.cwd == cwd and acp.status().state == "ready" then
+    send_prompt(feedback_session.sid)
+    return
+  end
+
+  acp.new_session(cwd, function(serr, sid)
+    if serr then
+      vim.schedule(function()
+        finish(serr, nil)
+      end)
+      return
+    end
+    feedback_session = { cwd = cwd, sid = sid }
+    acp.set_session_policy(sid, { allow_read_tools = true })
+    local fast = pick_fast_model(acp.models().available)
+    if fast and fast ~= acp.session_model(sid) then
+      acp.set_model(sid, fast, function()
+        send_prompt(sid)
+      end, { session_only = true })
+      return
+    end
+    send_prompt(sid)
+  end)
+end
+
+local function check_orphan_completion_doc()
+  if vim.fn.pumvisible() ~= 0 then
+    return
+  end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.b[buf].inkstone_completion_doc == true then
+        M.record_error("completion", "Detected orphan completion doc float while pumvisible()==0")
+        return
+      end
+    end
+  end
+end
+
+function M._trigger_idle_now()
+  if not is_active_env() then
+    return
+  end
+  check_orphan_completion_doc()
+  if M.should_auto_analyze() then
+    M.analyze({ auto = true })
+  end
+end
+
+local function apply_panel_highlights(buf, hls)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(buf, panel_ns, 0, -1)
+  for _, h in ipairs(hls or {}) do
+    pcall(vim.api.nvim_buf_add_highlight, buf, panel_ns, h[4], h[1], h[2], h[3])
+  end
+end
+
+local function build_panel_content()
+  ensure_loaded()
+  local c = get_config()
+  local lines = {}
+  local row_map = {}
+  local hls = {}
+
+  local function push_hl(row0, col_s, col_e, group)
+    if col_e == -1 or col_e > col_s then
+      hls[#hls + 1] = { row0, col_s, col_e, group }
+    end
+  end
+
+  local function hl_substr(row0, line, needle, group, from_pos)
+    local s, e = line:find(needle, from_pos or 1, true)
+    if s then
+      push_hl(row0, s - 1, e, group)
+      return e + 1
+    end
+    return from_pos or 1
+  end
+
+  local function add_line(text)
+    local row0 = #lines
+    lines[#lines + 1] = text
+    return row0, text
+  end
+
+  local r0 = add_line("Inkstone Feedback & Self-Diagnosis")
+  push_hl(r0, 0, -1, "InkstoneFeedbackHeader")
+
+  r0 = add_line(string.rep("─", 74))
+  push_hl(r0, 0, -1, "FloatBorder")
+
+  local status_line = string.format(
+    "Auto-analyze: %s | Pending: err=%d/%d fric=%d/%d note=%d/%d sess=%d/%d",
+    c.auto_analyze and "ON" or "OFF",
+    state.meta.new_errors_since, c.error_threshold,
+    state.meta.new_frictions_since, c.friction_threshold,
+    state.meta.new_notes_since, c.note_threshold,
+    state.meta.sessions_since, c.session_threshold
+  )
+  r0 = add_line(status_line)
+  hl_substr(r0, status_line, "Auto-analyze:", "InkstoneFeedbackMenuDesc")
+  hl_substr(r0, status_line, c.auto_analyze and "ON" or "OFF", c.auto_analyze and "DiagnosticOk" or "InkstoneFeedbackMuted")
+  hl_substr(r0, status_line, "|", "FloatBorder")
+  hl_substr(r0, status_line, "Pending:", "InkstoneFeedbackMenuDesc")
+  local pending_specs = {
+    { string.format("err=%d/%d", state.meta.new_errors_since, c.error_threshold), state.meta.new_errors_since >= c.error_threshold },
+    { string.format("fric=%d/%d", state.meta.new_frictions_since, c.friction_threshold), state.meta.new_frictions_since >= c.friction_threshold },
+    { string.format("note=%d/%d", state.meta.new_notes_since, c.note_threshold), state.meta.new_notes_since >= c.note_threshold },
+    { string.format("sess=%d/%d", state.meta.sessions_since, c.session_threshold), state.meta.sessions_since >= c.session_threshold },
+  }
+  for _, spec in ipairs(pending_specs) do
+    hl_substr(r0, status_line, spec[1], spec[2] and "WarningMsg" or "InkstoneFeedbackMuted")
+  end
+
+  local exp_path = feedback_path()
+  local meta_line = string.format("Last analyzed: %s | Export: %s", format_time(state.meta.last_analyzed_at), exp_path)
+  r0 = add_line(meta_line)
+  hl_substr(r0, meta_line, "Last analyzed:", "InkstoneFeedbackMenuDesc")
+  hl_substr(r0, meta_line, format_time(state.meta.last_analyzed_at), "InkstoneFeedbackMuted")
+  hl_substr(r0, meta_line, "|", "FloatBorder")
+  hl_substr(r0, meta_line, "Export:", "InkstoneFeedbackMenuDesc")
+  hl_substr(r0, meta_line, exp_path, "Directory")
+
+  local menu_items = {
+    { "A", "analyze" },
+    { "n", "note" },
+    { "x/<CR>", "cycle status" },
+    { "D", "delete" },
+    { "e", "export" },
+    { "y", "yank" },
+    { "q", "close" },
+  }
+  local menu_parts = { "Keys: " }
+  local menu_spans = { { 0, 5, "InkstoneFeedbackMenuDesc" } }
+  local pos = #"Keys: "
+  for i, it in ipairs(menu_items) do
+    if i > 1 then
+      local sep = " · "
+      menu_parts[#menu_parts + 1] = sep
+      menu_spans[#menu_spans + 1] = { pos, pos + #sep, "FloatBorder" }
+      pos = pos + #sep
+    end
+    local k, desc = it[1], it[2]
+    menu_parts[#menu_parts + 1] = k
+    menu_spans[#menu_spans + 1] = { pos, pos + #k, "InkstoneFeedbackMenuKey" }
+    pos = pos + #k
+    local dtxt = " " .. desc
+    menu_parts[#menu_parts + 1] = dtxt
+    menu_spans[#menu_spans + 1] = { pos + 1, pos + #dtxt, "InkstoneFeedbackMenuDesc" }
+    pos = pos + #dtxt
+  end
+  r0 = add_line(table.concat(menu_parts, ""))
+  for _, sp in ipairs(menu_spans) do
+    push_hl(r0, sp[1], sp[2], sp[3])
+  end
+
+  add_line("")
+
+  local open_bugs, open_imps, archived = {}, {}, {}
+  for _, it in ipairs(state.insights) do
+    if it.status == "open" then
+      if it.kind == "bug" then open_bugs[#open_bugs + 1] = it else open_imps[#open_imps + 1] = it end
+    else
+      archived[#archived + 1] = it
+    end
+  end
+  sort_insights(open_bugs)
+  sort_insights(open_imps)
+  sort_insights(archived)
+
+  local function prio_hl(prio)
+    if prio == "P0" then return "InkstoneFeedbackBugTitle" end
+    if prio == "P1" then return "WarningMsg" end
+    return "DiagnosticInfo"
+  end
+
+  local function render_group(header, header_hl, list, is_archived)
+    local hrow = add_line(header .. string.format(" (%d)", #list))
+    push_hl(hrow, 0, -1, header_hl)
+    if #list == 0 then
+      local erow = add_line("  (none)")
+      push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
+    else
+      for _, it in ipairs(list) do
+        local mark = it.status == "done" and "✓" or (it.status == "wontfix" and "-" or " ")
+        local prefix = "  "
+        local box = "[" .. mark .. "]"
+        local id_str = "#" .. tostring(it.id)
+        local tag_open = "["
+        local prio_str = tostring(it.priority)
+        local slash = "/"
+        local kind_str = tostring(it.kind)
+        local tag_close = "]"
+        local mod_str = tostring(it.module) .. ":"
+        local title_str = tostring(it.title)
+        local count_str = string.format("(x%d)", it.seen_count or 1)
+
+        local full = table.concat({
+          prefix, box, " ", id_str, " ", tag_open, prio_str, slash, kind_str, tag_close,
+          " ", mod_str, " ", title_str, " ", count_str,
+        })
+        local irow = add_line(full)
+        row_map[#lines] = { kind = "insight", item = it }
+
+        if is_archived then
+          local c = #prefix
+          if it.status == "done" then
+            push_hl(irow, c, c + #box, "InkstoneFeedbackArchiveTitle")
+            push_hl(irow, c + #box, -1, "InkstoneFeedbackMuted")
+          else
+            push_hl(irow, 0, -1, "InkstoneFeedbackMuted")
+          end
+        else
+          local c = #prefix
+          push_hl(irow, c, c + #box, "FloatBorder")
+          c = c + #box + 1
+          push_hl(irow, c, c + #id_str, "InkstoneFeedbackMuted")
+          c = c + #id_str + 1
+          push_hl(irow, c, c + #tag_open, "FloatBorder")
+          c = c + #tag_open
+          push_hl(irow, c, c + #prio_str, prio_hl(it.priority))
+          c = c + #prio_str
+          push_hl(irow, c, c + #slash, "FloatBorder")
+          c = c + #slash
+          push_hl(irow, c, c + #kind_str, it.kind == "bug" and "InkstoneFeedbackBugTitle" or "InkstoneFeedbackImpTitle")
+          c = c + #kind_str
+          push_hl(irow, c, c + #tag_close, "FloatBorder")
+          c = c + #tag_close + 1
+          push_hl(irow, c, c + #mod_str, "InkstoneFeedbackModule")
+          c = c + #mod_str + 1 + #title_str + 1
+          push_hl(irow, c, c + #count_str, "InkstoneFeedbackMuted")
+        end
+
+        if it.evidence ~= "" then
+          local ev_label = "      evidence:"
+          local ev_row = add_line(ev_label .. " " .. it.evidence)
+          row_map[#lines] = { kind = "insight", item = it }
+          if is_archived then
+            push_hl(ev_row, 0, -1, "InkstoneFeedbackMuted")
+          else
+            push_hl(ev_row, 0, #ev_label, "InkstoneFeedbackDetail")
+            push_hl(ev_row, #ev_label + 1, -1, "Comment")
+          end
+        end
+        if it.suggestion ~= "" then
+          local fx_label = "      fix:"
+          local fx_row = add_line(fx_label .. " " .. it.suggestion)
+          row_map[#lines] = { kind = "insight", item = it }
+          if is_archived then
+            push_hl(fx_row, 0, -1, "InkstoneFeedbackMuted")
+          else
+            push_hl(fx_row, 0, #fx_label, "DiagnosticOk")
+            push_hl(fx_row, #fx_label + 1, -1, "NormalFloat")
+          end
+        end
+      end
+    end
+    add_line("")
+  end
+
+  render_group("● Open Bugs", "InkstoneFeedbackBugTitle", open_bugs, false)
+  render_group("◆ Open Improvements", "InkstoneFeedbackImpTitle", open_imps, false)
+
+  local nrow_h = add_line(string.format("✎ Notes (%d)", #state.notes))
+  push_hl(nrow_h, 0, -1, "InkstoneFeedbackNoteTitle")
+  if #state.notes == 0 then
+    local erow = add_line("  (none — press 'n' or run :InkstoneNote <text>)")
+    push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
+  else
+    for i = #state.notes, 1, -1 do
+      local n = state.notes[i]
+      local prefix = "  "
+      local id_str = "#" .. tostring(n.id)
+      local ts_str = "[" .. format_time(n.ts) .. "]"
+      local ft_str = "(ft=" .. tostring(n.ft or "none") .. ")"
+      local full = table.concat({ prefix, id_str, " ", ts_str, " ", ft_str, " ", tostring(n.text) })
+      local nrow = add_line(full)
+      row_map[#lines] = { kind = "note", item = n }
+      local c = #prefix
+      push_hl(nrow, c, c + #id_str, "InkstoneFeedbackNoteTitle")
+      c = c + #id_str + 1
+      push_hl(nrow, c, c + #ts_str, "InkstoneFeedbackMuted")
+      c = c + #ts_str + 1
+      push_hl(nrow, c, c + #ft_str, "DiagnosticInfo")
+      c = c + #ft_str + 1
+      push_hl(nrow, c, #full, "NormalFloat")
+    end
+  end
+  add_line("")
+
+  if #archived > 0 then
+    render_group("✓ Archived (done / wontfix)", "InkstoneFeedbackArchiveTitle", archived, true)
+  end
+
+  local st_avg, st_max = avg_max(state.stats.startup_ms_samples)
+  local ai_s = state.stats.ai
+  local mrow_h = add_line("◈ Metrics Summary")
+  push_hl(mrow_h, 0, -1, "InkstoneFeedbackMetricsTitle")
+
+  local ml1 = string.format(
+    "  Sessions: %d | Startup: avg %dms / max %dms | LSP: attach=%d err=%d",
+    state.stats.sessions, st_avg, st_max, state.stats.lsp.attaches, state.stats.lsp.exits_error
+  )
+  local mr1 = add_line(ml1)
+  hl_substr(mr1, ml1, "Sessions:", "InkstoneFeedbackMenuDesc")
+  hl_substr(mr1, ml1, "Startup:", "InkstoneFeedbackMenuDesc")
+  hl_substr(mr1, ml1, "LSP:", "InkstoneFeedbackMenuDesc")
+  if state.stats.lsp.exits_error > 0 then
+    hl_substr(mr1, ml1, "err=" .. tostring(state.stats.lsp.exits_error), "DiagnosticError")
+  end
+
+  local ml2 = string.format(
+    "  AI: analyze=%d review=%d chat=%d cancel=%d parse_fail=%d err=%d | feedback: +%d ~%d -%d",
+    ai_s.analyses, ai_s.reviews, ai_s.chats, ai_s.cancels, ai_s.parse_failures, ai_s.acp_errors,
+    ai_s.applied, ai_s.reverted, ai_s.dismissed
+  )
+  local mr2 = add_line(ml2)
+  hl_substr(mr2, ml2, "AI:", "InkstoneFeedbackMenuDesc")
+  hl_substr(mr2, ml2, "feedback:", "InkstoneFeedbackMenuDesc")
+  if ai_s.acp_errors > 0 then
+    hl_substr(mr2, ml2, "err=" .. tostring(ai_s.acp_errors), "DiagnosticError")
+  end
+  if ai_s.parse_failures > 0 then
+    hl_substr(mr2, ml2, "parse_fail=" .. tostring(ai_s.parse_failures), "WarningMsg")
+  end
+  local fb_pos = ml2:find("feedback:", 1, true) or 1
+  if ai_s.applied > 0 then
+    hl_substr(mr2, ml2, "+" .. tostring(ai_s.applied), "DiagnosticOk", fb_pos)
+  end
+  if ai_s.reverted > 0 then
+    hl_substr(mr2, ml2, "~" .. tostring(ai_s.reverted), "WarningMsg", fb_pos)
+  end
+  if ai_s.dismissed > 0 then
+    hl_substr(mr2, ml2, "-" .. tostring(ai_s.dismissed), "DiagnosticError", fb_pos)
+  end
+
+  local top_leaders = top_entries(state.stats.unmatched_leaders, 5)
+  if #top_leaders > 0 then
+    local parts = {}
+    for _, e in ipairs(top_leaders) do
+      parts[#parts + 1] = e.key .. "×" .. e.val
+    end
+    local ml3 = "  Unmatched <Space>: " .. table.concat(parts, ", ")
+    local mr3 = add_line(ml3)
+    hl_substr(mr3, ml3, "Unmatched <Space>:", "InkstoneFeedbackMenuDesc")
+    hl_substr(mr3, ml3, table.concat(parts, ", "), "WarningMsg")
+  end
+  return lines, row_map, hls
+end
+
+refresh_panel = function()
+  if not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
+    return
+  end
+  local cur = (panel.win and vim.api.nvim_win_is_valid(panel.win)) and vim.api.nvim_win_get_cursor(panel.win)[1] or 1
+  local lines, row_map, hls = build_panel_content()
+  panel.rows = row_map
+  vim.bo[panel.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)
+  vim.bo[panel.buf].modifiable = false
+  apply_panel_highlights(panel.buf, hls)
+  if panel.win and vim.api.nvim_win_is_valid(panel.win) then
+    pcall(vim.api.nvim_win_set_cursor, panel.win, { math.min(cur, #lines), 0 })
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui then
+      ui.update_scrollbar(panel.win)
+    end
+  end
+end
+
+local function cycle_status(item)
+  if item.status == "open" then
+    item.status = "done"
+  elseif item.status == "done" then
+    item.status = "wontfix"
+  else
+    item.status = "open"
+  end
+  item.updated_at = os.time()
+  M.flush()
+  M.export_markdown()
+  refresh_panel()
+end
+
+local function delete_entry(entry)
+  if entry.kind == "insight" then
+    for i, it in ipairs(state.insights) do
+      if it == entry.item then
+        table.remove(state.insights, i)
+        break
+      end
+    end
+  elseif entry.kind == "note" then
+    for i, n in ipairs(state.notes) do
+      if n == entry.item then
+        table.remove(state.notes, i)
+        break
+      end
+    end
+  end
+  M.flush()
+  M.export_markdown()
+  refresh_panel()
+end
+
+local function yank_open_markdown()
+  ensure_loaded()
+  local chunks = { "# Inkstone 待处理反馈", "" }
+  for _, it in ipairs(state.insights) do
+    if it.status == "open" then
+      chunks[#chunks + 1] = string.format("- [%s/%s] `%s` %s — %s",
+        it.priority, it.kind, it.module, it.title, it.suggestion ~= "" and it.suggestion or it.detail)
+    end
+  end
+  local text = table.concat(chunks, "\n")
+  pcall(vim.fn.setreg, '"', text)
+  pcall(vim.fn.setreg, "+", text)
+  pcall(vim.fn.setreg, "*", text)
+  safe_notify("Copied open Inkstone feedback items to clipboard.", vim.log.levels.INFO)
+end
+
+function M.open_panel()
+  ensure_loaded()
+  if panel.win and vim.api.nvim_win_is_valid(panel.win) then
+    pcall(vim.api.nvim_win_close, panel.win, true)
+  end
+  local lines, row_map, hls = build_panel_content()
+  panel.rows = row_map
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  if not ok_ui then
+    return
+  end
+  local buf, win = ui.float_win(lines, {
+    title = "Inkstone Feedback (A: analyze, n: note, x: status, D: delete, q: close)",
+    filetype = "inkstone_help",
+    width = math.min(math.max(76, vim.o.columns - 10), 116),
+    height = math.min(math.max(14, #lines + 2), math.floor(vim.o.lines * 0.80)),
+    cursorline = true,
+  })
+  panel.buf = buf
+  panel.win = win
+  apply_panel_highlights(buf, hls)
+
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("n", "A", function()
+    M.analyze({ force = true, manual = true })
+  end, o)
+  vim.keymap.set("n", "n", function()
+    vim.ui.input({ prompt = "Inkstone UX note: " }, function(text)
+      if text and vim.trim(text) ~= "" then
+        M.add_note(text)
+        M.export_markdown()
+      end
+    end)
+  end, o)
+  local function toggle_cursor()
+    if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
+      return
+    end
+    local row = vim.api.nvim_win_get_cursor(panel.win)[1]
+    local entry = panel.rows[row]
+    if entry and entry.kind == "insight" then
+      cycle_status(entry.item)
+    end
+  end
+  vim.keymap.set("n", "x", toggle_cursor, o)
+  vim.keymap.set("n", "<CR>", toggle_cursor, o)
+  vim.keymap.set("n", "D", function()
+    if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
+      return
+    end
+    local row = vim.api.nvim_win_get_cursor(panel.win)[1]
+    local entry = panel.rows[row]
+    if entry then
+      delete_entry(entry)
+    end
+  end, o)
+  vim.keymap.set("n", "e", function()
+    local ok, p = M.export_markdown()
+    if ok then
+      safe_notify("Exported Inkstone feedback to " .. p, vim.log.levels.INFO)
+    else
+      safe_notify("Failed to export Inkstone feedback.", vim.log.levels.ERROR)
+    end
+  end, o)
+  vim.keymap.set("n", "y", yank_open_markdown, o)
+end
+
+function M.clear(reset_all)
+  ensure_loaded()
+  stop_idle_timer()
+  events = {}
+  state.notes = {}
+  if reset_all then
+    state = empty_state()
+    pcall(vim.fn.delete, events_path())
+    pcall(vim.fn.delete, state_path())
+    dirty = false
+  else
+    dirty = true
+    M.flush()
+  end
+  if refresh_panel then
+    refresh_panel()
+  end
+end
+
+local function install_notify_hook()
+  if orig_notify then
+    return
+  end
+  orig_notify = vim.notify
+  vim.notify = function(msg, level, opts)
+    local res = orig_notify(msg, level, opts)
+    if not in_notify_hook and is_active_env() then
+      local lv = tonumber(level) or vim.log.levels.INFO
+      if lv >= vim.log.levels.WARN then
+        local text = tostring(msg or "")
+        if not text:find("Inkstone feedback", 1, true)
+          and not text:find("Inkstone note", 1, true)
+          and not text:find("FEEDBACK.md", 1, true)
+        then
+          in_notify_hook = true
+          pcall(M.record_error, infer_module(text), text, { level = lv })
+          in_notify_hook = false
+        end
+      end
+    end
+    return res
+  end
+end
+
+function M.setup()
+  M.load()
+  install_notify_hook()
+
+  local group = vim.api.nvim_create_augroup("InkstoneTelemetry", { clear = true })
+  vim.api.nvim_create_autocmd("VimEnter", {
+    group = group,
+    callback = function()
+      if not is_active_env() then
+        return
+      end
+      ensure_loaded()
+      local ms = math.floor((vim.uv.hrtime() - load_start_hr) / 1e6 + 0.5)
+      if ms >= 0 then
+        cap_append(state.stats.startup_ms_samples, ms, MAX_STARTUP_SAMPLES)
+      end
+      state.stats.sessions = state.stats.sessions + 1
+      state.meta.sessions_since = state.meta.sessions_since + 1
+      dirty = true
+      arm_idle_timer()
+    end,
+  })
+  vim.api.nvim_create_autocmd("LspAttach", {
+    group = group,
+    callback = function(ev)
+      local cid = ev.data and ev.data.client_id
+      local client = cid and vim.lsp.get_client_by_id(cid)
+      if client and client.name then
+        M.record_lsp_attach(client.name)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "TextChanged", "InsertEnter", "CmdlineEnter" }, {
+    group = group,
+    callback = function()
+      if idle_timer then
+        arm_idle_timer()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      stop_idle_timer()
+      local errmsg = vim.v.errmsg
+      if type(errmsg) == "string" and errmsg ~= "" and errmsg ~= last_v_errmsg then
+        last_v_errmsg = errmsg
+        pcall(M.record_error, infer_module(errmsg), "v:errmsg: " .. errmsg)
+      end
+      if dirty then
+        M.flush()
+      end
+    end,
+  })
+
+  vim.api.nvim_create_user_command("InkstoneFeedback", function()
+    M.open_panel()
+  end, { desc = "Open Inkstone UX feedback & self-diagnosis panel" })
+  vim.api.nvim_create_user_command("InkstoneNote", function(args)
+    if args.args ~= "" then
+      M.add_note(args.args)
+    else
+      vim.ui.input({ prompt = "Inkstone UX note: " }, function(text)
+        if text and vim.trim(text) ~= "" then
+          M.add_note(text)
+        end
+      end)
+    end
+  end, { nargs = "?", desc = "Record a quick UX note for Inkstone improvement" })
+  vim.api.nvim_create_user_command("InkstoneFeedbackAnalyze", function()
+    M.analyze({ force = true, manual = true })
+  end, { desc = "Run AI self-diagnosis on collected Inkstone telemetry" })
+  vim.api.nvim_create_user_command("InkstoneFeedbackExport", function()
+    local ok, p = M.export_markdown()
+    if ok then
+      safe_notify("Exported Inkstone feedback to " .. p, vim.log.levels.INFO)
+    else
+      safe_notify("Failed to export Inkstone feedback.", vim.log.levels.ERROR)
+    end
+  end, { desc = "Export Inkstone feedback to FEEDBACK.md" })
+  vim.api.nvim_create_user_command("InkstoneFeedbackClear", function(args)
+    M.clear(args.bang)
+    safe_notify(args.bang and "Inkstone telemetry fully cleared." or "Inkstone telemetry events & notes cleared.", vim.log.levels.INFO)
+  end, { bang = true, desc = "Clear Inkstone telemetry (:InkstoneFeedbackClear! resets all)" })
+end
+
+-- Expose internals for headless testing.
+M._state = function()
+  ensure_loaded()
+  return state
+end
+M._events = function()
+  ensure_loaded()
+  return events
+end
+M._store_dir = store_dir
+M._feedback_path = feedback_path
+M._inkstone_root = inkstone_root
+M._panel_buf = function() return (panel.buf and vim.api.nvim_buf_is_valid(panel.buf)) and panel.buf or nil end
+M._panel_win = function() return (panel.win and vim.api.nvim_win_is_valid(panel.win)) and panel.win or nil end
+M._panel_ns = panel_ns
+M._reset_for_test = function()
+  stop_idle_timer()
+  analyzing = false
+  feedback_session = { cwd = nil, sid = nil }
+  last_error_sig = nil
+  last_error_ts = 0
+  events = {}
+  state = empty_state()
+  loaded = true
+  dirty = false
+end
+
+return M
