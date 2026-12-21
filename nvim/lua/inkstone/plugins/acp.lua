@@ -6,6 +6,7 @@ local M = {}
 local job_id = nil
 local state = "stopped" -- stopped | starting | ready | error
 local agent_info = nil
+local agent_capabilities = nil
 local last_error = nil
 local stdout_buf = ""
 local stderr_tail = {}
@@ -13,11 +14,15 @@ local next_id = 0
 local pending = {} -- id -> cb(err, result)
 local ready_queue = {} -- list of cb(err)
 local active_turns = {} -- session_id -> { on_chunk = fn, text = {}, done = bool }
+local session_read_policy = {} -- session_id -> boolean (allow read/search tools only)
 local exit_watchers = {}
 local busy_watchers = {}
 local last_busy = false
 local available_models = {}
+local models_source = nil -- "available_models" | "config_options" | nil
 local current_model_id = nil
+local session_models = {} -- session_id -> model_id
+local model_cache_mem = nil -- map: cmd_key -> { models = table[], updated_at = number }
 local session_usage = {
   turns = 0,
   input_tokens = 0,
@@ -150,11 +155,77 @@ local function extract_text_from_content(content)
   return nil
 end
 
-local function update_models_from_session(res)
+local function cmd_cache_key()
+  return table.concat(get_cmd(), "\0")
+end
+
+local function model_cache_path()
+  local dir = vim.fn.stdpath("cache")
+  return platform.join(dir, "inkstone_ai_models.json"), dir
+end
+
+local function load_model_cache_map()
+  if model_cache_mem ~= nil then
+    return model_cache_mem
+  end
+  model_cache_mem = {}
+  local path = model_cache_path()
+  if vim.fn.filereadable(path) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, path)
+    if ok and type(lines) == "table" and #lines > 0 then
+      local dok, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
+      if dok and type(decoded) == "table" then
+        model_cache_mem = decoded
+      end
+    end
+  end
+  return model_cache_mem
+end
+
+local function save_model_cache(list)
+  if type(list) ~= "table" or #list == 0 then
+    return
+  end
+  local map = load_model_cache_map()
+  map[cmd_cache_key()] = {
+    models = vim.deepcopy(list),
+    updated_at = os.time(),
+  }
+  local path, dir = model_cache_path()
+  pcall(function()
+    if vim.fn.isdirectory(dir) == 0 then
+      vim.fn.mkdir(dir, "p", 0x1ed)
+    end
+    local encoded = vim.json.encode(map)
+    vim.fn.writefile({ encoded }, path)
+  end)
+end
+
+function M.cached_models()
+  local map = load_model_cache_map()
+  local entry = map[cmd_cache_key()]
+  if type(entry) == "table" and type(entry.models) == "table" and #entry.models > 0 then
+    return vim.deepcopy(entry.models)
+  end
+  return {}
+end
+
+function M.clear_model_cache()
+  local map = load_model_cache_map()
+  map[cmd_cache_key()] = nil
+  local path = model_cache_path()
+  pcall(function()
+    if vim.fn.filereadable(path) == 1 then
+      vim.fn.writefile({ vim.json.encode(map) }, path)
+    end
+  end)
+end
+
+local function update_models_from_session(res, sid)
   if type(res) ~= "table" then
     return
   end
-  if type(res.models) == "table" and type(res.models.availableModels) == "table" then
+  if type(res.models) == "table" and type(res.models.availableModels) == "table" and #res.models.availableModels > 0 then
     local list = {}
     for _, m in ipairs(res.models.availableModels) do
       if type(m) == "table" then
@@ -168,14 +239,26 @@ local function update_models_from_session(res)
         end
       end
     end
-    available_models = list
+    if #list > 0 then
+      available_models = list
+      models_source = "available_models"
+      save_model_cache(list)
+    end
     local cur = res.models.currentModelId or res.models.current_model_id
     if type(cur) == "string" and cur ~= "" then
       current_model_id = cur
+      if sid then
+        session_models[sid] = cur
+      end
     end
     return
   end
   if type(res.configOptions) == "table" then
+    -- Never let configOptions (which on agy carries only base model families like 8
+    -- instead of the full 23 availableModels variants) clobber the full model list.
+    if models_source == "available_models" and #available_models > 0 then
+      return
+    end
     for _, opt in ipairs(res.configOptions) do
       if type(opt) == "table" and (opt.category == "model" or opt.id == "model") and type(opt.options) == "table" then
         local list = {}
@@ -191,9 +274,16 @@ local function update_models_from_session(res)
             end
           end
         end
-        available_models = list
+        if #list > 0 then
+          available_models = list
+          models_source = "config_options"
+          save_model_cache(list)
+        end
         if type(opt.currentValue) == "string" and opt.currentValue ~= "" then
           current_model_id = opt.currentValue
+          if sid then
+            session_models[sid] = opt.currentValue
+          end
         end
         return
       end
@@ -225,12 +315,15 @@ local function handle_update(params)
   if kind == "current_model_update" then
     local mid = upd.currentModelId or upd.modelId or upd.current_model_id
     if type(mid) == "string" and mid ~= "" then
+      if sid then
+        session_models[sid] = mid
+      end
       current_model_id = mid
     end
     return
   end
   if kind == "config_option_update" then
-    update_models_from_session(upd)
+    update_models_from_session(upd, sid)
     return
   end
 
@@ -280,6 +373,9 @@ local function read_file_for_agent(params)
     start_line = 1
   end
   local limit = tonumber(params.limit)
+  if not limit and #lines > 2000 then
+    limit = 2000
+  end
   local end_line = limit and math.min(#lines, start_line + limit - 1) or #lines
   local slice = {}
   for i = start_line, end_line do
@@ -289,10 +385,36 @@ local function read_file_for_agent(params)
 end
 
 local function handle_permission_request(params)
-  -- Always decline mutating tool requests during read-only analysis/in-buffer refactor
-  -- so the agent never writes disk behind Neovim's undo history.
+  -- Strictly decline mutating/unknown tool requests so the agent never writes disk
+  -- or runs commands behind Neovim's undo history. Only explicitly allowed read/search
+  -- tool calls on sessions opting into read-only exploration may pass.
+  local sid = type(params) == "table" and (params.sessionId or params.session_id) or nil
+  local allow_read = false
+  if sid and session_read_policy[sid] == true and type(params.toolCall) == "table" then
+    local tc_kind = tostring(params.toolCall.kind or ""):lower()
+    if tc_kind == "read" or tc_kind == "search" then
+      allow_read = true
+    end
+  end
+
   local options = type(params) == "table" and params.options or nil
   if type(options) == "table" then
+    if allow_read then
+      for _, opt in ipairs(options) do
+        if type(opt) == "table" then
+          local kind = tostring(opt.kind or ""):lower()
+          local oid = opt.optionId or opt.option_id or opt.id
+          if oid and kind:find("allow", 1, true) then
+            return {
+              outcome = {
+                outcome = "selected",
+                optionId = oid,
+              },
+            }
+          end
+        end
+      end
+    end
     for _, opt in ipairs(options) do
       if type(opt) == "table" then
         local kind = tostring(opt.kind or ""):lower()
@@ -433,11 +555,18 @@ local function start_process()
         end
       end
     end,
-    on_exit = function(_, code)
+    on_exit = function(ev_id, code)
+      if ev_id ~= job_id then
+        return
+      end
       local prev_id = job_id
       job_id = nil
       available_models = {}
+      models_source = nil
       current_model_id = nil
+      agent_capabilities = nil
+      session_models = {}
+      session_read_policy = {}
       reset_usage()
       if state ~= "stopped" then
         state = "stopped"
@@ -540,8 +669,165 @@ function M.ensure_ready(cb)
     end
     state = "ready"
     agent_info = type(res) == "table" and res.agentInfo or nil
+    agent_capabilities = type(res) == "table" and (res.agentCapabilities or res.agent_capabilities) or nil
     notify_busy()
     flush_ready(nil)
+  end)
+end
+
+function M.capabilities()
+  local ac = type(agent_capabilities) == "table" and agent_capabilities or {}
+  local sc = ac.sessionCapabilities or ac.session_capabilities
+  sc = type(sc) == "table" and sc or {}
+  return {
+    load = ac.loadSession == true or ac.load_session == true or type(sc.load) == "table",
+    resume = type(sc.resume) == "table",
+    list = type(sc.list) == "table",
+    fork = type(sc.fork) == "table",
+    close = type(sc.close) == "table",
+  }
+end
+
+function M.resume_session(session_id, cwd, cb)
+  if not session_id or session_id == "" then
+    cb({ code = -32602, message = "Missing session_id" }, nil)
+    return
+  end
+  cwd = cwd or vim.fn.getcwd()
+  M.ensure_ready(function(err)
+    if err then
+      cb(err, nil)
+      return
+    end
+    M.request("session/resume", {
+      sessionId = session_id,
+      cwd = cwd,
+      mcpServers = {},
+    }, function(rerr, res)
+      if rerr then
+        cb(rerr, nil)
+        return
+      end
+      update_models_from_session(res, session_id)
+      cb(nil, session_id, res)
+    end)
+  end)
+end
+
+function M.load_session(session_id, cwd, opts)
+  opts = opts or {}
+  local on_done = opts.on_done or function() end
+  if not session_id or session_id == "" then
+    on_done({ code = -32602, message = "Missing session_id" }, nil)
+    return
+  end
+  cwd = cwd or vim.fn.getcwd()
+  M.ensure_ready(function(err)
+    if err then
+      on_done(err, nil)
+      return
+    end
+    active_turns[session_id] = {
+      on_chunk = opts.on_chunk,
+      text = {},
+    }
+    notify_busy()
+    M.request("session/load", {
+      sessionId = session_id,
+      cwd = cwd,
+      mcpServers = {},
+    }, function(lerr, res)
+      active_turns[session_id] = nil
+      notify_busy()
+      if lerr then
+        on_done(lerr, nil)
+        return
+      end
+      update_models_from_session(res, session_id)
+      on_done(nil, res)
+    end)
+  end)
+end
+
+function M.list_sessions(cwd, cb)
+  M.ensure_ready(function(err)
+    if err then
+      cb(err, nil)
+      return
+    end
+    local params = (type(cwd) == "string" and cwd ~= "") and { cwd = cwd } or vim.empty_dict()
+    M.request("session/list", params, function(lerr, res)
+      if lerr then
+        cb(lerr, nil)
+        return
+      end
+      local raw = (type(res) == "table" and type(res.sessions) == "table") and res.sessions or {}
+      local out = {}
+      for _, s in ipairs(raw) do
+        if type(s) == "table" then
+          local sid = s.sessionId or s.session_id or s.id
+          if type(sid) == "string" and sid ~= "" then
+            out[#out + 1] = {
+              id = sid,
+              cwd = type(s.cwd) == "string" and s.cwd or nil,
+              title = type(s.title) == "string" and s.title or sid,
+              updated_at = type(s.updatedAt or s.updated_at) == "string" and (s.updatedAt or s.updated_at) or nil,
+            }
+          end
+        end
+      end
+      cb(nil, out)
+    end)
+  end)
+end
+
+function M.fork_session(session_id, cwd, cb)
+  if not session_id or session_id == "" then
+    cb({ code = -32602, message = "Missing session_id" }, nil)
+    return
+  end
+  cwd = cwd or vim.fn.getcwd()
+  M.ensure_ready(function(err)
+    if err then
+      cb(err, nil)
+      return
+    end
+    M.request("session/fork", {
+      sessionId = session_id,
+      cwd = cwd,
+      mcpServers = {},
+    }, function(ferr, res)
+      if ferr then
+        cb(ferr, nil)
+        return
+      end
+      local sid = type(res) == "table" and (res.sessionId or res.session_id) or nil
+      if not sid then
+        cb({ code = -32603, message = "session/fork returned no sessionId" }, nil)
+        return
+      end
+      update_models_from_session(res, sid)
+      if current_model_id and not session_models[sid] then
+        session_models[sid] = current_model_id
+      end
+      cb(nil, sid, res)
+    end)
+  end)
+end
+
+function M.close_session(session_id, cb)
+  if not session_id or session_id == "" then
+    if cb then cb(nil) end
+    return
+  end
+  session_models[session_id] = nil
+  session_read_policy[session_id] = nil
+  if state ~= "ready" or not job_id or job_id <= 0 then
+    if cb then cb(nil) end
+    return
+  end
+  M.request("session/close", { sessionId = session_id }, function(err)
+    if cb then cb(err) end
   end)
 end
 
@@ -565,19 +851,38 @@ function M.new_session(cwd, cb)
         cb({ code = -32603, message = "session/new returned no sessionId" }, nil)
         return
       end
-      update_models_from_session(res)
+      update_models_from_session(res, sid)
+      if current_model_id and not session_models[sid] then
+        session_models[sid] = current_model_id
+      end
       cb(nil, sid, res)
     end)
   end)
 end
 
-function M.set_model(session_id, model_id, cb)
+function M.set_session_policy(session_id, opts)
+  if not session_id then
+    return
+  end
+  if opts and opts.allow_read_tools == true then
+    session_read_policy[session_id] = true
+  else
+    session_read_policy[session_id] = nil
+  end
+end
+
+function M.session_model(sid)
+  return sid and session_models[sid] or nil
+end
+
+function M.set_model(session_id, model_id, cb, opts)
   if not session_id or not model_id or model_id == "" then
     if cb then
       cb({ code = -32602, message = "Missing session_id or model_id" }, nil)
     end
     return
   end
+  local session_only = opts and opts.session_only == true
   M.request("session/set_model", {
     sessionId = session_id,
     modelId = model_id,
@@ -589,7 +894,10 @@ function M.set_model(session_id, model_id, cb)
         value = model_id,
       }, function(cerr)
         if not cerr then
-          current_model_id = model_id
+          session_models[session_id] = model_id
+          if not session_only then
+            current_model_id = model_id
+          end
         end
         if cb then
           cb(cerr, not cerr and model_id or nil)
@@ -598,7 +906,10 @@ function M.set_model(session_id, model_id, cb)
       return
     end
     if not err then
-      current_model_id = model_id
+      session_models[session_id] = model_id
+      if not session_only then
+        current_model_id = model_id
+      end
     end
     if cb then
       cb(err, not err and model_id or nil)
@@ -655,7 +966,11 @@ function M.stop(opts)
   job_id = nil
   state = "stopped"
   available_models = {}
+  models_source = nil
   current_model_id = nil
+  agent_capabilities = nil
+  session_models = {}
+  session_read_policy = {}
   reset_usage()
   if id and id > 0 then
     pcall(vim.fn.chanclose, id, "stdin")

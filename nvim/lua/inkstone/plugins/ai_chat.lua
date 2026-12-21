@@ -1,0 +1,2131 @@
+-- Persistent multi-session AI chat panel (P2.1):
+-- 2-pane floating UI (scrollable Markdown transcript + Bash/Readline input),
+-- multi-session create/switch/delete manager, Normal-mode entry, cancel-safe model switch,
+-- scheduled Insert-mode @file picker (<C-x>), bottom footer for non-file special context,
+-- jumpable file:line references, and read-only tool exploration via ACP.
+local platform = require("inkstone.core.platform")
+local acp = require("inkstone.plugins.acp")
+local ai_context = require("inkstone.plugins.ai_context")
+local M = {}
+
+local MAX_PERSISTED_SESSIONS = 30
+local MAX_PERSISTED_HISTORY = 100
+
+local host = nil
+local sessions = {}
+local active_idx = 1
+local next_session_id = 1
+local loaded_cwd = nil
+local loaded_cwd_key = nil
+local transcript_buf = nil
+local transcript_win = nil
+local input_buf = nil
+local input_win = nil
+local origin_win = nil
+local last_width = 80
+local streaming = false
+local active_sid = nil
+local is_closing = false
+local sessions_ui = nil
+local files_ui = nil
+
+local function fit_width(str, max_w)
+  if max_w <= 1 then
+    return ""
+  end
+  if vim.fn.strdisplaywidth(str) <= max_w then
+    return str
+  end
+  local total = vim.fn.strchars(str)
+  local target = max_w - 1
+  local lo, hi = 0, total
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if vim.fn.strdisplaywidth(vim.fn.strcharpart(str, 0, mid)) <= target then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return vim.fn.strcharpart(str, 0, lo) .. "…"
+end
+
+local function make_session(cwd, ctx, model_id)
+  local id = next_session_id
+  next_session_id = next_session_id + 1
+  local default_m = model_id or (host and host.default_model and host.default_model()) or nil
+  return {
+    id = id,
+    title = "Session #" .. id,
+    created_at = os.date("%H:%M"),
+    updated_at = os.time(),
+    cwd = cwd or platform.normalize(vim.fn.getcwd()),
+    acp_sid = nil,
+    acp_attached = false,
+    model_id = default_m,
+    model_custom = false,
+    rules_injected = false,
+    injected_special = {},
+    injected_special_set = {},
+    injected_files = {},
+    injected_files_map = {},
+    draft = "",
+    history = {},
+    active_context = ctx and vim.deepcopy(ctx) or nil,
+  }
+end
+
+local function store_dir()
+  return platform.join(vim.fn.stdpath("state"), "inkstone_ai_chats")
+end
+
+local function store_path_for(cwd)
+  local norm = platform.normalize(cwd or vim.fn.getcwd())
+  local key = vim.fn.sha256(platform.path_key(norm)):sub(1, 16)
+  return platform.join(store_dir(), key .. ".json")
+end
+
+local function serialize_session(s)
+  local hist = {}
+  local start_i = math.max(1, #s.history - MAX_PERSISTED_HISTORY + 1)
+  for i = start_i, #s.history do
+    local t = s.history[i]
+    hist[#hist + 1] = {
+      role = t.role,
+      text = t.text or "",
+      tags = t.tags and vim.deepcopy(t.tags) or nil,
+      model = t.model,
+    }
+  end
+  local files = {}
+  for _, f in ipairs(s.injected_files or {}) do
+    files[#files + 1] = {
+      path = f.path,
+      rel = f.rel,
+      range = f.range,
+      start_line = f.start_line,
+      source = f.source,
+      chars = f.chars,
+      turns = vim.deepcopy(f.turns or {}),
+    }
+  end
+  return {
+    id = s.id,
+    title = s.title,
+    created_at = s.created_at,
+    updated_at = s.updated_at or os.time(),
+    cwd = s.cwd,
+    acp_sid = s.acp_sid,
+    model_id = s.model_id,
+    model_custom = s.model_custom == true,
+    rules_injected = s.rules_injected == true,
+    injected_special = vim.deepcopy(s.injected_special or {}),
+    injected_files = files,
+    draft = s.draft or "",
+    history = hist,
+  }
+end
+
+local function hydrate_session(raw, fallback_cwd)
+  local special = type(raw.injected_special) == "table" and vim.deepcopy(raw.injected_special) or {}
+  local special_set = {}
+  for _, tag in ipairs(special) do
+    if type(tag) == "string" and tag ~= "" then
+      special_set[tag] = true
+    end
+  end
+  local files = {}
+  local files_map = {}
+  if type(raw.injected_files) == "table" then
+    for _, f in ipairs(raw.injected_files) do
+      if type(f) == "table" and type(f.path) == "string" and f.path ~= "" then
+        local tset = {}
+        local tlist = {}
+        for _, tn in ipairs(type(f.turns) == "table" and f.turns or {}) do
+          local n = tonumber(tn)
+          if n and n > 0 and not tset[n] then
+            tset[n] = true
+            tlist[#tlist + 1] = n
+          end
+        end
+        table.sort(tlist)
+        local entry = {
+          path = f.path,
+          rel = f.rel or f.path,
+          range = f.range or "full",
+          start_line = tonumber(f.start_line) or 1,
+          source = f.source or "@file",
+          chars = tonumber(f.chars) or 0,
+          turns = tlist,
+          turns_set = tset,
+        }
+        files_map[platform.path_key(entry.path)] = entry
+        files[#files + 1] = entry
+      end
+    end
+  end
+  local hist = {}
+  if type(raw.history) == "table" then
+    for _, t in ipairs(raw.history) do
+      if type(t) == "table" and (t.role == "user" or t.role == "assistant") then
+        hist[#hist + 1] = {
+          role = t.role,
+          text = tostring(t.text or ""),
+          tags = type(t.tags) == "table" and vim.deepcopy(t.tags) or nil,
+          model = type(t.model) == "string" and t.model or nil,
+        }
+      end
+    end
+  end
+  local id = tonumber(raw.id) or next_session_id
+  if id >= next_session_id then
+    next_session_id = id + 1
+  end
+  return {
+    id = id,
+    title = type(raw.title) == "string" and raw.title or ("Session #" .. id),
+    created_at = type(raw.created_at) == "string" and raw.created_at or os.date("%H:%M"),
+    updated_at = tonumber(raw.updated_at) or os.time(),
+    cwd = type(raw.cwd) == "string" and raw.cwd or fallback_cwd,
+    acp_sid = (type(raw.acp_sid) == "string" and raw.acp_sid ~= "") and raw.acp_sid or nil,
+    acp_attached = false,
+    model_id = (type(raw.model_id) == "string" and raw.model_id ~= "") and raw.model_id or nil,
+    model_custom = raw.model_custom == true,
+    rules_injected = raw.rules_injected == true,
+    injected_special = special,
+    injected_special_set = special_set,
+    injected_files = files,
+    injected_files_map = files_map,
+    draft = type(raw.draft) == "string" and raw.draft or "",
+    history = hist,
+    active_context = nil,
+  }
+end
+
+local function save_workspace_sessions(cwd)
+  local target_cwd = platform.normalize(cwd or loaded_cwd or vim.fn.getcwd())
+  if #sessions == 0 then
+    return
+  end
+  -- Keep the active session plus the most recently updated sessions within cap.
+  local list_to_save = {}
+  local has_content = false
+  for _, s in ipairs(sessions) do
+    if #s.history > 0 or (s.draft and s.draft ~= "") or s.acp_sid then
+      has_content = true
+    end
+    list_to_save[#list_to_save + 1] = serialize_session(s)
+  end
+  if not has_content and vim.fn.filereadable(store_path_for(target_cwd)) == 0 then
+    return
+  end
+  local active_id = sessions[active_idx] and sessions[active_idx].id or nil
+  if #list_to_save > MAX_PERSISTED_SESSIONS then
+    table.sort(list_to_save, function(a, b)
+      if a.id == active_id then return true end
+      if b.id == active_id then return false end
+      return (a.updated_at or 0) > (b.updated_at or 0)
+    end)
+    while #list_to_save > MAX_PERSISTED_SESSIONS do
+      table.remove(list_to_save)
+    end
+  end
+  local new_active_idx = 1
+  for i, s in ipairs(list_to_save) do
+    if s.id == active_id then
+      new_active_idx = i
+      break
+    end
+  end
+  local dir = store_dir()
+  local path = store_path_for(target_cwd)
+  pcall(function()
+    if vim.fn.isdirectory(dir) == 0 then
+      vim.fn.mkdir(dir, "p", 0x1ed)
+    end
+    local payload = vim.json.encode({
+      cwd = target_cwd,
+      version = 1,
+      active_idx = new_active_idx,
+      next_session_id = next_session_id,
+      sessions = list_to_save,
+    })
+    vim.fn.writefile({ payload }, path)
+  end)
+end
+
+local function load_workspace_sessions(cwd, opts)
+  opts = opts or {}
+  local norm = platform.normalize(cwd or vim.fn.getcwd())
+  local key = platform.path_key(norm)
+  if not opts.force and loaded_cwd_key == key and #sessions > 0 then
+    return
+  end
+  if not opts.skip_save and loaded_cwd and #sessions > 0 and loaded_cwd_key ~= key then
+    save_workspace_sessions(loaded_cwd)
+  end
+  loaded_cwd = norm
+  loaded_cwd_key = key
+  sessions = {}
+  active_idx = 1
+  next_session_id = 1
+  local path = store_path_for(norm)
+  if vim.fn.filereadable(path) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, path)
+    if ok and type(lines) == "table" and #lines > 0 then
+      local dok, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
+      if dok and type(decoded) == "table" and type(decoded.sessions) == "table" and #decoded.sessions > 0 then
+        next_session_id = math.max(1, tonumber(decoded.next_session_id) or 1)
+        for _, raw in ipairs(decoded.sessions) do
+          if type(raw) == "table" then
+            sessions[#sessions + 1] = hydrate_session(raw, norm)
+          end
+        end
+        active_idx = math.max(1, math.min(tonumber(decoded.active_idx) or 1, #sessions))
+      end
+    end
+  end
+  if #sessions == 0 then
+    sessions[1] = make_session(norm, nil)
+    active_idx = 1
+  end
+end
+
+local function build_local_recap(history)
+  if type(history) ~= "table" or #history <= 2 then
+    return nil
+  end
+  -- Exclude the just-appended user turn + empty assistant placeholder.
+  local end_i = #history - 2
+  local start_i = math.max(1, end_i - 5)
+  local parts = {}
+  for i = start_i, end_i do
+    local t = history[i]
+    if t and t.text and t.text ~= "" then
+      local who = t.role == "user" and "User" or "Assistant"
+      parts[#parts + 1] = string.format("%s: %s", who, ai_context.clamp_text(t.text, 800))
+    end
+  end
+  if #parts == 0 then
+    return nil
+  end
+  return ai_context.clamp_text("Previous conversation summary (server session was recreated):\n" .. table.concat(parts, "\n\n"), 4000)
+end
+
+local function session_model_id(sess)
+  if not sess then
+    return acp.models().current
+  end
+  if sess.model_id and sess.model_id ~= "" then
+    return sess.model_id
+  end
+  if sess.acp_sid then
+    local sm = acp.session_model(sess.acp_sid)
+    if sm and sm ~= "" then
+      return sm
+    end
+  end
+  return acp.models().current
+end
+
+local function session_model_label(sess)
+  local mid = session_model_id(sess)
+  return (host and host.short_model_label and host.short_model_label(mid)) or mid or "default"
+end
+
+local function ensure_current_session(cwd)
+  if #sessions == 0 then
+    sessions[1] = make_session(cwd, nil)
+    active_idx = 1
+  end
+  active_idx = math.max(1, math.min(active_idx, #sessions))
+  return sessions[active_idx]
+end
+
+local function record_special_context(sess, list)
+  if not sess or type(list) ~= "table" then
+    return
+  end
+  for _, tag in ipairs(list) do
+    if type(tag) == "string" and tag ~= "" and not sess.injected_special_set[tag] then
+      sess.injected_special_set[tag] = true
+      sess.injected_special[#sess.injected_special + 1] = tag
+    end
+  end
+end
+
+local function record_injected_file(sess, info)
+  if not sess or type(info) ~= "table" or not info.path or info.path == "" then
+    return
+  end
+  local key = platform.path_key(info.path)
+  local entry = sess.injected_files_map[key]
+  if not entry then
+    entry = {
+      path = info.path,
+      rel = info.rel or info.path,
+      range = info.range or "full",
+      start_line = info.start_line or 1,
+      source = info.source or "@file",
+      chars = info.chars or 0,
+      turns = {},
+      turns_set = {},
+    }
+    sess.injected_files_map[key] = entry
+    sess.injected_files[#sess.injected_files + 1] = entry
+  else
+    if info.range and info.range ~= "" then
+      entry.range = info.range
+    end
+    if info.start_line and info.start_line > 0 then
+      entry.start_line = info.start_line
+    end
+    if info.chars and info.chars > entry.chars then
+      entry.chars = info.chars
+    end
+  end
+  local t = tonumber(info.turn)
+  if t and t > 0 and not entry.turns_set[t] then
+    entry.turns_set[t] = true
+    entry.turns[#entry.turns + 1] = t
+    table.sort(entry.turns)
+  end
+end
+
+local function save_draft()
+  if input_buf and vim.api.nvim_buf_is_valid(input_buf) then
+    local sess = ensure_current_session()
+    sess.draft = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+  end
+end
+
+local function sync_input_draft()
+  if input_buf and vim.api.nvim_buf_is_valid(input_buf) then
+    local sess = ensure_current_session()
+    local line = sess.draft or ""
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { line })
+    if input_win and vim.api.nvim_win_is_valid(input_win) then
+      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #line })
+    end
+  end
+end
+
+local function root_for_ctx(sess)
+  sess = sess or ensure_current_session()
+  if sess.active_context and sess.active_context.root then
+    return sess.active_context.root
+  end
+  if sess.cwd and sess.cwd ~= "" then
+    return sess.cwd
+  end
+  if host and host.find_root then
+    return host.find_root(vim.api.nvim_get_current_buf())
+  end
+  return platform.normalize(vim.fn.getcwd())
+end
+
+local function is_open()
+  return (transcript_win and vim.api.nvim_win_is_valid(transcript_win))
+    or (input_win and vim.api.nvim_win_is_valid(input_win))
+end
+
+local function build_header_title()
+  local sess = ensure_current_session()
+  local short = session_model_label(sess)
+  local parts = {
+    string.format("AI Chat #%d (%d/%d) [%s]", sess.id, active_idx, #sessions, short),
+  }
+  if sess.active_context and sess.active_context.rel_path then
+    parts[#parts + 1] = string.format(
+      "%s:%d-%d",
+      sess.active_context.rel_path,
+      sess.active_context.start_line,
+      sess.active_context.end_line
+    )
+  end
+  if streaming then
+    parts[#parts + 1] = "streaming..."
+  end
+  return " " .. table.concat(parts, " · ") .. " "
+end
+
+local function build_input_title()
+  local mode = vim.fn.mode(1)
+  if input_win and vim.api.nvim_win_is_valid(input_win) and vim.api.nvim_get_current_win() == input_win and mode:sub(1, 1) == "i" then
+    return " > Ask [INSERT] (Enter: send · <C-x>: @file · <Esc>: normal) "
+  end
+  return " > Ask (i: 输入 · S: 会话 · N: 新建 · F: 文件 · C: tray · M: 模型 · q: 隐藏) "
+end
+
+local function build_context_footer(sess, max_w)
+  sess = sess or ensure_current_session()
+  max_w = max_w or last_width or 80
+
+  local pending = {}
+  local pending_seen = {}
+  for _, it in ipairs(ai_context.tray_items()) do
+    if it.kind ~= "file" and not sess.injected_special_set[it.label] and not pending_seen[it.label] then
+      pending_seen[it.label] = true
+      pending[#pending + 1] = it.label
+    end
+  end
+
+  local text
+  if #sess.injected_special > 0 then
+    text = " 已注入上下文: " .. table.concat(sess.injected_special, " · ")
+    if #pending > 0 then
+      text = text .. " · 待注入: " .. table.concat(pending, " · ")
+    end
+    text = text .. " "
+  elseif #pending > 0 then
+    text = " 已注入上下文: (暂无) · 待注入: " .. table.concat(pending, " · ") .. " "
+  else
+    text = " 已注入上下文: (暂无 · 按 C 配置 Context Tray) "
+  end
+  return fit_width(text, math.max(16, max_w - 2))
+end
+
+local function update_input_chrome()
+  if not input_win or not vim.api.nvim_win_is_valid(input_win) then
+    return
+  end
+  local sess = ensure_current_session()
+  local w = vim.api.nvim_win_get_width(input_win)
+  last_width = w
+  pcall(vim.api.nvim_win_set_config, input_win, {
+    title = build_input_title(),
+    title_pos = "left",
+    footer = { { build_context_footer(sess, w), "FloatFooter" } },
+    footer_pos = "left",
+  })
+end
+
+local function render_transcript(scroll_to_end)
+  local sess = ensure_current_session()
+  if not transcript_buf or not vim.api.nvim_buf_is_valid(transcript_buf) then
+    return
+  end
+  local history = sess.history
+  local lines = {}
+  if #history == 0 then
+    lines = {
+      string.format("# AI Chat  —  %s (#%d)", sess.title, sess.id),
+      "",
+      "支持多会话管理、多轮追问、`@file` / `@diff` / `@buffers` / `@refs` / `@diagnostics` / `@tree` 引用。",
+      "",
+      "- 默认以 **Normal** 模式打开；按 `i` / `a` / `/` 进入输入（完整 Bash Readline 编辑，`<C-x>` 插入 `@file`）",
+      "- `S` 管理全部会话（创建/切换/删除）· `N` 新建会话（保留旧会话及各自草稿）· `F` 查看当前会话已注入文件",
+      "- `<Tab>` 切换历史区与输入区 · `<M-j>/<M-k>` 滚动历史 · `<CR>` / `gf` 跳转到 `path:line`",
+      "- `C` 勾选注入项（Context Tray）· `M` 切换模型（`<Esc>` 返回对话）· `q` 隐藏保留历史与草稿",
+    }
+  else
+    for i, turn in ipairs(history) do
+      if i > 1 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = string.rep("─", 48)
+        lines[#lines + 1] = ""
+      end
+      if turn.role == "user" then
+        local hdr = "### 🧑 You"
+        if turn.tags and #turn.tags > 0 then
+          hdr = hdr .. "  `" .. table.concat(turn.tags, "` `") .. "`"
+        end
+        lines[#lines + 1] = hdr
+      else
+        local label = turn.model and ("AI (" .. turn.model .. ")") or "AI"
+        lines[#lines + 1] = "### ◆ " .. label
+      end
+      local body = (turn.text and turn.text ~= "") and turn.text or (streaming and i == #history and "Thinking..." or "")
+      for _, bl in ipairs(vim.split(body:gsub("\r\n", "\n"), "\n", { plain = true })) do
+        lines[#lines + 1] = bl
+      end
+    end
+  end
+
+  vim.bo[transcript_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(transcript_buf, 0, -1, false, lines)
+  vim.bo[transcript_buf].modifiable = false
+
+  if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
+    pcall(vim.api.nvim_win_set_config, transcript_win, {
+      title = build_header_title(),
+      title_pos = "center",
+    })
+    if scroll_to_end and #lines > 0 then
+      pcall(vim.api.nvim_win_set_cursor, transcript_win, { #lines, 0 })
+    end
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok then
+      ui.update_scrollbar(transcript_win)
+    end
+  end
+  update_input_chrome()
+end
+
+function M.refresh_ui()
+  if is_open() then
+    render_transcript(false)
+  end
+end
+
+local function close_win_pair(restore_origin, opts)
+  opts = opts or {}
+  if is_closing then
+    return
+  end
+  save_draft()
+  is_closing = true
+  pcall(vim.api.nvim_clear_autocmds, { group = "InkstoneAiChatPair" })
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  local tw, iw, ow = transcript_win, input_win, origin_win
+  local cur_win = vim.api.nvim_get_current_win()
+  local cur_was_ours = (cur_win == tw or cur_win == iw or not vim.api.nvim_win_is_valid(cur_win))
+  transcript_win = nil
+  input_win = nil
+  if ui_ok then
+    if tw then ui.close_scrollbar(tw) end
+    if iw then ui.close_scrollbar(iw) end
+  end
+  if iw and vim.api.nvim_win_is_valid(iw) then
+    pcall(vim.api.nvim_win_close, iw, true)
+  end
+  if tw and vim.api.nvim_win_is_valid(tw) then
+    pcall(vim.api.nvim_win_close, tw, true)
+  end
+  if not opts.skip_stopinsert then
+    pcall(vim.cmd.stopinsert)
+  end
+  if restore_origin and cur_was_ours and ow and vim.api.nvim_win_is_valid(ow) then
+    pcall(vim.api.nvim_set_current_win, ow)
+  end
+  is_closing = false
+end
+
+function M.hide()
+  close_win_pair(true)
+end
+
+local function scroll_transcript(delta)
+  if not transcript_win or not vim.api.nvim_win_is_valid(transcript_win) or not transcript_buf then
+    return
+  end
+  vim.api.nvim_win_call(transcript_win, function()
+    local view = vim.fn.winsaveview()
+    local max_l = math.max(1, vim.api.nvim_buf_line_count(transcript_buf))
+    view.topline = math.max(1, math.min(max_l, view.topline + delta))
+    view.lnum = math.max(1, math.min(max_l, view.lnum + delta))
+    vim.fn.winrestview(view)
+  end)
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok then
+    ui.update_scrollbar(transcript_win)
+  end
+end
+
+--- Parse a jumpable path:line or L<line> reference from a transcript line.
+---@param line_text string
+---@param root string|nil
+---@param fallback_bufnr integer|nil
+---@return table|nil { path = string|nil, bufnr = integer|nil, line = integer }
+function M._jump_ref_from_line(line_text, root, fallback_bufnr)
+  if type(line_text) ~= "string" or line_text == "" then
+    return nil
+  end
+  root = platform.normalize(root or vim.fn.getcwd())
+
+  -- Windows drive-letter path:line
+  local wpath, wlnum = line_text:match("(%a:[^%s`'\"%(%)%[%],;:]+):(%d+)")
+  if wpath and wlnum then
+    local norm = platform.normalize(wpath)
+    if vim.fn.filereadable(norm) == 1 then
+      return { path = norm, line = math.max(1, tonumber(wlnum) or 1) }
+    end
+  end
+
+  -- POSIX absolute or relative path:line
+  for cand, lstr in line_text:gmatch("([%w_%-%./]+):(%d+)") do
+    if not cand:match("^https?$") then
+      local abs
+      if cand:sub(1, 1) == "/" then
+        abs = platform.normalize(cand)
+      else
+        abs = platform.normalize(vim.fn.fnamemodify(platform.join(root, cand), ":p"))
+      end
+      local key = platform.path_key(abs)
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(b) then
+          local name = vim.api.nvim_buf_get_name(b)
+          if name ~= "" and platform.path_key(name) == key then
+            return { bufnr = b, path = abs, line = math.max(1, tonumber(lstr) or 1) }
+          end
+        end
+      end
+      if vim.fn.filereadable(abs) == 1 then
+        return { path = abs, line = math.max(1, tonumber(lstr) or 1) }
+      end
+    end
+  end
+
+  -- Fallback L<line> inside active context buffer
+  local lonly = line_text:match("%f[%w]L(%d+)%f[%W]")
+  if lonly and fallback_bufnr and vim.api.nvim_buf_is_valid(fallback_bufnr) then
+    return { bufnr = fallback_bufnr, line = math.max(1, tonumber(lonly) or 1) }
+  end
+  return nil
+end
+
+local function jump_from_transcript()
+  if not transcript_win or not vim.api.nvim_win_is_valid(transcript_win) then
+    return
+  end
+  local sess = ensure_current_session()
+  local line_text = vim.api.nvim_get_current_line()
+  local fallback_buf = sess.active_context and sess.active_context.bufnr or nil
+  local target = M._jump_ref_from_line(line_text, root_for_ctx(sess), fallback_buf)
+  if not target then
+    vim.notify("No readable file:line reference on current line.", vim.log.levels.INFO)
+    return
+  end
+  M.hide()
+  vim.cmd("normal! m'")
+  if target.bufnr and vim.api.nvim_buf_is_valid(target.bufnr) then
+    if vim.api.nvim_get_current_buf() ~= target.bufnr then
+      vim.api.nvim_set_current_buf(target.bufnr)
+    end
+  elseif target.path then
+    local cur = vim.api.nvim_buf_get_name(0)
+    if cur == "" or platform.path_key(cur) ~= platform.path_key(target.path) then
+      vim.cmd("edit " .. vim.fn.fnameescape(target.path))
+    end
+  end
+  local max_l = math.max(1, vim.api.nvim_buf_line_count(0))
+  pcall(vim.api.nvim_win_set_cursor, 0, { math.min(target.line, max_l), 0 })
+  vim.cmd("normal! zz")
+end
+
+local function capture_context(bufnr, opts)
+  local sess = ensure_current_session()
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "" then
+    return sess.active_context
+  end
+  local ft = vim.bo[bufnr].filetype
+  if ft:match("^inkstone_") then
+    return sess.active_context
+  end
+  local start_line, end_line, kind
+  local total = vim.api.nvim_buf_line_count(bufnr)
+  if opts and opts.start_line and opts.end_line then
+    start_line = math.max(1, math.min(total, opts.start_line))
+    end_line = math.max(start_line, math.min(total, opts.end_line))
+    kind = "selection"
+  else
+    local cur_line = 1
+    if vim.api.nvim_get_current_buf() == bufnr then
+      cur_line = vim.api.nvim_win_get_cursor(0)[1]
+    end
+    local sem = ai_context.semantic_range(bufnr, cur_line)
+    start_line = sem.start_line
+    end_line = sem.end_line
+    kind = sem.kind .. (sem.name and (":" .. sem.name) or "")
+  end
+  local path = vim.api.nvim_buf_get_name(bufnr)
+  local root = (host and host.find_root and host.find_root(bufnr)) or platform.normalize(vim.fn.getcwd())
+  local rel = path ~= "" and platform.relative_to(platform.normalize(path), root) or "[unnamed]"
+  return {
+    bufnr = bufnr,
+    root = root,
+    path = path ~= "" and platform.normalize(path) or "[unnamed]",
+    rel_path = rel,
+    ft = ft,
+    start_line = start_line,
+    end_line = end_line,
+    kind = kind,
+  }
+end
+
+function M.cancel()
+  if active_sid then
+    acp.cancel(active_sid)
+  end
+  if streaming then
+    streaming = false
+    active_sid = nil
+    if host and host.set_activity then
+      host.set_activity(nil)
+    end
+    render_transcript(false)
+  end
+end
+
+function M.on_acp_exit()
+  for _, s in ipairs(sessions) do
+    -- Preserve acp_sid for seamless online session/resume on next turn!
+    s.acp_attached = false
+  end
+  active_sid = nil
+  streaming = false
+end
+
+function M.all_sids()
+  local out = {}
+  local seen = {}
+  for _, s in ipairs(sessions) do
+    if s.acp_sid and not seen[s.acp_sid] then
+      seen[s.acp_sid] = true
+      out[#out + 1] = s.acp_sid
+    end
+  end
+  return out
+end
+
+function M.non_custom_sids()
+  local out = {}
+  local seen = {}
+  for _, s in ipairs(sessions) do
+    if not s.model_custom and s.acp_sid and not seen[s.acp_sid] then
+      seen[s.acp_sid] = true
+      out[#out + 1] = s.acp_sid
+    end
+  end
+  return out
+end
+
+function M.sync_default_model(model_id)
+  if type(model_id) ~= "string" or model_id == "" then
+    return
+  end
+  for _, s in ipairs(sessions) do
+    if not s.model_custom then
+      s.model_id = model_id
+    end
+  end
+  M.refresh_ui()
+end
+
+function M.set_session_model(model_id, cb)
+  if type(model_id) ~= "string" or model_id == "" then
+    if cb then cb({ code = -32602, message = "Missing model_id" }) end
+    return
+  end
+  local sess = ensure_current_session()
+  sess.model_id = model_id
+  sess.model_custom = true
+  M.refresh_ui()
+  if not sess.acp_sid or not sess.acp_attached then
+    save_workspace_sessions(loaded_cwd or sess.cwd)
+    if cb then cb(nil, model_id) end
+    return
+  end
+  acp.set_model(sess.acp_sid, model_id, function(err)
+    vim.schedule(function()
+      save_workspace_sessions(loaded_cwd or sess.cwd)
+      M.refresh_ui()
+      if cb then cb(err, not err and model_id or nil) end
+    end)
+  end, { session_only = true })
+end
+
+--- Create a fresh chat session while preserving all existing sessions and history.
+---@param opts table|nil { force = boolean, cwd = string|nil, quiet = boolean|nil }
+---@return table session
+function M.new_session(opts)
+  opts = opts or {}
+  save_draft()
+  if streaming then
+    M.cancel()
+  end
+  local cur = ensure_current_session(opts.cwd)
+  if #cur.history == 0 and not opts.force then
+    render_transcript(false)
+    if not opts.quiet then
+      vim.notify(string.format("Current AI Chat session #%d is already empty.", cur.id), vim.log.levels.INFO)
+    end
+    return cur
+  end
+  local cwd = opts.cwd or root_for_ctx(cur)
+  local nsess = make_session(cwd, cur.active_context)
+  sessions[#sessions + 1] = nsess
+  active_idx = #sessions
+  save_workspace_sessions(loaded_cwd or cwd)
+  sync_input_draft()
+  render_transcript(false)
+  if not opts.quiet then
+    vim.notify(string.format("AI Chat created Session #%d (%d total; press S to switch).", nsess.id, #sessions), vim.log.levels.INFO)
+  end
+  return nsess
+end
+
+--- Switch active chat session by 1-based index or { id = N }.
+---@param idx_or_id integer|table
+---@return boolean
+function M.switch_session(idx_or_id)
+  if #sessions == 0 then
+    return false
+  end
+  save_draft()
+  local target_idx = nil
+  if type(idx_or_id) == "table" and idx_or_id.id then
+    for i, s in ipairs(sessions) do
+      if s.id == idx_or_id.id then
+        target_idx = i
+        break
+      end
+    end
+  elseif type(idx_or_id) == "number" then
+    if idx_or_id >= 1 and idx_or_id <= #sessions then
+      target_idx = idx_or_id
+    end
+  end
+  if not target_idx then
+    return false
+  end
+  if streaming then
+    M.cancel()
+  end
+  active_idx = target_idx
+  save_workspace_sessions(loaded_cwd)
+  sync_input_draft()
+  render_transcript(true)
+  return true
+end
+
+function M.fork_session(idx, cb)
+  save_draft()
+  idx = idx or active_idx
+  local src = sessions[idx]
+  if not src then
+    if cb then cb({ code = -32602, message = "Invalid session index" }, nil) end
+    return nil
+  end
+  local cwd = root_for_ctx(src)
+  local forked = make_session(cwd, src.active_context, src.model_id)
+  forked.model_custom = src.model_custom == true
+  forked.rules_injected = src.rules_injected == true
+  forked.title = fit_width(src.title .. " (fork)", 28)
+  forked.history = vim.deepcopy(src.history)
+  forked.injected_special = vim.deepcopy(src.injected_special or {})
+  for _, tag in ipairs(forked.injected_special) do
+    forked.injected_special_set[tag] = true
+  end
+  forked.injected_files = vim.deepcopy(src.injected_files or {})
+  for _, f in ipairs(forked.injected_files) do
+    forked.injected_files_map[platform.path_key(f.path)] = f
+  end
+  sessions[#sessions + 1] = forked
+  active_idx = #sessions
+
+  local function finish_fork(err)
+    save_workspace_sessions(loaded_cwd or cwd)
+    if is_open() then
+      sync_input_draft()
+      render_transcript(true)
+    end
+    if err then
+      vim.notify("Forked locally (ACP fork unavailable): " .. tostring(err.message or err), vim.log.levels.WARN)
+    else
+      vim.notify(string.format("Forked Session #%d -> #%d", src.id, forked.id), vim.log.levels.INFO)
+    end
+    if cb then cb(nil, forked) end
+  end
+
+  if src.acp_sid and acp.is_available() and acp.capabilities().fork then
+    acp.fork_session(src.acp_sid, cwd, function(err, new_sid)
+      vim.schedule(function()
+        if not err and new_sid then
+          forked.acp_sid = new_sid
+          forked.acp_attached = true
+          acp.set_session_policy(new_sid, { allow_read_tools = true })
+          finish_fork(nil)
+        else
+          finish_fork(err)
+        end
+      end)
+    end)
+  else
+    finish_fork(nil)
+  end
+  return forked
+end
+
+function M.import_remote_session(remote_item, cb)
+  if type(remote_item) ~= "table" or not remote_item.id or remote_item.id == "" then
+    if cb then cb({ code = -32602, message = "Invalid remote session" }, nil) end
+    return
+  end
+  for i, s in ipairs(sessions) do
+    if s.acp_sid == remote_item.id then
+      M.switch_session(i)
+      if cb then cb(nil, s) end
+      return
+    end
+  end
+  local cwd = remote_item.cwd or loaded_cwd or root_for_ctx()
+  local replay = {}
+  local cur_role = nil
+  local cur_buf = {}
+  local function flush_turn()
+    if cur_role and #cur_buf > 0 then
+      replay[#replay + 1] = {
+        role = cur_role,
+        text = table.concat(cur_buf, ""),
+      }
+    end
+    cur_role = nil
+    cur_buf = {}
+  end
+
+  if host and host.set_activity then host.set_activity("loading") end
+  acp.load_session(remote_item.id, cwd, {
+    on_chunk = function(chunk, kind)
+      if chunk == "" then return end
+      if kind == "user_message_chunk" then
+        if cur_role ~= "user" then
+          flush_turn()
+          cur_role = "user"
+        end
+        cur_buf[#cur_buf + 1] = chunk
+      elseif kind == "agent_message_chunk" then
+        if cur_role ~= "assistant" then
+          flush_turn()
+          cur_role = "assistant"
+        end
+        cur_buf[#cur_buf + 1] = chunk
+      end
+    end,
+    on_done = function(err)
+      flush_turn()
+      if host and host.set_activity then host.set_activity(nil) end
+      vim.schedule(function()
+        if err then
+          vim.notify("Failed to import remote session: " .. tostring(err.message or err), vim.log.levels.ERROR)
+          if cb then cb(err, nil) end
+          return
+        end
+        local nsess = make_session(cwd, nil, acp.session_model(remote_item.id))
+        nsess.acp_sid = remote_item.id
+        nsess.acp_attached = true
+        nsess.rules_injected = true
+        nsess.title = fit_width(tostring(remote_item.title or remote_item.id), 28)
+        nsess.history = replay
+        sessions[#sessions + 1] = nsess
+        active_idx = #sessions
+        acp.set_session_policy(remote_item.id, { allow_read_tools = true })
+        save_workspace_sessions(loaded_cwd or cwd)
+        if is_open() then
+          sync_input_draft()
+          render_transcript(true)
+        end
+        vim.notify(string.format("Imported remote session as #%d (%d msg)", nsess.id, #replay), vim.log.levels.INFO)
+        if cb then cb(nil, nsess) end
+      end)
+    end,
+  })
+end
+
+function M.delete_session(idx)
+  save_draft()
+  idx = idx or active_idx
+  if idx < 1 or idx > #sessions then
+    return false
+  end
+  local removed = sessions[idx]
+  if streaming and removed.acp_sid and removed.acp_sid == active_sid then
+    M.cancel()
+  end
+  if removed.acp_sid and removed.acp_attached and acp.capabilities().close then
+    acp.close_session(removed.acp_sid)
+  end
+  table.remove(sessions, idx)
+  if #sessions == 0 then
+    sessions[1] = make_session(removed.cwd, removed.active_context)
+    active_idx = 1
+  else
+    if active_idx > idx then
+      active_idx = active_idx - 1
+    end
+    active_idx = math.max(1, math.min(active_idx, #sessions))
+  end
+  save_workspace_sessions(loaded_cwd or removed.cwd)
+  if is_open() then
+    sync_input_draft()
+    render_transcript(true)
+  end
+  return true
+end
+
+local function close_sessions_manager()
+  local ui_state = sessions_ui
+  if not ui_state then
+    return nil
+  end
+  sessions_ui = nil
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok then
+    ui.close_scrollbar(ui_state.win)
+  end
+  if ui_state.win and vim.api.nvim_win_is_valid(ui_state.win) then
+    pcall(vim.api.nvim_win_close, ui_state.win, true)
+  end
+  if ui_state.origin_win and vim.api.nvim_win_is_valid(ui_state.origin_win) then
+    pcall(vim.api.nvim_set_current_win, ui_state.origin_win)
+  end
+  return ui_state.on_close
+end
+
+local function render_sessions_manager(st)
+  if not st or not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
+    return
+  end
+  ensure_current_session()
+  st.cursor = math.max(1, math.min(st.cursor, #sessions))
+
+  local lines = {
+    string.format("AI Chat Sessions  (%d total)", #sessions),
+    string.rep("─", 68),
+  }
+  for i, s in ipairs(sessions) do
+    local active_mark = (i == active_idx) and "●" or " "
+    local cur_mark = (i == st.cursor) and "▸" or " "
+    local turns = math.floor(#s.history / 2)
+    local acp_tag = (s.acp_sid and s.acp_attached) and "live" or (s.acp_sid and "saved" or "new")
+    local mlabel = session_model_label(s)
+    local title = fit_width(s.title, 24)
+    lines[#lines + 1] = string.format(
+      "%s %s #%-2d  %-24s  [%-9s]  %2d turn(s)  %s  [%s]",
+      cur_mark, active_mark, s.id, title, mlabel, turns, s.created_at or "", acp_tag
+    )
+  end
+  lines[#lines + 1] = ""
+  if st.pending_delete_id then
+    lines[#lines + 1] = string.format("⚠ 再按 d 确认删除会话 #%d，按其他键取消", st.pending_delete_id)
+  else
+    lines[#lines + 1] = "<CR>: 切换 · n: 新建 · f: 分叉 · L: 导入远端 · d: 确认删除 · D: 直接删除 · q: 返回"
+  end
+
+  vim.bo[st.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
+  vim.bo[st.buf].modifiable = false
+
+  if st.win and vim.api.nvim_win_is_valid(st.win) then
+    pcall(vim.api.nvim_win_set_cursor, st.win, { 2 + st.cursor, 0 })
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok then
+      ui.update_scrollbar(st.win)
+    end
+  end
+end
+
+--- Open interactive floating manager to create, switch, or delete chat sessions.
+---@param opts table|nil { on_close = function|nil, reopen_chat = boolean|nil }
+function M.open_sessions_manager(opts)
+  opts = opts or {}
+  ensure_current_session()
+  close_sessions_manager()
+
+  local origin_win = vim.api.nvim_get_current_win()
+  local ui = require("inkstone.plugins.ui")
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].filetype = "inkstone_ai_sessions"
+  vim.bo[buf].modifiable = false
+
+  local width = math.min(92, math.max(68, vim.o.columns - 8))
+  local height = math.min(20, math.max(9, #sessions + 6))
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+    style = "minimal",
+    border = "rounded",
+    title = " AI Chat Sessions ",
+    title_pos = "center",
+  })
+  vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[win].wrap = false
+  vim.wo[win].cursorline = true
+
+  local st = {
+    buf = buf,
+    win = win,
+    origin_win = origin_win,
+    cursor = active_idx,
+    pending_delete_id = nil,
+    on_close = opts.on_close,
+    reopen_chat = opts.reopen_chat,
+  }
+  sessions_ui = st
+
+  local function clear_confirm()
+    if st.pending_delete_id then
+      st.pending_delete_id = nil
+      render_sessions_manager(st)
+      pcall(vim.api.nvim_echo, { { "[AI] 已取消删除确认", "Comment" } }, false, {})
+    end
+  end
+
+  ui.lock_float_keys(buf, {
+    mode = "strict",
+    on_fallback = function()
+      clear_confirm()
+    end,
+  })
+
+  local function finish(do_reopen)
+    local cb = close_sessions_manager()
+    if cb then
+      pcall(cb)
+    elseif do_reopen then
+      M.open({ focus = "input", keep_context = true, start_insert = false })
+    end
+  end
+
+  local function move(delta)
+    st.pending_delete_id = nil
+    st.cursor = st.cursor + delta
+    if st.cursor < 1 then st.cursor = #sessions end
+    if st.cursor > #sessions then st.cursor = 1 end
+    render_sessions_manager(st)
+  end
+
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("n", "q", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    finish(st.reopen_chat)
+  end, o)
+  vim.keymap.set("n", "<Esc>", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    finish(st.reopen_chat)
+  end, o)
+  vim.keymap.set("n", "<C-c>", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    finish(st.reopen_chat)
+  end, o)
+  vim.keymap.set("n", "j", function() move(1) end, o)
+  vim.keymap.set("n", "<Down>", function() move(1) end, o)
+  vim.keymap.set("n", "<C-n>", function() move(1) end, o)
+  vim.keymap.set("n", "k", function() move(-1) end, o)
+  vim.keymap.set("n", "<Up>", function() move(-1) end, o)
+  vim.keymap.set("n", "<C-p>", function() move(-1) end, o)
+  vim.keymap.set("n", "<CR>", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    M.switch_session(st.cursor)
+    finish(true)
+  end, o)
+  vim.keymap.set("n", "n", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    M.new_session({ force = true })
+    finish(true)
+  end, o)
+  vim.keymap.set("n", "N", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    M.new_session({ force = true })
+    finish(true)
+  end, o)
+  vim.keymap.set("n", "f", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    M.fork_session(st.cursor, function()
+      finish(true)
+    end)
+  end, o)
+  vim.keymap.set("n", "L", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    local cwd = loaded_cwd or root_for_ctx()
+    close_sessions_manager()
+    local picker = require("inkstone.plugins.picker")
+    local pstate = picker.open({
+      title = "Import Remote ACP Sessions",
+      preview = false,
+      items = {},
+      loading = true,
+      on_choice = function(choice)
+        M.import_remote_session(choice.remote, function()
+          M.open({ focus = "input", keep_context = true, start_insert = false })
+        end)
+      end,
+      on_cancel = function()
+        M.open_sessions_manager({ reopen_chat = st.reopen_chat, on_close = st.on_close })
+      end,
+    })
+    acp.list_sessions(cwd, function(err, list)
+      vim.schedule(function()
+        if err then
+          vim.notify("Failed to list remote sessions: " .. tostring(err.message or err), vim.log.levels.ERROR)
+          if picker._active() == pstate then picker.close() end
+          return
+        end
+        local items = {}
+        for _, r in ipairs(list or {}) do
+          items[#items + 1] = {
+            remote = r,
+            display = string.format("%-32s  %s  (%s)", fit_width(r.title, 32), tostring(r.updated_at or ""), r.id:sub(1, 8)),
+          }
+        end
+        if picker._active() == pstate then
+          picker.set_items(pstate, items)
+        end
+      end)
+    end)
+  end, o)
+  vim.keymap.set("n", "d", function()
+    local target = sessions[st.cursor]
+    if not target then return end
+    if st.pending_delete_id == target.id then
+      st.pending_delete_id = nil
+      M.delete_session(st.cursor)
+      st.cursor = math.max(1, math.min(st.cursor, #sessions))
+      render_sessions_manager(st)
+      return
+    end
+    st.pending_delete_id = target.id
+    render_sessions_manager(st)
+    pcall(vim.api.nvim_echo, {
+      { string.format("[AI] 确认删除会话 #%d (%s)？再按 d 确认，其他键取消", target.id, target.title), "WarningMsg" },
+    }, false, {})
+  end, o)
+  vim.keymap.set("n", "D", function()
+    if st.pending_delete_id then clear_confirm(); return end
+    if M.delete_session(st.cursor) then
+      st.cursor = math.max(1, math.min(st.cursor, #sessions))
+      render_sessions_manager(st)
+    end
+  end, o)
+
+  vim.api.nvim_create_autocmd("BufLeave", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if sessions_ui == st then
+        vim.schedule(function()
+          if sessions_ui == st then
+            close_sessions_manager()
+          end
+        end)
+      end
+    end,
+  })
+
+  render_sessions_manager(st)
+  return st
+end
+
+local function close_files_viewer()
+  local ui_state = files_ui
+  if not ui_state then
+    return nil
+  end
+  files_ui = nil
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok then
+    ui.close_scrollbar(ui_state.win)
+  end
+  if ui_state.win and vim.api.nvim_win_is_valid(ui_state.win) then
+    pcall(vim.api.nvim_win_close, ui_state.win, true)
+  end
+  if ui_state.origin_win and vim.api.nvim_win_is_valid(ui_state.origin_win) then
+    pcall(vim.api.nvim_set_current_win, ui_state.origin_win)
+  end
+  return ui_state.on_close
+end
+
+local function render_files_viewer(st)
+  if not st or not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
+    return
+  end
+  local sess = ensure_current_session()
+  local items = sess.injected_files or {}
+  local lines = {
+    string.format("AI Chat #%d — 已注入文件 (%d 个)", sess.id, #items),
+    string.rep("─", 78),
+  }
+  if #items == 0 then
+    lines[#lines + 1] = "  （当前会话尚未注入任何文件；在输入框按 <C-x> 可插入 @file）"
+    st.cursor = 1
+  else
+    st.cursor = math.max(1, math.min(st.cursor, #items))
+    for i, it in ipairs(items) do
+      local cur_mark = (i == st.cursor) and "▸" or " "
+      local turn_strs = {}
+      for _, tn in ipairs(it.turns or {}) do
+        turn_strs[#turn_strs + 1] = "#" .. tostring(tn)
+      end
+      local turns_label = #turn_strs > 0 and ("turns: " .. table.concat(turn_strs, ",")) or ""
+      local src_label = string.format("[%s %s]", it.source or "@file", it.range or "full")
+      local tok_label = string.format("~%d tok", ai_context.estimate_tokens(it.chars or 0))
+      lines[#lines + 1] = string.format(
+        "%s %2d. %-30s %-18s %-8s %s",
+        cur_mark, i, fit_width(it.rel or it.path, 30), src_label, tok_label, turns_label
+      )
+    end
+  end
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = "j/k 移动 · <CR> 跳转到文件 · q/<Esc> 返回对话"
+
+  vim.bo[st.buf].modifiable = true
+  vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
+  vim.bo[st.buf].modifiable = false
+
+  if st.win and vim.api.nvim_win_is_valid(st.win) then
+    local row = (#items > 0) and (2 + st.cursor) or 3
+    pcall(vim.api.nvim_win_set_cursor, st.win, { row, 0 })
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok then
+      ui.update_scrollbar(st.win)
+    end
+  end
+end
+
+--- Open floating viewer listing all files injected into the active chat session.
+---@param opts table|nil { reopen_chat = boolean|nil, on_close = function|nil }
+function M.open_files_viewer(opts)
+  opts = opts or {}
+  local sess = ensure_current_session()
+  close_files_viewer()
+
+  local origin_win = vim.api.nvim_get_current_win()
+  local ui = require("inkstone.plugins.ui")
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].filetype = "inkstone_ai_files"
+  vim.bo[buf].modifiable = false
+
+  local items = sess.injected_files or {}
+  local width = math.min(92, math.max(64, vim.o.columns - 8))
+  local height = math.min(20, math.max(8, #items + 5))
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
+    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+    style = "minimal",
+    border = "rounded",
+    title = string.format(" AI Chat #%d — 已注入文件 (%d) ", sess.id, #items),
+    title_pos = "center",
+  })
+  vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[win].wrap = false
+  vim.wo[win].cursorline = true
+
+  local st = {
+    buf = buf,
+    win = win,
+    origin_win = origin_win,
+    cursor = 1,
+    reopen_chat = opts.reopen_chat,
+    on_close = opts.on_close,
+  }
+  files_ui = st
+
+  ui.lock_float_keys(buf, { mode = "strict" })
+
+  local function finish(do_reopen)
+    local cb = close_files_viewer()
+    if cb then
+      pcall(cb)
+    elseif do_reopen then
+      M.open({ focus = "input", keep_context = true, start_insert = false })
+    end
+  end
+
+  local function move(delta)
+    local cur_items = ensure_current_session().injected_files or {}
+    if #cur_items == 0 then return end
+    st.cursor = st.cursor + delta
+    if st.cursor < 1 then st.cursor = #cur_items end
+    if st.cursor > #cur_items then st.cursor = 1 end
+    render_files_viewer(st)
+  end
+
+  local function jump_selected()
+    local cur_items = ensure_current_session().injected_files or {}
+    local target = cur_items[st.cursor]
+    if not target or not target.path or target.path == "" then
+      return
+    end
+    close_files_viewer()
+    vim.cmd("normal! m'")
+    local key = platform.path_key(target.path)
+    local found_buf = nil
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(b) then
+        local name = vim.api.nvim_buf_get_name(b)
+        if name ~= "" and platform.path_key(name) == key then
+          found_buf = b
+          break
+        end
+      end
+    end
+    if found_buf then
+      if vim.api.nvim_get_current_buf() ~= found_buf then
+        vim.api.nvim_set_current_buf(found_buf)
+      end
+    elseif vim.fn.filereadable(target.path) == 1 then
+      vim.cmd("edit " .. vim.fn.fnameescape(target.path))
+    else
+      vim.notify("File not readable: " .. tostring(target.path), vim.log.levels.WARN)
+      return
+    end
+    local max_l = math.max(1, vim.api.nvim_buf_line_count(0))
+    pcall(vim.api.nvim_win_set_cursor, 0, { math.min(target.start_line or 1, max_l), 0 })
+    vim.cmd("normal! zz")
+  end
+
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("n", "q", function() finish(st.reopen_chat) end, o)
+  vim.keymap.set("n", "<Esc>", function() finish(st.reopen_chat) end, o)
+  vim.keymap.set("n", "<C-c>", function() finish(st.reopen_chat) end, o)
+  vim.keymap.set("n", "j", function() move(1) end, o)
+  vim.keymap.set("n", "<Down>", function() move(1) end, o)
+  vim.keymap.set("n", "<C-n>", function() move(1) end, o)
+  vim.keymap.set("n", "k", function() move(-1) end, o)
+  vim.keymap.set("n", "<Up>", function() move(-1) end, o)
+  vim.keymap.set("n", "<C-p>", function() move(-1) end, o)
+  vim.keymap.set("n", "<CR>", jump_selected, o)
+
+  vim.api.nvim_create_autocmd("BufLeave", {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if files_ui == st then
+        vim.schedule(function()
+          if files_ui == st then
+            close_files_viewer()
+          end
+        end)
+      end
+    end,
+  })
+
+  render_files_viewer(st)
+  return st
+end
+
+function M.send(question, opts)
+  opts = opts or {}
+  if type(question) ~= "string" or vim.trim(question) == "" then
+    return
+  end
+  if not acp.is_available() then
+    vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
+    return
+  end
+  if not is_open() then
+    M.open(opts)
+  end
+  if streaming and active_sid then
+    acp.cancel(active_sid)
+  end
+
+  local sess = ensure_current_session()
+  local ctx = sess.active_context
+  local root = root_for_ctx(sess)
+  local parsed = ai_context.parse_mentions(question, root)
+  local already_injected = sess.acp_sid ~= nil and sess.rules_injected == true
+  local is_first_turn = #sess.history == 0
+
+  if is_first_turn then
+    local clean_title = vim.trim(question:gsub("[\r\n]+", " "))
+    sess.title = fit_width(clean_title, 28)
+  end
+
+  -- Only record code/file tags in the conversation turn itself; non-file special
+  -- context (Rules/RepoMap/LSP/@diff/@buffers/@tree/...) is shown in the bottom footer.
+  local file_tags = {}
+  local file_tag_seen = {}
+  local function push_file_tag(tag)
+    if tag and not file_tag_seen[tag] then
+      file_tag_seen[tag] = true
+      file_tags[#file_tags + 1] = tag
+    end
+  end
+  if ctx and ctx.rel_path and is_first_turn then
+    push_file_tag(string.format("%s:%d-%d", ctx.rel_path, ctx.start_line, ctx.end_line))
+  end
+  for _, it in ipairs(parsed.items) do
+    if it.kind == "file" then
+      push_file_tag(it.label)
+    end
+  end
+  for _, it in ipairs(ai_context.tray_items()) do
+    if it.kind == "file" then
+      push_file_tag(it.label)
+    end
+  end
+
+  sess.history[#sess.history + 1] = {
+    role = "user",
+    text = question,
+    tags = file_tags,
+  }
+  local model_label = session_model_label(sess)
+  sess.history[#sess.history + 1] = {
+    role = "assistant",
+    text = "",
+    model = model_label,
+  }
+  local reply_idx = #sess.history
+  local turn_num = math.floor(reply_idx / 2)
+  local target_sess = sess
+  streaming = true
+  render_transcript(true)
+  if host and host.set_activity then
+    host.set_activity("asking")
+  end
+
+  ai_context.build_bundle({
+    bufnr = ctx and ctx.bufnr or nil,
+    root = root,
+    start_line = ctx and ctx.start_line or 1,
+    end_line = ctx and ctx.end_line or 1,
+    mode = "ask",
+    extra_mentions = parsed.items,
+    include_tray = true,
+    include_rules = not already_injected,
+    include_repo_map = not already_injected,
+    include_lsp = is_first_turn or #parsed.items > 0,
+    include_header = is_first_turn,
+    diag_ns = host and host.diag_ns or nil,
+  }, function(bundle)
+    if bundle and bundle.special_injected then
+      record_special_context(target_sess, bundle.special_injected)
+    end
+    if bundle and bundle.injected_files then
+      for _, f in ipairs(bundle.injected_files) do
+        record_injected_file(target_sess, {
+          path = f.path,
+          rel = f.rel,
+          range = "full",
+          start_line = 1,
+          source = "@file",
+          turn = turn_num,
+          chars = f.chars,
+        })
+      end
+    end
+    local parts = {
+      "You are a senior software engineer inside Neovim. Answer concisely in Chinese.",
+      "You may use read-only file/search tools to inspect related code when helpful, but do NOT edit files or run mutating commands.",
+      "When citing code locations, prefer `path:line` format so the user can jump directly.",
+      "",
+      "Question: " .. question,
+    }
+    if bundle and bundle.text ~= "" then
+      parts[#parts + 1] = "\n--- Context Bundle ---\n" .. bundle.text
+    end
+    if ctx and ctx.bufnr and vim.api.nvim_buf_is_valid(ctx.bufnr) and (is_first_turn or opts.force_code_context) then
+      local lines = vim.api.nvim_buf_get_lines(ctx.bufnr, ctx.start_line - 1, ctx.end_line, false)
+      local numbered = {}
+      for i, l in ipairs(lines) do
+        numbered[i] = string.format("%4d | %s", ctx.start_line + i - 1, l)
+      end
+      local code_block = table.concat(numbered, "\n")
+      record_injected_file(target_sess, {
+        path = ctx.path,
+        rel = ctx.rel_path,
+        range = string.format("L%d-L%d", ctx.start_line, ctx.end_line),
+        start_line = ctx.start_line,
+        source = "active",
+        turn = turn_num,
+        chars = #code_block,
+      })
+      parts[#parts + 1] = string.format(
+        "\nActive Code (%s:%d-%d, scope=%s):\n```%s\n%s\n```",
+        ctx.path, ctx.start_line, ctx.end_line, ctx.kind or "window", ctx.ft or "", code_block
+      )
+    end
+    local prompt = table.concat(parts, "\n")
+
+    local function run_on_sid(sid, recap_text)
+      active_sid = sid
+      target_sess.acp_sid = sid
+      target_sess.acp_attached = true
+      target_sess.rules_injected = true
+      target_sess.updated_at = os.time()
+      acp.set_session_policy(sid, { allow_read_tools = true })
+      local final_prompt = (recap_text and recap_text ~= "") and (recap_text .. "\n\n" .. prompt) or prompt
+      local acc = ""
+      acp.prompt(sid, final_prompt, {
+        on_chunk = function(chunk, kind)
+          if kind ~= "agent_message_chunk" or chunk == "" then
+            return
+          end
+          acc = acc .. chunk
+          if target_sess.history[reply_idx] then
+            target_sess.history[reply_idx].text = acc
+          end
+          vim.schedule(function()
+            if ensure_current_session() == target_sess then
+              render_transcript(true)
+            end
+          end)
+        end,
+        on_done = function(perr, full_text)
+          active_sid = nil
+          streaming = false
+          target_sess.updated_at = os.time()
+          if host and host.set_activity then host.set_activity(nil) end
+          if target_sess.history[reply_idx] then
+            if perr then
+              target_sess.history[reply_idx].text = (acc ~= "" and (acc .. "\n\n") or "")
+                .. "Error: " .. tostring(perr.message or perr)
+            elseif acc == "" and full_text and full_text ~= "" then
+              target_sess.history[reply_idx].text = full_text
+            end
+            target_sess.history[reply_idx].model = session_model_label(target_sess)
+          end
+          save_workspace_sessions(loaded_cwd or root)
+          vim.schedule(function()
+            if ensure_current_session() == target_sess then
+              render_transcript(true)
+            end
+          end)
+        end,
+      })
+    end
+
+    if target_sess.acp_sid and target_sess.acp_attached then
+      run_on_sid(target_sess.acp_sid, nil)
+      return
+    end
+    if target_sess.acp_sid and not target_sess.acp_attached and host.attach_chat_session then
+      host.attach_chat_session(root, target_sess.acp_sid, target_sess.model_id, function(aerr, sid, mode)
+        if aerr then
+          streaming = false
+          active_sid = nil
+          if host and host.set_activity then host.set_activity(nil) end
+          if target_sess.history[reply_idx] then
+            target_sess.history[reply_idx].text = "Error: " .. tostring(aerr.message or aerr)
+          end
+          if ensure_current_session() == target_sess then
+            render_transcript(true)
+          end
+          return
+        end
+        local recap = (mode == "fallback") and build_local_recap(target_sess.history) or nil
+        run_on_sid(sid, recap)
+      end)
+      return
+    end
+    host.new_chat_session(root, target_sess.model_id, function(serr, sid)
+      if serr then
+        streaming = false
+        active_sid = nil
+        if host and host.set_activity then host.set_activity(nil) end
+        if target_sess.history[reply_idx] then
+          target_sess.history[reply_idx].text = "Error: " .. tostring(serr.message or serr)
+        end
+        if ensure_current_session() == target_sess then
+          render_transcript(true)
+        end
+        return
+      end
+      local recap = (#target_sess.history > 2) and build_local_recap(target_sess.history) or nil
+      run_on_sid(sid, recap)
+    end)
+  end)
+end
+
+local function attach_file_inline(saved_text)
+  local root = root_for_ctx()
+  close_win_pair(false, { skip_stopinsert = true })
+  vim.schedule(function()
+    require("inkstone.plugins.picker").files({
+      title = "Insert @file (<Tab>: 多选, <CR>: 确认)",
+      cwd = root,
+      multi = true,
+      start_insert = true,
+      on_choices = function(choices)
+        local next_text = saved_text or ""
+        local existing = {}
+        for tok in next_text:gmatch("@([%w_%-%./\\:]+)") do
+          existing[tok] = true
+        end
+        for _, choice in ipairs(choices or {}) do
+          local rel = type(choice) == "string" and choice or choice.path
+          if rel and rel ~= "" and not existing[rel] then
+            existing[rel] = true
+            local prefix = (next_text ~= "" and not next_text:match("%s$")) and " " or ""
+            next_text = next_text .. prefix .. "@" .. rel
+          end
+        end
+        if next_text ~= "" and not next_text:match("%s$") then
+          next_text = next_text .. " "
+        end
+        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = next_text })
+      end,
+      on_cancel = function()
+        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = saved_text or "" })
+      end,
+    })
+  end)
+end
+
+function M.open(opts)
+  opts = opts or {}
+  if not acp.is_available() then
+    vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
+    return
+  end
+  local cur_buf = opts.bufnr or vim.api.nvim_get_current_buf()
+  if not opts.keep_context and vim.api.nvim_buf_is_valid(cur_buf)
+    and vim.bo[cur_buf].buftype == "" and not vim.bo[cur_buf].filetype:match("^inkstone_") then
+    local target_root = (host and host.find_root and host.find_root(cur_buf)) or platform.normalize(vim.fn.getcwd())
+    load_workspace_sessions(target_root)
+  elseif not loaded_cwd then
+    load_workspace_sessions(vim.fn.getcwd())
+  end
+  local sess = ensure_current_session()
+  if not is_open() then
+    local cur_win = vim.api.nvim_get_current_win()
+    if vim.bo[cur_buf].buftype == "" and not vim.bo[cur_buf].filetype:match("^inkstone_") then
+      origin_win = cur_win
+    end
+    if not opts.keep_context then
+      sess.active_context = capture_context(cur_buf, opts)
+      if sess.active_context and sess.active_context.root then
+        sess.cwd = sess.active_context.root
+      end
+    end
+  elseif opts.refresh_context then
+    sess.active_context = capture_context(cur_buf, opts)
+  end
+
+  close_win_pair(false, { skip_stopinsert = opts.start_insert == true })
+
+  local total_w = math.min(106, math.max(56, vim.o.columns - 8))
+  local total_h = math.min(34, math.max(12, math.floor(vim.o.lines * 0.78)))
+  local input_h = 1
+  local transcript_h = math.max(6, total_h - input_h - 4)
+  local start_col = math.max(0, math.floor((vim.o.columns - total_w) / 2))
+  local start_row = math.max(0, math.floor((vim.o.lines - (transcript_h + input_h + 4)) / 2))
+  last_width = total_w
+
+  transcript_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[transcript_buf].bufhidden = "wipe"
+  vim.bo[transcript_buf].filetype = "markdown"
+  vim.bo[transcript_buf].modifiable = false
+
+  input_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[input_buf].bufhidden = "wipe"
+  if opts.prefill ~= nil then
+    sess.draft = opts.prefill
+  end
+  if sess.draft and sess.draft ~= "" then
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { sess.draft })
+  end
+
+  transcript_win = vim.api.nvim_open_win(transcript_buf, false, {
+    relative = "editor",
+    row = start_row,
+    col = start_col,
+    width = total_w,
+    height = transcript_h,
+    style = "minimal",
+    border = "rounded",
+    title = build_header_title(),
+    title_pos = "center",
+  })
+  vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[transcript_win].wrap = true
+  vim.wo[transcript_win].linebreak = true
+  vim.wo[transcript_win].breakindent = true
+  vim.w[transcript_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+
+  local focus_input = opts.focus ~= "transcript"
+  input_win = vim.api.nvim_open_win(input_buf, focus_input, {
+    relative = "editor",
+    row = start_row + transcript_h + 2,
+    col = start_col,
+    width = total_w,
+    height = input_h,
+    style = "minimal",
+    border = "rounded",
+    title = build_input_title(),
+    title_pos = "left",
+    footer = { { build_context_footer(sess, total_w), "FloatFooter" } },
+    footer_pos = "left",
+  })
+  vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+
+  if not focus_input and vim.api.nvim_win_is_valid(transcript_win) then
+    vim.api.nvim_set_current_win(transcript_win)
+  end
+
+  local ui = require("inkstone.plugins.ui")
+  ui.lock_float_keys(transcript_buf, { mode = "readonly" })
+  ui.lock_float_keys(input_buf, { mode = "strict" })
+  ui.attach_readline(input_buf)
+
+  local function submit_input()
+    if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then
+      return
+    end
+    local text = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+    if vim.trim(text) == "" then
+      return
+    end
+    ensure_current_session().draft = ""
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { "" })
+    pcall(vim.api.nvim_win_set_cursor, input_win, { 1, 0 })
+    M.send(text, { force_code_context = false })
+  end
+
+  local function focus_input_insert()
+    if input_win and vim.api.nvim_win_is_valid(input_win) then
+      vim.api.nvim_set_current_win(input_win)
+      local line = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #line })
+      vim.cmd.startinsert({ bang = true })
+    end
+  end
+
+  local function toggle_focus()
+    if not is_open() then return end
+    if vim.api.nvim_get_current_win() == input_win then
+      pcall(vim.cmd.stopinsert)
+      if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
+        vim.api.nvim_set_current_win(transcript_win)
+      end
+    else
+      if input_win and vim.api.nvim_win_is_valid(input_win) then
+        vim.api.nvim_set_current_win(input_win)
+      end
+    end
+  end
+
+  local function open_tray_action()
+    local cur_sess = ensure_current_session()
+    close_win_pair(false)
+    ai_context.open_tray({
+      bufnr = cur_sess.active_context and cur_sess.active_context.bufnr or nil,
+      root = root_for_ctx(cur_sess),
+      diag_ns = host and host.diag_ns or nil,
+      on_close = function()
+        M.open({ focus = "input", keep_context = true, start_insert = false })
+      end,
+    })
+  end
+
+  local function open_files_action()
+    close_win_pair(false)
+    M.open_files_viewer({ reopen_chat = true })
+  end
+
+  local function switch_model_action()
+    local target_sess = ensure_current_session()
+    local function reopen_chat()
+      M.open({ focus = "input", keep_context = true, start_insert = false })
+    end
+    close_win_pair(false)
+    if host and host.select_model then
+      host.select_model({
+        current_model = session_model_id(target_sess),
+        title = string.format("AI Model for Session #%d (Fast: Helium / Expert: Neon·Opus)", target_sess.id),
+        on_select = function(model)
+          target_sess.model_id = model.id
+          target_sess.model_custom = true
+          if target_sess.acp_sid then
+            acp.set_model(target_sess.acp_sid, model.id, function(err)
+              vim.schedule(function()
+                M.refresh_ui()
+                if err then
+                  vim.notify("Failed to switch session model: " .. tostring(err.message or err), vim.log.levels.ERROR)
+                else
+                  vim.notify(string.format("Session #%d model set to: %s (%s)", target_sess.id, model.name, model.id), vim.log.levels.INFO)
+                end
+              end)
+            end, { session_only = true })
+          else
+            vim.notify(string.format("Session #%d model set to: %s (%s)", target_sess.id, model.name, model.id), vim.log.levels.INFO)
+          end
+          reopen_chat()
+        end,
+        on_cancel = reopen_chat,
+      })
+    else
+      reopen_chat()
+    end
+  end
+
+  local function open_sessions_action()
+    close_win_pair(false)
+    M.open_sessions_manager({ reopen_chat = true })
+  end
+
+  local function bind_common_normal(buf)
+    local o = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set("n", "q", M.hide, o)
+    vim.keymap.set("n", "<Esc>", M.hide, o)
+    vim.keymap.set("n", "<C-c>", function()
+      if streaming then
+        M.cancel()
+      else
+        M.hide()
+      end
+    end, o)
+    vim.keymap.set("n", "<Tab>", toggle_focus, o)
+    vim.keymap.set("n", "i", focus_input_insert, o)
+    vim.keymap.set("n", "a", focus_input_insert, o)
+    vim.keymap.set("n", "/", focus_input_insert, o)
+    vim.keymap.set("n", "N", function() M.new_session() end, o)
+    vim.keymap.set("n", "S", open_sessions_action, o)
+    vim.keymap.set("n", "F", open_files_action, o)
+    vim.keymap.set("n", "M", switch_model_action, o)
+    vim.keymap.set("n", "C", open_tray_action, o)
+  end
+
+  bind_common_normal(input_buf)
+  bind_common_normal(transcript_buf)
+
+  local io_opts = { buffer = input_buf, silent = true, nowait = true }
+  vim.keymap.set({ "i", "n" }, "<CR>", submit_input, io_opts)
+  vim.keymap.set("i", "<Esc>", "<C-\\><C-n>", io_opts)
+  vim.keymap.set("i", "<C-c>", function()
+    if streaming then
+      M.cancel()
+    else
+      M.hide()
+    end
+  end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_transcript(8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<A-j>", function() scroll_transcript(8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<PageDown>", function() scroll_transcript(8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<M-k>", function() scroll_transcript(-8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<A-k>", function() scroll_transcript(-8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<PageUp>", function() scroll_transcript(-8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<C-x>", function()
+    local line = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+    attach_file_inline(line)
+  end, io_opts)
+
+  local to_opts = { buffer = transcript_buf, silent = true, nowait = true }
+  vim.keymap.set("n", "<CR>", jump_from_transcript, to_opts)
+  vim.keymap.set("n", "gf", jump_from_transcript, to_opts)
+
+  vim.api.nvim_create_autocmd({ "InsertEnter", "InsertLeave" }, {
+    buffer = input_buf,
+    callback = function()
+      vim.schedule(update_input_chrome)
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+    buffer = input_buf,
+    callback = function()
+      save_draft()
+    end,
+  })
+
+  local pair_group = vim.api.nvim_create_augroup("InkstoneAiChatPair", { clear = true })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = pair_group,
+    callback = function(ev)
+      local closed = tonumber(ev.match)
+      if not is_closing and (closed == transcript_win or closed == input_win) then
+        vim.schedule(function()
+          close_win_pair(true)
+        end)
+      end
+    end,
+  })
+
+  render_transcript(#sess.history > 0)
+  if host and host.warm_up then
+    host.warm_up()
+  end
+
+  if opts.question and vim.trim(opts.question) ~= "" then
+    pcall(vim.cmd.stopinsert)
+    M.send(opts.question, { force_code_context = true })
+  elseif opts.start_insert == true then
+    if #vim.api.nvim_list_uis() > 0 then
+      focus_input_insert()
+    end
+  else
+    pcall(vim.cmd.stopinsert)
+    update_input_chrome()
+  end
+end
+
+function M.setup(bridge)
+  host = bridge
+end
+
+function M.flush()
+  save_draft()
+  if loaded_cwd and #sessions > 0 then
+    save_workspace_sessions(loaded_cwd)
+  end
+end
+
+function M.reload_workspace(cwd)
+  load_workspace_sessions(cwd, { force = true, skip_save = true })
+  if is_open() then
+    sync_input_draft()
+    render_transcript(true)
+  end
+end
+
+function M.clear_persisted_store(cwd)
+  local path = store_path_for(cwd or loaded_cwd or vim.fn.getcwd())
+  if vim.fn.filereadable(path) == 1 then
+    pcall(vim.fn.delete, path)
+  end
+end
+
+M.get_transcript_buf = function() return (transcript_buf and vim.api.nvim_buf_is_valid(transcript_buf)) and transcript_buf or nil end
+M.get_transcript_win = function() return (transcript_win and vim.api.nvim_win_is_valid(transcript_win)) and transcript_win or nil end
+M.get_input_buf = function() return (input_buf and vim.api.nvim_buf_is_valid(input_buf)) and input_buf or nil end
+M.get_input_win = function() return (input_win and vim.api.nvim_win_is_valid(input_win)) and input_win or nil end
+M.get_footer_text = function() return build_context_footer(ensure_current_session(), last_width) end
+M._sessions_ui = function() return sessions_ui end
+M._files_ui = function() return files_ui end
+M._store_path = store_path_for
+M._store_dir = store_dir
+M.get_state = function()
+  local sess = ensure_current_session()
+  local summaries = {}
+  for i, s in ipairs(sessions) do
+    summaries[i] = {
+      id = s.id,
+      title = s.title,
+      history_count = #s.history,
+      acp_sid = s.acp_sid,
+      model_id = session_model_id(s),
+      model_custom = s.model_custom == true,
+      draft = s.draft,
+      active = (i == active_idx),
+    }
+  end
+  local files_copy = {}
+  for i, f in ipairs(sess.injected_files or {}) do
+    files_copy[i] = {
+      path = f.path,
+      rel = f.rel,
+      range = f.range,
+      start_line = f.start_line,
+      source = f.source,
+      chars = f.chars,
+      turns = vim.deepcopy(f.turns or {}),
+    }
+  end
+  return {
+    open = is_open(),
+    streaming = streaming,
+    session_count = #sessions,
+    active_idx = active_idx,
+    active_session_id = sess.id,
+    active_acp_sid = sess.acp_sid,
+    active_model = session_model_id(sess),
+    draft = sess.draft or "",
+    history_count = #sess.history,
+    history = vim.deepcopy(sess.history),
+    injected_special = vim.deepcopy(sess.injected_special),
+    injected_files = files_copy,
+    active_context = sess.active_context and vim.deepcopy(sess.active_context) or nil,
+    sessions = summaries,
+  }
+end
+
+return M

@@ -49,6 +49,8 @@ local function close_active()
   end
   local s = active
   active = nil
+  local on_cancel = s.on_cancel
+  s.on_cancel = nil
   if s.timer then
     s.timer:stop()
     s.timer:close()
@@ -64,6 +66,9 @@ local function close_active()
   pcall(vim.cmd.stopinsert)
   if s.origin_win and vim.api.nvim_win_is_valid(s.origin_win) then
     pcall(vim.api.nvim_set_current_win, s.origin_win)
+  end
+  if on_cancel then
+    pcall(on_cancel)
   end
 end
 
@@ -182,9 +187,19 @@ local function render_results(s)
   end
   local max_render = math.min(#s.filtered, 200)
   local lines = {}
+  local selected_rows = {}
   for i = 1, max_render do
     local item = s.filtered[i]
-    lines[i] = s.format(item)
+    local text = s.format(item)
+    if s.multi then
+      local is_sel = s.selected_set[text] == true
+      if is_sel then
+        selected_rows[i] = true
+      end
+      lines[i] = (is_sel and "● " or "  ") .. text
+    else
+      lines[i] = text
+    end
   end
   if #lines == 0 then
     lines = { s.loading and "  Loading..." or "  (no matches)" }
@@ -197,11 +212,18 @@ local function render_results(s)
 
   if #s.filtered > 0 then
     s.cursor = math.max(1, math.min(s.cursor, max_render))
+    local col_off = s.multi and 2 or 0
     for i = 1, max_render do
+      if s.multi and selected_rows[i] then
+        pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstoneGitAdd", i - 1, 0, #"●")
+        col_off = #"● "
+      elseif s.multi then
+        col_off = 2
+      end
       local pos = s.match_pos[i]
       if pos then
         for _, col in ipairs(pos) do
-          pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstonePickerMatch", i - 1, col, col + 1)
+          pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstonePickerMatch", i - 1, col + col_off, col + col_off + 1)
         end
       end
     end
@@ -213,7 +235,12 @@ local function render_results(s)
     s.cursor = 1
   end
 
-  local title = string.format(" %s (%d/%d) ", s.title, #s.filtered, #s.items)
+  local title
+  if s.multi and #s.selected > 0 then
+    title = string.format(" %s (%d/%d · %d selected) ", s.title, #s.filtered, #s.items, #s.selected)
+  else
+    title = string.format(" %s (%d/%d) ", s.title, #s.filtered, #s.items)
+  end
   if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
     pcall(vim.api.nvim_win_set_config, s.results_win, { title = title, title_pos = "center" })
     local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
@@ -310,14 +337,67 @@ local function scroll_preview(s, delta)
   end
 end
 
+local function toggle_select(s, move_delta)
+  local item = s.filtered[s.cursor]
+  if not item then
+    return
+  end
+  local key = s.format(item)
+  if s.selected_set[key] then
+    s.selected_set[key] = nil
+    for i, it in ipairs(s.selected) do
+      if s.format(it) == key then
+        table.remove(s.selected, i)
+        break
+      end
+    end
+  else
+    s.selected_set[key] = true
+    s.selected[#s.selected + 1] = item
+  end
+  local max_render = math.min(#s.filtered, 200)
+  if move_delta and move_delta ~= 0 and max_render > 0 then
+    s.cursor = s.cursor + move_delta
+    if s.cursor < 1 then
+      s.cursor = max_render
+    elseif s.cursor > max_render then
+      s.cursor = 1
+    end
+  end
+  render_results(s)
+end
+
 local function confirm(s, split_cmd)
   local choice = s.filtered[s.cursor]
   local on_choice = s.on_choice
+  local on_choices = s.on_choices
+  local is_multi = s.multi
+  local chosen_multi = nil
+  if is_multi then
+    if #s.selected > 0 then
+      chosen_multi = vim.deepcopy(s.selected)
+    elseif choice ~= nil then
+      chosen_multi = { choice }
+    else
+      chosen_multi = {}
+    end
+  end
+  s.on_cancel = nil
   last_state = {
     spec = s.spec,
     query = s.query,
   }
   close_active()
+  if is_multi then
+    if #chosen_multi > 0 then
+      if on_choices then
+        on_choices(chosen_multi)
+      elseif on_choice then
+        on_choice(chosen_multi)
+      end
+    end
+    return
+  end
   if choice ~= nil then
     if on_choice then
       on_choice(choice, split_cmd)
@@ -415,7 +495,12 @@ function M.open(spec)
     cursor = 1,
     query = spec.initial_query or "",
     format = spec.format or default_format,
+    multi = spec.multi == true,
+    selected = {},
+    selected_set = {},
     on_choice = spec.on_choice,
+    on_choices = spec.on_choices,
+    on_cancel = spec.on_cancel,
     dynamic_query = spec.dynamic_query,
     loading = spec.loading == true,
   }
@@ -459,14 +544,20 @@ function M.open(spec)
   end, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<Down>", function() move_cursor(s, 1) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<Tab>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set("n", "j", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set("n", "<C-j>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-p>", function() move_cursor(s, -1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<Up>", function() move_cursor(s, -1) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<S-Tab>", function() move_cursor(s, -1) end, map_opts)
   vim.keymap.set("n", "k", function() move_cursor(s, -1) end, map_opts)
   vim.keymap.set("n", "<C-k>", function() move_cursor(s, -1) end, map_opts)
+  if s.multi then
+    vim.keymap.set({ "i", "n" }, "<Tab>", function() toggle_select(s, 1) end, map_opts)
+    vim.keymap.set({ "i", "n" }, "<S-Tab>", function() toggle_select(s, -1) end, map_opts)
+    vim.keymap.set("n", "<Space>", function() toggle_select(s, 0) end, map_opts)
+  else
+    vim.keymap.set({ "i", "n" }, "<Tab>", function() move_cursor(s, 1) end, map_opts)
+    vim.keymap.set({ "i", "n" }, "<S-Tab>", function() move_cursor(s, -1) end, map_opts)
+  end
   vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_preview(s, 8) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<A-j>", function() scroll_preview(s, 8) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<PageDown>", function() scroll_preview(s, 8) end, map_opts)
@@ -508,8 +599,16 @@ function M.open(spec)
   })
 
   apply_filter(s, s.query)
-  if #vim.api.nvim_list_uis() > 0 then
+  s.start_insert = spec.start_insert ~= false
+  if s.start_insert and (#vim.api.nvim_list_uis() > 0 or spec.force_insert) then
     vim.cmd.startinsert({ bang = true })
+    vim.schedule(function()
+      if active == s and s.prompt_win and vim.api.nvim_win_is_valid(s.prompt_win)
+        and vim.api.nvim_get_current_win() == s.prompt_win
+        and vim.fn.mode(1):sub(1, 1) ~= "i" then
+        vim.cmd.startinsert({ bang = true })
+      end
+    end)
   end
   return s
 end
@@ -570,12 +669,18 @@ end
 -- ---------------------------------------------------------------------------
 -- Built-in Pickers
 -- ---------------------------------------------------------------------------
-function M.files()
-  local cwd = vim.fn.getcwd()
+function M.files(opts)
+  opts = opts or {}
+  local cwd = opts.cwd or vim.fn.getcwd()
   local s = M.open({
-    title = "Files",
+    title = opts.title or "Files",
     items = {},
     loading = true,
+    multi = opts.multi,
+    on_choice = opts.on_choice,
+    on_choices = opts.on_choices,
+    on_cancel = opts.on_cancel,
+    start_insert = opts.start_insert,
   })
 
   local cmd

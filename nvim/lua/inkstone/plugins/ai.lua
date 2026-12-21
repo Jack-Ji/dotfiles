@@ -1,6 +1,8 @@
 -- Backend-agnostic AI assistant (real-time analysis, bug hints, diff-preview refactoring,
 -- and streaming Q&A) powered by any standard ACP server (default: `agy acp --stdio`).
 local acp = require("inkstone.plugins.acp")
+local ai_context = require("inkstone.plugins.ai_context")
+local ai_chat = require("inkstone.plugins.ai_chat")
 local platform = require("inkstone.core.platform")
 local M = {}
 
@@ -12,7 +14,7 @@ local config = {
   debounce_ms = 3000,
   max_lines = 2500,
   max_turns_per_session = 6,
-  default_model = "gemini-helium-medium",
+  default_model = "gemini-helium-high",
 }
 
 local preferred_model = config.default_model
@@ -41,10 +43,10 @@ local spinner_frames = (platform.is_win and not platform.supports_truecolor())
 
 local buf_state = {} -- bufnr -> { timer, last_hash, in_flight, req_seq, suggestions }
 local analysis_session = { cwd = nil, sid = nil, turns = 0 }
+local review_session = { cwd = nil, sid = nil, turns = 0 }
 local chat_session = { cwd = nil, sid = nil }
-local active_ask_sid = nil
-local ask_win = nil
-local ask_buf = nil
+local rules_injected_sids = {} -- sid -> true
+local review_findings = { root = nil, mode = nil, items = {} } -- workspace multi-file review store
 
 local spinner_timer = nil
 local spinner_idx = 1
@@ -289,22 +291,26 @@ local function resolve_model_candidate(available, target)
     end
   end
   if target == config.default_model then
-    local best_med, best_low, best_any = nil, nil, nil
+    local best_high, best_med, best_low, best_any = nil, nil, nil, nil
     for _, m in ipairs(available) do
       local id_l = (m.id or ""):lower()
       if id_l:find("helium", 1, true) then
         if not best_any then best_any = m end
+        if id_l:find("%-high$") then best_high = m end
         if id_l:find("medium", 1, true) then best_med = m end
         if id_l:find("low", 1, true) then best_low = m end
       end
     end
-    return best_med or best_low or best_any
+    return best_high or best_med or best_low or best_any
   end
   return nil
 end
 
-local function ensure_session(slot, cwd, refresh_after, cb)
+local function ensure_session(slot, cwd, refresh_after, cb, opts)
   if slot.sid and slot.cwd == cwd and (not refresh_after or slot.turns < refresh_after) then
+    if opts and opts.allow_read_tools then
+      acp.set_session_policy(slot.sid, { allow_read_tools = true })
+    end
     cb(nil, slot.sid)
     return
   end
@@ -316,6 +322,9 @@ local function ensure_session(slot, cwd, refresh_after, cb)
     slot.cwd = cwd
     slot.sid = sid
     slot.turns = 0
+    if opts and opts.allow_read_tools then
+      acp.set_session_policy(sid, { allow_read_tools = true })
+    end
     local cand = resolve_model_candidate(acp.models().available, preferred_model)
     if cand and cand.id ~= acp.models().current then
       acp.set_model(sid, cand.id, function()
@@ -442,11 +451,45 @@ function M._extract_code_block(text)
   return (text:gsub("\r\n", "\n"))
 end
 
+local function find_loaded_buf_by_path(abs_path)
+  if not abs_path or abs_path == "" then
+    return nil
+  end
+  local key = platform.path_key(abs_path)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) then
+      local name = vim.api.nvim_buf_get_name(b)
+      if name ~= "" and platform.path_key(name) == key then
+        return b
+      end
+    end
+  end
+  return nil
+end
+
+local function resolve_finding_abs(raw_file, root)
+  if type(raw_file) ~= "string" or vim.trim(raw_file) == "" then
+    return nil, nil
+  end
+  local clean = vim.trim(raw_file)
+  local abs
+  if clean:match("^/") or clean:match("^%a:[/\\]") then
+    abs = platform.normalize(vim.fn.fnamemodify(clean, ":p"))
+  else
+    local base = (root and root ~= "") and root or vim.fn.getcwd()
+    abs = platform.normalize(vim.fn.fnamemodify(platform.join(base, clean), ":p"))
+  end
+  local rel = (root and root ~= "") and platform.relative_to(abs, root) or abs
+  return abs, rel
+end
+
 --- Parse a JSON array (or wrapper object) of AI findings into validated records.
 ---@param text string
 ---@param max_line integer|nil
+---@param opts table|nil { root = string, default_file = string }
 ---@return table[], boolean
-function M._parse_findings(text, max_line)
+function M._parse_findings(text, max_line, opts)
+  opts = opts or {}
   if type(text) ~= "string" or vim.trim(text) == "" then
     return {}, false
   end
@@ -473,16 +516,39 @@ function M._parse_findings(text, max_line)
     return {}, false
   end
 
+  local default_abs = opts.default_file and platform.normalize(opts.default_file) or nil
+  local default_key = default_abs and platform.path_key(default_abs) or nil
+
   local out = {}
   for _, item in ipairs(raw_items) do
     if type(item) == "table" and (item.message or item.title) then
+      local abs_file, rel_file = resolve_finding_abs(item.file, opts.root)
+      if not abs_file and default_abs then
+        abs_file = default_abs
+        rel_file = opts.root and platform.relative_to(default_abs, opts.root) or default_abs
+      end
       local l1 = math.max(1, tonumber(item.line) or 1)
       local l2 = math.max(l1, tonumber(item.end_line) or l1)
-      if max_line and max_line > 0 then
-        l1 = math.min(l1, max_line)
-        l2 = math.min(l2, max_line)
+
+      local clamp_max = nil
+      if abs_file then
+        local loaded = find_loaded_buf_by_path(abs_file)
+        if loaded then
+          clamp_max = vim.api.nvim_buf_line_count(loaded)
+        elseif default_key and platform.path_key(abs_file) == default_key then
+          clamp_max = max_line
+        end
+      else
+        clamp_max = max_line
       end
+      if clamp_max and clamp_max > 0 then
+        l1 = math.min(l1, clamp_max)
+        l2 = math.min(l2, clamp_max)
+      end
+
       out[#out + 1] = {
+        file = abs_file,
+        rel_file = rel_file,
         line = l1,
         end_line = l2,
         severity = severity_from_str(item.severity),
@@ -508,6 +574,61 @@ local function format_diag_message(f)
   return msg
 end
 
+local function sync_diagnostics_for_buf(bufnr)
+  bufnr = resolve_bufnr(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  local bname = vim.api.nvim_buf_get_name(bufnr)
+  local bkey = bname ~= "" and platform.path_key(bname) or nil
+  local seen = {}
+  local diags = {}
+
+  local function push_finding(f)
+    if f.accepted then
+      return
+    end
+    local dedup_key = string.format("%d:%d:%s", f.line, f.end_line, f.title or "")
+    if seen[dedup_key] then
+      return
+    end
+    seen[dedup_key] = true
+    diags[#diags + 1] = {
+      lnum = math.max(0, f.line - 1),
+      end_lnum = math.max(0, f.end_line - 1),
+      col = 0,
+      severity = f.severity,
+      source = "ai",
+      message = format_diag_message(f),
+      user_data = f,
+    }
+  end
+
+  local s = buf_state[bufnr]
+  if s then
+    for _, f in ipairs(s.suggestions) do
+      push_finding(f)
+    end
+  end
+  if bkey and #review_findings.items > 0 then
+    for _, f in ipairs(review_findings.items) do
+      if f.file and platform.path_key(f.file) == bkey then
+        push_finding(f)
+      end
+    end
+  end
+  vim.diagnostic.set(diag_ns, bufnr, diags, {})
+end
+
+local function sync_all_loaded_diagnostics()
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" then
+      sync_diagnostics_for_buf(b)
+    end
+  end
+  refresh_statusline()
+end
+
 local function apply_diagnostics(bufnr, findings)
   bufnr = resolve_bufnr(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -515,22 +636,66 @@ local function apply_diagnostics(bufnr, findings)
   end
   local s = get_state(bufnr)
   s.suggestions = findings or {}
-  local diags = {}
-  for _, f in ipairs(s.suggestions) do
-    if not f.accepted then
-      diags[#diags + 1] = {
-        lnum = math.max(0, f.line - 1),
-        end_lnum = math.max(0, f.end_line - 1),
-        col = 0,
-        severity = f.severity,
-        source = "ai",
-        message = format_diag_message(f),
-        user_data = f,
-      }
+  sync_diagnostics_for_buf(bufnr)
+  refresh_statusline()
+end
+
+local function pending_counts(bufnr)
+  bufnr = resolve_bufnr(bufnr)
+  local local_n = 0
+  local seen = {}
+  local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  local bkey = bname ~= "" and platform.path_key(bname) or nil
+
+  local s = buf_state[bufnr]
+  if s then
+    for _, f in ipairs(s.suggestions) do
+      if not f.accepted then
+        local_n = local_n + 1
+        if bkey then
+          seen[bkey .. ":" .. f.line .. ":" .. (f.title or "")] = true
+        end
+      end
     end
   end
-  vim.diagnostic.set(diag_ns, bufnr, diags, {})
-  refresh_statusline()
+  if bkey then
+    for _, f in ipairs(review_findings.items) do
+      if not f.accepted and f.file and platform.path_key(f.file) == bkey then
+        local dk = bkey .. ":" .. f.line .. ":" .. (f.title or "")
+        if not seen[dk] then
+          local_n = local_n + 1
+          seen[dk] = true
+        end
+      end
+    end
+  end
+
+  local total_n = 0
+  local seen_all = {}
+  for b, bs in pairs(buf_state) do
+    local bn = vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) or ""
+    local bk = bn ~= "" and platform.path_key(bn) or ("buf:" .. b)
+    for _, f in ipairs(bs.suggestions) do
+      if not f.accepted then
+        local dk = bk .. ":" .. f.line .. ":" .. (f.title or "")
+        if not seen_all[dk] then
+          seen_all[dk] = true
+          total_n = total_n + 1
+        end
+      end
+    end
+  end
+  for _, f in ipairs(review_findings.items) do
+    if not f.accepted then
+      local fk = f.file and platform.path_key(f.file) or "ws"
+      local dk = fk .. ":" .. f.line .. ":" .. (f.title or "")
+      if not seen_all[dk] then
+        seen_all[dk] = true
+        total_n = total_n + 1
+      end
+    end
+  end
+  return local_n, total_n
 end
 
 local function fit_display_width(str, max_w)
@@ -649,6 +814,52 @@ local function normalize_suggestion_lines(text)
   return new_lines
 end
 
+local function shift_sibling_findings(target_bufnr, target_file, changed_finding, after_line, delta)
+  if delta == 0 then
+    return
+  end
+  local s = buf_state[target_bufnr]
+  if s then
+    for _, other in ipairs(s.suggestions) do
+      if other ~= changed_finding and other.line > after_line then
+        other.line = math.max(1, other.line + delta)
+        other.end_line = math.max(other.line, other.end_line + delta)
+      end
+    end
+  end
+  local tkey = target_file and platform.path_key(target_file) or nil
+  if tkey then
+    for _, other in ipairs(review_findings.items) do
+      if other ~= changed_finding and other.file and platform.path_key(other.file) == tkey and other.line > after_line then
+        other.line = math.max(1, other.line + delta)
+        other.end_line = math.max(other.line, other.end_line + delta)
+      end
+    end
+  end
+end
+
+local function ensure_finding_buffer(target)
+  if target.bufnr and vim.api.nvim_buf_is_valid(target.bufnr) then
+    return target.bufnr
+  end
+  if not target.path or target.path == "" then
+    return nil
+  end
+  local existing = find_loaded_buf_by_path(target.path)
+  if existing then
+    return existing
+  end
+  if vim.fn.filereadable(target.path) == 0 then
+    return nil
+  end
+  local b = vim.fn.bufadd(target.path)
+  pcall(vim.fn.bufload, b)
+  if vim.api.nvim_buf_is_valid(b) then
+    return b
+  end
+  return nil
+end
+
 local function apply_finding_fix(bufnr, finding, idx)
   bufnr = resolve_bufnr(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) or not finding or not finding.suggestion or finding.accepted then
@@ -667,16 +878,11 @@ local function apply_finding_fix(bufnr, finding, idx)
   finding.orig_lines = old_lines
   finding.applied_lines = vim.deepcopy(new_lines)
   finding.end_line = old_start + math.max(1, #new_lines) - 1
-  if delta ~= 0 then
-    for _, other in ipairs(s.suggestions) do
-      if other ~= finding and other.line > old_end then
-        other.line = math.max(1, other.line + delta)
-        other.end_line = math.max(other.line, other.end_line + delta)
-      end
-    end
-  end
+  local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
+  shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
-  apply_diagnostics(bufnr, s.suggestions)
+  sync_diagnostics_for_buf(bufnr)
+  refresh_statusline()
   vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
   return true
 end
@@ -718,43 +924,49 @@ local function revert_finding_fix(bufnr, finding)
   finding.end_line = old_start + math.max(1, #orig_lines) - 1
   finding.orig_lines = nil
   finding.applied_lines = nil
-  if delta ~= 0 then
-    for _, other in ipairs(s.suggestions) do
-      if other ~= finding and other.line > old_end then
-        other.line = math.max(1, other.line + delta)
-        other.end_line = math.max(other.line, other.end_line + delta)
-      end
-    end
-  end
+  local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
+  shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
-  apply_diagnostics(bufnr, s.suggestions)
+  sync_diagnostics_for_buf(bufnr)
+  refresh_statusline()
   vim.notify("AI fix reverted.", vim.log.levels.INFO)
   return true
 end
 
 local function dismiss_finding(bufnr, finding, idx)
-  bufnr = resolve_bufnr(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) or not finding then
+  if not finding then
     return false
   end
-  local s = get_state(bufnr)
-  local remove_i = nil
-  if idx and s.suggestions[idx] == finding then
-    remove_i = idx
-  else
-    for i, item in ipairs(s.suggestions) do
-      if item == finding then
-        remove_i = i
-        break
+  local removed = false
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    local s = get_state(bufnr)
+    if idx and s.suggestions[idx] == finding then
+      table.remove(s.suggestions, idx)
+      removed = true
+    else
+      for i, item in ipairs(s.suggestions) do
+        if item == finding then
+          table.remove(s.suggestions, i)
+          removed = true
+          break
+        end
       end
     end
   end
-  if not remove_i then
-    return false
+  for i, item in ipairs(review_findings.items) do
+    if item == finding then
+      table.remove(review_findings.items, i)
+      removed = true
+      break
+    end
   end
-  table.remove(s.suggestions, remove_i)
-  apply_diagnostics(bufnr, s.suggestions)
-  return true
+  if removed then
+    if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+      sync_diagnostics_for_buf(bufnr)
+    end
+    refresh_statusline()
+  end
+  return removed
 end
 
 local function open_diff_preview(bufnr, start_line, end_line, new_text, title, on_applied)
@@ -803,7 +1015,8 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
   vim.keymap.set("n", "a", apply, o)
 end
 
-local function build_analysis_prompt(bufnr, start_line, end_line)
+local function build_analysis_prompt(bufnr, start_line, end_line, opts)
+  opts = opts or {}
   local path = vim.api.nvim_buf_get_name(bufnr)
   if path == "" then
     path = "[unnamed]"
@@ -835,8 +1048,20 @@ local function build_analysis_prompt(bufnr, start_line, end_line)
     "Return ONLY a JSON array (empty [] if no meaningful issues). Each item schema:",
     '{"line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
     "",
-    string.format("File: %s (filetype=%s, lines=%d..%d)", path, ft, start_line, end_line),
   }
+  if opts.include_project_brief and opts.cwd then
+    local rules = ai_context.project_rules(opts.cwd, bufnr, 2500)
+    if rules.text then
+      parts[#parts + 1] = "Project rules (keep brief in mind):\n" .. rules.text .. "\n"
+    end
+  end
+  parts[#parts + 1] = string.format("File: %s (filetype=%s, lines=%d..%d)", path, ft, start_line, end_line)
+  if start_line > 1 then
+    local hdr = ai_context.file_header(bufnr, { max_chars = 1500, exclude_from_line = start_line })
+    if hdr then
+      parts[#parts + 1] = "File header / imports:\n" .. hdr
+    end
+  end
   if #lsp_notes > 0 then
     parts[#parts + 1] = "Existing LSP diagnostics:\n" .. table.concat(lsp_notes, "\n")
   end
@@ -895,7 +1120,11 @@ function M.analyze(bufnr, opts)
   set_activity("analyzing")
 
   local cwd = find_root(bufnr)
-  local prompt = build_analysis_prompt(bufnr, start_line, end_line)
+  local need_brief = not analysis_session.sid or analysis_session.cwd ~= cwd or not rules_injected_sids[analysis_session.sid]
+  local prompt = build_analysis_prompt(bufnr, start_line, end_line, {
+    cwd = cwd,
+    include_project_brief = need_brief,
+  })
   ensure_session(analysis_session, cwd, config.max_turns_per_session, function(serr, sid)
     if s.req_seq ~= my_seq then
       return
@@ -922,6 +1151,7 @@ function M.analyze(bufnr, opts)
       end
       return
     end
+    rules_injected_sids[sid] = true
     analysis_session.turns = analysis_session.turns + 1
     acp.prompt(sid, prompt, {
       on_done = function(perr, full_text)
@@ -980,6 +1210,159 @@ function M.analyze(bufnr, opts)
       end,
     })
   end)
+end
+
+local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files)
+  opts = opts or {}
+  local focus = type(opts.focus) == "string" and vim.trim(opts.focus) or ""
+  local parsed = ai_context.parse_mentions(focus, root)
+  set_activity("reviewing")
+
+  ai_context.build_bundle({
+    bufnr = bufnr,
+    root = root,
+    start_line = 1,
+    end_line = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_line_count(bufnr) or 1,
+    mode = "review",
+    extra_mentions = parsed.items,
+    include_tray = true,
+    include_rules = true,
+    include_repo_map = true,
+    include_lsp = mode == "review",
+    include_header = false,
+    diag_ns = diag_ns,
+  }, function(bundle)
+    local cur_path = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+    local cur_rel = cur_path ~= "" and platform.relative_to(platform.normalize(cur_path), root) or ""
+    local parts = {
+      "You are a senior architecture & code reviewer inside Neovim.",
+      "You may use read-only file/search tools (fs/read_text_file, read/search) to explore related files across the repository. Do NOT edit files, do NOT run mutating shell commands.",
+      "Review for real cross-file bugs, edge cases, contract mismatches, security/concurrency issues, and high-value refactors.",
+      "Return ONLY a JSON array (empty [] if no meaningful issues). Each item schema:",
+      '{"file":"<repo-relative path>","line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
+      "",
+    }
+    if focus ~= "" then
+      parts[#parts + 1] = "Review focus: " .. focus
+    end
+    if bundle and bundle.text ~= "" then
+      parts[#parts + 1] = "\n--- Context Bundle ---\n" .. bundle.text
+    end
+    if mode == "diff" then
+      if changed_files and #changed_files > 0 then
+        parts[#parts + 1] = "\nChanged files:\n- " .. table.concat(changed_files, "\n- ")
+      end
+      parts[#parts + 1] = "\nGit Diff:\n```diff\n" .. diff_text .. "\n```"
+    elseif vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].buftype == "" then
+      local total = vim.api.nvim_buf_line_count(bufnr)
+      local end_l = math.min(total, config.max_lines)
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, end_l, false)
+      local numbered = {}
+      for i, l in ipairs(lines) do
+        numbered[i] = string.format("%4d | %s", i, l)
+      end
+      parts[#parts + 1] = string.format(
+        "\nPrimary File: %s (lines=1..%d)\n```%s\n%s\n```",
+        cur_rel ~= "" and cur_rel or cur_path, end_l, vim.bo[bufnr].filetype, table.concat(numbered, "\n")
+      )
+    end
+    local prompt = table.concat(parts, "\n")
+
+    ensure_session(review_session, root, 4, function(serr, sid)
+      if serr then
+        set_activity(nil)
+        notify_or_defer("AI review failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
+        return
+      end
+      review_session.turns = review_session.turns + 1
+      rules_injected_sids[sid] = true
+      acp.prompt(sid, prompt, {
+        on_done = function(perr, full_text)
+          vim.schedule(function()
+            set_activity(nil)
+            if perr then
+              notify_or_defer("AI review error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
+              return
+            end
+            local default_file = (cur_path ~= "" and platform.normalize(cur_path)) or nil
+            local max_line = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_line_count(bufnr) or nil
+            local findings, ok_parsed = M._parse_findings(full_text, max_line, {
+              root = root,
+              default_file = default_file,
+            })
+            if not ok_parsed and vim.trim(full_text or "") ~= "" then
+              notify_or_defer("AI review returned unparseable output.", vim.log.levels.WARN)
+              return
+            end
+            review_findings = {
+              root = root,
+              mode = mode,
+              items = findings,
+            }
+            sync_all_loaded_diagnostics()
+            local file_set = {}
+            for _, f in ipairs(findings) do
+              file_set[f.file or "current"] = true
+            end
+            notify_or_defer(
+              string.format("AI %s review done: %d finding(s) across %d file(s). (<Space>al to review)",
+                mode == "diff" and "diff" or "deep", #findings, vim.tbl_count(file_set)),
+              vim.log.levels.INFO
+            )
+          end)
+        end,
+      })
+    end, { allow_read_tools = true })
+  end)
+end
+
+--- Deep holistic code review with read-only codebase exploration (:AiReview / <leader>aA).
+---@param opts table|nil { focus = string }
+function M.review(opts)
+  opts = opts or {}
+  if not acp.is_available() then
+    vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
+    return
+  end
+  local bufnr = resolve_bufnr(0)
+  local root = find_root(bufnr)
+  run_deep_review(bufnr, root, "review", opts, nil, nil)
+end
+
+--- Full git diff multi-file review (:AiReviewDiff / <leader>aD).
+---@param opts table|nil { focus = string }
+function M.review_diff(opts)
+  opts = opts or {}
+  if not acp.is_available() then
+    vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
+    return
+  end
+  local bufnr = resolve_bufnr(0)
+  local root = find_root(bufnr)
+  local unstaged, u_files = ai_context.git_diff(root, false, 30000)
+  local staged, s_files = ai_context.git_diff(root, true, 30000)
+  if not unstaged and not staged then
+    vim.notify("No uncommitted git diff to review.", vim.log.levels.INFO)
+    return
+  end
+  local diff_parts = {}
+  if staged then
+    diff_parts[#diff_parts + 1] = "# Staged changes\n" .. staged
+  end
+  if unstaged then
+    diff_parts[#diff_parts + 1] = "# Unstaged changes\n" .. unstaged
+  end
+  local file_seen = {}
+  local all_files = {}
+  for _, list in ipairs({ s_files, u_files }) do
+    for _, f in ipairs(list) do
+      if not file_seen[f] then
+        file_seen[f] = true
+        all_files[#all_files + 1] = f
+      end
+    end
+  end
+  run_deep_review(bufnr, root, "diff", opts, table.concat(diff_parts, "\n\n"), all_files)
 end
 
 local function find_suggestion_near_cursor(bufnr)
@@ -1050,11 +1433,53 @@ local function close_suggestions_popup()
   end
 end
 
-local function build_preview_data(src_lines, f)
+local function resolve_finding_target(f, default_bufnr, default_root)
+  local abs_path = f.file
+  local b = nil
+  if abs_path and abs_path ~= "" then
+    abs_path = platform.normalize(abs_path)
+    b = find_loaded_buf_by_path(abs_path)
+  elseif default_bufnr and vim.api.nvim_buf_is_valid(default_bufnr) then
+    b = default_bufnr
+    local name = vim.api.nvim_buf_get_name(default_bufnr)
+    if name ~= "" then
+      abs_path = platform.normalize(name)
+    end
+  end
+  local root = default_root or review_findings.root or (b and find_root(b)) or platform.normalize(vim.fn.getcwd())
+  local rel_path = f.rel_file
+  if not rel_path or rel_path == "" then
+    rel_path = abs_path and platform.relative_to(abs_path, root) or "[buffer]"
+  end
+  return {
+    bufnr = b,
+    path = abs_path,
+    rel_path = rel_path,
+  }
+end
+
+local function load_target_lines(target, fallback_lines, fallback_ft)
+  if target.bufnr and vim.api.nvim_buf_is_valid(target.bufnr) then
+    return vim.api.nvim_buf_get_lines(target.bufnr, 0, -1, false), vim.bo[target.bufnr].filetype or ""
+  end
+  if target.path and target.path ~= "" and vim.fn.filereadable(target.path) == 1 then
+    local ok, lines = pcall(vim.fn.readfile, target.path)
+    if ok and type(lines) == "table" then
+      local ft = vim.filetype.match({ filename = target.path }) or ""
+      return lines, ft
+    end
+  end
+  return fallback_lines or { "" }, fallback_ft or ""
+end
+
+local function build_preview_data(src_lines, f, rel_label)
   local total = #src_lines
   local l1 = math.max(1, math.min(total > 0 and total or 1, f.line))
   local l2 = math.max(l1, math.min(total > 0 and total or 1, f.end_line))
   local range_label = l1 == l2 and string.format("L%d", l1) or string.format("L%d–L%d", l1, l2)
+  if rel_label and rel_label ~= "" then
+    range_label = rel_label .. ":" .. range_label
+  end
   local lines = {}
   local marks = {}
 
@@ -1262,6 +1687,9 @@ local function render_popup_detail(p, rec)
   local range_text = f.line == f.end_line
     and string.format("(L%d)", f.line)
     or string.format("(L%d–L%d)", f.line, f.end_line)
+  if p.multi_file and rec.target and rec.target.rel_path then
+    range_text = string.format("(%s:%s)", rec.target.rel_path, f.line == f.end_line and ("L" .. f.line) or string.format("L%d–L%d", f.line, f.end_line))
+  end
   local badge = string.format("[%s · %s]", sev_text, f.category)
   local header = string.format("%s %s  %s", badge, f.title, range_text)
   local sep = string.rep("─", math.max(10, p.left_w))
@@ -1295,12 +1723,13 @@ local function render_popup_detail(p, rec)
   end
 
   local footer_row = #lines
+  local scope_hint = p.has_workspace_findings and "  S 切换范围" or ""
   if can_apply(rec) then
-    lines[#lines + 1] = "Y 同意  y 确认同意  D 删除  d 确认删除  / 检索  <CR> 跳转  q 退出"
+    lines[#lines + 1] = "Y 同意  y 确认同意  D 删除  d 确认删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
   elseif can_revert(rec) then
-    lines[#lines + 1] = "U 回退  u 确认回退  D 删除  d 确认删除  / 检索  <CR> 跳转  q 退出"
+    lines[#lines + 1] = "U 回退  u 确认回退  D 删除  d 确认删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
   else
-    lines[#lines + 1] = "D 删除  d 确认删除  / 检索  <CR> 跳转  q 退出"
+    lines[#lines + 1] = "D 删除  d 确认删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
   end
 
   vim.bo[p.detail_buf].modifiable = true
@@ -1347,9 +1776,16 @@ local function apply_popup_preview(p, rec)
   end
 
   if not rec.preview_cache then
-    rec.preview_cache = build_preview_data(p.src_lines, rec.finding)
+    local target_lines, target_ft = load_target_lines(rec.target, p.src_lines, p.src_ft)
+    local rel_label = p.multi_file and rec.target and rec.target.rel_path or nil
+    rec.preview_cache = build_preview_data(target_lines, rec.finding, rel_label)
+    rec.preview_cache.ft = target_ft
   end
   local cache = rec.preview_cache
+  local next_ft = cache.ft or ""
+  if vim.bo[p.preview_buf].filetype ~= next_ft then
+    vim.bo[p.preview_buf].filetype = next_ft
+  end
   vim.bo[p.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(p.preview_buf, 0, -1, false, cache.lines)
   vim.bo[p.preview_buf].modifiable = false
@@ -1463,7 +1899,10 @@ local function render_popup_list(p)
   end
 
   if p.list_win and vim.api.nvim_win_is_valid(p.list_win) then
-    local title = string.format(" AI Suggestions (%d/%d) ", #p.filtered, #p.records)
+    local scope_tag = p.scope == "all" and "Workspace" or "Buffer"
+    local title = p.has_workspace_findings
+      and string.format(" AI Suggestions [%s] (%d/%d) ", scope_tag, #p.filtered, #p.records)
+      or string.format(" AI Suggestions (%d/%d) ", #p.filtered, #p.records)
     pcall(vim.api.nvim_win_set_config, p.list_win, { title = title, title_pos = "center" })
     local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
     if ui_ok then
@@ -1474,22 +1913,104 @@ local function render_popup_list(p)
   update_popup_selection_views(p)
 end
 
-local function build_popup_records(suggestions, version)
+local function collect_scope_findings(bufnr, scope)
+  local out = {}
+  local seen = {}
+  local root = review_findings.root or find_root(bufnr)
+  local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  local bkey = bname ~= "" and platform.path_key(bname) or nil
+
+  local function push_item(f, default_b)
+    local target = resolve_finding_target(f, default_b, root)
+    local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
+    local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
+    if seen[dk] then
+      return
+    end
+    seen[dk] = true
+    out[#out + 1] = { finding = f, target = target, buf_idx = nil }
+  end
+
+  local s = get_state(bufnr)
+  if scope == "buffer" then
+    for i, f in ipairs(s.suggestions) do
+      local target = resolve_finding_target(f, bufnr, root)
+      local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
+      seen[string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")] = true
+      out[#out + 1] = { finding = f, target = target, buf_idx = i }
+    end
+    if bkey then
+      for _, f in ipairs(review_findings.items) do
+        if f.file and platform.path_key(f.file) == bkey then
+          push_item(f, bufnr)
+        end
+      end
+    end
+  else
+    -- Workspace scope: include review_findings + any loaded buf_state suggestions
+    for _, f in ipairs(review_findings.items) do
+      push_item(f, bufnr)
+    end
+    for i, f in ipairs(s.suggestions) do
+      local target = resolve_finding_target(f, bufnr, root)
+      local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
+      local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
+      if not seen[dk] then
+        seen[dk] = true
+        out[#out + 1] = { finding = f, target = target, buf_idx = i }
+      end
+    end
+    for b, bs in pairs(buf_state) do
+      if b ~= bufnr and vim.api.nvim_buf_is_valid(b) then
+        for i, f in ipairs(bs.suggestions) do
+          local target = resolve_finding_target(f, b, root)
+          local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
+          local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
+          if not seen[dk] then
+            seen[dk] = true
+            out[#out + 1] = { finding = f, target = target, buf_idx = i }
+          end
+        end
+      end
+    end
+  end
+
+  local file_set = {}
+  for _, entry in ipairs(out) do
+    file_set[entry.target.rel_path or ""] = true
+  end
+  return out, vim.tbl_count(file_set) > 1
+end
+
+local function build_popup_records(entries, version, multi_file)
   local records = {}
-  for i, f in ipairs(suggestions or {}) do
+  for i, entry in ipairs(entries or {}) do
+    local f = entry.finding
+    local target = entry.target
+    local loc_str
+    if multi_file and target and target.rel_path then
+      local short_rel = target.rel_path
+      if #short_rel > 22 then
+        short_rel = "…" .. short_rel:sub(-21)
+      end
+      loc_str = string.format("%s:%d", short_rel, f.line)
+    else
+      loc_str = string.format("L%-4d", f.line)
+    end
     local list_line
     local search_tag
     if f.accepted then
-      list_line = string.format("✓ L%-4d [%-8s] %s [APPLIED]", f.line, f.category, f.title)
+      list_line = string.format("✓ %s [%-8s] %s [APPLIED]", loc_str, f.category, f.title)
       search_tag = "applied accepted"
     elseif f.suggestion then
-      list_line = string.format("  L%-4d [%-8s] %s [FIX]", f.line, f.category, f.title)
+      list_line = string.format("  %s [%-8s] %s [FIX]", loc_str, f.category, f.title)
       search_tag = "fix"
     else
-      list_line = string.format("  L%-4d [%-8s] %s", f.line, f.category, f.title)
+      list_line = string.format("  %s [%-8s] %s", loc_str, f.category, f.title)
       search_tag = ""
     end
     local search_lower = table.concat({
+      (multi_file and target and target.rel_path) or "",
       tostring(f.line),
       f.severity_label or "",
       f.category or "",
@@ -1499,8 +2020,9 @@ local function build_popup_records(suggestions, version)
     }, " "):lower()
     records[#records + 1] = {
       id = string.format("%d:%d", version or 1, i),
-      idx = i,
+      idx = entry.buf_idx,
       finding = f,
+      target = target,
       list_line = list_line,
       search_lower = search_lower,
       preview_cache = nil,
@@ -1589,10 +2111,25 @@ local function scroll_win_by(win, buf, delta)
   end
 end
 
-function M.list_suggestions()
+function M.list_suggestions(opts)
+  opts = opts or {}
   local bufnr = vim.api.nvim_get_current_buf()
   local s = get_state(bufnr)
-  if #s.suggestions == 0 then
+  local has_ws = #review_findings.items > 0
+  local scope = opts.scope
+  if not scope then
+    if has_ws or (#s.suggestions == 0 and select(2, pending_counts(bufnr)) > 0) then
+      scope = "all"
+    else
+      scope = "buffer"
+    end
+  end
+  local entries, multi_file = collect_scope_findings(bufnr, scope)
+  if #entries == 0 and scope == "buffer" and has_ws then
+    scope = "all"
+    entries, multi_file = collect_scope_findings(bufnr, scope)
+  end
+  if #entries == 0 then
     vim.notify("No AI suggestions for current buffer.", vim.log.levels.INFO)
     return
   end
@@ -1603,7 +2140,7 @@ function M.list_suggestions()
   local origin_win = vim.api.nvim_get_current_win()
   local src_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local src_ft = vim.bo[bufnr].filetype
-  local records = build_popup_records(s.suggestions, 1)
+  local records = build_popup_records(entries, 1, multi_file)
 
   local show_preview = vim.o.columns >= 80
   local total_w = math.min(math.floor(vim.o.columns * 0.90), 150)
@@ -1701,6 +2238,9 @@ function M.list_suggestions()
 
   local p = {
     bufnr = bufnr,
+    scope = scope,
+    multi_file = multi_file,
+    has_workspace_findings = has_ws,
     origin_win = origin_win,
     src_lines = src_lines,
     src_ft = src_ft,
@@ -1780,13 +2320,14 @@ function M.list_suggestions()
   end
 
   local function refresh_popup_records(keep_cursor)
-    if not vim.api.nvim_buf_is_valid(bufnr) then
-      close_suggestions_popup()
-      return
+    if vim.api.nvim_buf_is_valid(bufnr) then
+      p.src_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     end
-    p.src_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    p.has_workspace_findings = #review_findings.items > 0
+    local next_entries, next_multi = collect_scope_findings(bufnr, p.scope)
+    p.multi_file = next_multi
     p.record_ver = (p.record_ver or 1) + 1
-    p.records = build_popup_records(get_state(bufnr).suggestions, p.record_ver)
+    p.records = build_popup_records(next_entries, p.record_ver, p.multi_file)
     p.selected_id = nil
     filter_popup(p, p.query, keep_cursor)
   end
@@ -1794,15 +2335,29 @@ function M.list_suggestions()
   local function jump_to_selected()
     local rec = p.filtered[p.cursor]
     close_suggestions_popup()
-    if rec and vim.api.nvim_buf_is_valid(bufnr) then
-      vim.cmd("normal! m'")
+    if not rec then
+      return
+    end
+    local target = rec.target
+    vim.cmd("normal! m'")
+    if target and target.bufnr and vim.api.nvim_buf_is_valid(target.bufnr) then
+      if vim.api.nvim_get_current_buf() ~= target.bufnr then
+        vim.api.nvim_set_current_buf(target.bufnr)
+      end
+    elseif target and target.path and target.path ~= "" then
+      local cur = vim.api.nvim_buf_get_name(0)
+      if cur == "" or platform.path_key(cur) ~= platform.path_key(target.path) then
+        vim.cmd("edit " .. vim.fn.fnameescape(target.path))
+      end
+    elseif vim.api.nvim_buf_is_valid(bufnr) then
       if vim.api.nvim_get_current_buf() ~= bufnr then
         vim.api.nvim_set_current_buf(bufnr)
       end
-      pcall(vim.api.nvim_win_set_cursor, 0, { rec.finding.line, 0 })
-      vim.cmd("normal! zz")
-      schedule_cursor_hint(0)
     end
+    local max_l = math.max(1, vim.api.nvim_buf_line_count(0))
+    pcall(vim.api.nvim_win_set_cursor, 0, { math.min(rec.finding.line, max_l), 0 })
+    vim.cmd("normal! zz")
+    schedule_cursor_hint(0)
   end
 
   local function apply_selected_fix()
@@ -1810,18 +2365,20 @@ function M.list_suggestions()
     if not can_apply(rec) then
       return
     end
-    if not vim.api.nvim_buf_is_valid(bufnr) then
-      close_suggestions_popup()
+    local target_bufnr = ensure_finding_buffer(rec.target)
+    if not target_bufnr or not vim.api.nvim_buf_is_valid(target_bufnr) then
+      vim.notify("Target file is not readable.", vim.log.levels.WARN)
       return
     end
+    rec.target.bufnr = target_bufnr
     p.pending_confirm = nil
     local prev_cursor = p.cursor
     local target_line = rec.finding.line
-    if not apply_finding_fix(bufnr, rec.finding, rec.idx) then
+    if not apply_finding_fix(target_bufnr, rec.finding, rec.idx) then
       return
     end
     if p.origin_win and vim.api.nvim_win_is_valid(p.origin_win)
-      and vim.api.nvim_win_get_buf(p.origin_win) == bufnr then
+      and vim.api.nvim_win_get_buf(p.origin_win) == target_bufnr then
       vim.api.nvim_win_call(p.origin_win, function()
         pcall(vim.api.nvim_win_set_cursor, p.origin_win, { target_line, 0 })
         vim.cmd("normal! zz")
@@ -1835,18 +2392,20 @@ function M.list_suggestions()
     if not can_revert(rec) then
       return
     end
-    if not vim.api.nvim_buf_is_valid(bufnr) then
-      close_suggestions_popup()
+    local target_bufnr = ensure_finding_buffer(rec.target)
+    if not target_bufnr or not vim.api.nvim_buf_is_valid(target_bufnr) then
+      vim.notify("Target file is not readable.", vim.log.levels.WARN)
       return
     end
+    rec.target.bufnr = target_bufnr
     p.pending_confirm = nil
     local prev_cursor = p.cursor
     local target_line = rec.finding.line
-    if not revert_finding_fix(bufnr, rec.finding) then
+    if not revert_finding_fix(target_bufnr, rec.finding) then
       return
     end
     if p.origin_win and vim.api.nvim_win_is_valid(p.origin_win)
-      and vim.api.nvim_win_get_buf(p.origin_win) == bufnr then
+      and vim.api.nvim_win_get_buf(p.origin_win) == target_bufnr then
       vim.api.nvim_win_call(p.origin_win, function()
         pcall(vim.api.nvim_win_set_cursor, p.origin_win, { target_line, 0 })
         vim.cmd("normal! zz")
@@ -1862,7 +2421,8 @@ function M.list_suggestions()
     end
     p.pending_confirm = nil
     local prev_cursor = p.cursor
-    if dismiss_finding(bufnr, rec.finding, rec.idx) then
+    local target_bufnr = (rec.target and rec.target.bufnr) or find_loaded_buf_by_path(rec.target and rec.target.path)
+    if dismiss_finding(target_bufnr, rec.finding, rec.idx) then
       refresh_popup_records(prev_cursor)
     end
   end
@@ -1958,6 +2518,15 @@ function M.list_suggestions()
   vim.keymap.set("n", "/", guard_search_mode, o)
   vim.keymap.set("n", "i", guard_search_mode, o)
   vim.keymap.set("n", "a", guard_search_mode, o)
+
+  vim.keymap.set("n", "S", function()
+    if p.pending_confirm ~= nil then
+      clear_confirm(true)
+      return
+    end
+    p.scope = (p.scope == "all") and "buffer" or "all"
+    refresh_popup_records(1)
+  end, o)
 
   vim.keymap.set("n", "Y", function()
     if p.pending_confirm ~= nil then
@@ -2090,18 +2659,20 @@ function M.refactor(opts)
     vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
     return
   end
-  local start_line, end_line
+  local start_line, end_line, scope_label
   if opts.start_line and opts.end_line then
     start_line, end_line = opts.start_line, opts.end_line
+    scope_label = "selection"
   else
     local l1, l2 = get_visual_range()
-    local total = vim.api.nvim_buf_line_count(bufnr)
     if l1 and l2 and opts.visual then
       start_line, end_line = l1, l2
+      scope_label = "selection"
     else
       local cur = vim.api.nvim_win_get_cursor(0)[1]
-      start_line = math.max(1, cur - 20)
-      end_line = math.min(total, cur + 20)
+      local sem = ai_context.semantic_range(bufnr, cur)
+      start_line, end_line = sem.start_line, sem.end_line
+      scope_label = sem.kind .. (sem.name and (":" .. sem.name) or "")
     end
   end
 
@@ -2111,163 +2682,90 @@ function M.refactor(opts)
     end
     local ft = vim.bo[bufnr].filetype
     local lines = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
-    local prompt = table.concat({
-      "You are a refactoring assistant inside Neovim. Do NOT call any tools or modify files.",
-      "Instruction: " .. instruction,
-      "Return ONLY the replacement code wrapped inside a single markdown code block (```" .. ft .. " ... ```), preserving indentation style.",
-      "",
-      "File: " .. vim.api.nvim_buf_get_name(bufnr),
-      "```" .. ft,
-      table.concat(lines, "\n"),
-      "```",
-    }, "\n")
-
     local cwd = find_root(bufnr)
+    local parsed = ai_context.parse_mentions(instruction, cwd)
     set_activity("refactoring")
-    ensure_session(chat_session, cwd, nil, function(serr, sid)
-      if serr then
-        set_activity(nil)
-        vim.notify("AI refactor failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
-        return
+
+    ai_context.build_bundle({
+      bufnr = bufnr,
+      root = cwd,
+      start_line = start_line,
+      end_line = end_line,
+      mode = "refactor",
+      extra_mentions = parsed.items,
+      include_tray = true,
+      include_rules = true,
+      include_repo_map = false,
+      include_lsp = true,
+      include_header = true,
+      diag_ns = diag_ns,
+    }, function(bundle)
+      local parts = {
+        "You are a refactoring assistant inside Neovim. Do NOT call any tools or modify files.",
+        "Instruction: " .. instruction,
+        "Return ONLY the replacement code wrapped inside a single markdown code block (```" .. ft .. " ... ```), preserving indentation style.",
+        "",
+      }
+      if bundle and bundle.text ~= "" then
+        parts[#parts + 1] = "--- Context Bundle ---\n" .. bundle.text .. "\n"
       end
-      acp.prompt(sid, prompt, {
-        on_done = function(perr, full_text)
-          vim.schedule(function()
-            set_activity(nil)
-            if perr then
-              vim.notify("AI refactor error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
-              return
-            end
-            local code = M._extract_code_block(full_text)
-            if code == "" then
-              notify_or_defer("AI returned empty refactor output.", vim.log.levels.WARN)
-              return
-            end
-            run_ui_or_defer(function()
-              if vim.api.nvim_buf_is_valid(bufnr) then
-                open_diff_preview(bufnr, start_line, end_line, code, "AI Refactor (<CR>/a: apply, q: close)")
+      parts[#parts + 1] = string.format(
+        "File: %s (lines %d..%d, scope=%s)",
+        vim.api.nvim_buf_get_name(bufnr), start_line, end_line, scope_label
+      )
+      parts[#parts + 1] = "```" .. ft
+      parts[#parts + 1] = table.concat(lines, "\n")
+      parts[#parts + 1] = "```"
+      local prompt = table.concat(parts, "\n")
+
+      ensure_session(chat_session, cwd, nil, function(serr, sid)
+        if serr then
+          set_activity(nil)
+          vim.notify("AI refactor failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
+          return
+        end
+        acp.prompt(sid, prompt, {
+          on_done = function(perr, full_text)
+            vim.schedule(function()
+              set_activity(nil)
+              if perr then
+                vim.notify("AI refactor error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
+                return
               end
+              local code = M._extract_code_block(full_text)
+              if code == "" then
+                notify_or_defer("AI returned empty refactor output.", vim.log.levels.WARN)
+                return
+              end
+              run_ui_or_defer(function()
+                if vim.api.nvim_buf_is_valid(bufnr) then
+                  open_diff_preview(bufnr, start_line, end_line, code, "AI Refactor (<CR>/a: apply, q: close)")
+                end
+              end)
             end)
-          end)
-        end,
-      })
+          end,
+        })
+      end)
     end)
   end
 
   if opts.instruction then
     run_refactor(opts.instruction)
   else
-    vim.ui.input({ prompt = "AI refactor instruction", default = "优化重构并修复潜在 bug" }, run_refactor)
+    vim.ui.input({ prompt = "AI refactor instruction (supports @file/@diff/@refs)", default = "优化重构并修复潜在 bug" }, run_refactor)
   end
 end
 
 function M.ask(opts)
   opts = opts or {}
-  local bufnr = vim.api.nvim_get_current_buf()
-  if not acp.is_available() then
-    vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
-    return
-  end
-
-  local start_line, end_line
-  if opts.start_line and opts.end_line then
-    start_line, end_line = opts.start_line, opts.end_line
-  elseif opts.visual then
-    start_line, end_line = get_visual_range()
-  end
-  local total = vim.api.nvim_buf_line_count(bufnr)
-  if not start_line or not end_line then
-    local cur = vim.api.nvim_win_get_cursor(0)[1]
-    start_line = math.max(1, cur - 30)
-    end_line = math.min(total, cur + 30)
-  end
-
-  local function run_ask(question)
-    if not question or vim.trim(question) == "" then
-      return
+  if opts.visual and (not opts.start_line or not opts.end_line) then
+    local l1, l2 = get_visual_range()
+    if l1 and l2 then
+      opts.start_line = l1
+      opts.end_line = l2
     end
-    local ft = vim.bo[bufnr].filetype
-    local lines = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
-    local prompt = table.concat({
-      "Answer concisely in Chinese without calling file-edit tools.",
-      "Question: " .. question,
-      "",
-      string.format("Context (%s:%d-%d):", vim.api.nvim_buf_get_name(bufnr), start_line, end_line),
-      "```" .. ft,
-      table.concat(lines, "\n"),
-      "```",
-    }, "\n")
-
-    local ui = require("inkstone.plugins.ui")
-    if ask_win and vim.api.nvim_win_is_valid(ask_win) then
-      pcall(vim.api.nvim_win_close, ask_win, true)
-    end
-    ask_buf, ask_win = ui.float_win({ "Thinking..." }, {
-      title = "AI Ask (<C-c>: cancel, q: close)",
-      filetype = "markdown",
-      wrap = true,
-      width = math.min(82, math.max(40, vim.o.columns - 10)),
-      height = math.min(20, math.max(8, math.floor(vim.o.lines * 0.55))),
-    })
-    vim.keymap.set("n", "<C-c>", function()
-      M.cancel()
-    end, { buffer = ask_buf, silent = true, nowait = true, desc = "Cancel AI request" })
-
-    local acc = ""
-    local cwd = find_root(bufnr)
-    set_activity("asking")
-    ensure_session(chat_session, cwd, nil, function(serr, sid)
-      if serr then
-        set_activity(nil)
-        if ask_buf and vim.api.nvim_buf_is_valid(ask_buf) then
-          vim.bo[ask_buf].modifiable = true
-          vim.api.nvim_buf_set_lines(ask_buf, 0, -1, false, { "Error: " .. tostring(serr.message or serr) })
-          vim.bo[ask_buf].modifiable = false
-        end
-        return
-      end
-      active_ask_sid = sid
-      acp.prompt(sid, prompt, {
-        on_chunk = function(chunk, kind)
-          if kind ~= "agent_message_chunk" or chunk == "" then
-            return
-          end
-          acc = acc .. chunk
-          vim.schedule(function()
-            if not ask_buf or not vim.api.nvim_buf_is_valid(ask_buf) then
-              return
-            end
-            local render_lines = vim.split(acc:gsub("\r\n", "\n"), "\n", { plain = true })
-            vim.bo[ask_buf].modifiable = true
-            vim.api.nvim_buf_set_lines(ask_buf, 0, -1, false, render_lines)
-            vim.bo[ask_buf].modifiable = false
-            if ask_win and vim.api.nvim_win_is_valid(ask_win) then
-              ui.update_scrollbar(ask_win)
-            end
-          end)
-        end,
-        on_done = function(perr)
-          active_ask_sid = nil
-          set_activity(nil)
-          if perr then
-            vim.schedule(function()
-              if ask_buf and vim.api.nvim_buf_is_valid(ask_buf) then
-                vim.bo[ask_buf].modifiable = true
-                vim.api.nvim_buf_set_lines(ask_buf, -1, -1, false, { "", "Error: " .. tostring(perr.message or perr) })
-                vim.bo[ask_buf].modifiable = false
-              end
-            end)
-          end
-        end,
-      })
-    end)
   end
-
-  if opts.question then
-    run_ask(opts.question)
-  else
-    vim.ui.input({ prompt = "Ask AI" }, run_ask)
-  end
+  ai_chat.open(opts)
 end
 
 function M.toggle_auto()
@@ -2276,7 +2774,21 @@ function M.toggle_auto()
   refresh_statusline()
 end
 
-function M.clear(bufnr)
+function M.clear(bufnr, clear_all)
+  if clear_all then
+    for b, s in pairs(buf_state) do
+      s.timer = stop_timer(s.timer)
+      s.suggestions = {}
+      s.last_hash = nil
+      if vim.api.nvim_buf_is_valid(b) then
+        vim.diagnostic.reset(diag_ns, b)
+      end
+    end
+    review_findings = { root = nil, mode = nil, items = {} }
+    clear_echo_hint()
+    refresh_statusline()
+    return
+  end
   bufnr = resolve_bufnr(bufnr)
   local s = buf_state[bufnr]
   if s then
@@ -2284,14 +2796,26 @@ function M.clear(bufnr)
     s.suggestions = {}
     s.last_hash = nil
   end
+  local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  if bname ~= "" and #review_findings.items > 0 then
+    local bkey = platform.path_key(bname)
+    local kept = {}
+    for _, f in ipairs(review_findings.items) do
+      if not f.file or platform.path_key(f.file) ~= bkey then
+        kept[#kept + 1] = f
+      end
+    end
+    review_findings.items = kept
+  end
   vim.diagnostic.reset(diag_ns, bufnr)
   clear_echo_hint()
   refresh_statusline()
 end
 
 function M.cancel()
-  if active_ask_sid then
-    acp.cancel(active_ask_sid)
+  ai_chat.cancel()
+  if review_session.sid then
+    acp.cancel(review_session.sid)
   end
   if analysis_session.sid then
     acp.cancel(analysis_session.sid)
@@ -2303,25 +2827,44 @@ function M.cancel()
   set_activity(nil)
 end
 
-function M.select_model(query)
+function M.select_model(query_or_opts)
+  local opts = type(query_or_opts) == "table" and query_or_opts or { query = query_or_opts }
+  local clean_query = type(opts.query) == "string" and vim.trim(opts.query) or ""
+  local on_done = opts.on_done
+  local on_select = opts.on_select
+  local on_cancel = opts.on_cancel
+  local picker_title = opts.title or "AI Models (Fast: Helium / Expert: Neon·Opus)"
+
   if not acp.is_available() then
     vim.notify("ACP agent CLI not found in PATH.", vim.log.levels.WARN)
+    if on_cancel then pcall(on_cancel) end
     return
   end
-  local clean_query = type(query) == "string" and vim.trim(query) or ""
 
   local function apply_model_choice(model)
-    preferred_model = model.id
-    local sids = {}
-    if analysis_session.sid then
-      sids[#sids + 1] = analysis_session.sid
+    if on_select then
+      pcall(on_select, model)
+      return
     end
-    if chat_session.sid and chat_session.sid ~= analysis_session.sid then
-      sids[#sids + 1] = chat_session.sid
+    preferred_model = model.id
+    ai_chat.sync_default_model(model.id)
+    local sids = {}
+    local seen_sid = {}
+    local all = { analysis_session.sid, review_session.sid, chat_session.sid }
+    for _, csid in ipairs(ai_chat.non_custom_sids()) do
+      all[#all + 1] = csid
+    end
+    for _, sid in ipairs(all) do
+      if sid and not seen_sid[sid] then
+        seen_sid[sid] = true
+        sids[#sids + 1] = sid
+      end
     end
     if #sids == 0 then
       refresh_statusline()
+      ai_chat.refresh_ui()
       vim.notify(string.format("AI model set to: %s (%s)", model.name, model.id), vim.log.levels.INFO)
+      if on_done then pcall(on_done, model) end
       return
     end
     local remaining = #sids
@@ -2335,34 +2878,22 @@ function M.select_model(query)
         if remaining == 0 then
           vim.schedule(function()
             refresh_statusline()
+            ai_chat.refresh_ui()
             if first_err then
               vim.notify("Failed to switch AI model: " .. tostring(first_err.message or first_err), vim.log.levels.ERROR)
             else
               vim.notify(string.format("AI model switched to: %s (%s)", model.name, model.id), vim.log.levels.INFO)
             end
+            if on_done then pcall(on_done, model) end
           end)
         end
       end)
     end
   end
 
-  local function open_or_apply()
-    local m = acp.models()
-    if #m.available == 0 then
-      vim.notify("ACP backend did not expose selectable models.", vim.log.levels.INFO)
-      return
-    end
-    if clean_query ~= "" then
-      local cand = resolve_model_candidate(m.available, clean_query)
-      if not cand then
-        vim.notify("No matching AI model for: " .. clean_query, vim.log.levels.WARN)
-        return
-      end
-      apply_model_choice(cand)
-      return
-    end
+  local function build_model_picker_items(models_list, active_m)
     local sorted = {}
-    for i, item in ipairs(m.available) do
+    for i, item in ipairs(models_list) do
       sorted[#sorted + 1] = { item = item, idx = i, tier = model_tier(item) }
     end
     table.sort(sorted, function(a, b)
@@ -2374,37 +2905,114 @@ function M.select_model(query)
     local items = {}
     for _, entry in ipairs(sorted) do
       local item = entry.item
-      local mark = (item.id == m.current) and "● " or "  "
+      local mark = (item.id == active_m) and "● " or "  "
       items[#items + 1] = {
         model = item,
         display = string.format("%s%-28s %-10s (%s)", mark, item.name, entry.tier.tag, item.id),
       }
     end
-    require("inkstone.plugins.picker").open({
-      title = "AI Models (Fast: Helium / Expert: Neon·Opus)",
+    return items
+  end
+
+  local function open_or_apply(models_list, active_m)
+    if #models_list == 0 then
+      vim.notify("ACP backend did not expose selectable models.", vim.log.levels.INFO)
+      if on_cancel then pcall(on_cancel) end
+      return nil
+    end
+    if clean_query ~= "" then
+      local cand = resolve_model_candidate(models_list, clean_query)
+      if not cand then
+        vim.notify("No matching AI model for: " .. clean_query, vim.log.levels.WARN)
+        if on_cancel then pcall(on_cancel) end
+        return nil
+      end
+      apply_model_choice(cand)
+      return nil
+    end
+    local items = build_model_picker_items(models_list, active_m)
+    return require("inkstone.plugins.picker").open({
+      title = picker_title,
       preview = false,
       items = items,
       on_choice = function(choice)
         apply_model_choice(choice.model)
       end,
+      on_cancel = on_cancel,
     })
   end
 
-  if #acp.models().available == 0 then
-    set_activity("starting")
+  local live = acp.models()
+  if #live.available > 0 then
+    open_or_apply(live.available, opts.current_model or live.current)
+    return
+  end
+
+  local cached = acp.cached_models()
+  local picker = require("inkstone.plugins.picker")
+  if clean_query ~= "" and #cached > 0 then
+    open_or_apply(cached, opts.current_model or preferred_model)
+    return
+  end
+
+  if #cached > 0 then
+    local pstate = open_or_apply(cached, opts.current_model or preferred_model)
+    -- Quietly warm up ACP and refresh items live if the user is still browsing.
     ensure_session(analysis_session, find_root(resolve_bufnr(0)), config.max_turns_per_session, function(err)
+      if err then
+        return
+      end
       vim.schedule(function()
-        set_activity(nil)
-        if err then
-          vim.notify("Failed to start ACP session: " .. tostring(err.message or err), vim.log.levels.ERROR)
-          return
+        local fresh = acp.models()
+        if #fresh.available > 0 and pstate and picker._active() == pstate then
+          picker.set_items(pstate, build_model_picker_items(fresh.available, opts.current_model or fresh.current))
         end
-        open_or_apply()
       end)
     end)
     return
   end
-  open_or_apply()
+
+  -- True cold miss (no live or cached models yet): open picker immediately in loading state
+  -- so the UI never freezes and <Esc> cancels cleanly back to chat.
+  local pstate = nil
+  if clean_query == "" then
+    pstate = picker.open({
+      title = picker_title,
+      preview = false,
+      items = {},
+      loading = true,
+      on_choice = function(choice)
+        apply_model_choice(choice.model)
+      end,
+      on_cancel = on_cancel,
+    })
+  end
+  set_activity("starting")
+  ensure_session(analysis_session, find_root(resolve_bufnr(0)), config.max_turns_per_session, function(err)
+    vim.schedule(function()
+      set_activity(nil)
+      if err then
+        vim.notify("Failed to start ACP session: " .. tostring(err.message or err), vim.log.levels.ERROR)
+        if pstate and picker._active() == pstate then
+          picker.close()
+        elseif on_cancel then
+          pcall(on_cancel)
+        end
+        return
+      end
+      local fresh = acp.models()
+      if clean_query ~= "" then
+        open_or_apply(fresh.available, opts.current_model or fresh.current)
+      elseif pstate and picker._active() == pstate then
+        if #fresh.available > 0 then
+          picker.set_items(pstate, build_model_picker_items(fresh.available, opts.current_model or fresh.current))
+        else
+          vim.notify("ACP backend did not expose selectable models.", vim.log.levels.INFO)
+          picker.close()
+        end
+      end
+    end)
+  end)
 end
 
 local function format_reset_time(iso)
@@ -2558,7 +3166,21 @@ local function build_status_lines()
     "Agent:          " .. (st.agent_info and (tostring(st.agent_info.name) .. " " .. tostring(st.agent_info.version)) or "(not initialized)"),
     "Last error:     " .. tostring(st.last_error or "none"),
     "Analysis SID:   " .. tostring(analysis_session.sid or "none"),
-    "Chat SID:       " .. tostring(chat_session.sid or "none"),
+    "Review SID:     " .. tostring(review_session.sid or "none"),
+    string.format(
+      "Chat Sessions:  %d (active=#%d model=%s sid=%s)",
+      ai_chat.get_state().session_count,
+      ai_chat.get_state().active_session_id,
+      tostring(short_model_label(ai_chat.get_state().active_model) or "default"),
+      tostring(ai_chat.get_state().active_acp_sid or "none")
+    ),
+    string.format(
+      "Context Tray:   %d item(s) (budget=%d chars / ~%d tok)",
+      #ai_context.tray_items(),
+      ai_context.budget_chars(),
+      ai_context.estimate_tokens(ai_context.budget_chars())
+    ),
+    "Review Store:   " .. tostring(#review_findings.items) .. " finding(s)",
   }
 
   local u = st.usage
@@ -2716,17 +3338,12 @@ function M.status_badge(bufnr)
   end
   local short = short_model_label(acp.models().current)
   local prefix = short and ("AI(" .. short .. ")") or "AI"
-  local s = buf_state[bufnr]
-  local n = 0
-  if s then
-    for _, f in ipairs(s.suggestions) do
-      if not f.accepted then
-        n = n + 1
-      end
-    end
+  local local_n, total_n = pending_counts(bufnr)
+  if total_n > local_n then
+    return { text = prefix .. ":" .. local_n .. "/" .. total_n, hl = "InkstoneAiBadge" }
   end
-  if n > 0 then
-    return { text = prefix .. ":" .. n, hl = "InkstoneAiBadge" }
+  if local_n > 0 then
+    return { text = prefix .. ":" .. local_n, hl = "InkstoneAiBadge" }
   end
   return { text = prefix, hl = "InkstoneStatusMuted" }
 end
@@ -2759,14 +3376,94 @@ function M.setup()
     preferred_model = config.default_model
   end
 
+  local function finish_chat_session(sid, desired_model, mode, cb)
+    acp.set_session_policy(sid, { allow_read_tools = true })
+    local cand = resolve_model_candidate(acp.models().available, desired_model or preferred_model)
+    if cand and cand.id ~= acp.session_model(sid) then
+      acp.set_model(sid, cand.id, function()
+        refresh_statusline()
+        cb(nil, sid, mode)
+      end, { session_only = true })
+      return
+    end
+    refresh_statusline()
+    cb(nil, sid, mode)
+  end
+
+  local function create_chat_session(cwd, desired_model, mode, cb)
+    acp.new_session(cwd, function(err, sid)
+      if err then
+        cb(err, nil, mode)
+        return
+      end
+      finish_chat_session(sid, desired_model, mode, cb)
+    end)
+  end
+
+  ai_chat.setup({
+    default_model = function()
+      return acp.models().current or preferred_model
+    end,
+    warm_up = function()
+      if #vim.api.nvim_list_uis() > 0 and acp.is_available() and acp.status().state == "stopped" then
+        acp.ensure_ready(function() end)
+      end
+    end,
+    new_chat_session = function(cwd, desired_model, cb)
+      create_chat_session(cwd, desired_model, "new", cb)
+    end,
+    attach_chat_session = function(cwd, saved_sid, desired_model, cb)
+      acp.ensure_ready(function(rerr)
+        if rerr then
+          cb(rerr, nil, nil)
+          return
+        end
+        local caps = acp.capabilities()
+        local function try_load()
+          if caps.load then
+            acp.load_session(saved_sid, cwd, {
+              on_done = function(lerr)
+                if not lerr then
+                  finish_chat_session(saved_sid, desired_model, "loaded", cb)
+                else
+                  create_chat_session(cwd, desired_model, "fallback", cb)
+                end
+              end,
+            })
+          else
+            create_chat_session(cwd, desired_model, "fallback", cb)
+          end
+        end
+        if caps.resume then
+          acp.resume_session(saved_sid, cwd, function(res_err)
+            if not res_err then
+              finish_chat_session(saved_sid, desired_model, "resumed", cb)
+            else
+              try_load()
+            end
+          end)
+        else
+          try_load()
+        end
+      end)
+    end,
+    set_activity = set_activity,
+    short_model_label = short_model_label,
+    select_model = M.select_model,
+    find_root = find_root,
+    diag_ns = diag_ns,
+  })
+
   acp.on_busy_change(function()
     sync_spinner()
   end)
 
   acp.on_exit(function()
     analysis_session = { cwd = nil, sid = nil, turns = 0 }
+    review_session = { cwd = nil, sid = nil, turns = 0 }
     chat_session = { cwd = nil, sid = nil }
-    active_ask_sid = nil
+    rules_injected_sids = {}
+    ai_chat.on_acp_exit()
     local detached = is_suspended or (#vim.api.nvim_list_uis() == 0 and has_seen_ui)
     for _, s in pairs(buf_state) do
       if s.in_flight and (detached or s.seen_suspend) then
@@ -2856,6 +3553,14 @@ function M.setup()
       schedule_cursor_hint(60)
     end,
   })
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufEnter" }, {
+    group = group,
+    callback = function(ev)
+      if #review_findings.items > 0 and vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].buftype == "" then
+        sync_diagnostics_for_buf(ev.buf)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd({ "InsertEnter", "CmdlineEnter" }, {
     group = group,
     callback = function()
@@ -2876,6 +3581,7 @@ function M.setup()
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      pcall(ai_chat.flush)
       spinner_timer = stop_timer(spinner_timer)
       hint_timer = stop_timer(hint_timer)
       for _, s in pairs(buf_state) do
@@ -2912,6 +3618,16 @@ function M.setup()
     end
     M.refactor(opts)
   end, { nargs = "?", range = true, desc = "Refactor selection or block via ACP" })
+  vim.api.nvim_create_user_command("AiReview", function(args)
+    M.review({ focus = args.args ~= "" and args.args or nil })
+  end, { nargs = "?", desc = "Deep repository-aware AI code review (read-only tools)" })
+  vim.api.nvim_create_user_command("AiReviewDiff", function(args)
+    M.review_diff({ focus = args.args ~= "" and args.args or nil })
+  end, { nargs = "?", desc = "Review uncommitted git diff across files via ACP" })
+  vim.api.nvim_create_user_command("AiContext", function()
+    local b = resolve_bufnr(0)
+    ai_context.open_tray({ bufnr = b, root = find_root(b), diag_ns = diag_ns })
+  end, { desc = "Open AI Context Tray (@file/@diff/@buffers/@refs/@diag/@tree)" })
   vim.api.nvim_create_user_command("AiAsk", function(args)
     local opts = {}
     if args.range > 0 then
@@ -2922,12 +3638,21 @@ function M.setup()
       opts.question = args.args
     end
     M.ask(opts)
-  end, { nargs = "?", range = true, desc = "Ask AI about current code (streaming float)" })
+  end, { nargs = "?", range = true, desc = "Open persistent multi-turn AI Chat" })
+  vim.api.nvim_create_user_command("AiChat", function(args)
+    M.ask({ question = args.args ~= "" and args.args or nil })
+  end, { nargs = "?", desc = "Open persistent multi-turn AI Chat" })
+  vim.api.nvim_create_user_command("AiChatNew", function()
+    ai_chat.new_session()
+  end, { desc = "Create a new AI Chat session (preserving existing sessions)" })
+  vim.api.nvim_create_user_command("AiChatSessions", function()
+    ai_chat.open_sessions_manager({ reopen_chat = true })
+  end, { desc = "Manage AI Chat sessions (switch/create/delete)" })
   vim.api.nvim_create_user_command("AiToggle", M.toggle_auto, { desc = "Toggle real-time AI auto-analysis" })
   vim.api.nvim_create_user_command("AiModel", function(args)
     M.select_model(args.args)
   end, { nargs = "?", desc = "Select or switch ACP model (default: Helium)" })
-  vim.api.nvim_create_user_command("AiClear", function() M.clear(0) end, { desc = "Clear AI diagnostics" })
+  vim.api.nvim_create_user_command("AiClear", function(args) M.clear(0, args.bang) end, { bang = true, desc = "Clear AI diagnostics (:AiClear! clears all)" })
   vim.api.nvim_create_user_command("AiCancel", M.cancel, { desc = "Cancel in-flight ACP request" })
   vim.api.nvim_create_user_command("AiStatus", M.show_status, { desc = "Show ACP server status" })
   vim.api.nvim_create_user_command("AiRestart", function()
@@ -2947,25 +3672,36 @@ function M.setup()
     local l1, l2 = get_visual_range()
     M.analyze(0, { force = true, manual = true, start_line = l1, end_line = l2 })
   end, { desc = "AI: analyze selection" })
+  map("n", "<leader>aA", function() M.review() end, { desc = "AI: deep review (read-only tools)" })
+  map("n", "<leader>aD", function() M.review_diff() end, { desc = "AI: review git diff" })
+  map("n", "<leader>aC", function()
+    local b = resolve_bufnr(0)
+    ai_context.open_tray({ bufnr = b, root = find_root(b), diag_ns = diag_ns })
+  end, { desc = "AI: open Context Tray" })
   map("n", "<leader>af", M.fix_at_cursor, { desc = "AI: preview & apply fix" })
   map("n", "<leader>al", M.list_suggestions, { desc = "AI: list suggestions" })
-  map("n", "<leader>ar", function() M.refactor({ visual = false }) end, { desc = "AI: refactor block" })
+  map("n", "<leader>ar", function() M.refactor({ visual = false }) end, { desc = "AI: refactor semantic block" })
   map("v", "<leader>ar", function() M.refactor({ visual = true }) end, { desc = "AI: refactor selection" })
-  map("n", "<leader>ac", function() M.ask({ visual = false }) end, { desc = "AI: ask about code" })
-  map("v", "<leader>ac", function() M.ask({ visual = true }) end, { desc = "AI: ask about selection" })
+  map("n", "<leader>ac", function() M.ask({ visual = false }) end, { desc = "AI: open persistent chat" })
+  map("v", "<leader>ac", function() M.ask({ visual = true }) end, { desc = "AI: chat about selection" })
+  map("n", "<leader>aN", function() ai_chat.new_session() end, { desc = "AI: new chat session" })
+  map("n", "<leader>aS", function() ai_chat.open_sessions_manager({ reopen_chat = true }) end, { desc = "AI: manage chat sessions" })
   map("n", "<leader>at", M.toggle_auto, { desc = "AI: toggle auto-analysis" })
   map("n", "<leader>am", function() M.select_model() end, { desc = "AI: switch model" })
-  map("n", "<leader>ax", function() M.clear(0) end, { desc = "AI: clear diagnostics" })
+  map("n", "<leader>ax", function() M.clear(0, false) end, { desc = "AI: clear diagnostics" })
   map("n", "<leader>as", M.show_status, { desc = "AI: ACP status" })
 end
 
 -- Expose internals for headless testing.
 M._diag_ns = diag_ns
-M._ask_win = function() return (ask_win and vim.api.nvim_win_is_valid(ask_win)) and ask_win or nil end
-M._ask_buf = function() return (ask_buf and vim.api.nvim_buf_is_valid(ask_buf)) and ask_buf or nil end
+M._ask_win = function() return ai_chat.get_transcript_win() end
+M._ask_buf = function() return ai_chat.get_transcript_buf() end
 M._spinner_running = function() return spinner_timer ~= nil end
 M._suggestions_popup = function() return active_popup end
 M._get_suggestions = function(bufnr) return get_state(bufnr).suggestions end
+M._review_findings = function() return review_findings.items end
+M._chat = ai_chat
+M._context = ai_context
 M._close_suggestions_popup = close_suggestions_popup
 M._build_preview_data = build_preview_data
 M._short_model_label = short_model_label

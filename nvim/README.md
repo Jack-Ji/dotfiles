@@ -12,7 +12,7 @@
 - **原生现代 LSP 与补全**：多语言声明式挂载、Inlay Hints、异步原生 PUM 补全、浮窗文档预览、自动导入与 Snippet 展开。
 - **统一浮窗交互体验**：圆角浮窗、自动右边框滚动条、头部翻页快捷键提示（自动随内容显示/隐藏）、智能防误滚。
 - **集成效率面板**：模糊查找（`Picker`）、带 Git 状态标记的文件树（`Explorer`）、LSP/ctags 符号大纲（`Outline`）、实时行内 Git Diff 与 `:Git` 面板、会话管理。
-- **标准 ACP AI 助手**：内置与后端解耦的标准 ACP 客户端（默认使用 `agy acp --stdio`），提供类似 Cursor 的实时代码分析、Bug/性能/重构诊断、状态栏工作动画、长建议详情提示、Diff 预览一键应用与流式问答。
+- **标准 ACP AI 助手**：内置与后端解耦的标准 ACP 客户端（默认使用 `agy acp --stdio`），支持语义块扩展、轻量 Repo Map / 项目规则自动注入、显式 `@` 上下文与 Context Tray、只读工具深度审查（`:AiReview` / `:AiReviewDiff`）、持久多轮对话面板与跨文件四窗格建议处理。
 - **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256/16/8 色终端。
 
 ## 快速安装
@@ -43,7 +43,7 @@
 | **查找 / 面板** | `<C-p>` / `<leader>ff`（文件） · `<leader>fg`（全文） · `<leader>fb`（Buffer） · `<leader>fd`（诊断） · `<leader>fs/fS`（符号） · `<leader>fp`（恢复） · `<leader>e/E`（文件树） · `<leader>o`（大纲） |
 | **LSP / 补全** | `gd/gD/gy/gi/gr/K` · `<C-o>/<C-i>`（居中跳转） · `[d/ ]d` & `[g/ ]g` · `<leader>d`（行诊断） · `<leader>rn`（重命名） · `<leader>ca`（代码动作） · `<leader>lf`（格式化） · `<leader>lo`（整理导入） · `<leader>th`（Inlay Hints） · `<C-Space>`（补全） · `<C-f>/<C-b>`（滚浮窗） |
 | **Git** | `]h/ [h`（跳 Hunk） · `<leader>gp`（预览） · `<leader>gs`（暂存） · `<leader>gr`（重置） · `<leader>gb`（Blame） · `<leader>gd`（Diff） · `<leader>gg` / `:Git`（状态面板） |
-| **AI（ACP）** | `<leader>aa`（分析） · `<leader>af`（Diff 预览应用修复） · `<leader>al`（四窗格建议：`Y/y` 同意标绿、`U/u` 回退、`D/d` 删除、`/` Bash 检索） · `<leader>ar`（重构） · `<leader>ac`（流式问答） · `<leader>am`（切换模型，默认 Helium） · `<leader>at`（开关自动分析） · `<leader>ax`（清 AI 诊断） · `<leader>as`（ACP 状态与配额，`R` 刷新） · 命令 `:Ai*` |
+| **AI（ACP）** | `<leader>aa`（L1 分析） · `<leader>aA`（深度审查） · `<leader>aD`（Diff 审查） · `<leader>aC`（Context Tray） · `<leader>af`（应用修复） · `<leader>al`（多文件四窗格建议：`Y/y`/`U/u`/`D/d`/`S`/`/`） · `<leader>ar`（语义块重构） · `<leader>ac`（多会话持久对话，默认 Normal） · `<leader>aN`（新会话） · `<leader>aS`（会话管理：切换/分叉/导入远端） · `<leader>am`（切换模型） · `<leader>at`（自动分析） · `<leader>ax`（清诊断） · `<leader>as`（状态/配额） · 命令 `:Ai*` |
 | **会话 / 语言** | `<leader>ss/sl/sr/sd`（会话保存/加载/恢复/删除） · Go `<leader>r`（底部终端运行） · Dart（LSP 保存自动格式化） |
 
 ## 支持语言
@@ -59,7 +59,9 @@
 vim.g.inkstone_transparent = true                  -- 透明背景
 vim.g.inkstone_ai_auto = true                      -- 默认开启实时 AI 分析
 vim.g.inkstone_ai_debounce_ms = 3000               -- 编辑停顿防抖毫秒数
-vim.g.inkstone_ai_model = "gemini-helium-medium"   -- 默认快速分析模型（可随时 <leader>am 切换）
+vim.g.inkstone_ai_model = "gemini-helium-high"     -- 默认快速分析模型（可随时 <leader>am 切换）
+vim.g.inkstone_ai_context_budget = 100000          -- AI 上下文预算（字符数，默认 100000）
+vim.g.inkstone_ai_rules_max_chars = 10000          -- 自动注入项目规则上限（字符数，默认 10000）
 vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
 ```
 
