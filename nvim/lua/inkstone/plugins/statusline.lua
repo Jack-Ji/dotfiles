@@ -37,7 +37,9 @@ local function refresh_branch(bufnr)
   if vim.fn.executable("git") == 0 then
     return
   end
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if not bufnr or bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
   local dir = buf_dir(bufnr)
   if dir == "" or pending_dirs[dir] then
     return

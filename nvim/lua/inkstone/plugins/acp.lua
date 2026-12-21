@@ -16,6 +16,45 @@ local active_turns = {} -- session_id -> { on_chunk = fn, text = {}, done = bool
 local exit_watchers = {}
 local busy_watchers = {}
 local last_busy = false
+local available_models = {}
+local current_model_id = nil
+local session_usage = {
+  turns = 0,
+  input_tokens = 0,
+  output_tokens = 0,
+  thinking_tokens = 0,
+  cache_read_tokens = 0,
+  total_tokens = 0,
+}
+
+local function reset_usage()
+  session_usage = {
+    turns = 0,
+    input_tokens = 0,
+    output_tokens = 0,
+    thinking_tokens = 0,
+    cache_read_tokens = 0,
+    total_tokens = 0,
+  }
+end
+
+local function accumulate_usage(res)
+  session_usage.turns = session_usage.turns + 1
+  if type(res) ~= "table" then
+    return
+  end
+  local u = (type(res._meta) == "table" and type(res._meta.antigravity) == "table" and res._meta.antigravity.turnUsage)
+    or res.usage
+  if type(u) ~= "table" then
+    return
+  end
+  for _, key in ipairs({ "input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens" }) do
+    local v = tonumber(u[key])
+    if v and v > 0 then
+      session_usage[key] = session_usage[key] + v
+    end
+  end
+end
 
 function M.is_busy()
   return state == "starting" or next(active_turns) ~= nil or next(pending) ~= nil
@@ -111,16 +150,62 @@ local function extract_text_from_content(content)
   return nil
 end
 
+local function update_models_from_session(res)
+  if type(res) ~= "table" then
+    return
+  end
+  if type(res.models) == "table" and type(res.models.availableModels) == "table" then
+    local list = {}
+    for _, m in ipairs(res.models.availableModels) do
+      if type(m) == "table" then
+        local id = m.modelId or m.id
+        if type(id) == "string" and id ~= "" then
+          list[#list + 1] = {
+            id = id,
+            name = tostring(m.name or id),
+            description = type(m.description) == "string" and m.description or nil,
+          }
+        end
+      end
+    end
+    available_models = list
+    local cur = res.models.currentModelId or res.models.current_model_id
+    if type(cur) == "string" and cur ~= "" then
+      current_model_id = cur
+    end
+    return
+  end
+  if type(res.configOptions) == "table" then
+    for _, opt in ipairs(res.configOptions) do
+      if type(opt) == "table" and (opt.category == "model" or opt.id == "model") and type(opt.options) == "table" then
+        local list = {}
+        for _, o in ipairs(opt.options) do
+          if type(o) == "table" then
+            local id = o.value or o.id
+            if type(id) == "string" and id ~= "" then
+              list[#list + 1] = {
+                id = id,
+                name = tostring(o.name or id),
+                description = type(o.description) == "string" and o.description or nil,
+              }
+            end
+          end
+        end
+        available_models = list
+        if type(opt.currentValue) == "string" and opt.currentValue ~= "" then
+          current_model_id = opt.currentValue
+        end
+        return
+      end
+    end
+  end
+end
+
 local function handle_update(params)
   if type(params) ~= "table" then
     return
   end
   local sid = params.sessionId or params.session_id
-  local turn = sid and active_turns[sid] or nil
-  if not turn then
-    return
-  end
-
   -- Support both standard ACP shapes:
   -- 1) { sessionId, update = { sessionUpdate = "agent_message_chunk", content = ... } }
   -- 2) { sessionId, sessionUpdate = { type = "agent_message_chunk", content = ... } }
@@ -134,6 +219,23 @@ local function handle_update(params)
     kind = upd.type or upd.sessionUpdate
   end
   if not upd or not kind then
+    return
+  end
+
+  if kind == "current_model_update" then
+    local mid = upd.currentModelId or upd.modelId or upd.current_model_id
+    if type(mid) == "string" and mid ~= "" then
+      current_model_id = mid
+    end
+    return
+  end
+  if kind == "config_option_update" then
+    update_models_from_session(upd)
+    return
+  end
+
+  local turn = sid and active_turns[sid] or nil
+  if not turn then
     return
   end
 
@@ -297,6 +399,7 @@ local function start_process()
 
   local id = vim.fn.jobstart(cmd, {
     rpc = false,
+    detach = true,
     on_stdout = function(_, data)
       if not data then
         return
@@ -333,6 +436,9 @@ local function start_process()
     on_exit = function(_, code)
       local prev_id = job_id
       job_id = nil
+      available_models = {}
+      current_model_id = nil
+      reset_usage()
       if state ~= "stopped" then
         state = "stopped"
       end
@@ -459,9 +565,52 @@ function M.new_session(cwd, cb)
         cb({ code = -32603, message = "session/new returned no sessionId" }, nil)
         return
       end
-      cb(nil, sid)
+      update_models_from_session(res)
+      cb(nil, sid, res)
     end)
   end)
+end
+
+function M.set_model(session_id, model_id, cb)
+  if not session_id or not model_id or model_id == "" then
+    if cb then
+      cb({ code = -32602, message = "Missing session_id or model_id" }, nil)
+    end
+    return
+  end
+  M.request("session/set_model", {
+    sessionId = session_id,
+    modelId = model_id,
+  }, function(err)
+    if err and err.code == -32601 then
+      M.request("session/set_config_option", {
+        sessionId = session_id,
+        configId = "model",
+        value = model_id,
+      }, function(cerr)
+        if not cerr then
+          current_model_id = model_id
+        end
+        if cb then
+          cb(cerr, not cerr and model_id or nil)
+        end
+      end)
+      return
+    end
+    if not err then
+      current_model_id = model_id
+    end
+    if cb then
+      cb(err, not err and model_id or nil)
+    end
+  end)
+end
+
+function M.models()
+  return {
+    current = current_model_id,
+    available = vim.deepcopy(available_models),
+  }
 end
 
 function M.prompt(session_id, text, opts)
@@ -479,6 +628,9 @@ function M.prompt(session_id, text, opts)
     },
   }, function(err, res)
     active_turns[session_id] = nil
+    if not err then
+      accumulate_usage(res)
+    end
     notify_busy()
     local full_text = table.concat(turn.text, "")
     if opts.on_done then
@@ -498,11 +650,21 @@ function M.on_exit(fn)
   exit_watchers[#exit_watchers + 1] = fn
 end
 
-function M.stop()
+function M.stop(opts)
   local id = job_id
   job_id = nil
   state = "stopped"
+  available_models = {}
+  current_model_id = nil
+  reset_usage()
   if id and id > 0 then
+    pcall(vim.fn.chanclose, id, "stdin")
+    if opts and opts.force then
+      local ok, pid = pcall(vim.fn.jobpid, id)
+      if ok and pid and pid > 0 then
+        pcall(vim.uv.kill, pid, "sigkill")
+      end
+    end
     pcall(vim.fn.jobstop, id)
   end
   fail_all_pending("ACP server stopped")
@@ -523,6 +685,9 @@ function M.status()
     job_id = job_id,
     agent_info = agent_info,
     last_error = last_error,
+    current_model = current_model_id,
+    available_models = vim.deepcopy(available_models),
+    usage = vim.deepcopy(session_usage),
     stderr_tail = vim.deepcopy(stderr_tail),
   }
 end
@@ -531,7 +696,7 @@ local group = vim.api.nvim_create_augroup("InkstoneAcp", { clear = true })
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = group,
   callback = function()
-    M.stop()
+    M.stop({ force = true })
   end,
 })
 

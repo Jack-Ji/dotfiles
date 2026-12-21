@@ -320,7 +320,11 @@ function M.close()
   state.win = nil
 end
 
-function M.open(root)
+function M.open(root, opts)
+  opts = opts or {}
+  local focus = opts.focus == true
+  local prev_win = vim.api.nvim_get_current_win()
+
   if root then
     state.root = platform.normalize(root)
   elseif not state.root then
@@ -328,7 +332,9 @@ function M.open(root)
   end
 
   if M.is_open() then
-    vim.api.nvim_set_current_win(state.win)
+    if focus then
+      vim.api.nvim_set_current_win(state.win)
+    end
     M.refresh()
     return
   end
@@ -355,6 +361,9 @@ function M.open(root)
   vim.wo[state.win].winbar = " Explorer"
 
   M.refresh()
+  if not focus and vim.api.nvim_win_is_valid(prev_win) then
+    vim.api.nvim_set_current_win(prev_win)
+  end
 end
 
 function M.toggle()
@@ -386,10 +395,13 @@ function M.reveal()
     if parent == dir then break end
     dir = parent
   end
-  M.open(state.root)
+  M.open(state.root, { focus = false })
   for i, item in ipairs(state.entries) do
     if platform.path_key(item.path) == file_key then
       pcall(vim.api.nvim_win_set_cursor, state.win, { i + 1, 0 })
+      vim.api.nvim_win_call(state.win, function()
+        vim.cmd("normal! zz")
+      end)
       break
     end
   end

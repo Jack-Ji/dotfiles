@@ -252,17 +252,21 @@ function M.close()
   state.win = nil
 end
 
-function M.open()
+function M.open(opts)
+  opts = opts or {}
+  local focus = opts.focus == true
+  local prev_win = vim.api.nvim_get_current_win()
   local cur_buf = vim.api.nvim_get_current_buf()
-  local cur_win = vim.api.nvim_get_current_win()
   if vim.bo[cur_buf].filetype ~= "inkstone_outline" and vim.bo[cur_buf].filetype ~= "inkstone_explorer" then
     state.src_buf = cur_buf
-    state.src_win = cur_win
+    state.src_win = prev_win
   end
 
   if M.is_open() then
-    vim.api.nvim_set_current_win(state.win)
-    M.refresh()
+    if focus then
+      vim.api.nvim_set_current_win(state.win)
+    end
+    M.refresh(state.src_buf)
     return
   end
 
@@ -288,6 +292,9 @@ function M.open()
   vim.wo[state.win].winbar = " Outline"
 
   M.refresh(state.src_buf)
+  if not focus and vim.api.nvim_win_is_valid(prev_win) then
+    vim.api.nvim_set_current_win(prev_win)
+  end
 end
 
 function M.toggle()

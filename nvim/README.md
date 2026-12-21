@@ -43,7 +43,7 @@
 | **查找 / 面板** | `<C-p>` / `<leader>ff`（文件） · `<leader>fg`（全文） · `<leader>fb`（Buffer） · `<leader>fd`（诊断） · `<leader>fs/fS`（符号） · `<leader>fp`（恢复） · `<leader>e/E`（文件树） · `<leader>o`（大纲） |
 | **LSP / 补全** | `gd/gD/gy/gi/gr/K` · `<C-o>/<C-i>`（居中跳转） · `[d/ ]d` & `[g/ ]g` · `<leader>d`（行诊断） · `<leader>rn`（重命名） · `<leader>ca`（代码动作） · `<leader>lf`（格式化） · `<leader>lo`（整理导入） · `<leader>th`（Inlay Hints） · `<C-Space>`（补全） · `<C-f>/<C-b>`（滚浮窗） |
 | **Git** | `]h/ [h`（跳 Hunk） · `<leader>gp`（预览） · `<leader>gs`（暂存） · `<leader>gr`（重置） · `<leader>gb`（Blame） · `<leader>gd`（Diff） · `<leader>gg` / `:Git`（状态面板） |
-| **AI（ACP）** | `<leader>aa`（分析） · `<leader>af`（Diff 预览应用修复） · `<leader>al`（建议列表） · `<leader>ar`（重构） · `<leader>ac`（流式问答） · `<leader>at`（开关自动分析） · `<leader>ax`（清 AI 诊断） · `<leader>as`（ACP 状态） · 命令 `:Ai*` |
+| **AI（ACP）** | `<leader>aa`（分析） · `<leader>af`（Diff 预览应用修复） · `<leader>al`（四窗格建议：`Y/y` 同意标绿、`U/u` 回退、`D/d` 删除、`/` Bash 检索） · `<leader>ar`（重构） · `<leader>ac`（流式问答） · `<leader>am`（切换模型，默认 Helium） · `<leader>at`（开关自动分析） · `<leader>ax`（清 AI 诊断） · `<leader>as`（ACP 状态与配额，`R` 刷新） · 命令 `:Ai*` |
 | **会话 / 语言** | `<leader>ss/sl/sr/sd`（会话保存/加载/恢复/删除） · Go `<leader>r`（底部终端运行） · Dart（LSP 保存自动格式化） |
 
 ## 支持语言
@@ -59,6 +59,7 @@
 vim.g.inkstone_transparent = true                  -- 透明背景
 vim.g.inkstone_ai_auto = true                      -- 默认开启实时 AI 分析
 vim.g.inkstone_ai_debounce_ms = 3000               -- 编辑停顿防抖毫秒数
+vim.g.inkstone_ai_model = "gemini-helium-medium"   -- 默认快速分析模型（可随时 <leader>am 切换）
 vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
 ```
 

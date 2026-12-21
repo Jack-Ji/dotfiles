@@ -49,3 +49,51 @@ map("n", "N", "Nzzzv", { desc = "Previous search result centered" })
 map("n", "<C-o>", "<C-o>zz", { desc = "Jump back and center" })
 map("n", "<C-i>", "<C-i>zz", { desc = "Jump forward and center" })
 map("n", "<C-t>", "<C-t>zz", { desc = "Pop tag stack and center" })
+
+-- Swallow unmatched rapid <leader> (<Space>) chords so typos never fall through
+-- into destructive Normal/Insert commands (valid mappings still match natively).
+local function on_leader_unmatched()
+  local function is_ignored_key(ch)
+    if ch == "" or ch == "\27" or ch == "\3" then
+      return true
+    end
+    local kt = vim.fn.keytrans(ch)
+    return kt:match("^<Focus") ~= nil or kt == "<Ignore>"
+  end
+
+  local parts = {}
+  for _ = 1, 16 do
+    local peek = vim.fn.getchar(1)
+    if peek == 0 or peek == false or peek == "" then
+      break
+    end
+    local ch = vim.fn.getcharstr(0)
+    if is_ignored_key(ch) then
+      break
+    end
+    parts[#parts + 1] = vim.fn.keytrans(ch)
+  end
+
+  -- When the 1st trailing key wasn't a mapping prefix, briefly absorb one rapid
+  -- follow-up key in interactive sessions (e.g. fast `<Space>za` / `<Space>ki`).
+  if #vim.api.nvim_list_uis() > 0 and #parts == 1 then
+    local got_more = vim.wait(120, function()
+      local peek = vim.fn.getchar(1)
+      return peek ~= 0 and peek ~= false and peek ~= ""
+    end, 10)
+    if got_more then
+      local ch = vim.fn.getcharstr(0)
+      if not is_ignored_key(ch) then
+        parts[#parts + 1] = vim.fn.keytrans(ch)
+      end
+    end
+  end
+
+  if #parts > 0 then
+    pcall(vim.api.nvim_echo, {
+      { "[Leader] 未匹配的快捷键: <Space>" .. table.concat(parts, ""), "WarningMsg" },
+    }, false, {})
+  end
+end
+
+map("n", "<Space>", on_leader_unmatched, { silent = true, desc = "Leader safe guard (swallow unmatched chords)" })

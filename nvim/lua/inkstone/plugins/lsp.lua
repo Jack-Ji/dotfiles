@@ -154,7 +154,9 @@ local function smart_list_handler(title)
 end
 
 local function organize_imports(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if not bufnr or bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
   local params = vim.lsp.util.make_range_params()
   params.context = { only = { "source.organizeImports" }, diagnostics = {} }
   local res = vim.lsp.buf_request_sync(bufnr, "textDocument/codeAction", params, 2000)

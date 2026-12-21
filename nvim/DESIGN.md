@@ -40,6 +40,7 @@
 - `vim.g.inkstone_acp_cmd`（`string[] | string`）：ACP 启动命令，默认 `{ "agy", "acp", "--stdio" }`。
 - `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
 - `vim.g.inkstone_ai_debounce_ms`（`number`）：编辑停顿防抖延迟（毫秒），默认 `3000`。
+- `vim.g.inkstone_ai_model`（`string`）：默认 ACP 模型 ID（自动偏好快速响应的 Helium），默认 `"gemini-helium-medium"`；运行中可通过 `:AiModel` / `<leader>am` 随时切换至专家模型。
 - `vim.g.inkstone_ai_headless`（`boolean`）：仅用于无头测试，允许在无 UI 环境下触发自动分析。
 
 > 后续扩展建议：如需在 `nvim/init.lua` 中做精细化开关/配置，可优先向 `require("inkstone").setup({ plugins = { <name> = false | { ... } } })` 传参，尽量减少新增 `vim.g.*`。
@@ -61,15 +62,15 @@ nvim/
     │   ├── platform.lua            # 跨平台抽象层（OS/路径/命令包装/终端能力/Git 探测）
     │   ├── options.lua             # 基础选项、Leader（<Space>）、自适应 TrueColor
     │   ├── filetypes.lua           # vim.filetype.add 自定义后缀映射
-    │   ├── keymaps.lua             # 保留 jk 等习惯与现代窗口/Buffer/Quickfix 键位
+    │   ├── keymaps.lua             # 保留 jk 等习惯、窗口/Buffer 键位与未匹配 <Space> 保护
     │   └── autocmds.lua            # Yank 高亮、光标恢复、q 关闭面板、自动 Treesitter
     └── plugins/
         ├── ui.lua                  # 浮窗构建器、自动右边框滚动条、头部翻页提示、vim.ui、速查表
         ├── editing.lua             # 轻量智能括号配对与 smart_cr()
         ├── statusline.lua          # 全局状态栏（laststatus=3），零渲染期子进程
         ├── picker.lua              # 浮窗模糊查找 + 预览（fd/rg/git/grep/纯 Lua 多级回退）
-        ├── explorer.lua            # 左侧文件树 + 异步 Git 状态徽标
-        ├── outline.lua             # 右侧 LSP 符号大纲 + ctags 回退
+        ├── explorer.lua            # 左侧文件树（默认不抢焦点）+ 异步 Git 状态徽标
+        ├── outline.lua             # 右侧 LSP 符号大纲（默认不抢焦点）+ ctags 回退
         ├── git.lua                 # vim.diff 行内 Diff 槽、Hunk 操作、Blame、:Git 面板
         ├── lsp.lua                 # 声明式原生 vim.lsp 多语言管理与诊断 UI
         ├── completion.lua          # 异步原生 PUM 补全 + 文档预览 + 自动导入 + Snippet
@@ -84,6 +85,7 @@ nvim/
 2. **懒启动原则**：`lsp.lua` 按 `FileType` 且可执行文件存在时启动；`acp.lua` 仅在首次请求时启动子进程，保证冷启动 `< 100ms`。
 3. **无孤儿浮窗**：所有辅助浮窗（补全文档、滚动条）必须使用 `close_win_safe` 并在父窗口销毁或状态切换时清理。
 4. **可撤销修改**：AI 修复与重构必须先经 `vim.diff` 预览确认，并通过 `nvim_buf_set_lines` 写入缓冲区（支持 `u` 单步撤销），绝不在后台直接改磁盘。
+5. **非侵入式侧栏与安全 Leader**：`explorer.lua` / `outline.lua` 默认仅展开不抢光标焦点（需交互时 `<C-h>` / `<C-l>` 切入）；`core/keymaps.lua` 在普通模式为 `<Space>` 注册未匹配兜底，经 `getchar(1)` + `getcharstr(0)` 吞掉误触的后续按键，避免回落成编辑或插入指令。
 
 ---
 
@@ -146,7 +148,9 @@ nvim/
   - 恢复无标题窗口时传 `{ title = "" }`（不带 `title_pos`），且须在 `M.close_scrollbar(win)` 清空 `title_state[win]` **之前** 调用 `update_scroll_hint(..., false)`。
 - **坑点 5：短弹窗 `<C-f>` / `<C-b>` 误穿透滚动编辑区**
   - 只要存在被动预览浮窗（普通模式 `lsp.lua` 全局绑定）或补全文档浮窗/补全菜单（插入模式 `completion.lua`），即使内容无需滚动也**消费按键**返回 `true`。
-- **提示约定**：默认 `<C-f>/<C-b>`；Picker 结果窗 `<C-j>/<C-k>`、预览窗 `<C-d>/<C-u>`；可通过 `vim.w[win].inkstone_scroll_hint` 自定义或设为 `false` 禁用。
+- **提示约定**：默认 `<C-f>/<C-b>`；Picker 结果窗 `<C-j>/<C-k>`、预览窗 `<C-d>/<C-u>`；AI 建议弹窗列表 `<C-n>/<C-p>`、详情 `<M-n>/<M-p>`、预览 `<M-j>/<M-k>`；可通过 `vim.w[win].inkstone_scroll_hint` 自定义或设为 `false` 禁用。
+- **统一浮窗按键防护（`ui.lock_float_keys`）**：所有交互式浮窗在 Normal 模式下启用按键屏障，避免误触透传到编辑区或触发全局 `<Space>`/LSP/编辑命令：`strict` 模式（`Picker`、`vim.ui.input`、AI 建议弹窗）拦截全部可打印字符、`<Space>` 及窗口切换键；`readonly` 模式（`ui.float_win` 系列）保留浏览/搜索/复制键并拦截切窗、Leader 与修改键。
+- **统一 Bash/Readline 输入编辑（`ui.attach_readline`）**：所有单行输入弹窗（`vim.ui.input`、`Picker` 含 `<C-p>` / `:AiModel`、以及 AI 建议检索框）均统一强制接入 `ui.attach_readline(buf, { on_change = ... })`，提供 UTF-8/中文安全的完整 Bash 行编辑（`<C-a>/<C-e>/<C-b>/<C-f>/<M-b>/<M-f>/<C-h>/<BS>/<C-d>/<Del>/<C-w>/<M-BS>/<M-d>/<C-u>/<C-k>/<C-y>/<C-t>/<C-l>`），无冲突导航统一为 `<C-n>/<C-p>` 切列表、`<M-j>/<M-k>` 滚预览，同时禁用自动括号配对并以 buffer-local `jk` `nowait` 消除 400ms 输入停顿。
 
 ### 6.2 异步原生 PUM 补全与 `textlock`（`completion.lua`）
 
@@ -173,8 +177,17 @@ nvim/
 ### 6.5 标准 ACP 协议与实时 AI 助手（`acp.lua` / `ai.lua`）
 
 - **协议与命名解耦**：`acp.lua` 与 `ai.lua` 完全面向开放标准 **Agent Client Protocol (ACP)**，命令统一为 `:Ai*`（诊断源 `"ai"`、高亮 `InkstoneAi*`）；切换其他 ACP Agent 只需修改 `vim.g.inkstone_acp_cmd`。
+- **模型发现与快速默认切换**：`acp.lua` 从 `session/new` 的 `models.availableModels`（或 `configOptions` 中 `category == "model"`）自动收集模型列表；`ai.lua` 创建会话后自动通过 `session/set_model`（不支持 `-32601` 时回退 `session/set_config_option`）切到 `vim.g.inkstone_ai_model`（默认 `gemini-helium-medium`，找不到则回退任意 `helium`）。提供 `:AiModel [query]` / `<leader>am` 模型切换弹窗，按 `[Fast]`（Helium/Flash/Lite）→ `[Expert]`（Neon/Opus/Orchestrator/Carbon/Pro）→ `[Balanced]` 分组排序，状态栏实时显示简短模型标识（如 `AI(helium-m):2`）。
 - **工作状态动画**：`acp.lua` 通过 `M.is_busy()` / `M.on_busy_change()` 广播活跃状态；`ai.lua` 仅在工作期间启动 `120ms` 定时器驱动状态栏 Spinner（Braille 动画，非 TrueColor Windows 终端回退 ASCII `|/-\`），空闲立即停止零开销。
-- **长输出光标提示**：`CursorMoved`（120ms 防抖）检测当前行 AI 诊断是否会被截断或含修复建议，通过 `nvim_echo(..., false, {})` 在命令行提示 `<Space>d` / `<Space>af` / `<Space>al`（不污染 `:messages`），移开自动清除。
+- **长输出光标提示**：`CursorMoved`（60ms 防抖）、`BufEnter`/`WinEnter` 与自动分析完成后检测当前行 AI 诊断是否会被截断（不设 `avail` 下限）、超 50 列、含换行、同行多诊断或含修复建议，通过 `nvim_echo(..., false, {})` 按终端宽度自适应截断后提示 `<Space>d` / `<Space>af` / `<Space>al`（不污染 `:messages`），进入插入/命令行模式自动清除。
+- **四窗格 AI 建议弹窗（`:AiList` / `<leader>al`）**：
+  - 默认以 Normal 模式打开，方便直接处理建议；按 `/` 进入 Insert 模式进行完整 Bash/Readline 检索（多词空格 AND 匹配 + 单关键词 `matchfuzzypos` 模糊回退），`<Esc>` 返回 Normal 操作态。
+  - 上下文感知快捷键：有可执行 diff 且未应用时显示并响应 `Y`（直接同意应用）与 `y`（二次确认后应用）；已应用且保留原始快照时显示并响应 `U`（直接回退）与 `u`（二次确认后回退，校验目标行未被外部改动后恢复原代码、诊断与 `Diff Preview`）；无 diff 时隐藏并忽略 `Y`/`y`/`U`/`u`。`D`（直接清理删除）与 `d`（二次确认后删除）始终可用。二次确认期间按任意其他键（包括 `<Esc>`/`q`）仅取消确认，绝不退出弹窗或透传到编辑区。同意的建议保持在列表中并标绿（`InkstoneAiAccepted*`、`✓ ... [APPLIED]`），同时清除编辑器对应诊断并更新右侧预览为 `Applied Preview`。
+  - 右侧预览使用 `virt_text_pos = "inline"` + `line_hl_group` extmark：有 `suggestion` 时用 `vim.diff(..., { result_type = "indices" })` 渲染上下文 Diff（`DiffDelete`/`DiffAdd`）；无 `suggestion` 时按严重度高亮目标行范围（`InkstoneAiTarget*`）。
+- **`:AiStatus`（`<leader>as`）异步配额与 Token 用量**：异步调用 `vim.g.inkstone_ai_usage_cmd`（默认 `agy usage --json`），带 60s 缓存与进度条渲染；面板内按 `R` 强制刷新配额，同时累计显示当前 ACP 会话的 Turn / Token 统计。
+- **坑点：退出时 `agy acp --stdio` 阻塞 `KILL_TIMEOUT_MS`（~2s）**：`session/new` 之后 `agy` 对 `SIGTERM` 清理较慢，普通 `jobstop()` 会让 Neovim 退出期卡满 2s 才升级 `SIGKILL`。因此在 `VimLeavePre` 中调用 `acp.stop({ force = true })`（先 `chanclose(stdin)` 再 `vim.uv.kill(pid, "sigkill")`），并同步停止所有定时器、强杀在途 `quota_job`（实测退出开销 `2050ms -> ~43ms`）。
+- **`<C-z>` 挂起 / `fg` 恢复韧性**：`acp.lua` 启动子进程显式 `detach = true` 隔离终端 `SIGTSTP`；`ai.lua` 维护 `has_seen_ui` 与 `is_suspended`，避免 `UILeave`（`#nvim_list_uis() == 0`）丢弃自动分析与完成通知，延迟队列在 `VimResume`/`UIEnter` 立即冲刷（含 `:AiRefactor` Diff 浮窗）；`changedtick` 变化时按内容哈希二次校验避免误丢结果；挂起期间发生 ACP 错误或退出则标记 `retry_on_resume` 在恢复时自动重跑。
+- **坑点：`bufnr == 0` 在 Lua 中为 truthy**：`bufnr = bufnr or vim.api.nvim_get_current_buf()` 不会把 `0` 转成当前真实 buffer ID，导致 `:AiAnalyze` / `<leader>aa` 传 `0` 时诊断挂在真实 bufnr 上、而 `buf_state[0]` 与 `buf_state[real]` 错位。所有接收 `bufnr` 的模块入口须显式处理 `not bufnr or bufnr == 0`（已统一修复 `ai.lua`、`statusline.lua`、`lsp.lua`）。
 - **双形状兼容**：同时解析 `params.update`（`sessionUpdate` 字段）与 `params.sessionUpdate`（`type` 字段）通知结构。
 - **安全边界**：`fs/read_text_file` 优先返回内存中未保存缓冲区内容；`session/request_permission` 在后台分析/重构模式下自动拒绝写盘/危险工具调用。
 - **分析防抖与去重**：`TextChanged`/`InsertLeave` 默认 3s 防抖 + `BufWritePost` 即时触发，基于 `sha256` 哈希去重、取消同 buffer 在途请求、写入诊断前校验 `changedtick`。

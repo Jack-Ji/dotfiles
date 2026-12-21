@@ -335,6 +335,57 @@ function M._scrollbar_for(win)
   return nil
 end
 
+--- Shield an interactive floating window buffer in Normal mode so stray keys
+--- never escape to the editing buffer or trigger global leader/LSP/edit commands.
+---@param buf integer
+---@param opts table|nil  { mode = "readonly" | "strict", on_fallback = function|nil }
+function M.lock_float_keys(buf, opts)
+  opts = opts or {}
+  local mode = opts.mode or "readonly"
+  local fallback = opts.on_fallback or "<Nop>"
+  local map_opts = { buffer = buf, silent = true, nowait = true }
+
+  local function block(lhs)
+    vim.keymap.set("n", lhs, fallback, map_opts)
+  end
+
+  if mode == "strict" then
+    for code = 33, 126 do
+      local ch = string.char(code)
+      if ch == "<" then
+        block("<lt>")
+      elseif ch == "|" then
+        block("<Bar>")
+      else
+        block(ch)
+      end
+    end
+    for _, key in ipairs({
+      "<Space>", "<Tab>", "<S-Tab>", "<BS>", "<Del>", "<CR>",
+      "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-w>", "<C-o>", "<C-i>", "<C-t>", "<C-^>",
+      "<C-a>", "<C-x>", "<C-r>", "<C-d>", "<C-u>", "<C-f>", "<C-b>", "<C-e>", "<C-y>",
+      "<C-v>", "<C-n>", "<C-p>", "<C-g>",
+    }) do
+      block(key)
+    end
+    return
+  end
+
+  -- Readonly mode: preserve j/k/h/l/g/G/0/$/^/w/b/e/?/n/N/y/v/V/<C-d/u/f/b/e/y>
+  -- while blocking window-escape, leader/LSP leaks, and buffer-mutating keys.
+  for _, key in ipairs({
+    "<Space>", "<BS>", "<Del>",
+    "<C-w>", "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-o>", "<C-i>", "<C-t>", "<C-^>",
+    "<C-a>", "<C-x>", "<C-r>",
+    "K", "[", "]", "gd", "gD", "gy", "gi", "gr",
+    "i", "I", "a", "A", "o", "O", "s", "S", "c", "C",
+    "d", "D", "x", "X", "r", "R", "p", "P", "u", "U",
+    "J", "~", ".", "=", "<lt>", ">", "&", "@", "Q", "Z", ":",
+  }) do
+    block(key)
+  end
+end
+
 ---@param lines string[]
 ---@param opts table|nil
 ---@return integer buf, integer win
@@ -380,32 +431,292 @@ function M.float_win(lines, opts)
   vim.wo[win].wrap = opts.wrap == true
   vim.wo[win].cursorline = opts.cursorline == true
 
-  if enter and not opts.no_q_close then
-    vim.keymap.set("n", "q", function()
-      if vim.api.nvim_win_is_valid(win) then
-        vim.api.nvim_win_close(win, true)
-      end
-    end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
-    vim.keymap.set("n", "<Esc>", function()
-      if vim.api.nvim_win_is_valid(win) then
-        vim.api.nvim_win_close(win, true)
-      end
-    end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
+  if enter then
+    M.lock_float_keys(buf, { mode = "readonly" })
+    if not opts.no_q_close then
+      vim.keymap.set("n", "q", function()
+        if vim.api.nvim_win_is_valid(win) then
+          vim.api.nvim_win_close(win, true)
+        end
+      end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
+      vim.keymap.set("n", "<Esc>", function()
+        if vim.api.nvim_win_is_valid(win) then
+          vim.api.nvim_win_close(win, true)
+        end
+      end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
+    end
   end
 
   M.update_scrollbar(win)
   return buf, win
 end
 
+local readline_kill_ring = ""
+
+local function rl_char_to_byte(line, cidx)
+  local total = vim.fn.strchars(line)
+  if cidx <= 0 then
+    return 0
+  end
+  if cidx >= total then
+    return #line
+  end
+  local b = vim.fn.byteidx(line, cidx)
+  return b >= 0 and b or #line
+end
+
+local function rl_byte_to_char(line, bidx)
+  if bidx <= 0 then
+    return 0
+  end
+  if bidx >= #line then
+    return vim.fn.strchars(line)
+  end
+  local c = vim.fn.charidx(line, bidx)
+  return c >= 0 and c or vim.fn.strchars(line)
+end
+
+local function rl_is_space(ch)
+  return ch == " " or ch == "\t" or ch == "\r" or ch == "\n"
+end
+
+local function rl_is_word(ch)
+  if ch == "" or rl_is_space(ch) then
+    return false
+  end
+  return #ch > 1 or ch:match("^[%w_]$") ~= nil
+end
+
+--- Attach UTF-8-safe Bash/Readline editing keymaps to a single-line prompt buffer.
+--- Also disables auto-pairs (via inkstone_prompt) and removes global `jk` delay.
+---@param buf integer
+---@param opts table|nil  { min_col = integer, skip = table<string, boolean> }
+function M.attach_readline(buf, opts)
+  opts = opts or {}
+  local min_col = math.max(0, opts.min_col or 0)
+  local skip = opts.skip or {}
+  vim.b[buf].inkstone_prompt = true
+
+  -- Eliminate the global `jk -> <Esc>` timeoutlen lag while typing in prompts.
+  vim.keymap.set("i", "jk", "jk", { buffer = buf, nowait = true, silent = true })
+
+  local function read_state()
+    local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    local cur = vim.api.nvim_win_get_cursor(0)
+    local bcol = cur[2]
+    local total = vim.fn.strchars(line)
+    local min_char = rl_byte_to_char(line, math.min(min_col, #line))
+    local ccol = math.max(min_char, math.min(total, rl_byte_to_char(line, bcol)))
+    return line, ccol, total, min_char
+  end
+
+  local on_change = opts.on_change
+
+  local function apply_state(old_line, new_line, new_char)
+    local total = vim.fn.strchars(new_line)
+    local min_char = rl_byte_to_char(new_line, math.min(min_col, #new_line))
+    local clamped = math.max(min_char, math.min(total, new_char))
+    local changed = new_line ~= old_line
+    if changed then
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { new_line })
+    end
+    local new_byte = rl_char_to_byte(new_line, clamped)
+    pcall(vim.api.nvim_win_set_cursor, 0, { 1, new_byte })
+    if changed and type(on_change) == "function" then
+      pcall(on_change, new_line)
+    end
+  end
+
+  local function char_at(line, idx)
+    return vim.fn.strcharpart(line, idx, 1)
+  end
+
+  local function slice(line, s, len)
+    if len <= 0 then
+      return ""
+    end
+    return vim.fn.strcharpart(line, s, len)
+  end
+
+  local function prev_word_pos(line, ccol, min_char, space_delim)
+    local i = ccol
+    if space_delim then
+      while i > min_char and rl_is_space(char_at(line, i - 1)) do
+        i = i - 1
+      end
+      while i > min_char and not rl_is_space(char_at(line, i - 1)) do
+        i = i - 1
+      end
+    else
+      while i > min_char and not rl_is_word(char_at(line, i - 1)) do
+        i = i - 1
+      end
+      while i > min_char and rl_is_word(char_at(line, i - 1)) do
+        i = i - 1
+      end
+    end
+    return i
+  end
+
+  local function next_word_pos(line, ccol, total)
+    local i = ccol
+    while i < total and not rl_is_word(char_at(line, i)) do
+      i = i + 1
+    end
+    while i < total and rl_is_word(char_at(line, i)) do
+      i = i + 1
+    end
+    return i
+  end
+
+  local function bind(lhs, fn)
+    if skip[lhs] then
+      return
+    end
+    vim.keymap.set("i", lhs, fn, { buffer = buf, silent = true, nowait = true })
+  end
+
+  local function move_bol()
+    local line, _, _, min_char = read_state()
+    apply_state(line, line, min_char)
+  end
+  local function move_eol()
+    local line, _, total = read_state()
+    apply_state(line, line, total)
+  end
+  local function move_left()
+    local line, ccol, _, min_char = read_state()
+    apply_state(line, line, math.max(min_char, ccol - 1))
+  end
+  local function move_right()
+    local line, ccol, total = read_state()
+    apply_state(line, line, math.min(total, ccol + 1))
+  end
+  local function move_prev_word()
+    local line, ccol, _, min_char = read_state()
+    apply_state(line, line, prev_word_pos(line, ccol, min_char, false))
+  end
+  local function move_next_word()
+    local line, ccol, total = read_state()
+    apply_state(line, line, next_word_pos(line, ccol, total))
+  end
+  local function delete_prev_char()
+    local line, ccol, total, min_char = read_state()
+    if ccol <= min_char then
+      return
+    end
+    local new_line = slice(line, 0, ccol - 1) .. slice(line, ccol, total - ccol)
+    apply_state(line, new_line, ccol - 1)
+  end
+  local function delete_next_char()
+    local line, ccol, total = read_state()
+    if ccol >= total then
+      return
+    end
+    local new_line = slice(line, 0, ccol) .. slice(line, ccol + 1, total - ccol - 1)
+    apply_state(line, new_line, ccol)
+  end
+  local function kill_range(from_c, to_c, move_to)
+    local line, _, total = read_state()
+    if to_c <= from_c then
+      return
+    end
+    readline_kill_ring = slice(line, from_c, to_c - from_c)
+    local new_line = slice(line, 0, from_c) .. slice(line, to_c, total - to_c)
+    apply_state(line, new_line, move_to)
+  end
+  local function kill_unix_word()
+    local line, ccol, _, min_char = read_state()
+    local target = prev_word_pos(line, ccol, min_char, true)
+    kill_range(target, ccol, target)
+  end
+  local function kill_prev_word()
+    local line, ccol, _, min_char = read_state()
+    local target = prev_word_pos(line, ccol, min_char, false)
+    kill_range(target, ccol, target)
+  end
+  local function kill_next_word()
+    local line, ccol, total = read_state()
+    local target = next_word_pos(line, ccol, total)
+    kill_range(ccol, target, ccol)
+  end
+  local function kill_to_bol()
+    local _, ccol, _, min_char = read_state()
+    kill_range(min_char, ccol, min_char)
+  end
+  local function kill_to_eol()
+    local _, ccol, total = read_state()
+    kill_range(ccol, total, ccol)
+  end
+  local function yank()
+    if readline_kill_ring == "" then
+      return
+    end
+    local line, ccol, total = read_state()
+    local new_line = slice(line, 0, ccol) .. readline_kill_ring .. slice(line, ccol, total - ccol)
+    apply_state(line, new_line, ccol + vim.fn.strchars(readline_kill_ring))
+  end
+  local function transpose()
+    local line, ccol, total, min_char = read_state()
+    if total - min_char < 2 or ccol <= min_char then
+      return
+    end
+    local pos = ccol
+    if pos == total then
+      pos = pos - 1
+    end
+    if pos - 1 < min_char then
+      return
+    end
+    local a = char_at(line, pos - 1)
+    local b = char_at(line, pos)
+    local new_line = slice(line, 0, pos - 1) .. b .. a .. slice(line, pos + 1, total - pos - 1)
+    apply_state(line, new_line, math.min(total, pos + 1))
+  end
+  local function clear_line()
+    local _, _, total, min_char = read_state()
+    kill_range(min_char, total, min_char)
+  end
+
+  bind("<C-a>", move_bol)
+  bind("<Home>", move_bol)
+  bind("<C-e>", move_eol)
+  bind("<End>", move_eol)
+  bind("<C-b>", move_left)
+  bind("<Left>", move_left)
+  bind("<C-f>", move_right)
+  bind("<Right>", move_right)
+  bind("<M-b>", move_prev_word)
+  bind("<A-b>", move_prev_word)
+  bind("<C-Left>", move_prev_word)
+  bind("<M-f>", move_next_word)
+  bind("<A-f>", move_next_word)
+  bind("<C-Right>", move_next_word)
+  bind("<C-h>", delete_prev_char)
+  bind("<BS>", delete_prev_char)
+  bind("<C-d>", delete_next_char)
+  bind("<Del>", delete_next_char)
+  bind("<C-w>", kill_unix_word)
+  bind("<M-BS>", kill_prev_word)
+  bind("<A-BS>", kill_prev_word)
+  bind("<M-d>", kill_next_word)
+  bind("<A-d>", kill_next_word)
+  bind("<C-u>", kill_to_bol)
+  bind("<C-k>", kill_to_eol)
+  bind("<C-y>", yank)
+  bind("<C-t>", transpose)
+  bind("<C-l>", clear_line)
+end
+
 local function install_ui_input()
   vim.ui.input = function(opts, on_confirm)
     opts = opts or {}
-    local prompt = (opts.prompt or "Input: "):gsub("\n", " ")
+    local prompt = vim.trim((opts.prompt or "Input"):gsub("\n", " "):gsub(":%s*$", ""))
     local default = opts.default or ""
 
-    local width = math.min(math.max(40, #prompt + #default + 12), math.max(30, vim.o.columns - 6))
+    local width = math.min(math.max(40, vim.fn.strdisplaywidth(prompt) + vim.fn.strdisplaywidth(default) + 14), math.max(30, vim.o.columns - 6))
     local buf = vim.api.nvim_create_buf(false, true)
-    vim.bo[buf].buftype = "prompt"
+    vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "wipe"
 
     local win = vim.api.nvim_open_win(buf, true, {
@@ -416,10 +727,10 @@ local function install_ui_input()
       col = math.floor((vim.o.columns - width) / 2),
       style = "minimal",
       border = "rounded",
-      title = " " .. vim.trim(prompt:gsub(":%s*$", "")) .. " ",
-      title_pos = "center",
+      title = " > " .. (prompt ~= "" and prompt or "Input") .. " ",
+      title_pos = "left",
     })
-    vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+    vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
 
     local finished = false
     local function finish(value)
@@ -428,31 +739,49 @@ local function install_ui_input()
       if vim.api.nvim_win_is_valid(win) then
         vim.api.nvim_win_close(win, true)
       end
-      vim.cmd.stopinsert()
+      pcall(vim.cmd.stopinsert)
       vim.schedule(function()
         on_confirm(value)
       end)
     end
 
-    vim.fn.prompt_setprompt(buf, "> ")
-    vim.fn.prompt_setcallback(buf, function(text)
-      finish(text)
-    end)
-    vim.fn.prompt_setinterrupt(buf, function()
-      finish(nil)
-    end)
+    if default ~= "" then
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { default })
+      pcall(vim.api.nvim_win_set_cursor, win, { 1, #default })
+    end
 
+    M.lock_float_keys(buf, { mode = "strict" })
+    M.attach_readline(buf)
+
+    local o = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
+    vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
+    vim.keymap.set({ "i", "n" }, "<CR>", function()
+      local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+      finish(line)
+    end, o)
     vim.keymap.set({ "i", "n" }, "<Esc>", function()
       finish(nil)
-    end, { buffer = buf, silent = true, nowait = true })
+    end, o)
     vim.keymap.set({ "i", "n" }, "<C-c>", function()
       finish(nil)
-    end, { buffer = buf, silent = true, nowait = true })
+    end, o)
 
-    if default ~= "" then
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "> " .. default })
+    vim.api.nvim_create_autocmd("BufLeave", {
+      buffer = buf,
+      once = true,
+      callback = function()
+        if not finished then
+          vim.schedule(function()
+            finish(nil)
+          end)
+        end
+      end,
+    })
+
+    if #vim.api.nvim_list_uis() > 0 then
+      vim.cmd.startinsert({ bang = true })
     end
-    vim.cmd.startinsert({ bang = true })
   end
 end
 
@@ -495,7 +824,7 @@ function M.show_keymaps_help()
     "  <leader>fs / fS    Document / workspace LSP symbols",
     "  <leader>fc / fk    Commands / keymaps",
     "  <leader>fh / fp    Help tags / resume last picker",
-    "  (In picker: <C-j/k> move, <C-d/u> preview, <CR> open, <C-s/v> split)",
+    "  (In picker: <C-n/p> move, <M-j/k> preview, Bash readline, <CR> open, <C-s/v> split)",
     "",
     "Panels",
     "  <leader>e / E      Toggle Explorer / reveal current file",
@@ -530,12 +859,13 @@ function M.show_keymaps_help()
     "AI (ACP)",
     "  <leader>aa (n/v)   Analyze buffer / selection",
     "  <leader>af         Preview Diff & apply fix at cursor",
-    "  <leader>al         List AI suggestions in Picker",
+    "  <leader>al         AI suggestions (Y/y apply, U/u revert, D/d delete, / search)",
     "  <leader>ar (n/v)   Refactor block / selection (Diff preview)",
     "  <leader>ac (n/v)   Ask AI (streaming markdown float)",
     "  <leader>at / ax    Toggle auto-analysis / clear diagnostics",
+    "  <leader>am         Switch AI model (default: Helium)",
     "  <leader>as         Show ACP server status",
-    "  Commands:          :AiAnalyze :AiFix :AiRefactor :AiAsk :AiStatus",
+    "  Commands:          :AiAnalyze :AiFix :AiRefactor :AiAsk :AiModel :AiStatus",
     "",
     "Sessions & Languages",
     "  <leader>ss / sl    Save / load session",

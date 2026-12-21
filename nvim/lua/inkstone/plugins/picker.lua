@@ -116,7 +116,9 @@ local function read_preview(item)
       return item.preview_lines, item.lnum, item.preview_ft
     end
     if item.bufnr and vim.api.nvim_buf_is_valid(item.bufnr) then
-      local lines = vim.api.nvim_buf_get_lines(item.bufnr, 0, 200, false)
+      local total = vim.api.nvim_buf_line_count(item.bufnr)
+      local end_l = math.min(total, 5000)
+      local lines = vim.api.nvim_buf_get_lines(item.bufnr, 0, end_l, false)
       return lines, item.lnum, vim.bo[item.bufnr].filetype
     end
   end
@@ -139,16 +141,24 @@ local function update_preview(s)
   end
   local item = s.filtered[s.cursor]
   if not item then
+    s.last_preview_item = nil
     vim.bo[s.preview_buf].modifiable = true
     vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, { "" })
     vim.bo[s.preview_buf].modifiable = false
     return
   end
+  if s.last_preview_item == item then
+    return
+  end
+  s.last_preview_item = item
   local lines, lnum, ft = read_preview(item)
   vim.bo[s.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, lines)
   vim.bo[s.preview_buf].modifiable = false
-  vim.bo[s.preview_buf].filetype = ft or ""
+  local next_ft = ft or ""
+  if vim.bo[s.preview_buf].filetype ~= next_ft then
+    vim.bo[s.preview_buf].filetype = next_ft
+  end
   vim.api.nvim_buf_clear_namespace(s.preview_buf, ns, 0, -1)
 
   if lnum and lnum >= 1 and lnum <= #lines then
@@ -353,7 +363,7 @@ function M.open(spec)
     title_pos = "center",
   })
   vim.wo[results_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
-  vim.w[results_win].inkstone_scroll_hint = "<C-j>/<C-k>"
+  vim.w[results_win].inkstone_scroll_hint = "<C-n>/<C-p>"
 
   local preview_buf, preview_win
   if show_preview then
@@ -373,7 +383,7 @@ function M.open(spec)
     })
     vim.wo[preview_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
     vim.wo[preview_win].number = true
-    vim.w[preview_win].inkstone_scroll_hint = "<C-d>/<C-u>"
+    vim.w[preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
   end
 
   local prompt_win = vim.api.nvim_open_win(prompt_buf, true, {
@@ -415,7 +425,26 @@ function M.open(spec)
     vim.api.nvim_buf_set_lines(prompt_buf, 0, -1, false, { s.query })
   end
 
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok then
+    if type(ui.lock_float_keys) == "function" then
+      ui.lock_float_keys(prompt_buf, { mode = "strict" })
+    end
+    if type(ui.attach_readline) == "function" then
+      ui.attach_readline(prompt_buf, {
+        on_change = function(line)
+          if active == s then
+            apply_filter(s, line)
+          end
+        end,
+      })
+    end
+  end
+
   local map_opts = { buffer = prompt_buf, silent = true, nowait = true }
+  vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
+  vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
+  vim.keymap.set("n", "/", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<Esc>", function()
     last_state = { spec = s.spec, query = s.query }
     close_active()
@@ -424,14 +453,30 @@ function M.open(spec)
     last_state = { spec = s.spec, query = s.query }
     close_active()
   end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-j>", function() move_cursor(s, 1) end, map_opts)
+  vim.keymap.set("n", "q", function()
+    last_state = { spec = s.spec, query = s.query }
+    close_active()
+  end, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<Down>", function() move_cursor(s, 1) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-k>", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<Tab>", function() move_cursor(s, 1) end, map_opts)
+  vim.keymap.set("n", "j", function() move_cursor(s, 1) end, map_opts)
+  vim.keymap.set("n", "<C-j>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-p>", function() move_cursor(s, -1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<Up>", function() move_cursor(s, -1) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-d>", function() scroll_preview(s, 8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-u>", function() scroll_preview(s, -8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<S-Tab>", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set("n", "k", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set("n", "<C-k>", function() move_cursor(s, -1) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_preview(s, 8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<A-j>", function() scroll_preview(s, 8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<PageDown>", function() scroll_preview(s, 8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-Down>", function() scroll_preview(s, 8) end, map_opts)
+  vim.keymap.set("n", "<C-d>", function() scroll_preview(s, 8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<M-k>", function() scroll_preview(s, -8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<A-k>", function() scroll_preview(s, -8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<PageUp>", function() scroll_preview(s, -8) end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-Up>", function() scroll_preview(s, -8) end, map_opts)
+  vim.keymap.set("n", "<C-u>", function() scroll_preview(s, -8) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<CR>", function() confirm(s, nil) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-s>", function() confirm(s, "split") end, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-x>", function() confirm(s, "split") end, map_opts)

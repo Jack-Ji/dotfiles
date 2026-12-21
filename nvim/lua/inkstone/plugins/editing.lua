@@ -36,8 +36,7 @@ function M.smart_cr()
 end
 
 local function is_disabled()
-  local bt = vim.bo.buftype
-  return bt == "prompt" or bt == "terminal"
+  return vim.bo.buftype ~= "" or vim.b.inkstone_prompt == true
 end
 
 function M.setup()
