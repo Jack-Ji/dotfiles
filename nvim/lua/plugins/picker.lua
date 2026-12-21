@@ -34,6 +34,10 @@ local function is_ignored_file(path)
 end
 
 local function close_win(win)
+  local ui_ok, ui = pcall(require, "plugins.ui")
+  if ui_ok then
+    ui.close_scrollbar(win)
+  end
   if win and vim.api.nvim_win_is_valid(win) then
     pcall(vim.api.nvim_win_close, win, true)
   end
@@ -146,6 +150,10 @@ local function update_preview(s)
   else
     pcall(vim.api.nvim_win_set_cursor, s.preview_win, { 1, 0 })
   end
+  local ui_ok, ui = pcall(require, "plugins.ui")
+  if ui_ok then
+    ui.update_scrollbar(s.preview_win)
+  end
 end
 
 local function render_results(s)
@@ -188,6 +196,10 @@ local function render_results(s)
   local title = string.format(" %s (%d/%d) ", s.title, #s.filtered, #s.items)
   if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
     pcall(vim.api.nvim_win_set_config, s.results_win, { title = title, title_pos = "center" })
+    local ui_ok, ui = pcall(require, "plugins.ui")
+    if ui_ok then
+      ui.update_scrollbar(s.results_win)
+    end
   end
 
   update_preview(s)
@@ -272,6 +284,10 @@ local function scroll_preview(s, delta)
     view.lnum = math.max(1, math.min(vim.api.nvim_buf_line_count(s.preview_buf), view.lnum + delta))
     vim.fn.winrestview(view)
   end)
+  local ui_ok, ui = pcall(require, "plugins.ui")
+  if ui_ok then
+    ui.update_scrollbar(s.preview_win)
+  end
 end
 
 local function confirm(s, split_cmd)
@@ -327,6 +343,7 @@ function M.open(spec)
     title_pos = "center",
   })
   vim.wo[results_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.w[results_win].inkstone_scroll_hint = "<C-j>/<C-k>"
 
   local preview_buf, preview_win
   if show_preview then
@@ -346,6 +363,7 @@ function M.open(spec)
     })
     vim.wo[preview_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
     vim.wo[preview_win].number = true
+    vim.w[preview_win].inkstone_scroll_hint = "<C-d>/<C-u>"
   end
 
   local prompt_win = vim.api.nvim_open_win(prompt_buf, true, {

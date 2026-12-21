@@ -462,3 +462,6 @@ hi("InkstoneExplorerGitUntracked", "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "
 
 hi("InkstoneOutlineKind",        "#4fd6be", "NONE",    79,  "NONE", 14, "NONE", "NONE")
 hi("InkstoneOutlineCurrent",     "#e5c07b", "#2b3552", 222, 237,    11, 4,      "bold")
+
+hi("InkstoneFloatSbar",          "#3b4259", "#252936", 238, 236, 8,  0, "NONE")
+hi("InkstoneFloatThumb",         "#7aa2f7", "#252936", 111, 236, 12, 0, "bold")

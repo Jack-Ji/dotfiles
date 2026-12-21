@@ -1,5 +1,339 @@
--- Shared rounded floating window helpers, styled vim.ui.input/select, and keymap cheat sheet.
+-- Shared rounded floating window helpers, automatic right-border scrollbars,
+-- styled vim.ui.input/select, and keymap cheat sheet.
 local M = {}
+
+local sbar_ns = vim.api.nvim_create_namespace("InkstoneFloatScrollbar")
+local scrollbars = {} -- parent_win -> { win = sbar_win, buf = sbar_buf }
+local checked_sig = {} -- parent_win -> layout signature string
+local title_state = {} -- parent_win -> { base_title, base_pos, applied_text, decorated }
+local sync_pending = false
+
+local function title_to_text(title)
+  if type(title) == "string" then
+    return title
+  end
+  if type(title) == "table" then
+    local parts = {}
+    for _, chunk in ipairs(title) do
+      if type(chunk) == "table" and type(chunk[1]) == "string" then
+        parts[#parts + 1] = chunk[1]
+      elseif type(chunk) == "string" then
+        parts[#parts + 1] = chunk
+      end
+    end
+    return table.concat(parts, "")
+  end
+  return ""
+end
+
+local function update_scroll_hint(win, cfg, width, top, show)
+  if top ~= 1 then
+    return
+  end
+  local hint = vim.w[win].inkstone_scroll_hint
+  if hint == false then
+    return
+  end
+  if hint == nil then
+    hint = "<C-f>/<C-b>"
+  end
+
+  local cur_text = title_to_text(cfg.title)
+  local state = title_state[win]
+  if not state or cur_text ~= state.applied_text then
+    state = {
+      base_title = cfg.title,
+      base_pos = cfg.title_pos or (cur_text ~= "" and "center" or "right"),
+      applied_text = cur_text,
+      decorated = false,
+    }
+    title_state[win] = state
+  end
+
+  if show then
+    local base_text = title_to_text(state.base_title)
+    local new_title, new_pos, new_text
+    if base_text == "" then
+      local label = " " .. hint .. " "
+      if vim.fn.strdisplaywidth(label) <= width - 2 then
+        new_title = { { label, "FloatFooter" } }
+        new_pos = "right"
+        new_text = label
+      end
+    else
+      local suffix = "· " .. hint .. " "
+      local combined_text = base_text .. suffix
+      if vim.fn.strdisplaywidth(combined_text) <= width - 2 then
+        local chunks = {}
+        if type(state.base_title) == "table" then
+          for _, c in ipairs(state.base_title) do
+            chunks[#chunks + 1] = c
+          end
+        else
+          chunks[#chunks + 1] = { base_text, "FloatTitle" }
+        end
+        chunks[#chunks + 1] = { suffix, "FloatFooter" }
+        new_title = chunks
+        new_pos = state.base_pos
+        new_text = combined_text
+      end
+    end
+
+    if new_title and state.applied_text ~= new_text then
+      if pcall(vim.api.nvim_win_set_config, win, { title = new_title, title_pos = new_pos }) then
+        state.applied_text = new_text
+        state.decorated = true
+      end
+    end
+  elseif state.decorated then
+    local restore = state.base_title
+    local restore_opts
+    if restore == nil or restore == "" or (type(restore) == "table" and #restore == 0) then
+      restore_opts = { title = "" }
+    else
+      restore_opts = { title = restore, title_pos = state.base_pos or "center" }
+    end
+    if pcall(vim.api.nvim_win_set_config, win, restore_opts) then
+      state.applied_text = title_to_text(restore)
+      state.decorated = false
+    end
+  end
+end
+
+local function float_sig(win)
+  local buf = vim.api.nvim_win_get_buf(win)
+  local wpos = vim.api.nvim_win_get_position(win)
+  local w = vim.api.nvim_win_get_width(win)
+  local h = vim.api.nvim_win_get_height(win)
+  local w0 = vim.fn.line("w0", win)
+  local tick = vim.b[buf].changedtick or 0
+  return string.format("%d:%d:%d:%d:%d:%d", wpos[1], wpos[2], w, h, w0, tick)
+end
+
+--- Close a window safely even when invoked under textlock (CompleteChanged / CompleteDonePre).
+---@param win integer|nil
+function M.close_win_safe(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if pcall(vim.api.nvim_win_close, win, true) then
+    return
+  end
+  vim.schedule(function()
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+  end)
+end
+
+---@param parent_win integer|nil
+function M.close_scrollbar(parent_win)
+  if not parent_win then
+    return
+  end
+  checked_sig[parent_win] = nil
+  title_state[parent_win] = nil
+  local entry = scrollbars[parent_win]
+  scrollbars[parent_win] = nil
+  if entry and entry.win then
+    M.close_win_safe(entry.win)
+  end
+end
+
+local function sweep_orphaned_scrollbars()
+  for pwin in pairs(checked_sig) do
+    if not vim.api.nvim_win_is_valid(pwin) then
+      checked_sig[pwin] = nil
+    end
+  end
+  for pwin in pairs(title_state) do
+    if not vim.api.nvim_win_is_valid(pwin) then
+      title_state[pwin] = nil
+    end
+  end
+  for pwin, entry in pairs(scrollbars) do
+    if not vim.api.nvim_win_is_valid(pwin) then
+      scrollbars[pwin] = nil
+      checked_sig[pwin] = nil
+      title_state[pwin] = nil
+      if entry and entry.win then
+        M.close_win_safe(entry.win)
+      end
+    end
+  end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.b[buf].inkstone_scrollbar == true then
+      local pwin = vim.b[buf].inkstone_scrollbar_parent
+      if not pwin or not vim.api.nvim_win_is_valid(pwin) then
+        M.close_win_safe(win)
+      end
+    end
+  end
+end
+
+local function border_offsets(border)
+  if type(border) == "table" then
+    local top = (border[2] and border[2] ~= "") and 1 or 0
+    local right = (border[4] and border[4] ~= "") and 1 or 0
+    local bottom = (border[6] and border[6] ~= "") and 1 or 0
+    local left = (border[8] and border[8] ~= "") and 1 or 0
+    return top, right, left, bottom
+  elseif border and border ~= "none" and border ~= "" then
+    return 1, 1, 1, 1
+  end
+  return 0, 0, 0, 0
+end
+
+local function visual_line_metrics(win, buf)
+  local top_line = vim.fn.line("w0", win)
+  if vim.wo[win].wrap and vim.api.nvim_win_text_height then
+    local ok_all, all_info = pcall(vim.api.nvim_win_text_height, win, {})
+    if ok_all and all_info and all_info.all then
+      local scrolled = 0
+      if top_line > 1 then
+        local ok_top, top_info = pcall(vim.api.nvim_win_text_height, win, {
+          start_row = 0,
+          end_row = top_line - 2,
+        })
+        if ok_top and top_info and top_info.all then
+          scrolled = top_info.all
+        end
+      end
+      return all_info.all, scrolled
+    end
+  end
+  return vim.api.nvim_buf_line_count(buf), math.max(0, top_line - 1)
+end
+
+--- Render or hide a 1-column scrollbar overlay along a floating window's right border.
+---@param win integer|nil
+---@return integer|nil scrollbar_win
+function M.update_scrollbar(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    M.close_scrollbar(win)
+    return nil
+  end
+  local cfg = vim.api.nvim_win_get_config(win)
+  if not cfg or cfg.relative == "" then
+    return nil
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.b[buf].inkstone_scrollbar == true then
+    return nil
+  end
+  local height = vim.api.nvim_win_get_height(win)
+  local width = vim.api.nvim_win_get_width(win)
+  if height < 2 or width < 2 then
+    M.close_scrollbar(win)
+    return nil
+  end
+
+  local total, scrolled = visual_line_metrics(win, buf)
+  local top, right, left = border_offsets(cfg.border)
+  if total <= height then
+    update_scroll_hint(win, cfg, width, top, false)
+    M.close_scrollbar(win)
+    checked_sig[win] = float_sig(win)
+    return nil
+  end
+
+  -- Use relative = "editor" with actual rendered win position/dimensions.
+  -- Neovim resolves NE/SW/SE anchor flips on the second update_screen pass;
+  -- the decoration provider below re-syncs automatically when wpos changes.
+  local wpos = vim.api.nvim_win_get_position(win)
+  local sbar_row = math.max(0, math.min(wpos[1] + top, math.max(0, vim.o.lines - 1)))
+  local sbar_col = right == 1 and (wpos[2] + left + width) or (wpos[2] + left + width - 1)
+  sbar_col = math.max(0, math.min(sbar_col, math.max(0, vim.o.columns - 1)))
+  local sbar_height = math.min(height, math.max(1, vim.o.lines - sbar_row))
+  if sbar_height < 2 then
+    update_scroll_hint(win, cfg, width, top, false)
+    M.close_scrollbar(win)
+    checked_sig[win] = float_sig(win)
+    return nil
+  end
+
+  local thumb_h = math.max(1, math.min(sbar_height - 1, math.floor(sbar_height * sbar_height / total + 0.5)))
+  local max_scroll = math.max(1, total - height)
+  local ratio = math.max(0, math.min(1, scrolled / max_scroll))
+  local thumb_start = math.floor(ratio * (sbar_height - thumb_h) + 0.5)
+  local zindex = (cfg.zindex or 50) + 1
+
+  local lines = {}
+  for i = 1, sbar_height do
+    local is_thumb = (i - 1) >= thumb_start and (i - 1) < (thumb_start + thumb_h)
+    lines[i] = is_thumb and "┃" or "│"
+  end
+
+  local entry = scrollbars[win]
+  local sbuf, swin
+  if entry and entry.buf and vim.api.nvim_buf_is_valid(entry.buf) then
+    sbuf = entry.buf
+  else
+    sbuf = vim.api.nvim_create_buf(false, true)
+    vim.bo[sbuf].bufhidden = "wipe"
+    vim.bo[sbuf].buftype = "nofile"
+    vim.bo[sbuf].swapfile = false
+    vim.b[sbuf].inkstone_scrollbar = true
+    vim.b[sbuf].inkstone_scrollbar_parent = win
+  end
+
+  vim.bo[sbuf].modifiable = true
+  vim.api.nvim_buf_set_lines(sbuf, 0, -1, false, lines)
+  vim.bo[sbuf].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(sbuf, sbar_ns, 0, -1)
+  for i = 1, sbar_height do
+    local is_thumb = (i - 1) >= thumb_start and (i - 1) < (thumb_start + thumb_h)
+    local hl = is_thumb and "InkstoneFloatThumb" or "InkstoneFloatSbar"
+    vim.api.nvim_buf_add_highlight(sbuf, sbar_ns, hl, i - 1, 0, -1)
+  end
+
+  local win_opts = {
+    relative = "editor",
+    row = sbar_row,
+    col = sbar_col,
+    width = 1,
+    height = sbar_height,
+    style = "minimal",
+    border = "none",
+    focusable = false,
+    zindex = zindex,
+  }
+
+  if entry and entry.win and vim.api.nvim_win_is_valid(entry.win) then
+    swin = entry.win
+    pcall(vim.api.nvim_win_set_config, swin, win_opts)
+  else
+    win_opts.noautocmd = true
+    local ok, opened = pcall(vim.api.nvim_open_win, sbuf, false, win_opts)
+    if not ok then
+      return nil
+    end
+    swin = opened
+    pcall(function()
+      vim.wo[swin].winhighlight = "NormalFloat:InkstoneFloatSbar"
+      vim.wo[swin].wrap = false
+      vim.wo[swin].number = false
+      vim.wo[swin].relativenumber = false
+      vim.wo[swin].signcolumn = "no"
+    end)
+  end
+
+  scrollbars[win] = { win = swin, buf = sbuf }
+  update_scroll_hint(win, cfg, width, top, true)
+  checked_sig[win] = float_sig(win)
+  return swin
+end
+
+--- Exposed helper for testing scrollbar state directly.
+function M._scrollbar_for(win)
+  local entry = scrollbars[win]
+  if entry and entry.win and vim.api.nvim_win_is_valid(entry.win) then
+    return entry.win
+  end
+  return nil
+end
 
 ---@param lines string[]
 ---@param opts table|nil
@@ -59,6 +393,7 @@ function M.float_win(lines, opts)
     end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
   end
 
+  M.update_scrollbar(win)
   return buf, win
 end
 
@@ -211,6 +546,97 @@ end
 function M.setup()
   install_ui_input()
   install_ui_select()
+
+  local group = vim.api.nvim_create_augroup("InkstoneFloatScrollbar", { clear = true })
+
+  local function sync_all_scrollbars()
+    sweep_orphaned_scrollbars()
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_is_valid(win) then
+        local cfg = vim.api.nvim_win_get_config(win)
+        if cfg and cfg.relative ~= "" then
+          M.update_scrollbar(win)
+        end
+      end
+    end
+  end
+
+  vim.api.nvim_create_autocmd("WinNew", {
+    group = group,
+    callback = function()
+      vim.schedule(sync_all_scrollbars)
+      -- Follow-up sync after Neovim finishes NE/SW/SE anchor layout & clamping.
+      vim.defer_fn(sync_all_scrollbars, 30)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinScrolled", {
+    group = group,
+    callback = function()
+      sweep_orphaned_scrollbars()
+      local seen = {}
+      if type(vim.v.event) == "table" then
+        for key in pairs(vim.v.event) do
+          local w = tonumber(key)
+          if w and not seen[w] then
+            seen[w] = true
+            M.update_scrollbar(w)
+          end
+        end
+      end
+      local cur = vim.api.nvim_get_current_win()
+      if not seen[cur] then
+        M.update_scrollbar(cur)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = group,
+    callback = sync_all_scrollbars,
+  })
+
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function(ev)
+      local closed = tonumber(ev.match)
+      if closed then
+        M.close_scrollbar(closed)
+      end
+      sweep_orphaned_scrollbars()
+    end,
+  })
+
+  -- Catch Neovim's second-pass layout update for NE/SW/SE anchored & clamped floats.
+  vim.api.nvim_set_decoration_provider(sbar_ns, {
+    on_end = function()
+      if sync_pending then
+        return
+      end
+      local dirty = false
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_is_valid(win) then
+          local cfg = vim.api.nvim_win_get_config(win)
+          if cfg and cfg.relative ~= "" and not cfg.hide then
+            local buf = vim.api.nvim_win_get_buf(win)
+            if vim.b[buf].inkstone_scrollbar ~= true then
+              if checked_sig[win] ~= float_sig(win) then
+                dirty = true
+                break
+              end
+            end
+          end
+        end
+      end
+      if dirty then
+        sync_pending = true
+        vim.schedule(function()
+          sync_pending = false
+          sync_all_scrollbars()
+        end)
+      end
+    end,
+  })
 
   vim.api.nvim_create_user_command("KeymapsHelp", function()
     M.show_keymaps_help()
