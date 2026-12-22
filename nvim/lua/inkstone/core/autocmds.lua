@@ -40,6 +40,17 @@ vim.api.nvim_create_autocmd("VimResized", {
   end,
 })
 
+-- Reload files changed externally (e.g. edited by embedded agy dev session).
+vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter", "TermLeave", "CursorHold" }, {
+  group = group,
+  desc = "Auto-reload externally modified buffers",
+  callback = function()
+    if vim.fn.mode() ~= "c" then
+      pcall(vim.cmd, "silent! checktime")
+    end
+  end,
+})
+
 -- Close utility buffers with q.
 vim.api.nvim_create_autocmd("FileType", {
   group = group,

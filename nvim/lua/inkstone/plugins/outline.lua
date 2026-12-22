@@ -184,6 +184,14 @@ function M.refresh(src_buf)
   end
   local clients = vim.lsp.get_clients({ bufnr = src_buf, method = "textDocument/documentSymbol" })
   if #clients == 0 then
+    if vim.bo[src_buf].filetype == "markdown" then
+      local ok_org, org_parser = pcall(require, "inkstone.plugins.org_parser")
+      if ok_org and type(org_parser.build_heading_tree) == "function" then
+        state.symbols = org_parser.build_heading_tree(vim.api.nvim_buf_get_lines(src_buf, 0, -1, false))
+        render()
+        return
+      end
+    end
     fetch_ctags(src_buf)
     return
   end

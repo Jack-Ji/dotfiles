@@ -1,0 +1,1023 @@
+-- Stateless pure-Lua parser & structural transform engine for Org-flavored Markdown.
+-- Zero external dependencies; fenced-code-aware and CJK display-width safe.
+local M = {}
+
+local HEADING_STATES = { "TODO", "DOING", "WAIT", "DONE", "CANCEL" }
+local HEADING_STATE_SET = {
+  TODO = true,
+  DOING = true,
+  WAIT = true,
+  DONE = true,
+  CANCEL = true,
+}
+
+local CHECKBOX_TO_STATE = {
+  [" "] = "TODO",
+  ["/"] = "DOING",
+  ["x"] = "DONE",
+  ["X"] = "DONE",
+  ["-"] = "CANCEL",
+}
+
+local CHECKBOX_CYCLE = {
+  [" "] = "/",
+  ["/"] = "x",
+  ["x"] = "-",
+  ["X"] = "-",
+  ["-"] = " ",
+}
+
+local PRIO_CYCLE = {
+  A = "B",
+  B = "C",
+  C = nil,
+}
+
+function M.today_str(offset_days)
+  local now = os.time() + (tonumber(offset_days) or 0) * 86400
+  return os.date("%Y-%m-%d", now)
+end
+
+---@param str string|nil
+---@return integer|nil epoch_midnight
+function M.parse_date(str)
+  if type(str) ~= "string" then
+    return nil
+  end
+  local y, m, d = str:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+  if not y then
+    return nil
+  end
+  local yn, mn, dn = tonumber(y), tonumber(m), tonumber(d)
+  if mn < 1 or mn > 12 or dn < 1 or dn > 31 then
+    return nil
+  end
+  return os.time({ year = yn, month = mn, day = dn, hour = 12, min = 0, sec = 0 })
+end
+
+--- Resolve user date input: "today", "tomorrow", "+Nd", "+Nw", "YYYY-MM-DD", or "" (clear).
+---@param input string|nil
+---@return string|nil resolved (empty string means clear), string|nil err
+function M.resolve_date_input(input)
+  if input == nil then
+    return nil, "empty"
+  end
+  local s = vim.trim(tostring(input)):lower()
+  if s == "" or s == "clear" or s == "none" then
+    return "", nil
+  end
+  if s == "today" or s == "0" then
+    return M.today_str(0), nil
+  end
+  if s == "tomorrow" or s == "tmr" then
+    return M.today_str(1), nil
+  end
+  local plus_d = s:match("^%+(%d+)d?$")
+  if plus_d then
+    return M.today_str(tonumber(plus_d)), nil
+  end
+  local plus_w = s:match("^%+(%d+)w$")
+  if plus_w then
+    return M.today_str(tonumber(plus_w) * 7), nil
+  end
+  if s:match("^%d%d%d%d%-%d%d%-%d%d$") and M.parse_date(s) then
+    return s, nil
+  end
+  return nil, "invalid date (use YYYY-MM-DD, today, tomorrow, +3d, +1w, or empty to clear)"
+end
+
+---@param date_str string|nil
+---@param base_date_str string|nil
+---@return integer|nil days (negative = overdue, 0 = today, positive = future)
+function M.days_diff(date_str, base_date_str)
+  local t1 = M.parse_date(date_str)
+  local t2 = M.parse_date(base_date_str or M.today_str(0))
+  if not t1 or not t2 then
+    return nil
+  end
+  return math.floor((t1 - t2) / 86400 + 0.5)
+end
+
+local function fence_marker(line)
+  local marker = line:match("^%s*(```+)")
+  if marker then
+    return "`", #marker
+  end
+  marker = line:match("^%s*(~~~+)")
+  if marker then
+    return "~", #marker
+  end
+  return nil, 0
+end
+
+local function update_fence_state(line, fence_char, fence_len)
+  local ch, len = fence_marker(line)
+  if not ch then
+    return fence_char, fence_len, fence_char ~= nil
+  end
+  if not fence_char then
+    return ch, len, true
+  end
+  if ch == fence_char and len >= fence_len and line:match("^%s*" .. string.rep(ch, len) .. "+%s*$") then
+    return nil, 0, true
+  end
+  return fence_char, fence_len, true
+end
+
+local function extract_meta(text)
+  local tags = {}
+  local due = text:match("@due%((%d%d%d%d%-%d%d%-%d%d)%)")
+  local sched = text:match("@sched%((%d%d%d%d%-%d%d%-%d%d)%)")
+  local done = text:match("@done%((%d%d%d%d%-%d%d%-%d%d)%)")
+  local tag_block = text:match("%s(:[%w_%-:]+:)%s*$") or text:match("%s(:[%w_%-:]+:)%s+@")
+  if tag_block then
+    for t in tag_block:gmatch(":([%w_%-]+)") do
+      if t ~= "" then
+        tags[#tags + 1] = t
+      end
+    end
+  end
+  local clean = text
+    :gsub("%s*@due%(%d%d%d%d%-%d%d%-%d%d%)", "")
+    :gsub("%s*@sched%(%d%d%d%d%-%d%d%-%d%d%)", "")
+    :gsub("%s*@done%(%d%d%d%d%-%d%d%-%d%d%)", "")
+    :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
+    :gsub("%s*:[%w_%-:]+:%s*$", "")
+  clean = vim.trim(clean)
+  return clean, tags, due, sched, done
+end
+
+local function parse_heading(line, lnum, file_path)
+  local hashes, rest = line:match("^(#+)%s+(.*)$")
+  if not hashes or #hashes > 6 then
+    return nil
+  end
+  local level = #hashes
+  local cursor = rest
+  local kw = nil
+  local first_word, after_kw = cursor:match("^(%u+)%s+(.*)$")
+  if first_word and HEADING_STATE_SET[first_word] then
+    kw = first_word
+    cursor = after_kw
+  elseif HEADING_STATE_SET[vim.trim(cursor)] then
+    kw = vim.trim(cursor)
+    cursor = ""
+  end
+
+  local prio = nil
+  local p, after_p = cursor:match("^%[#([ABC])%]%s*(.*)$")
+  if p then
+    prio = p
+    cursor = after_p
+  end
+
+  local cookie = cursor:match("%[(%d+/%d+)%]") or cursor:match("%[(%d+%%)%]")
+  local title_no_cookie = vim.trim(cursor:gsub("%s*%[%d+/%d+%]", ""):gsub("%s*%[%d+%%%]", ""))
+  local title, tags, due, sched, done = extract_meta(title_no_cookie)
+
+  return {
+    kind = "heading",
+    level = level,
+    lnum = lnum,
+    file = file_path,
+    raw = line,
+    state = kw,
+    priority = prio,
+    cookie = cookie,
+    title = title ~= "" and title or vim.trim(rest),
+    tags = tags,
+    due = due,
+    sched = sched,
+    done = done,
+  }
+end
+
+local function parse_checkbox(line, lnum, file_path)
+  local indent, marker, mark, rest = line:match("^(%s*)([%-%*%+])%s+%[([%s/xX%-])%]%s+(.*)$")
+  if not indent then
+    indent, marker, mark, rest = line:match("^(%s*)(%d+%.)%s+%[([%s/xX%-])%]%s+(.*)$")
+  end
+  if not indent then
+    return nil
+  end
+  local st = CHECKBOX_TO_STATE[mark] or "TODO"
+  local cursor = rest
+  local prio = nil
+  local p, after_p = cursor:match("^%[#([ABC])%]%s*(.*)$")
+  if p then
+    prio = p
+    cursor = after_p
+  end
+  local title, tags, due, sched, done = extract_meta(cursor)
+  return {
+    kind = "checkbox",
+    indent = #indent,
+    marker = marker,
+    mark = mark,
+    lnum = lnum,
+    file = file_path,
+    raw = line,
+    state = st,
+    priority = prio,
+    title = title,
+    tags = tags,
+    due = due,
+    sched = sched,
+    done = done,
+  }
+end
+
+local function collect_links(line, lnum, file_path, out)
+  local pos = 1
+  while true do
+    local s, e, inner = line:find("%[%[([^%]]+)%]%]", pos)
+    if not s then
+      break
+    end
+    local target_part, alias = inner:match("^(.-)|(.*)$")
+    local raw_target = vim.trim(target_part or inner)
+    local target, heading = raw_target:match("^(.-)#(.+)$")
+    out[#out + 1] = {
+      kind = "wiki",
+      target = vim.trim(target or raw_target),
+      heading = heading and vim.trim(heading) or nil,
+      alias = alias and vim.trim(alias) or nil,
+      lnum = lnum,
+      col_s = s - 1,
+      col_e = e,
+      file = file_path,
+    }
+    pos = e + 1
+  end
+end
+
+--- Count CJK characters + Latin/numeric words, ignoring fenced code blocks.
+---@param lines string[]
+---@return table { words: integer, chars: integer, read_min: integer }
+function M.count_words(lines)
+  local words = 0
+  local chars = 0
+  local fence_char, fence_len = nil, 0
+
+  for _, line in ipairs(lines or {}) do
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(line, fence_char, fence_len)
+    if not in_fence then
+      local stripped = line
+        :gsub("@%a+%b()", "")
+        :gsub("https?://%S+", "x")
+        :gsub("^#+%s+", "")
+      local cjk_n = 0
+      -- Count UTF-8 3-byte / 4-byte characters (CJK & common wide symbols)
+      local rest = stripped:gsub("[\224-\244][\128-\191]+", function(ch)
+        -- Exclude common CJK punctuation (fullwidth/ideographic punctuation)
+        if ch ~= "。" and ch ~= "，" and ch ~= "、" and ch ~= "；"
+          and ch ~= "：" and ch ~= "？" and ch ~= "！" and ch ~= "（"
+          and ch ~= "）" and ch ~= "【" and ch ~= "】" and ch ~= "《"
+          and ch ~= "》" and ch ~= "“" and ch ~= "”" and ch ~= "—"
+          and ch ~= "·"
+        then
+          cjk_n = cjk_n + 1
+        end
+        return " "
+      end)
+      local latin_n = 0
+      for _ in rest:gmatch("[%w_]+") do
+        latin_n = latin_n + 1
+      end
+      words = words + cjk_n + latin_n
+      chars = chars + vim.fn.strchars(vim.trim(stripped))
+    end
+  end
+
+  return {
+    words = words,
+    chars = chars,
+    read_min = math.max(1, math.ceil(words / 300)),
+  }
+end
+
+--- Parse full document lines into headings, tasks, wiki links, and word count.
+---@param lines string[]
+---@param file_path string|nil
+---@return table
+function M.parse_lines(lines, file_path)
+  local headings = {}
+  local tasks = {}
+  local links = {}
+  local fence_char, fence_len = nil, 0
+
+  for i, line in ipairs(lines or {}) do
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(line, fence_char, fence_len)
+    if not in_fence then
+      local h = parse_heading(line, i, file_path)
+      if h then
+        headings[#headings + 1] = h
+        if h.state then
+          tasks[#tasks + 1] = h
+        end
+      else
+        local cb = parse_checkbox(line, i, file_path)
+        if cb then
+          tasks[#tasks + 1] = cb
+        end
+      end
+      collect_links(line, i, file_path, links)
+    end
+  end
+
+  return {
+    headings = headings,
+    tasks = tasks,
+    links = links,
+    word_count = M.count_words(lines),
+  }
+end
+
+--- Build nested heading tree compatible with outline.lua.
+---@param lines string[]
+---@return table[]
+function M.build_heading_tree(lines)
+  local parsed = M.parse_lines(lines)
+  local total = #(lines or {})
+  local root = { children = {} }
+  local stack = { { level = 0, node = root } }
+
+  for _, h in ipairs(parsed.headings) do
+    local label = h.title
+    if h.state then
+      label = h.state .. " " .. label
+    end
+    local node = {
+      id = string.format("h%d:%d:%s", h.level, h.lnum, h.title),
+      name = label,
+      kind = "H" .. h.level,
+      lnum = h.lnum,
+      end_lnum = total,
+      col = 1,
+      depth = 0,
+      children = {},
+    }
+    while #stack > 1 and stack[#stack].level >= h.level do
+      local popped = table.remove(stack)
+      popped.node.end_lnum = math.max(popped.node.lnum, h.lnum - 1)
+    end
+    local parent = stack[#stack].node
+    node.depth = #stack - 1
+    parent.children[#parent.children + 1] = node
+    stack[#stack + 1] = { level = h.level, node = node }
+  end
+  return root.children
+end
+
+--- Return subtree line bounds (start_lnum, end_lnum, level) for the heading at or enclosing lnum.
+---@param lines string[]
+---@param lnum integer 1-indexed
+---@return integer|nil, integer|nil, integer|nil
+function M.subtree_range(lines, lnum)
+  local parsed = M.parse_lines(lines)
+  local target_idx = nil
+  for i, h in ipairs(parsed.headings) do
+    if h.lnum <= lnum then
+      target_idx = i
+    else
+      break
+    end
+  end
+  if not target_idx then
+    return nil, nil, nil
+  end
+  local h = parsed.headings[target_idx]
+  local end_lnum = #lines
+  for i = target_idx + 1, #parsed.headings do
+    if parsed.headings[i].level <= h.level then
+      end_lnum = parsed.headings[i].lnum - 1
+      break
+    end
+  end
+  return h.lnum, end_lnum, h.level
+end
+
+--- Compute Vim foldexpr strings (">N" for headings, "N" inside sections, ignoring code fences).
+---@param lines string[]
+---@return string[]
+function M.compute_fold_levels(lines)
+  local out = {}
+  local cur_level = 0
+  local fence_char, fence_len = nil, 0
+  for i, line in ipairs(lines or {}) do
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(line, fence_char, fence_len)
+    if not in_fence then
+      local hashes = line:match("^(#+)%s+")
+      if hashes and #hashes <= 6 then
+        cur_level = #hashes
+        out[i] = ">" .. cur_level
+      else
+        out[i] = cur_level > 0 and tostring(cur_level) or "0"
+      end
+    else
+      out[i] = cur_level > 0 and tostring(cur_level) or "0"
+    end
+  end
+  return out
+end
+
+--- Promote (delta=-1) or demote (delta=+1) all headings inside the subtree containing lnum.
+---@param lines string[]
+---@param lnum integer
+---@param delta integer
+---@return string[], boolean
+function M.promote_subtree(lines, lnum, delta)
+  local s, e, lvl = M.subtree_range(lines, lnum)
+  if not s then
+    return lines, false
+  end
+  if (lvl + delta) < 1 or (lvl + delta) > 6 then
+    return lines, false
+  end
+  local copy = vim.deepcopy(lines)
+  local fence_char, fence_len = nil, 0
+  local changed = false
+  for i = s, e do
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(copy[i], fence_char, fence_len)
+    if not in_fence then
+      local hashes, rest = copy[i]:match("^(#+)%s+(.*)$")
+      if hashes and #hashes <= 6 then
+        local nl = math.max(1, math.min(6, #hashes + delta))
+        if nl ~= #hashes then
+          copy[i] = string.rep("#", nl) .. " " .. rest
+          changed = true
+        end
+      end
+    end
+  end
+  return copy, changed
+end
+
+--- Move the subtree containing lnum up (dir=-1) or down (dir=+1) past its adjacent sibling subtree.
+---@param lines string[]
+---@param lnum integer
+---@param dir integer
+---@return string[], integer, boolean
+function M.move_subtree(lines, lnum, dir)
+  local parsed = M.parse_lines(lines)
+  local hs = parsed.headings
+  local cur_idx = nil
+  for i, h in ipairs(hs) do
+    if h.lnum <= lnum then
+      cur_idx = i
+    else
+      break
+    end
+  end
+  if not cur_idx then
+    return lines, lnum, false
+  end
+
+  local cur_level = hs[cur_idx].level
+  local s1, e1 = M.subtree_range(lines, hs[cur_idx].lnum)
+  local sib_idx = nil
+
+  if dir < 0 then
+    for i = cur_idx - 1, 1, -1 do
+      if hs[i].level < cur_level then
+        break
+      elseif hs[i].level == cur_level then
+        sib_idx = i
+        break
+      end
+    end
+  else
+    for i = cur_idx + 1, #hs do
+      if hs[i].level < cur_level then
+        break
+      elseif hs[i].level == cur_level then
+        sib_idx = i
+        break
+      end
+    end
+  end
+
+  if not sib_idx then
+    return lines, lnum, false
+  end
+
+  local s2, e2 = M.subtree_range(lines, hs[sib_idx].lnum)
+  local function split_core_blanks(a, b)
+    local end_core = b
+    while end_core >= a and vim.trim(lines[end_core] or "") == "" do
+      end_core = end_core - 1
+    end
+    local core = {}
+    for i = a, end_core do
+      core[#core + 1] = lines[i]
+    end
+    local blanks = {}
+    for i = end_core + 1, b do
+      blanks[#blanks + 1] = lines[i]
+    end
+    return core, blanks
+  end
+
+  local core1, blanks1 = split_core_blanks(s1, e1)
+  local core2, blanks2 = split_core_blanks(s2, e2)
+  local copy = {}
+  local offset = math.min(lnum - s1, math.max(0, #core1 - 1))
+
+  local function append_range(a, b)
+    for i = a, b do
+      copy[#copy + 1] = lines[i]
+    end
+  end
+  local function append_list(list)
+    for i = 1, #list do
+      copy[#copy + 1] = list[i]
+    end
+  end
+
+  if dir < 0 then
+    append_range(1, s2 - 1)
+    local new_start = #copy + 1
+    append_list(core1)
+    copy[#copy + 1] = ""
+    append_list(core2)
+    append_list(blanks1)
+    append_range(e1 + 1, #lines)
+    return copy, new_start + offset, true
+  else
+    append_range(1, s1 - 1)
+    append_list(core2)
+    copy[#copy + 1] = ""
+    local new_start = #copy + 1
+    append_list(core1)
+    append_list(blanks2)
+    append_range(e2 + 1, #lines)
+    return copy, new_start + offset, true
+  end
+end
+
+local function update_done_stamp(line, is_done)
+  local cleaned = line:gsub("%s*@done%(%d%d%d%d%-%d%d%-%d%d%)", "")
+  if is_done then
+    return cleaned .. " @done(" .. M.today_str(0) .. ")"
+  end
+  return cleaned
+end
+
+--- Cycle TODO/DOING/WAIT/DONE/CANCEL on headings, or [ ]/[/]/[x]/[-] on checkboxes.
+---@param line string
+---@return string new_line, boolean changed, string|nil new_state
+function M.cycle_todo_line(line)
+  -- Checkbox list item
+  local indent, marker, mark, rest = line:match("^(%s*)([%-%*%+])%s+%[([%s/xX%-])%]%s+(.*)$")
+  if not indent then
+    indent, marker, mark, rest = line:match("^(%s*)(%d+%.)%s+%[([%s/xX%-])%]%s+(.*)$")
+  end
+  if indent then
+    local next_mark = CHECKBOX_CYCLE[mark] or " "
+    local next_state = CHECKBOX_TO_STATE[next_mark]
+    local out = string.format("%s%s [%s] %s", indent, marker, next_mark, rest)
+    out = update_done_stamp(out, next_state == "DONE")
+    return out, true, next_state
+  end
+
+  -- Heading line
+  local hashes, hrest = line:match("^(#+)%s+(.*)$")
+  if hashes and #hashes <= 6 then
+    local first_word, after = hrest:match("^(%u+)%s+(.*)$")
+    local cur_state = nil
+    local body = hrest
+    if first_word and HEADING_STATE_SET[first_word] then
+      cur_state = first_word
+      body = after
+    elseif HEADING_STATE_SET[vim.trim(hrest)] then
+      cur_state = vim.trim(hrest)
+      body = ""
+    end
+
+    local next_state = nil
+    if not cur_state then
+      next_state = HEADING_STATES[1]
+    else
+      for i, st in ipairs(HEADING_STATES) do
+        if st == cur_state then
+          next_state = HEADING_STATES[i + 1] -- nil after CANCEL
+          break
+        end
+      end
+    end
+
+    local out
+    if next_state then
+      out = body ~= "" and (hashes .. " " .. next_state .. " " .. body) or (hashes .. " " .. next_state)
+    else
+      out = hashes .. " " .. body
+    end
+    out = update_done_stamp(out, next_state == "DONE")
+    return out, true, next_state
+  end
+
+  return line, false, nil
+end
+
+--- Cycle priority [#A] -> [#B] -> [#C] -> none on headings or checkboxes.
+---@param line string
+---@return string new_line, boolean changed, string|nil new_prio
+function M.cycle_priority_line(line)
+  local prefix, rest
+  local indent, marker, mark, r = line:match("^(%s*)([%-%*%+])%s+%[([%s/xX%-])%]%s+(.*)$")
+  if not indent then
+    indent, marker, mark, r = line:match("^(%s*)(%d+%.)%s+%[([%s/xX%-])%]%s+(.*)$")
+  end
+  if indent then
+    prefix = string.format("%s%s [%s] ", indent, marker, mark)
+    rest = r
+  else
+    local hashes, hr = line:match("^(#+)%s+(.*)$")
+    if not hashes or #hashes > 6 then
+      return line, false, nil
+    end
+    local fw, after = hr:match("^(%u+)%s+(.*)$")
+    if fw and HEADING_STATE_SET[fw] then
+      prefix = hashes .. " " .. fw .. " "
+      rest = after
+    else
+      prefix = hashes .. " "
+      rest = hr
+    end
+  end
+
+  local cur_p, after_p = rest:match("^%[#([ABC])%]%s*(.*)$")
+  local next_p
+  if not cur_p then
+    next_p = "A"
+    after_p = rest
+  else
+    next_p = PRIO_CYCLE[cur_p]
+  end
+
+  if next_p then
+    return prefix .. "[#" .. next_p .. "] " .. after_p, true, next_p
+  end
+  return prefix .. after_p, true, nil
+end
+
+--- Set, replace, or clear @due(YYYY-MM-DD) or @sched(YYYY-MM-DD) on a line.
+---@param line string
+---@param kind "due"|"sched"
+---@param date_str string  "" clears the date
+---@return string
+function M.set_date_on_line(line, kind, date_str)
+  local tag = kind == "sched" and "sched" or "due"
+  local cleaned = line:gsub("%s*@" .. tag .. "%(%d%d%d%d%-%d%d%-%d%d%)", "")
+  if date_str and date_str ~= "" then
+    return cleaned .. " @" .. tag .. "(" .. date_str .. ")"
+  end
+  return cleaned
+end
+
+--- Recalculate [x/y] and [p%] progress cookies on all headings.
+---@param lines string[]
+---@return string[], boolean
+function M.update_cookies(lines)
+  local parsed = M.parse_lines(lines)
+  local copy = vim.deepcopy(lines)
+  local changed = false
+  local hs = parsed.headings
+
+  for idx, h in ipairs(hs) do
+    if h.cookie then
+      local s, e = M.subtree_range(lines, h.lnum)
+      local next_heading_line = e + 1
+      for j = idx + 1, #hs do
+        next_heading_line = hs[j].lnum
+        break
+      end
+
+      -- 1) Prefer direct checkboxes under this heading (before first child heading).
+      local done_n, total_n = 0, 0
+      local fence_char, fence_len = nil, 0
+      for ln = h.lnum + 1, math.min(e, next_heading_line - 1) do
+        local in_fence
+        fence_char, fence_len, in_fence = update_fence_state(lines[ln], fence_char, fence_len)
+        if not in_fence then
+          local cb = parse_checkbox(lines[ln], ln)
+          if cb and cb.state ~= "CANCEL" then
+            total_n = total_n + 1
+            if cb.state == "DONE" then
+              done_n = done_n + 1
+            end
+          end
+        end
+      end
+
+      -- 2) Fallback: count direct child headings with task keywords.
+      if total_n == 0 then
+        local child_lvl = h.level + 1
+        for j = idx + 1, #hs do
+          local ch = hs[j]
+          if ch.level <= h.level then
+            break
+          end
+          if ch.level == child_lvl and ch.state and ch.state ~= "CANCEL" then
+            total_n = total_n + 1
+            if ch.state == "DONE" then
+              done_n = done_n + 1
+            end
+          end
+        end
+      end
+
+      local orig_line = copy[h.lnum]
+      local new_line = orig_line
+      if orig_line:find("%[%d+/%d+%]") then
+        local rep = string.format("[%d/%d]", done_n, total_n)
+        new_line = orig_line:gsub("%[%d+/%d+%]", rep, 1)
+      elseif orig_line:find("%[%d+%%%]") then
+        local pct = total_n > 0 and math.floor(done_n / total_n * 100 + 0.5) or 0
+        local rep = string.format("[%d%%]", pct)
+        new_line = orig_line:gsub("%[%d+%%%]", rep, 1)
+      end
+
+      if new_line ~= orig_line then
+        copy[h.lnum] = new_line
+        changed = true
+      end
+    end
+  end
+
+  return copy, changed
+end
+
+local function is_table_line(line)
+  local t = vim.trim(line or "")
+  return t:sub(1, 1) == "|" and t:find("|", 2, true) ~= nil
+end
+
+local function is_pipe_candidate(line)
+  local t = vim.trim(line or "")
+  return t ~= "" and t:find("|", 1, true) ~= nil
+end
+
+local function split_table_cells(line)
+  local t = vim.trim(line)
+  if t:sub(1, 1) == "|" then t = t:sub(2) end
+  if t:sub(-1) == "|" and t:sub(-2) ~= "\\|" then t = t:sub(1, -2) end
+  local cells = {}
+  local buf = {}
+  local i = 1
+  local len = #t
+  while i <= len do
+    local ch = t:sub(i, i)
+    if ch == "\\" and i < len and t:sub(i + 1, i + 1) == "|" then
+      buf[#buf + 1] = "\\|"
+      i = i + 2
+    elseif ch == "|" then
+      cells[#cells + 1] = vim.trim(table.concat(buf))
+      buf = {}
+      i = i + 1
+    else
+      buf[#buf + 1] = ch
+      i = i + 1
+    end
+  end
+  cells[#cells + 1] = vim.trim(table.concat(buf))
+  return cells
+end
+
+local function is_sep_row(cells)
+  if #cells == 0 then return false end
+  for _, c in ipairs(cells) do
+    if not c:match("^:?%-+:?$") then
+      return false
+    end
+  end
+  return true
+end
+
+local function cell_align(sep_cell)
+  local l = sep_cell:sub(1, 1) == ":"
+  local r = sep_cell:sub(-1) == ":"
+  if l and r then return "center" end
+  if r then return "right" end
+  return "left"
+end
+
+local function pad_cell(text, target_w, align)
+  local w = vim.fn.strdisplaywidth(text)
+  local gap = math.max(0, target_w - w)
+  if align == "right" then
+    return string.rep(" ", gap) .. text
+  elseif align == "center" then
+    local left_g = math.floor(gap / 2)
+    return string.rep(" ", left_g) .. text .. string.rep(" ", gap - left_g)
+  end
+  return text .. string.rep(" ", gap)
+end
+
+local function format_table_block(block_lines, indent)
+  indent = indent or ""
+  local rows = {}
+  local cols = 0
+  for _, line in ipairs(block_lines) do
+    local cells = split_table_cells(line)
+    local sep = is_sep_row(cells)
+    rows[#rows + 1] = { cells = cells, is_sep = sep }
+    if #cells > cols then cols = #cells end
+  end
+
+  local widths = {}
+  local aligns = {}
+  for c = 1, cols do
+    widths[c] = 3
+    aligns[c] = "left"
+  end
+
+  for _, r in ipairs(rows) do
+    for c = 1, cols do
+      local val = r.cells[c] or ""
+      if r.is_sep then
+        if val ~= "" then
+          aligns[c] = cell_align(val)
+        end
+      else
+        local w = vim.fn.strdisplaywidth(val)
+        if w > widths[c] then widths[c] = w end
+      end
+    end
+  end
+
+  local out = {}
+  for _, r in ipairs(rows) do
+    local parts = {}
+    for c = 1, cols do
+      if r.is_sep then
+        local a = aligns[c]
+        local inner = string.rep("-", widths[c])
+        if a == "center" then
+          parts[#parts + 1] = ":" .. string.rep("-", math.max(1, widths[c] - 2)) .. ":"
+        elseif a == "right" then
+          parts[#parts + 1] = string.rep("-", math.max(1, widths[c] - 1)) .. ":"
+        else
+          parts[#parts + 1] = inner
+        end
+      else
+        parts[#parts + 1] = pad_cell(r.cells[c] or "", widths[c], aligns[c])
+      end
+    end
+    out[#out + 1] = indent .. "| " .. table.concat(parts, " | ") .. " |"
+  end
+  return out
+end
+
+local function block_has_sep_row(block_lines)
+  if #block_lines < 2 then
+    return false
+  end
+  for i = 2, #block_lines do
+    local cells = split_table_cells(block_lines[i])
+    if is_sep_row(cells) then
+      local hdr = split_table_cells(block_lines[i - 1])
+      local hdr_trim = vim.trim(block_lines[i - 1] or "")
+      if #hdr >= 2 or hdr_trim:sub(1, 1) == "|" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+--- Format the Markdown pipe table containing lnum using CJK-safe display widths.
+---@param lines string[]
+---@param lnum integer 1-indexed
+---@return integer|nil start_lnum, integer|nil end_lnum, string[]|nil formatted_lines
+function M.format_table(lines, lnum)
+  if not lines or not is_table_line(lines[lnum]) then
+    return nil, nil, nil
+  end
+  local s = lnum
+  while s > 1 and is_table_line(lines[s - 1]) do
+    s = s - 1
+  end
+  local e = lnum
+  while e < #lines and is_table_line(lines[e + 1]) do
+    e = e + 1
+  end
+
+  local block = {}
+  for i = s, e do
+    block[#block + 1] = lines[i]
+  end
+  return s, e, format_table_block(block, "")
+end
+
+--- Format all Markdown tables in lines using CJK-safe display widths, skipping fenced code blocks.
+---@param lines string[]
+---@return string[] formatted_lines, boolean changed
+function M.format_all_tables(lines)
+  local src = lines or {}
+  local out = {}
+  local changed = false
+  local fence_char, fence_len = nil, 0
+  local i = 1
+  local n = #src
+
+  while i <= n do
+    local line = src[i]
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(line, fence_char, fence_len)
+    if in_fence or not is_pipe_candidate(line) then
+      out[#out + 1] = line
+      i = i + 1
+    else
+      local block = {}
+      local j = i
+      while j <= n do
+        local next_line = src[j]
+        local fc, fl, nf = update_fence_state(next_line, fence_char, fence_len)
+        if nf or not is_pipe_candidate(next_line) then
+          break
+        end
+        fence_char, fence_len = fc, fl
+        block[#block + 1] = next_line
+        j = j + 1
+      end
+      if #block >= 2 and block_has_sep_row(block) then
+        local indent = (block[1]:match("^(%s*)") or "")
+        local formatted = format_table_block(block, indent)
+        for k, fline in ipairs(formatted) do
+          if fline ~= block[k] then
+            changed = true
+          end
+          out[#out + 1] = fline
+        end
+      else
+        for _, orig in ipairs(block) do
+          out[#out + 1] = orig
+        end
+      end
+      i = j
+    end
+  end
+
+  return out, changed
+end
+
+--- Return link/reference descriptor at cursor column (0-indexed) on line.
+---@param line string
+---@param col0 integer
+---@return table|nil { kind = "wiki"|"path", target, heading, line }
+function M.link_at_cursor(line, col0)
+  if type(line) ~= "string" then
+    return nil
+  end
+  local col1 = (tonumber(col0) or 0) + 1
+  -- 1) Check [[wiki-link]] spans
+  local pos = 1
+  while true do
+    local s, e, inner = line:find("%[%[([^%]]+)%]%]", pos)
+    if not s then
+      break
+    end
+    if col1 >= s and col1 <= e then
+      local target_part = inner:match("^(.-)|") or inner
+      local raw_t = vim.trim(target_part)
+      local file_t, head_t = raw_t:match("^(.-)#(.+)$")
+      return {
+        kind = "wiki",
+        target = vim.trim(file_t or raw_t),
+        heading = head_t and vim.trim(head_t) or nil,
+      }
+    end
+    pos = e + 1
+  end
+
+  -- 2) Check path:line reference (supports Windows drive paths)
+  pos = 1
+  while true do
+    local s, e, tok = line:find("([%a%d_./\\:%-]+)", pos)
+    if not s then
+      break
+    end
+    if col1 >= s and col1 <= e then
+      local p, ln = tok:match("^(%a:[^:]+):(%d+)$")
+      if not p then
+        p, ln = tok:match("^([^:]+):(%d+)$")
+      end
+      if p and ln and (p:find("/", 1, true) or p:find("\\", 1, true) or p:find(".", 1, true)) then
+        return {
+          kind = "path",
+          target = p,
+          line = tonumber(ln) or 1,
+        }
+      end
+    end
+    pos = e + 1
+  end
+  return nil
+end
+
+return M

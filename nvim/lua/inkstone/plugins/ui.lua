@@ -713,8 +713,11 @@ local function install_ui_input()
     opts = opts or {}
     local prompt = vim.trim((opts.prompt or "Input"):gsub("\n", " "):gsub(":%s*$", ""))
     local default = opts.default or ""
-
-    local width = math.min(math.max(40, vim.fn.strdisplaywidth(prompt) + vim.fn.strdisplaywidth(default) + 14), math.max(30, vim.o.columns - 6))
+    local want_height = math.max(1, tonumber(opts.height) or 1)
+    local want_wrap = opts.wrap == true or want_height > 1
+    local auto_w = math.max(40, vim.fn.strdisplaywidth(prompt) + vim.fn.strdisplaywidth(default) + 14)
+    local req_w = tonumber(opts.width) or (want_wrap and 84 or auto_w)
+    local width = math.min(req_w, math.max(30, vim.o.columns - 8))
     local buf = vim.api.nvim_create_buf(false, true)
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "wipe"
@@ -722,15 +725,20 @@ local function install_ui_input()
     local win = vim.api.nvim_open_win(buf, true, {
       relative = "editor",
       width = width,
-      height = 1,
-      row = math.floor(vim.o.lines / 2) - 2,
-      col = math.floor((vim.o.columns - width) / 2),
+      height = want_height,
+      row = math.max(1, math.floor((vim.o.lines - want_height) / 2) - 1),
+      col = math.max(0, math.floor((vim.o.columns - width) / 2)),
       style = "minimal",
       border = "rounded",
       title = " > " .. (prompt ~= "" and prompt or "Input") .. " ",
       title_pos = "left",
     })
     vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+    if want_wrap then
+      vim.wo[win].wrap = true
+      vim.wo[win].linebreak = true
+      vim.wo[win].breakindent = true
+    end
 
     local finished = false
     local function finish(value)
@@ -757,8 +765,9 @@ local function install_ui_input()
     vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set({ "i", "n" }, "<CR>", function()
-      local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
-      finish(line)
+      local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      local text = want_wrap and vim.trim(table.concat(raw_lines, " ")) or (raw_lines[1] or "")
+      finish(text)
     end, o)
     vim.keymap.set({ "i", "n" }, "<Esc>", function()
       finish(nil)
@@ -855,6 +864,7 @@ local function keymap_sections()
         { "<leader>fb", "Buffers" },
         { "<leader>fr", "Recent files" },
         { "<leader>fd", "Workspace diagnostics" },
+        { "<leader>fn", "Org notes & headings" },
         { "<leader>fs / fS", "Doc / workspace symbols" },
         { "<leader>fc / fk", "Commands / keymaps" },
         { "<leader>fh / fp", "Help / resume picker" },
@@ -906,7 +916,7 @@ local function keymap_sections()
         { "<leader>at / ax", "Toggle auto / clear diag" },
         { "<leader>as", "ACP status, tokens, quota" },
         { note = "  :AiAnalyze :AiReview :AiReviewDiff :AiContext :AiChat" },
-        { note = "  :InkstoneFeedback :InkstoneNote" },
+        { note = "  :InkstoneFeedback :InkstoneNote :InkstoneDev :InkstoneReload" },
       },
     },
     {
@@ -929,6 +939,16 @@ local function keymap_sections()
         { "<C-f> / <C-b>", "Scroll hover / LSP float" },
         { "<C-o> / <C-i>", "Jump back / fwd (center)" },
         { note = "  :LspInfo :LspRestart :Format :OR" },
+      },
+    },
+    {
+      title = "Org & Notes  (:Org*)",
+      rows = {
+        { "<leader>na / nc", "Agenda / quick capture" },
+        { "<leader>nj / n?", "Today journal / Org help" },
+        { "<leader>ns / nw", "Git sync / AI weekly report" },
+        { "<leader>ni / no", "Clock in / clock out" },
+        { note = "  md: <Tab> fold · <M-h/l/j/k> tree · gd link · nt/np/nd/n=/nU" },
       },
     },
   }
@@ -1164,6 +1184,7 @@ function M.setup()
   end, { desc = "Show keymap cheat sheet" })
 
   vim.keymap.set("n", "<leader>?", M.show_keymaps_help, { desc = "Show keymap cheat sheet" })
+  vim.keymap.set("n", "<leader>？", M.show_keymaps_help, { desc = "Show keymap cheat sheet (fullwidth ?)" })
 end
 
 return M

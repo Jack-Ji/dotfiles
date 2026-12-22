@@ -51,6 +51,11 @@
 - `vim.g.inkstone_telemetry_error_threshold` / `friction_threshold` / `note_threshold` / `session_threshold`（`number`）：自动分析触发阈值，默认分别为 `3` / `8` / `2` / `5`。
 - `vim.g.inkstone_feedback_path`（`string`）：自定义导出 Markdown 路径，默认 `<inkstone_root>/FEEDBACK.md`（即 `nvim/FEEDBACK.md`）。
 - `vim.g.inkstone_telemetry_headless`（`boolean`）：仅用于无头测试，允许在无 UI 环境下采集与自动分析。
+- `vim.g.inkstone_org_dir`（`string`）：全局 Org-flavored Markdown 笔记与任务根目录，默认 `~/notes`。
+- `vim.g.inkstone_org_include_repo`（`boolean`）：是否自动将当前仓库的 `TODO.md` / `NOTES.md` 纳入 Agenda 聚合，默认 `true`。
+- `vim.g.inkstone_org_agenda_days`（`number`）：Agenda `Upcoming` 窗口天数，默认 `7`。
+- `vim.g.inkstone_org_auto_sync`（`boolean`）：保存 `org_dir` 内文件后是否自动防抖执行 Git 双向同步，默认 `false`。
+- `vim.g.inkstone_org_auto_sync_ms`（`number`）：自动同步防抖延迟（毫秒），默认 `5000`。
 
 > 后续扩展建议：如需在 `nvim/init.lua` 中做精细化开关/配置，可优先向 `require("inkstone").setup({ plugins = { <name> = false | { ... } } })` 传参，尽量减少新增 `vim.g.*`。
 
@@ -89,7 +94,10 @@ nvim/
         ├── ai_context.lua          # 上下文引擎（语义块、文件头、Repo Map、规则注入、@引用、Tray、LSP 关联）
         ├── ai_chat.lua             # 持久多轮 AI 对话面板（双窗格、Bash Readline、path:line 跳转）
         ├── ai_store.lua            # 工作区分析结果持久化（单文件建议、已应用回退快照、L2 审查进度、忽略指纹）
-        └── ai.lua                  # AI 编排入口（L1 分析、L2 深度/Diff 审查、重构、多文件四窗格建议弹窗）
+        ├── ai.lua                  # AI 编排入口（L1 分析、L2 深度/Diff 审查、重构、多文件四窗格建议弹窗）
+        ├── org_parser.lua          # 纯 Lua Org-flavored Markdown 解析、折叠、子树操纵与 CJK 表格对齐
+        ├── org_sync.lua            # 异步 Git 私有仓库双向同步引擎（add/commit/pull --rebase/push）
+        └── org.lua                 # 工作跟进与写作编排（Agenda、Capture、日记、双链、计时、AI 周报/拆解）
 ```
 
 ### 关键架构不变量
@@ -98,7 +106,7 @@ nvim/
 2. **懒启动原则**：`lsp.lua` 按 `FileType` 且可执行文件存在时启动；`acp.lua` 仅在首次请求时启动子进程，保证冷启动 `< 100ms`。
 3. **无孤儿浮窗**：所有辅助浮窗（补全文档、滚动条）必须使用 `close_win_safe` 并在父窗口销毁或状态切换时清理。
 4. **可撤销修改**：AI 修复与重构必须先经 `vim.diff` 预览确认，并通过 `nvim_buf_set_lines` 写入缓冲区（支持 `u` 单步撤销），绝不在后台直接改磁盘。
-5. **非侵入式侧栏与安全 Leader**：`explorer.lua` / `outline.lua` 默认仅展开不抢光标焦点（需交互时 `<C-h>` / `<C-l>` 切入）；`core/keymaps.lua` 在普通模式为 `<Space>` 注册未匹配兜底，经 `getchar(1)` + `getcharstr(0)` 吞掉误触的后续按键，避免回落成编辑或插入指令。
+5. **非侵入式侧栏与安全 Leader**：`explorer.lua`（`<leader>e` / `<leader>E`，`inkstone_explorer`）与 `outline.lua` 默认仅展开不抢光标焦点（需交互时 `<C-h>` / `<C-l>` 切入），作为专门浏览当前工程/符号的工具栏；直接打开任意目录（`nvim <dir>` / `:e <dir>` / `:vsplit <dir>`）则会在**当前目标窗口内**就地打开独立目录树（`inkstone_dir`，支持展开子目录、`../`、`g<CR>` 进子目录、`<CR>` 在同窗打开文件），绝不强制抢占左侧分屏。`core/keymaps.lua` 在普通模式为 `<Space>` 注册未匹配兜底，经 `getchar(1)` + `getcharstr(0)` 吞掉误触的后续按键，避免回落成编辑或插入指令。
 
 ---
 
@@ -234,8 +242,24 @@ nvim/
 - **静默本地采集与隐私边界**：数据存放于 `stdpath("state")/inkstone_telemetry/`（`events.jsonl` 上限 400 条 + `state.json`，新建目录权限 `0755`）。自动捕获模块加载/setup 异常、`vim.notify`（`WARN`/`ERROR`，带防重入守卫）、`v:errmsg`、ACP 异常退出（排除主动 `M.stop`）、LSP 异常退出、孤儿补全文档浮窗、未匹配 `<Space>` 快捷键、启动耗时、AI 耗时/取消/解析失败及建议采纳/回退/忽略反馈（按 `category`/`filetype` 聚合）。**严禁采集业务代码正文或 AI 对话内容**，路径自动脱敏 `$HOME -> ~`。
 - **随手体验笔记**：`:InkstoneNote [text]` 一键记录使用痛点，自动附带当前 `filetype`、ACP 模型、挂载 LSP 与最近 3 条事件上下文。
 - **阈值驱动的空闲后台自我诊断**：当 `errors >= 3`、`frictions >= 8`、`notes >= 2` 或 `sessions >= 5`（有活动）且超过冷却时间（默认 30 分钟）时，在 Normal 模式、无 PUM 且 ACP 空闲时防抖触发一次只读 AI 分析（`cwd` 指向 `nvim/`，启用 `allow_read_tools = true` 并拒绝任何编辑/写盘权限），对照 `DESIGN.md` 与 Inkstone 源码定位根因并输出结构化 Bug/改进建议。
-- **自动沉淀与去重**：按 `kind + module + title` 去重合并，已标记 `done`/`wontfix` 的条目不会被重开；每次分析完成后及在 `:InkstoneFeedback` 面板内调整状态/删除条目时，自动刷新 `<inkstone_root>/FEEDBACK.md`（按 P0/P1/P2 分组，含 Bug、改进建议、随手笔记、关键指标与归档）。
-- **交互面板与命令**：`:InkstoneFeedback`（`A` 立即分析、`n` 记笔记、`x`/`<CR>` 切换 `open/done/wontfix`、`D` 删除、`e` 手动导出、`y` 复制待处理 Markdown、`q` 关闭）、`:InkstoneNote`、`:InkstoneFeedbackAnalyze`、`:InkstoneFeedbackExport`、`:InkstoneFeedbackClear[!]`。
+- **自动沉淀与去重（`FEEDBACK.md` 唯一真相源）**：所有 Bug、改进建议与随手笔记均以 `<inkstone_root>/FEEDBACK.md` 为唯一真相源（`state.json` 仅保存本地统计指标与冷却元数据）。按 `kind + module + title` 去重合并，已标记 `done`/`wontfix` 的条目不会被重开；归档条目携带 `类型 \`bug|improvement\`` 实现无损双向解析；手写无 `#id` 列表项或直接勾选 `[x]`/`[-]` 后，打开面板、保存文件、`FocusGained` 及 `uv.fs_event` 文件监听均会实时同步并规范化写回。
+- **交互面板与命令（无全局快捷键）**：`:InkstoneFeedback`（顶部实时展示 `Progress:` 修复进度汇总；`A` 立即分析、`n` 记笔记、`E` 再次编辑、`x`/`<CR>` 切换 `open/done/wontfix`、`D` 删除、`g` 投喂给 `:InkstoneDev`、`R` 强制重载、`e` 导出、`y` 复制待处理 Markdown、`q` 关闭）、`:InkstoneNote`（立即写盘 `FEEDBACK.md`，3 行宽框自动换行）、`:InkstoneFeedbackAnalyze`、`:InkstoneFeedbackExport`、`:InkstoneFeedbackClear[!]`。
+
+### 6.8 内嵌 `agy` 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
+
+- **纯命令入口**：`:Inkstone*` 系列属于非常规/元工具命令，统一不绑定全局 `<leader>` 快捷键，保留 `<leader>at` 专用于 AI 自动分析开关。
+- **保活右侧抽屉**：`agent_term.lua` 通过 `_G._inkstone_agent_term_state` 跨热重载保存 PTY 句柄，支持 `:InkstoneDev [conv-id]`（默认 `-c` 续聊，带 ID 则 `-r` 接管指定会话，`!` 强制重启）、`:InkstoneDevNew`、`:InkstoneDevSessions`（解析 `agy conversations list` 接入 `picker.open`）、`:InkstoneDevSend`（支持选区/行号投喂）；抽屉内 `<C-h>` 回代码窗，`<M-q>` / Normal `q` 仅隐藏不杀进程。
+- **自动重载与热更新**：`options.lua` 启用 `autoread`，`autocmds.lua` 在 `FocusGained`/`BufEnter`/`TermLeave`/`CursorHold` 执行 `checktime`；`:InkstoneReload [mod]` 安全重载核心 UI/工具模块与主题并保持 `agy` 抽屉存活。
+- **跨机器开发上下文**：仓库根目录维护 `AGENTS.md`（AI 入口指令与硬性约束），`nvim/tests/` 收纳 5 套隔离 `XDG_*` 回归测试（`./nvim/tests/run.sh`），换机 `git pull` 即可完整接续 Inkstone 开发上下文。
+
+### 6.7 Org-flavored Markdown 工作流与 Git 同步（`org.lua` / `org_parser.lua` / `org_sync.lua`）
+
+- **格式与双范围聚合**：100% 兼容标准 Markdown，支持标题任务（`TODO`/`DOING`/`WAIT`/`DONE`/`CANCEL`）、复选框（`[ ]`/`[/]`/`[x]`/`[-]`）、优先级（`[#A/#B/#C]`）、标签（`:tag:`）、日期（`@due`/`@sched`/`@done`）与进度计数（`[x/y]`、`[p%]`），自动忽略 fenced code block。默认同时聚合全局 `vim.g.inkstone_org_dir`（`~/notes`）与当前工程根目录的 `TODO.md` / `NOTES.md`。
+- **大纲、表格与双链**：`markdown` buffer 下 Normal 模式 `<Tab>`/`<S-Tab>` 折叠循环（默认展开 `foldlevel=99`，不干扰 Insert 补全），`<M-h/l/j/k>` 子树升降级与兄弟移动（自动规范化子树间空行），`<leader>n=`/`<leader>n|` 按 `strdisplaywidth` 进行中文宽字符表格对齐；`outline.lua` 在无 LSP 时原生展示标题树；`gd` 支持 `[[双链]]`（含 `#Heading` 与自动建档）和 `file:line` 居中跳转，`:OrgBacklinks` / `:OrgFind`（`<leader>fn`）复用 `picker.open`。
+- **三层上下文提示与状态语义**：① 行尾 `virt_text` 为复选框标出 `进行中` / `已取消` / `已完成`；② `vim.g.inkstone_org_cursor_hint`（默认 `true`）在 Normal 模式下按光标行类型（复选框/标题/表格/链接）动态提示可用按键与当前状态；③ `<leader>n?`（兼容 `<leader>n？`）打开 Org 专属速查卡片。
+- **Agenda、Capture、归档与计时**：`:OrgAgenda`（`<leader>na`）按 `Overdue` / `Today` / `Upcoming` / `Active` / `Backlog` 多色聚合，自动排除 `org_dir` 寻找当前工程 `TODO.md`；支持 `A` 切换已归档视图、`X` 清空筛选（生效筛选在标题与状态行醒目高亮）、原地 `t`/`p`/`d`/`a`、范围切换 `f` 与关键词过滤 `/`；归档自动写入 `@src(...)` 并支持 `<leader>nU` / `:OrgUnarchive` 同时回滚 `archive.md` 与原文件；`:OrgCapture`（`<leader>nc`）自动附带代码 `file:line` 溯源；计时持久化于 `stdpath("state")/inkstone_org/clock.json`（目录权限 `0755`）。
+- **AI 联动**：`:OrgAiReport [daily|weekly]` 汇总 `DONE`/`DOING` 任务、计时与 `git log` 生成周报/日报（可存至 `reports/`）；`:OrgAiBreakdown` 经 `vim.diff` 预览确认后将 `- [ ]` 子任务插入当前标题并自动刷新 `[x/y]` 计数。
+- **异步 Git 双向同步**：`org_sync.lua` 仅使用原生 `vim.system` + `git` 执行 `add → commit → pull --rebase --autostash → push`，自动检测冲突文件并在状态栏提示 `ORG:sync` / `ORG:conflict` / `ORG:err`；提供 `:OrgSync`、`:OrgSyncInit [remote]`、`:OrgSyncStatus`。
 
 ---
 

@@ -5,6 +5,7 @@
 
 - 所有自研模块统一收拢于 `inkstone` 命名空间（`nvim/lua/inkstone/`）。
 - 完整架构决策、技术要点与踩坑记录请参阅 **[DESIGN.md](DESIGN.md)**。
+- Org 工作流与写作实验教程请参阅 **[ORG.md](ORG.md)**。
 
 ## 核心特性
 
@@ -23,6 +24,11 @@
   - 静默采集异常、交互摩擦、AI 采纳/回退率及 `:InkstoneNote` 随手笔记。
   - 严格隐私边界：仅记录脱敏元数据，**不采集业务源码正文或 AI 对话内容**。
   - 达阈值后在空闲时段自动只读分析 Inkstone 源码，并自动更新 `nvim/FEEDBACK.md`。
+- **Org-flavored Markdown 工作流**（纯 `.md`，双范围聚合 `~/notes` 与仓库 `TODO.md`）：
+  - 任务与进度：`TODO/DOING/WAIT/DONE/CANCEL`、优先级、标签、`@due/@sched` 与 `[x/y]` 自动计数。
+  - 写作增强：大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
+  - 跟进与总结：多色 Agenda 仪表盘、带 `file:line` 溯源 Capture、每日日志、归档、计时与 AI 周报/拆解。
+  - 远程同步：异步 Git 私有仓库双向同步（`:OrgSync` / `:OrgSyncInit` / `:OrgSyncStatus`）。
 - **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256 / 16 / 8 色终端。
 
 ## 快速安装
@@ -61,8 +67,26 @@
 | `<leader>am` / `:AiModel` | 切换模型（默认 `gemini-helium-high`） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AiClear!` 全清） |
 | `<leader>as` / `:AiStatus` | 查看 ACP 状态、Token、配额与忽略指纹计数 |
-| `:InkstoneFeedback` | 打开体验反馈与自我诊断面板（`A` 分析 · `n` 记笔记 · `x` 改状态 · `D` 删除 · `e` 导出） |
-| `:InkstoneNote [text]` | 随手记录一条体验痛点或改进想法（自动附带当前上下文） |
+| `:InkstoneFeedback` | 反馈与自我诊断面板（以 `FEEDBACK.md` 为真相源，`g` 发 agy · `R` 同步） |
+| `:InkstoneNote [text]` | 随手记录一条体验痛点或改进想法（自动同步至 `FEEDBACK.md`） |
+| `:InkstoneDev [conv-id]` | 呼出右侧保活 `agy` 开发抽屉（`:InkstoneDevSessions` 选会话 · `:InkstoneDevNew` 新建） |
+| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
+
+### Org 与写作（`:Org*`，完整教程见 [ORG.md](ORG.md)）
+
+| 快捷键 / 命令 | 说明 |
+| --- | --- |
+| `<leader>na` / `:OrgAgenda` | 多色 Agenda 仪表盘（`A` 切已归档 · `X` 清筛选 · `t/p/d/a` · `f` 范围 · `/` 过滤） |
+| `<leader>nc` / `:OrgCapture` | 快速捕获待办（自动附带代码 `file:line`，`<C-t>` 切目标，`<C-p>` 切优先级） |
+| `<leader>nj` / `<leader>n?` | 打开今日工作日志 / 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
+| `<leader>fn` / `:OrgFind` | 模糊搜索全部笔记与标题（归入 `<leader>f*` 查找命名空间） |
+| `<leader>ns` / `:OrgSyncStatus` | 异步 Git 双向同步 / 查看同步状态（初始化用 `:OrgSyncInit [remote]`） |
+| `<leader>nw` / `:OrgAiReport` | AI 生成周报 / 日报（汇总完成任务、计时与 `git log`） |
+| `<leader>ni` / `<leader>no` | 开始 / 结束任务计时（`:OrgClockReport` 查看统计） |
+| `md`: `<Tab>` / `<S-Tab>` | 折叠当前节 / 循环全局大纲层级 |
+| `md`: `<M-h/l/j/k>` | 子树升降级 / 同级上下移动（自动保持空行间隔） |
+| `md`: `<leader>nt/np/nd/nS/nA/nU` | 切状态 / 优先级 / 截止 / 计划日期 / 归档 / 撤销归档 |
+| `md`: `<leader>n=` / `n|` / `gd` / `nb` / `nB` | 表格对齐（`n=` 免 Shift） / 跳双链或源码 / 查反链 / AI 拆解 |
 
 ### 基础、窗口与面板
 
@@ -123,6 +147,9 @@ vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则
 vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
 vim.g.inkstone_telemetry_enabled = true              -- 启用本地体验遥测与异常采集
 vim.g.inkstone_telemetry_auto_analyze = true         -- 达阈值后空闲自动分析并更新 FEEDBACK.md
+vim.g.inkstone_org_dir = "~/notes"                   -- 全局 Org Markdown 笔记目录
+vim.g.inkstone_org_include_repo = true               -- 同时聚合当前仓库 TODO.md / NOTES.md
+vim.g.inkstone_org_auto_sync = false                 -- 保存笔记后是否自动 Git 同步
 ```
 
 也可以直接向 `setup()` 传入模块开关：

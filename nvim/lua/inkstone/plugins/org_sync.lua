@@ -1,0 +1,392 @@
+-- Pure-Lua async Git two-way sync engine for Inkstone's global Org notes directory.
+local platform = require("inkstone.core.platform")
+local M = {}
+
+local sync_state = {
+  state = "idle", -- idle | syncing | ok | conflict | error | no_repo
+  last_sync_at = 0,
+  last_msg = "",
+  branch = nil,
+  remote = nil,
+  conflict_files = {},
+}
+
+local sync_timer = nil
+local in_flight = false
+
+local function refresh_statusline()
+  vim.schedule(function()
+    pcall(vim.cmd, "redrawstatus")
+  end)
+end
+
+local function ensure_dir(dir)
+  if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
+    vim.fn.mkdir(dir, "p", 0x1ed)
+  end
+end
+
+local function has_git_dir(org_dir)
+  return org_dir and org_dir ~= "" and vim.fn.isdirectory(platform.join(org_dir, ".git")) == 1
+end
+
+local function run_git(dir, args, cb)
+  if vim.fn.executable("git") == 0 then
+    vim.schedule(function()
+      cb({ code = 127, stdout = "", stderr = "git not found in PATH" })
+    end)
+    return
+  end
+  local cmd = { "git", "-C", dir }
+  for _, a in ipairs(args) do
+    cmd[#cmd + 1] = a
+  end
+  vim.system(platform.resolve_cmd(cmd), { text = true }, function(res)
+    vim.schedule(function()
+      cb(res)
+    end)
+  end)
+end
+
+local function set_status(new_state, msg)
+  sync_state.state = new_state
+  sync_state.last_msg = msg or ""
+  refresh_statusline()
+end
+
+function M.status()
+  return vim.deepcopy(sync_state)
+end
+
+function M.status_badge()
+  if sync_state.state == "syncing" then
+    return { text = "ORG:sync", hl = "InkstoneOrgDoing" }
+  elseif sync_state.state == "conflict" then
+    return { text = "ORG:conflict", hl = "InkstoneOrgOverdue" }
+  elseif sync_state.state == "error" then
+    return { text = "ORG:err", hl = "InkstoneOrgOverdue" }
+  end
+  return nil
+end
+
+function M.stop_timers()
+  if sync_timer then
+    pcall(function()
+      sync_timer:stop()
+      sync_timer:close()
+    end)
+    sync_timer = nil
+  end
+end
+
+--- Initialize org_dir as a Git repository with optional origin remote.
+---@param org_dir string
+---@param remote_url string|nil
+---@param cb function|nil  cb(ok, msg)
+function M.init_repo(org_dir, remote_url, cb)
+  local function done(ok, msg)
+    if cb then
+      cb(ok, msg)
+    end
+  end
+
+  ensure_dir(org_dir)
+  local function ensure_gitignore()
+    local gi = platform.join(org_dir, ".gitignore")
+    if vim.fn.filereadable(gi) == 0 then
+      pcall(vim.fn.writefile, { ".DS_Store", "*.swp", "*.swo", "*~" }, gi)
+    end
+  end
+
+  local function configure_remote()
+    local url = type(remote_url) == "string" and vim.trim(remote_url) or ""
+    if url == "" then
+      run_git(org_dir, { "rev-parse", "--verify", "HEAD" }, function(hres)
+        if hres.code == 0 then
+          set_status("ok", "repository initialized")
+          done(true, "Org git repo ready: " .. org_dir)
+          return
+        end
+        run_git(org_dir, { "add", "-A" }, function()
+          run_git(org_dir, { "commit", "-m", "org: initial notes" }, function()
+            set_status("ok", "repository initialized")
+            done(true, "Org git repo initialized: " .. org_dir)
+          end)
+        end)
+      end)
+      return
+    end
+    run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
+      local remote_args = rres.code == 0
+        and { "remote", "set-url", "origin", url }
+        or { "remote", "add", "origin", url }
+      run_git(org_dir, remote_args, function(sres)
+        if sres.code ~= 0 then
+          set_status("error", vim.trim(sres.stderr or "failed to set remote"))
+          done(false, sync_state.last_msg)
+          return
+        end
+        sync_state.remote = url
+        run_git(org_dir, { "rev-parse", "--verify", "HEAD" }, function(hres)
+          if hres.code == 0 then
+            set_status("ok", "remote configured: " .. url)
+            done(true, "Org git remote configured: " .. url)
+            return
+          end
+          run_git(org_dir, { "add", "-A" }, function()
+            run_git(org_dir, { "commit", "-m", "org: initial notes" }, function()
+              set_status("ok", "initialized with remote")
+              done(true, "Org git repo initialized with remote: " .. url)
+            end)
+          end)
+        end)
+      end)
+    end)
+  end
+
+  if has_git_dir(org_dir) then
+    ensure_gitignore()
+    configure_remote()
+    return
+  end
+
+  run_git(org_dir, { "init", "-b", "main" }, function(ires)
+    if ires.code ~= 0 then
+      -- Fallback for older git versions without -b
+      run_git(org_dir, { "init" }, function(ires2)
+        if ires2.code ~= 0 then
+          set_status("error", vim.trim(ires2.stderr or "git init failed"))
+          done(false, sync_state.last_msg)
+          return
+        end
+        ensure_gitignore()
+        configure_remote()
+      end)
+      return
+    end
+    ensure_gitignore()
+    configure_remote()
+  end)
+end
+
+--- Perform async two-way Git sync: add -> commit -> pull --rebase --autostash -> push.
+---@param org_dir string
+---@param opts table|nil  { manual = boolean }
+---@param cb function|nil  cb(ok, msg)
+function M.sync(org_dir, opts, cb)
+  opts = opts or {}
+  local function done(ok, msg)
+    in_flight = false
+    if opts.manual then
+      vim.notify("[Org Sync] " .. tostring(msg), ok and vim.log.levels.INFO or vim.log.levels.WARN)
+    end
+    if cb then
+      cb(ok, msg)
+    end
+  end
+
+  if in_flight then
+    if opts.manual then
+      vim.notify("[Org Sync] sync already in progress.", vim.log.levels.INFO)
+    end
+    return
+  end
+  if not has_git_dir(org_dir) then
+    set_status("no_repo", "not a git repository (run :OrgSyncInit)")
+    if opts.manual then
+      vim.notify("[Org Sync] " .. org_dir .. " is not a git repo. Run :OrgSyncInit [remote_url] first.", vim.log.levels.WARN)
+    end
+    if cb then
+      cb(false, sync_state.last_msg)
+    end
+    return
+  end
+
+  in_flight = true
+  sync_state.conflict_files = {}
+  set_status("syncing", "syncing...")
+
+  local function do_push(branch, committed)
+    run_git(org_dir, { "push", "-u", "origin", branch }, function(pres)
+      if pres.code ~= 0 then
+        local err = vim.trim(pres.stderr or pres.stdout or "git push failed")
+        set_status("error", err)
+        done(false, "push failed: " .. err)
+        return
+      end
+      sync_state.last_sync_at = os.time()
+      local msg = committed and ("synced & pushed (" .. branch .. ")") or ("up to date (" .. branch .. ")")
+      set_status("ok", msg)
+      done(true, msg)
+    end)
+  end
+
+  local function do_pull_then_push(branch, committed)
+    run_git(org_dir, { "ls-remote", "--heads", "origin", branch }, function(lres)
+      if lres.code ~= 0 then
+        local err = vim.trim(lres.stderr or "failed to contact remote")
+        set_status("error", err)
+        done(false, "remote check failed: " .. err)
+        return
+      end
+      if vim.trim(lres.stdout or "") == "" then
+        -- Empty remote branch: push directly.
+        do_push(branch, committed)
+        return
+      end
+      run_git(org_dir, { "pull", "--rebase", "--autostash", "origin", branch }, function(pull_res)
+        if pull_res.code == 0 then
+          do_push(branch, committed)
+          return
+        end
+        run_git(org_dir, { "diff", "--name-only", "--diff-filter=U" }, function(dres)
+          local files = {}
+          for line in (dres.stdout or ""):gmatch("[^\r\n]+") do
+            local clean = vim.trim(line)
+            if clean ~= "" then
+              files[#files + 1] = clean
+            end
+          end
+          if #files > 0 then
+            sync_state.conflict_files = files
+            local msg = "conflict in: " .. table.concat(files, ", ")
+            set_status("conflict", msg)
+            done(false, msg)
+          else
+            local err = vim.trim(pull_res.stderr or pull_res.stdout or "git pull failed")
+            set_status("error", err)
+            done(false, "pull failed: " .. err)
+          end
+        end)
+      end)
+    end)
+  end
+
+  local function after_commit(committed)
+    run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
+      if rres.code ~= 0 then
+        sync_state.remote = nil
+        sync_state.last_sync_at = os.time()
+        local msg = committed and "committed locally (no origin remote)" or "clean locally (no origin remote)"
+        set_status("ok", msg)
+        done(true, msg)
+        return
+      end
+      sync_state.remote = vim.trim(rres.stdout or "")
+      run_git(org_dir, { "symbolic-ref", "--short", "HEAD" }, function(bres)
+        local branch = (bres.code == 0 and vim.trim(bres.stdout or "") ~= "") and vim.trim(bres.stdout) or "main"
+        sync_state.branch = branch
+        do_pull_then_push(branch, committed)
+      end)
+    end)
+  end
+
+  run_git(org_dir, { "status", "--porcelain" }, function(sres)
+    if sres.code ~= 0 then
+      local err = vim.trim(sres.stderr or "git status failed")
+      set_status("error", err)
+      done(false, err)
+      return
+    end
+    if vim.trim(sres.stdout or "") == "" then
+      after_commit(false)
+      return
+    end
+    run_git(org_dir, { "add", "-A" }, function(ares)
+      if ares.code ~= 0 then
+        local err = vim.trim(ares.stderr or "git add failed")
+        set_status("error", err)
+        done(false, err)
+        return
+      end
+      local msg = "org: sync " .. os.date("%Y-%m-%d %H:%M:%S")
+      run_git(org_dir, { "commit", "-m", msg }, function(cres)
+        if cres.code ~= 0 then
+          -- Could be "nothing to commit" race; continue gracefully.
+          after_commit(false)
+          return
+        end
+        after_commit(true)
+      end)
+    end)
+  end)
+end
+
+function M.schedule_auto_sync(org_dir, debounce_ms)
+  if not has_git_dir(org_dir) then
+    return
+  end
+  M.stop_timers()
+  sync_timer = vim.uv.new_timer()
+  sync_timer:start(debounce_ms or 5000, 0, vim.schedule_wrap(function()
+    M.stop_timers()
+    run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
+      if rres.code == 0 then
+        M.sync(org_dir, { manual = false })
+      end
+    end)
+  end))
+end
+
+function M.show_status(org_dir)
+  local function render(logs, branch, remote)
+    local last_str = sync_state.last_sync_at > 0 and os.date("%Y-%m-%d %H:%M:%S", sync_state.last_sync_at) or "never"
+    local lines = {
+      "Inkstone Org Git Sync Status",
+      string.rep("─", 60),
+      "Directory:    " .. tostring(org_dir),
+      "Git Repo:     " .. tostring(has_git_dir(org_dir)),
+      "Branch:       " .. tostring(branch or sync_state.branch or "n/a"),
+      "Remote:       " .. tostring(remote or sync_state.remote or "(none)"),
+      "State:        " .. tostring(sync_state.state),
+      "Last Sync:    " .. last_str,
+      "Last Message: " .. tostring(sync_state.last_msg ~= "" and sync_state.last_msg or "n/a"),
+    }
+    if #sync_state.conflict_files > 0 then
+      lines[#lines + 1] = "Conflicts:    " .. table.concat(sync_state.conflict_files, ", ")
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Recent Commits:"
+    if #logs == 0 then
+      lines[#lines + 1] = "  (none)"
+    else
+      for _, l in ipairs(logs) do
+        lines[#lines + 1] = "  " .. l
+      end
+    end
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui then
+      local buf = ui.float_win(lines, {
+        title = "Org Sync Status (s: sync now, q: close)",
+        filetype = "inkstone_help",
+        width = math.min(math.max(64, vim.o.columns - 10), 96),
+        height = math.min(math.max(12, #lines + 2), math.floor(vim.o.lines * 0.7)),
+      })
+      vim.keymap.set("n", "s", function()
+        M.sync(org_dir, { manual = true })
+      end, { buffer = buf, silent = true, nowait = true })
+    end
+  end
+
+  if not has_git_dir(org_dir) then
+    render({}, nil, nil)
+    return
+  end
+  run_git(org_dir, { "symbolic-ref", "--short", "HEAD" }, function(bres)
+    local branch = bres.code == 0 and vim.trim(bres.stdout or "") or nil
+    run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
+      local remote = rres.code == 0 and vim.trim(rres.stdout or "") or nil
+      run_git(org_dir, { "log", "-n", "8", "--oneline" }, function(lres)
+        local logs = {}
+        if lres.code == 0 then
+          for line in (lres.stdout or ""):gmatch("[^\r\n]+") do
+            logs[#logs + 1] = line
+          end
+        end
+        render(logs, branch, remote)
+      end)
+    end)
+  end)
+end
+
+return M

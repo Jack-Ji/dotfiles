@@ -155,6 +155,18 @@ local function lsp_segment(bufnr)
   return "%#InkstoneStatusMuted# LSP:" .. table.concat(names, ",") .. " %#StatusLine#"
 end
 
+local function org_segment(bufnr)
+  local ok, org = pcall(require, "inkstone.plugins.org")
+  if not ok or type(org.status_badge) ~= "function" then
+    return ""
+  end
+  local badge = org.status_badge(bufnr)
+  if not badge then
+    return ""
+  end
+  return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
+end
+
 local function ai_segment(bufnr)
   local ok, ai = pcall(require, "inkstone.plugins.ai")
   if not ok or type(ai.status_badge) ~= "function" then
@@ -185,6 +197,7 @@ function M.render()
 
   local right = table.concat({
     diagnostics_segment(bufnr),
+    org_segment(bufnr),
     ai_segment(bufnr),
     lsp_segment(bufnr),
     "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",

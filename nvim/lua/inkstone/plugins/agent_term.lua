@@ -1,0 +1,510 @@
+-- Embedded persistent agy CLI dev drawer (:InkstoneDev*) for editing & testing Inkstone
+-- inside a single Neovim instance. Command-only (no global <leader> bindings).
+local platform = require("inkstone.core.platform")
+local M = {}
+
+-- Keep live PTY handle across :InkstoneReload hot reloads.
+_G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
+  buf = nil,
+  win = nil,
+  job_id = nil,
+  conv_id = nil,
+  cwd = nil,
+}
+local term_state = _G._inkstone_agent_term_state
+
+local function resolve_realpath(p)
+  if not p or p == "" then
+    return nil
+  end
+  local rp = vim.uv.fs_realpath(p)
+  if rp and rp ~= "" then
+    return platform.normalize(rp)
+  end
+  local r2 = vim.fn.resolve(p)
+  if r2 and r2 ~= "" then
+    return platform.normalize(r2)
+  end
+  return platform.normalize(p)
+end
+
+local function inkstone_nvim_dir()
+  local info = debug.getinfo(1, "S")
+  local src = info and info.source or ""
+  if src:sub(1, 1) == "@" then
+    local real = resolve_realpath(src:sub(2))
+    if real then
+      -- agent_term.lua -> plugins -> inkstone -> lua -> nvim
+      local dir = vim.fn.fnamemodify(real, ":h:h:h:h")
+      if dir and dir ~= "" then
+        return platform.normalize(dir)
+      end
+    end
+  end
+  return resolve_realpath(vim.fn.stdpath("config")) or platform.normalize(vim.fn.getcwd())
+end
+
+local function default_cwd()
+  if type(vim.g.inkstone_dev_cwd) == "string" and vim.trim(vim.g.inkstone_dev_cwd) ~= "" then
+    return resolve_realpath(vim.trim(vim.g.inkstone_dev_cwd)) or vim.trim(vim.g.inkstone_dev_cwd)
+  end
+  local nvim_dir = inkstone_nvim_dir()
+  local root = vim.fs.root(nvim_dir, { ".git" })
+  if root and root ~= "" then
+    return platform.normalize(root)
+  end
+  return nvim_dir
+end
+
+local function get_base_cmd()
+  local cfg = vim.g.inkstone_dev_cmd
+  if type(cfg) == "table" and #cfg > 0 then
+    return vim.deepcopy(cfg), true
+  end
+  if type(cfg) == "string" and vim.trim(cfg) ~= "" then
+    return { vim.trim(cfg) }, true
+  end
+  return { "agy" }, false
+end
+
+local function is_agy_binary(bin)
+  local base = vim.fn.fnamemodify(tostring(bin or ""), ":t"):lower()
+  return base == "agy" or base == "agy.exe" or base == "agy.cmd"
+end
+
+local function build_launch_cmd(opts)
+  opts = opts or {}
+  local raw, is_custom = get_base_cmd()
+  local should_pass_flags = opts.pass_flags == true or (not is_custom) or is_agy_binary(raw[1])
+  if should_pass_flags then
+    if opts.conv_id and opts.conv_id ~= "" then
+      raw[#raw + 1] = "-r"
+      raw[#raw + 1] = opts.conv_id
+    elseif opts.mode == "new" then
+      -- no resume flag
+    elseif opts.mode == "continue" or opts.mode == nil then
+      raw[#raw + 1] = "-c"
+    end
+  end
+  return platform.resolve_cmd(raw)
+end
+
+local function drawer_width()
+  local cfg = tonumber(vim.g.inkstone_dev_width)
+  if cfg then
+    if cfg > 0 and cfg < 1 then
+      return math.max(36, math.floor(vim.o.columns * cfg))
+    elseif cfg >= 20 then
+      return math.min(math.max(20, math.floor(cfg)), math.max(20, vim.o.columns - 12))
+    end
+  end
+  return math.max(48, math.min(96, math.floor(vim.o.columns * 0.42)))
+end
+
+local function is_job_alive()
+  if not term_state.job_id or term_state.job_id <= 0 then
+    return false
+  end
+  local ok, res = pcall(vim.fn.jobwait, { term_state.job_id }, 0)
+  return ok and type(res) == "table" and res[1] == -1
+end
+
+local function is_win_open()
+  return term_state.win ~= nil and vim.api.nvim_win_is_valid(term_state.win)
+end
+
+local function is_buf_valid()
+  return term_state.buf ~= nil and vim.api.nvim_buf_is_valid(term_state.buf)
+end
+
+local function setup_term_buf(buf)
+  vim.bo[buf].buflisted = false
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "inkstone_agent_term"
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("t", "<C-h>", [[<C-\><C-n><C-w>h]], o)
+  vim.keymap.set("t", "<M-q>", function()
+    vim.cmd("stopinsert")
+    M.hide()
+  end, o)
+  vim.keymap.set("n", "q", M.hide, o)
+  vim.keymap.set("n", "<M-q>", M.hide, o)
+end
+
+local function apply_win_opts(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = "no"
+  vim.wo[win].foldcolumn = "0"
+  vim.wo[win].winfixwidth = true
+  pcall(vim.api.nvim_win_set_width, win, drawer_width())
+end
+
+local function open_right_split(buf, enter)
+  local prev_win = vim.api.nvim_get_current_win()
+  vim.cmd("botright vsplit")
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  apply_win_opts(win)
+  term_state.win = win
+  if enter == false and vim.api.nvim_win_is_valid(prev_win) then
+    vim.api.nvim_set_current_win(prev_win)
+  end
+  return win
+end
+
+local function start_term_in_buf(buf, cmd, cwd)
+  local job_opts = {
+    cwd = cwd,
+    on_exit = function(ev_id)
+      if ev_id == term_state.job_id then
+        term_state.job_id = nil
+      end
+    end,
+  }
+  local id
+  if vim.fn.has("nvim-0.11") == 1 then
+    job_opts.term = true
+    id = vim.fn.jobstart(cmd, job_opts)
+  else
+    id = vim.fn.termopen(cmd, job_opts)
+  end
+  return id
+end
+
+function M.hide()
+  if is_win_open() then
+    pcall(vim.api.nvim_win_close, term_state.win, true)
+  end
+  term_state.win = nil
+end
+
+function M.stop()
+  local jid = term_state.job_id
+  term_state.job_id = nil
+  if jid and jid > 0 then
+    pcall(vim.fn.jobstop, jid)
+    pcall(vim.fn.jobwait, { jid }, 250)
+  end
+  M.hide()
+  if is_buf_valid() then
+    pcall(vim.api.nvim_buf_delete, term_state.buf, { force = true })
+  end
+  term_state.buf = nil
+  term_state.conv_id = nil
+  term_state.cwd = nil
+end
+
+function M.open(opts)
+  opts = opts or {}
+  local enter = opts.enter ~= false
+  local want_conv = (type(opts.conv_id) == "string" and vim.trim(opts.conv_id) ~= "") and vim.trim(opts.conv_id) or nil
+  local need_restart = opts.force_restart == true
+    or (want_conv ~= nil and want_conv ~= term_state.conv_id)
+    or not is_job_alive()
+    or not is_buf_valid()
+
+  if not need_restart then
+    if is_win_open() then
+      if enter then
+        vim.api.nvim_set_current_win(term_state.win)
+        if #vim.api.nvim_list_uis() > 0 then
+          pcall(vim.cmd, "startinsert")
+        end
+      end
+    else
+      open_right_split(term_state.buf, enter)
+      if enter and #vim.api.nvim_list_uis() > 0 then
+        pcall(vim.cmd, "startinsert")
+      end
+    end
+    return term_state.buf, term_state.win
+  end
+
+  local raw_base = get_base_cmd()
+  if vim.fn.executable(raw_base[1]) == 0 then
+    vim.notify("[InkstoneDev] Executable not found: " .. tostring(raw_base[1]), vim.log.levels.WARN)
+    return nil, nil
+  end
+
+  if is_job_alive() then
+    pcall(vim.fn.jobstop, term_state.job_id)
+    pcall(vim.fn.jobwait, { term_state.job_id }, 200)
+    term_state.job_id = nil
+  end
+  local old_buf = term_state.buf
+
+  local cwd = opts.cwd or default_cwd()
+  local cmd = build_launch_cmd({
+    conv_id = want_conv,
+    mode = opts.mode,
+    pass_flags = opts.pass_flags,
+  })
+  local buf = vim.api.nvim_create_buf(false, true)
+  setup_term_buf(buf)
+
+  local prev_win = vim.api.nvim_get_current_win()
+  local win
+  if is_win_open() then
+    win = term_state.win
+    vim.api.nvim_win_set_buf(win, buf)
+    apply_win_opts(win)
+    if enter then
+      vim.api.nvim_set_current_win(win)
+    end
+  else
+    win = open_right_split(buf, true)
+  end
+
+  local jid = start_term_in_buf(buf, cmd, cwd)
+  if not jid or jid <= 0 then
+    vim.notify("[InkstoneDev] Failed to start command: " .. table.concat(cmd, " "), vim.log.levels.ERROR)
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    return nil, nil
+  end
+
+  term_state.buf = buf
+  term_state.win = win
+  term_state.job_id = jid
+  term_state.conv_id = want_conv
+  term_state.cwd = cwd
+
+  if old_buf and old_buf ~= buf and vim.api.nvim_buf_is_valid(old_buf) then
+    pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
+  end
+
+  if enter then
+    if #vim.api.nvim_list_uis() > 0 then
+      pcall(vim.cmd, "startinsert")
+    end
+  elseif vim.api.nvim_win_is_valid(prev_win) then
+    vim.api.nvim_set_current_win(prev_win)
+  end
+  return buf, win
+end
+
+function M.toggle(opts)
+  if is_win_open() and vim.api.nvim_get_current_win() == term_state.win then
+    M.hide()
+    return
+  end
+  M.open(opts)
+end
+
+function M.send_text(text, opts)
+  opts = opts or {}
+  if type(text) ~= "string" or text == "" then
+    return false
+  end
+  if not is_job_alive() or not is_win_open() then
+    M.open({ enter = opts.enter ~= false })
+  end
+  if not is_job_alive() then
+    return false
+  end
+  local payload = opts.no_newline and text or (text .. "\n")
+  local ok, sent = pcall(vim.fn.chansend, term_state.job_id, payload)
+  if ok and sent and sent > 0 then
+    if opts.enter ~= false and is_win_open() then
+      vim.api.nvim_set_current_win(term_state.win)
+      if #vim.api.nvim_list_uis() > 0 then
+        pcall(vim.cmd, "startinsert")
+      end
+    end
+    return true
+  end
+  return false
+end
+
+function M.send_selection(use_visual, extra_text)
+  local bufnr = vim.api.nvim_get_current_buf()
+  local path = vim.api.nvim_buf_get_name(bufnr)
+  local cwd = term_state.cwd or default_cwd()
+  local ref = ""
+  if path ~= "" then
+    local rel = platform.relative_to(path, cwd) or vim.fn.fnamemodify(path, ":t")
+    local s, e
+    if use_visual then
+      local l1 = vim.fn.line("'<")
+      local l2 = vim.fn.line("'>")
+      s, e = math.min(l1, l2), math.max(l1, l2)
+    else
+      local cur = vim.api.nvim_win_get_cursor(0)[1]
+      s, e = cur, cur
+    end
+    ref = string.format("@%s:L%d-L%d ", rel, s, e)
+  end
+  local msg = ref .. (extra_text or "")
+  if vim.trim(msg) == "" then
+    return false
+  end
+  return M.send_text(msg, { no_newline = extra_text == nil or extra_text == "" })
+end
+
+function M.send_feedback_item(entry)
+  if type(entry) ~= "table" or type(entry.item) ~= "table" then
+    return false
+  end
+  local it = entry.item
+  local parts = {}
+  if entry.kind == "insight" then
+    parts[#parts + 1] = string.format(
+      "请处理 nvim/FEEDBACK.md 中的 %s #%s [%s] `%s`: %s",
+      it.kind or "item", tostring(it.id or "?"), it.priority or "P1", it.module or "core", it.title or ""
+    )
+    if it.detail and it.detail ~= "" then
+      parts[#parts + 1] = "原因分析: " .. it.detail
+    end
+    if it.suggestion and it.suggestion ~= "" then
+      parts[#parts + 1] = "建议方案: " .. it.suggestion
+    end
+  else
+    parts[#parts + 1] = string.format(
+      "请处理 nvim/FEEDBACK.md 中的体验笔记 #%s: %s",
+      tostring(it.id or "?"), it.text or ""
+    )
+  end
+  parts[#parts + 1] = "完成后请直接更新 nvim/FEEDBACK.md 中对应条目的状态为 [x]，并提醒我执行 :InkstoneReload。"
+  return M.send_text(table.concat(parts, "\n"))
+end
+
+local UUID_PAT = "(%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x)"
+
+function M._parse_conversations_output(output)
+  local items = {}
+  local seen = {}
+  for raw in tostring(output or ""):gmatch("[^\r\n]+") do
+    local line = vim.trim(raw)
+    local id = line:match(UUID_PAT)
+    if id and not seen[id] then
+      seen[id] = true
+      local label = vim.trim(line:gsub(id:gsub("%-", "%%-"), "", 1))
+      items[#items + 1] = {
+        id = id,
+        label = label ~= "" and label or id,
+        display = string.format("%s  %s", id:sub(1, 8), label ~= "" and label or id),
+      }
+    end
+  end
+  return items
+end
+
+function M.pick_session()
+  local ok_picker, picker = pcall(require, "inkstone.plugins.picker")
+  if not ok_picker then
+    return
+  end
+
+  local function show(found)
+    local items = {
+      { display = "[Continue] Resume latest conversation (-c)", mode = "continue", conv_id = nil },
+      { display = "[New] Start a fresh agy conversation", mode = "new", conv_id = nil },
+    }
+    for _, c in ipairs(found or {}) do
+      items[#items + 1] = {
+        display = "[Resume] " .. c.display,
+        mode = "resume",
+        conv_id = c.id,
+      }
+    end
+    picker.open({
+      title = "Inkstone Dev Sessions (agy)",
+      items = items,
+      on_choice = function(choice)
+        if not choice then
+          return
+        end
+        M.open({
+          mode = choice.mode,
+          conv_id = choice.conv_id,
+          force_restart = true,
+          enter = true,
+        })
+      end,
+    })
+  end
+
+  local raw_base = get_base_cmd()
+  if vim.fn.executable(raw_base[1]) == 0 or not is_agy_binary(raw_base[1]) then
+    show({})
+    return
+  end
+  vim.system(
+    platform.resolve_cmd({ raw_base[1], "conversations", "list", "--sort", "age", "--limit", "30" }),
+    { text = true },
+    function(res)
+      local parsed = (res.code == 0 and res.stdout) and M._parse_conversations_output(res.stdout) or {}
+      vim.schedule(function()
+        show(parsed)
+      end)
+    end
+  )
+end
+
+function M.setup()
+  local group = vim.api.nvim_create_augroup("InkstoneAgentTerm", { clear = true })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      M.stop()
+    end,
+  })
+
+  -- Command-only interface (no global <leader> bindings per user preference).
+  vim.api.nvim_create_user_command("InkstoneDev", function(args)
+    local cid = vim.trim(args.args or "")
+    if cid ~= "" then
+      M.open({ conv_id = cid, mode = "resume", force_restart = args.bang or (cid ~= term_state.conv_id) })
+    elseif args.bang then
+      M.open({ force_restart = true })
+    else
+      M.toggle()
+    end
+  end, { bang = true, nargs = "?", desc = "Toggle embedded agy dev drawer (:InkstoneDev [conv-id])" })
+
+  vim.api.nvim_create_user_command("InkstoneDevNew", function()
+    M.open({ mode = "new", force_restart = true })
+  end, { desc = "Start a fresh agy conversation in the dev drawer" })
+
+  vim.api.nvim_create_user_command("InkstoneDevSessions", function()
+    M.pick_session()
+  end, { desc = "Pick and resume a saved agy conversation" })
+
+  vim.api.nvim_create_user_command("InkstoneDevSend", function(args)
+    if args.args ~= "" then
+      if args.range > 0 then
+        local ref = string.format(
+          "@%s:L%d-L%d ",
+          platform.relative_to(vim.api.nvim_buf_get_name(0), term_state.cwd or default_cwd())
+            or vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"),
+          args.line1,
+          args.line2
+        )
+        M.send_text(ref .. args.args)
+      else
+        M.send_text(args.args)
+      end
+    else
+      M.send_selection(args.range > 0)
+    end
+  end, { range = true, nargs = "*", desc = "Send text or line/range reference to agy dev drawer" })
+end
+
+M._state = function()
+  return {
+    buf = is_buf_valid() and term_state.buf or nil,
+    win = is_win_open() and term_state.win or nil,
+    job_id = is_job_alive() and term_state.job_id or nil,
+    conv_id = term_state.conv_id,
+    cwd = term_state.cwd,
+  }
+end
+M._build_launch_cmd = build_launch_cmd
+
+return M

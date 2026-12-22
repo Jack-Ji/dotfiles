@@ -58,6 +58,7 @@ opt.writebackup = false
 opt.swapfile = false
 opt.undofile = true
 opt.confirm = true
+opt.autoread = true
 
 -- Completion menu
 opt.completeopt = { "menu", "menuone", "noselect" }

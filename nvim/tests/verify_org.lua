@@ -1,0 +1,522 @@
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+local failures = {}
+local function check(cond, msg)
+  if not cond then
+    failures[#failures + 1] = msg
+    io.stdout:write("FAIL: " .. msg .. "\n")
+  else
+    io.stdout:write("PASS: " .. msg .. "\n")
+  end
+end
+
+local org = require("inkstone.plugins.org")
+local parser = org._parser
+local sync = org._sync
+local outline = require("inkstone.plugins.outline")
+local statusline = require("inkstone.plugins.statusline")
+local acp = require("inkstone.plugins.acp")
+
+-- Setup isolated temp directories (all mode 0755)
+local base = vim.fn.tempname()
+local notes_dir = base .. "/notes"
+local repo_dir = base .. "/repo"
+local bare_remote = base .. "/remote.git"
+local clone2_dir = base .. "/clone2"
+vim.fn.mkdir(notes_dir, "p", 0x1ed)
+vim.fn.mkdir(repo_dir, "p", 0x1ed)
+vim.fn.mkdir(bare_remote, "p", 0x1ed)
+
+vim.g.inkstone_org_dir = notes_dir
+vim.g.inkstone_org_include_repo = true
+vim.g.inkstone_org_auto_sync = false
+vim.g.inkstone_acp_cmd = {
+  "python3",
+  tests_dir .. "/mock_acp.py",
+}
+
+-- 1. Commands & Highlight groups
+for _, cmd in ipairs({
+  ":OrgAgenda", ":OrgCapture", ":OrgJournal", ":OrgFind", ":OrgBacklinks",
+  ":OrgTodo", ":OrgPriority", ":OrgDeadline", ":OrgSchedule", ":OrgArchive",
+  ":OrgTableFormat", ":OrgPromote", ":OrgDemote", ":OrgMoveUp", ":OrgMoveDown",
+  ":OrgFollowLink", ":OrgClockIn", ":OrgClockOut", ":OrgClockReport",
+  ":OrgAiReport", ":OrgAiBreakdown", ":OrgSync", ":OrgSyncInit", ":OrgSyncStatus",
+}) do
+  check(vim.fn.exists(cmd) == 2, "command registered: " .. cmd)
+end
+
+for _, hg in ipairs({
+  "InkstoneOrgTodo", "InkstoneOrgDoing", "InkstoneOrgWait", "InkstoneOrgDone",
+  "InkstoneOrgCancel", "InkstoneOrgPrioA", "InkstoneOrgPrioB", "InkstoneOrgPrioC",
+  "InkstoneOrgTag", "InkstoneOrgDate", "InkstoneOrgOverdue", "InkstoneOrgToday",
+  "InkstoneOrgCookie", "InkstoneOrgLink", "InkstoneOrgClock",
+  "InkstoneOrgHintTodo", "InkstoneOrgHintDoing", "InkstoneOrgHintWait",
+  "InkstoneOrgHintDone", "InkstoneOrgHintCancel",
+}) do
+  local info = vim.api.nvim_get_hl(0, { name = hg, link = false })
+  check(type(info) == "table" and (info.fg ~= nil or info.ctermfg ~= nil), "highlight group defined: " .. hg)
+end
+
+-- 2. Parser unit tests (fenced code immunity, tasks, dates, cookies, subtree, table, words)
+local sample = {
+  "# Root Heading",
+  "",
+  "## TODO [#A] Alpha Task [1/2] :work:ai: @due(" .. parser.today_str(-1) .. ")",
+  "- [x] Done sub",
+  "- [ ] Open sub",
+  "```bash",
+  "# not a heading inside fence",
+  "- [ ] not a task inside fence",
+  "```",
+  "",
+  "## DOING Beta Task @due(" .. parser.today_str(0) .. ")",
+  "参见 [[TargetNote#Section]] 与 src/main.c:42",
+  "",
+  "## WAIT Gamma Task @sched(" .. parser.today_str(2) .. ")",
+  "",
+  "| 名称 | 数量 | 说明 |",
+  "| :--- | ---: | :---: |",
+  "| 苹果 | 12 | 很好吃 |",
+  "| banana | 3 | ok |",
+}
+local parsed = parser.parse_lines(sample, notes_dir .. "/sample.md")
+check(#parsed.headings == 4, "fenced code ignored: heading count == 4 (got " .. #parsed.headings .. ")")
+check(#parsed.tasks == 5, "fenced code ignored: task count == 5 (got " .. #parsed.tasks .. ")")
+check(parsed.tasks[1].state == "TODO" and parsed.tasks[1].priority == "A"
+  and parsed.tasks[1].cookie == "1/2" and #parsed.tasks[1].tags == 2
+  and parsed.tasks[1].due == parser.today_str(-1),
+  "parsed heading task state/prio/cookie/tags/due")
+check(#parsed.links == 1 and parsed.links[1].target == "TargetNote" and parsed.links[1].heading == "Section",
+  "parsed [[TargetNote#Section]] wiki-link")
+
+-- Date resolution
+check(parser.resolve_date_input("today") == parser.today_str(0), "resolve_date_input today")
+check(parser.resolve_date_input("tomorrow") == parser.today_str(1), "resolve_date_input tomorrow")
+check(parser.resolve_date_input("+3d") == parser.today_str(3), "resolve_date_input +3d")
+check(parser.resolve_date_input("+1w") == parser.today_str(7), "resolve_date_input +1w")
+check(parser.resolve_date_input("") == "", "resolve_date_input clears on empty")
+
+-- Fold levels ignore code fence
+local flevels = parser.compute_fold_levels(sample)
+check(flevels[1] == ">1" and flevels[3] == ">2" and flevels[7] == "2",
+  "compute_fold_levels respects code fence")
+
+-- Cycle TODO + done stamp + cookie update
+local cl1, ch1, st1 = parser.cycle_todo_line("- [ ] task one")
+check(ch1 and st1 == "DOING" and cl1 == "- [/] task one", "checkbox cycle [ ] -> [/]")
+local cl2, _, st2 = parser.cycle_todo_line(cl1)
+check(st2 == "DONE" and cl2:find("@done(", 1, true) ~= nil, "checkbox cycle [/] -> [x] stamps @done")
+local cl3, _, st3 = parser.cycle_todo_line(cl2)
+check(st3 == "CANCEL" and cl3:find("@done(", 1, true) == nil, "checkbox cycle [x] -> [-] removes @done")
+local cl4, _, st4 = parser.cycle_todo_line("## TODO [#B] Title")
+check(st4 == "DOING" and cl4 == "## DOING [#B] Title", "heading cycle TODO -> DOING")
+
+-- Priority cycle
+local pl1 = parser.cycle_priority_line("## TODO Title")
+check(pl1 == "## TODO [#A] Title", "priority cycle none -> [#A]")
+local pl2 = parser.cycle_priority_line(pl1)
+check(pl2 == "## TODO [#B] Title", "priority cycle [#A] -> [#B]")
+
+-- Cookie recalculation
+local ck_lines = vim.deepcopy(sample)
+ck_lines[5] = "- [x] Open sub"
+local ck_out, ck_changed = parser.update_cookies(ck_lines)
+check(ck_changed and ck_out[3]:find("[2/2]", 1, true) ~= nil, "update_cookies updated [1/2] -> [2/2]")
+
+-- Subtree promote/demote & move
+local demoted, dem_ok = parser.promote_subtree(sample, 3, 1)
+check(dem_ok and demoted[3]:match("^### "), "promote_subtree(+1) demoted heading ## -> ###")
+local moved, new_l, mv_ok = parser.move_subtree(sample, 11, -1)
+check(mv_ok and moved[3]:find("Beta Task", 1, true) ~= nil and new_l == 3,
+  "move_subtree(-1) swapped Beta above Alpha (new_l=" .. tostring(new_l) .. ")")
+
+-- CJK-safe table formatter
+local ts, te, tfmt = parser.format_table(sample, 16)
+check(ts == 16 and te == 19 and #tfmt == 4, "format_table detected table bounds 16..19")
+local w_hdr = vim.fn.strdisplaywidth(tfmt[1])
+local w_row = vim.fn.strdisplaywidth(tfmt[3])
+local w_en = vim.fn.strdisplaywidth(tfmt[4])
+check(w_hdr == w_row and w_row == w_en,
+  string.format("format_table aligned CJK + ASCII display widths (%d/%d/%d)", w_hdr, w_row, w_en))
+
+-- format_all_tables: multiple tables + outer-pipe-free + fence/prose immunity
+local multi_doc = {
+  "说明：a | b 不是表格",
+  "",
+  "| 项目 | 耗时 |",
+  "| --- | ---: |",
+  "| 需求评审 | 1h |",
+  "| api | 20m |",
+  "",
+  "```md",
+  "| raw | unaligned |",
+  "| --- | --- |",
+  "| keep | untouched |",
+  "```",
+  "",
+  "标题 | 状态",
+  "--- | ---",
+  "联调 | 完成",
+  "fix | ok",
+}
+local mfmt, mchanged = parser.format_all_tables(multi_doc)
+check(mchanged, "format_all_tables reported changed=true")
+check(mfmt[1] == "说明：a | b 不是表格", "format_all_tables left prose with pipe untouched")
+check(mfmt[9] == "| raw | unaligned |" and mfmt[11] == "| keep | untouched |",
+  "format_all_tables left fenced code block untouched")
+check(vim.fn.strdisplaywidth(mfmt[3]) == vim.fn.strdisplaywidth(mfmt[5])
+  and vim.fn.strdisplaywidth(mfmt[5]) == vim.fn.strdisplaywidth(mfmt[6]),
+  "format_all_tables aligned first CJK table")
+check(vim.fn.strdisplaywidth(mfmt[14]) == vim.fn.strdisplaywidth(mfmt[16])
+  and vim.fn.strdisplaywidth(mfmt[16]) == vim.fn.strdisplaywidth(mfmt[17]),
+  "format_all_tables aligned outer-pipe-free second CJK table")
+
+-- Word count
+check(parsed.word_count.words > 15 and parsed.word_count.read_min >= 1,
+  "count_words counted CJK + Latin words (" .. parsed.word_count.words .. ")")
+
+-- 3. Live Markdown buffer, highlights, statusline, outline, wiki-link jump & archive
+local main_note = notes_dir .. "/sample.md"
+vim.fn.writefile(sample, main_note)
+vim.cmd("edit " .. vim.fn.fnameescape(main_note))
+local mbuf = vim.api.nvim_get_current_buf()
+check(vim.bo[mbuf].filetype == "markdown", "opened sample.md as markdown")
+local marks = vim.api.nvim_buf_get_extmarks(mbuf, org._org_ns, 0, -1, { details = true })
+check(#marks >= 6, "org extmark highlights applied in markdown buffer (count=" .. #marks .. ")")
+local sline = statusline.render()
+check(sline:find("字", 1, true) ~= nil, "statusline shows markdown word/task badge")
+
+-- Outline renders Markdown heading tree natively
+outline.open({ focus = false })
+local obuf = nil
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+  local b = vim.api.nvim_win_get_buf(w)
+  if vim.bo[b].filetype == "inkstone_outline" then obuf = b end
+end
+check(obuf ~= nil, "Outline opened for markdown")
+if obuf then
+  local otxt = table.concat(vim.api.nvim_buf_get_lines(obuf, 0, -1, false), "\n")
+  check(otxt:find("Root Heading", 1, true) ~= nil and otxt:find("Alpha Task", 1, true) ~= nil
+    and otxt:find("[H2]", 1, true) ~= nil,
+    "Outline rendered native Markdown heading tree")
+  outline.close()
+end
+
+-- Live toggle TODO + auto cookie update
+vim.api.nvim_win_set_cursor(0, { 5, 0 })
+org.toggle_todo(mbuf)
+check(vim.api.nvim_buf_get_lines(mbuf, 4, 5, false)[1]:find("^%- %[/]") ~= nil, "toggle_todo changed [ ] -> [/]")
+org.toggle_todo(mbuf)
+check(vim.api.nvim_buf_get_lines(mbuf, 2, 3, false)[1]:find("[2/2]", 1, true) ~= nil,
+  "live toggle_todo refreshed parent heading cookie [2/2]")
+-- Save sample.md changes so Agenda sees updated state
+vim.cmd("write!")
+
+-- Follow [[TargetNote#Section]] creates missing note cleanly & jumps
+vim.api.nvim_win_set_cursor(0, { 12, 10 })
+local jumped = org.follow_link()
+check(jumped and vim.api.nvim_buf_get_name(0):find("TargetNote.md", 1, true) ~= nil,
+  "follow_link created and jumped to missing [[TargetNote]]")
+
+-- Backlinks finder finds reference from sample.md
+org.show_backlinks()
+local picker = require("inkstone.plugins.picker")
+local blp = picker._active()
+check(blp ~= nil and #blp.items >= 1, "show_backlinks found backlink to TargetNote")
+if blp then picker.close() end
+
+-- 4. Journal, Capture (with code file:line ref) & Dual-Scope Project TODO.md
+local code_file = repo_dir .. "/app.c"
+vim.system({ "git", "init", "-q" }, { cwd = repo_dir }):wait()
+vim.fn.writefile({ "int main() {", "    return 0;", "}" }, code_file)
+vim.cmd("edit " .. vim.fn.fnameescape(code_file))
+vim.api.nvim_win_set_cursor(0, { 2, 0 })
+local cap_path, cap_line = org.capture({ text = "修复返回值", target = "project", prio = "A" })
+check(cap_path == repo_dir .. "/TODO.md" and cap_line:find("app.c:2", 1, true) ~= nil
+  and cap_line:find("[#A]", 1, true) ~= nil,
+  "capture wrote project TODO.md with auto file:line ref & [#A] priority")
+org.capture({ text = "全局想法", target = "inbox" })
+check(vim.fn.filereadable(notes_dir .. "/inbox.md") == 1, "capture created inbox.md")
+
+local jpath = org.open_journal(0)
+check(vim.fn.filereadable(jpath) == 1 and vim.fn.getfperm(notes_dir .. "/journal") == "rwxr-xr-x",
+  "open_journal created daily journal with dir mode 0755")
+
+-- 5. Multi-color Agenda Dashboard (dual scope: global + project)
+vim.cmd("edit " .. vim.fn.fnameescape(code_file))
+org.open_agenda({ scope = "all" })
+local abuf = org._agenda_buf()
+local awin = org._agenda_win()
+check(abuf ~= nil and awin ~= nil and vim.api.nvim_win_is_valid(awin), "OrgAgenda float opened")
+local atext = table.concat(vim.api.nvim_buf_get_lines(abuf, 0, -1, false), "\n")
+check(atext:find("Overdue", 1, true) ~= nil
+  and atext:find("Today", 1, true) ~= nil
+  and atext:find("Upcoming", 1, true) ~= nil
+  and atext:find("修复返回值", 1, true) ~= nil
+  and atext:find("全局想法", 1, true) ~= nil,
+  "OrgAgenda aggregated both global notes & project TODO.md across date sections")
+local amarks = vim.api.nvim_buf_get_extmarks(abuf, org._agenda_ns, 0, -1, { details = true })
+local ahls = {}
+for _, m in ipairs(amarks) do
+  if m[4] and m[4].hl_group then ahls[m[4].hl_group] = true end
+end
+check(ahls["InkstoneOrgOverdue"] and ahls["InkstoneOrgToday"] and ahls["InkstoneOrgDate"] and ahls["InkstoneOrgDoing"],
+  "OrgAgenda applied multi-color section highlights")
+
+-- Toggle scope f -> global -> project -> all
+vim.api.nvim_feedkeys("f", "tx", false)
+local ag_global = table.concat(vim.api.nvim_buf_get_lines(abuf, 0, -1, false), "\n")
+check(ag_global:find("Scope: GLOBAL", 1, true) ~= nil and ag_global:find("修复返回值", 1, true) == nil,
+  "OrgAgenda 'f' filtered to GLOBAL scope")
+vim.api.nvim_feedkeys("f", "tx", false)
+local ag_proj = table.concat(vim.api.nvim_buf_get_lines(abuf, 0, -1, false), "\n")
+check(ag_proj:find("Scope: PROJECT", 1, true) ~= nil and ag_proj:find("修复返回值", 1, true) ~= nil
+  and ag_proj:find("全局想法", 1, true) == nil,
+  "OrgAgenda 'f' filtered to PROJECT scope")
+vim.api.nvim_feedkeys("q", "tx", false)
+check(org._agenda_win() == nil, "OrgAgenda closed cleanly with q")
+
+-- 6. Archive subtree
+vim.cmd("edit " .. vim.fn.fnameescape(main_note))
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+check(org.archive_subtree(), "archive_subtree succeeded")
+check(vim.fn.filereadable(notes_dir .. "/archive.md") == 1, "archive.md created")
+local arch_txt = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
+check(arch_txt:find("Alpha Task", 1, true) ~= nil and arch_txt:find("@archived(", 1, true) ~= nil,
+  "archive.md contains archived subtree & @archived stamp")
+
+-- 7. Time Clocking + Persistence
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+org.clock_in()
+local cbadge = org.status_badge(mbuf)
+check(cbadge ~= nil and cbadge.hl == "InkstoneOrgClock" and cbadge.text:find("⏱", 1, true) ~= nil,
+  "clock_in updated statusline clock badge")
+check(vim.fn.getfperm(org._clock_store_dir()) == "rwxr-xr-x", "inkstone_org dir mode is 0755")
+vim.wait(50, function() return false end)
+local centry = org.clock_out(true)
+check(centry ~= nil and centry.duration_sec >= 1, "clock_out recorded entry")
+local reloaded_clock = org._reload_clock()
+check(#reloaded_clock.entries >= 1 and reloaded_clock.active == nil, "clock.json persisted across reload")
+org.clock_report()
+local cr_open = false
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+  if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "inkstone_help" then
+    cr_open = true
+    vim.api.nvim_win_close(w, true)
+  end
+end
+check(cr_open, "clock_report float opened and closed")
+
+-- 8. AI Report & AI Breakdown
+local rep_done = false
+local rep_res = nil
+org.ai_report("weekly", {
+  on_done = function(err, res)
+    if not err then rep_res = res end
+    rep_done = true
+  end,
+})
+vim.wait(4000, function() return rep_done end, 40)
+check(rep_done and rep_res and rep_res.lines and table.concat(rep_res.lines, "\n"):find("工作周报", 1, true) ~= nil,
+  "OrgAiReport generated Chinese weekly report via ACP")
+if rep_res and rep_res.lines then
+  local tlines = {}
+  for _, l in ipairs(rep_res.lines) do
+    if l:sub(1, 1) == "|" then tlines[#tlines + 1] = l end
+  end
+  local function pipe_cols(line)
+    local cols = {}
+    local n = vim.fn.strchars(line)
+    for i = 0, n - 1 do
+      if vim.fn.strcharpart(line, i, 1) == "|" then
+        cols[#cols + 1] = vim.fn.strdisplaywidth(vim.fn.strcharpart(line, 0, i))
+      end
+    end
+    return cols
+  end
+  local aligned = (#tlines == 4)
+  local base_w = tlines[1] and vim.fn.strdisplaywidth(tlines[1]) or 0
+  local base_p = tlines[1] and table.concat(pipe_cols(tlines[1]), ",") or ""
+  for _, tl in ipairs(tlines) do
+    if vim.fn.strdisplaywidth(tl) ~= base_w or table.concat(pipe_cols(tl), ",") ~= base_p then
+      aligned = false
+    end
+  end
+  check(aligned, "OrgAiReport auto-aligned CJK Markdown table (rows=" .. #tlines .. ", width=" .. base_w .. ", pipes=" .. base_p .. ")")
+end
+if rep_res and rep_res.win and vim.api.nvim_win_is_valid(rep_res.win) then
+  vim.api.nvim_win_close(rep_res.win, true)
+end
+
+local bd_done = false
+local bd_res = nil
+vim.cmd("edit " .. vim.fn.fnameescape(main_note))
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+org.ai_breakdown({
+  on_done = function(err, res)
+    if not err then bd_res = res end
+    bd_done = true
+  end,
+})
+vim.wait(4000, function() return bd_done end, 40)
+check(bd_done and bd_res and #bd_res.subtasks == 3, "OrgAiBreakdown opened diff preview with 3 subtasks")
+if bd_res and bd_res.win and vim.api.nvim_win_is_valid(bd_res.win) then
+  vim.api.nvim_feedkeys("a", "tx", false)
+  vim.wait(80, function() return false end)
+  local after_bd = table.concat(vim.api.nvim_buf_get_lines(mbuf, 0, -1, false), "\n")
+  check(after_bd:find("梳理核心数据结构", 1, true) ~= nil, "OrgAiBreakdown 'a' inserted subtasks into buffer")
+end
+
+-- 9. Git Two-Way Async Sync (init -> push -> remote edit -> pull/rebase -> status)
+vim.system({ "git", "init", "--bare", "-q", "-b", "main" }, { cwd = bare_remote }):wait()
+local init_done, init_ok = false, false
+sync.init_repo(notes_dir, bare_remote, function(ok)
+  init_ok = ok
+  init_done = true
+end)
+vim.wait(4000, function() return init_done end, 40)
+check(init_done and init_ok, "OrgSyncInit initialized repo & remote")
+
+local s1_done, s1_ok = false, false
+sync.sync(notes_dir, { manual = false }, function(ok)
+  s1_ok = ok
+  s1_done = true
+end)
+vim.wait(5000, function() return s1_done end, 40)
+check(s1_done and s1_ok, "OrgSync pushed initial notes to bare remote")
+
+-- Second clone makes a remote commit
+vim.system({ "git", "clone", "-q", bare_remote, clone2_dir }):wait()
+vim.system({ "git", "config", "user.email", "t@example.com" }, { cwd = clone2_dir }):wait()
+vim.system({ "git", "config", "user.name", "Test" }, { cwd = clone2_dir }):wait()
+vim.fn.writefile({ "# Remote Note", "from device 2" }, clone2_dir .. "/remote.md")
+vim.system({ "git", "add", "remote.md" }, { cwd = clone2_dir }):wait()
+vim.system({ "git", "commit", "-qm", "remote edit" }, { cwd = clone2_dir }):wait()
+vim.system({ "git", "push", "-q", "origin", "main" }, { cwd = clone2_dir }):wait()
+
+-- Local edit + two-way sync pulls remote.md & pushes local.md cleanly!
+vim.fn.writefile({ "# Local Note", "from device 1" }, notes_dir .. "/local.md")
+local s2_done, s2_ok = false, false
+sync.sync(notes_dir, { manual = false }, function(ok)
+  s2_ok = ok
+  s2_done = true
+end)
+vim.wait(5000, function() return s2_done end, 40)
+check(s2_done and s2_ok
+  and vim.fn.filereadable(notes_dir .. "/remote.md") == 1
+  and vim.fn.filereadable(notes_dir .. "/local.md") == 1,
+  "OrgSync two-way pull+rebase+push preserved both remote.md & local.md")
+
+-- 10. Feedback #1-#8 regression checks
+-- #4: <leader>fn mapped, <leader>nf unmapped, <leader>n? & <leader>n= available
+check(vim.fn.maparg("<Space>fn", "n") ~= "", "feedback #4: <leader>fn mapped")
+check(vim.fn.maparg("<Space>nf", "n") == "", "feedback #4: old <leader>nf removed")
+check(vim.fn.exists(":OrgUnarchive") == 2 and vim.fn.exists(":OrgHelp") == 2,
+  "feedback #2/#5: :OrgUnarchive and :OrgHelp registered")
+
+-- #3: move_subtree keeps a blank separator line between swapped sibling subtrees
+local packed = {
+  "# Root",
+  "## First",
+  "body 1",
+  "## Second",
+  "body 2",
+}
+local sw_lines, sw_cursor, sw_ok = parser.move_subtree(packed, 4, -1)
+check(sw_ok and sw_lines[2] == "## Second" and sw_lines[3] == "body 2" and sw_lines[4] == "" and sw_lines[5] == "## First" and sw_cursor == 2,
+  "feedback #3: move_subtree inserts blank line between adjacent subtrees (got: " .. table.concat(sw_lines, " | ") .. ")")
+
+-- #1 & #2: inline virt_text meaning labels + context-aware cursor line hints
+local hbuf = vim.api.nvim_create_buf(true, false)
+vim.bo[hbuf].filetype = "markdown"
+vim.api.nvim_buf_set_lines(hbuf, 0, -1, false, {
+  "## TODO Task Title",
+  "- [/] In progress task",
+  "- [-] Cancelled task",
+  "| A | B |",
+  "See [[OtherNote]]",
+  "plain prose line",
+})
+vim.api.nvim_set_current_buf(hbuf)
+org._refresh_buf(hbuf)
+local vmarks = vim.api.nvim_buf_get_extmarks(hbuf, org._org_ns, 0, -1, { details = true })
+local saw_doing_vt, saw_cancel_vt = false, false
+for _, m in ipairs(vmarks) do
+  local vt = m[4] and m[4].virt_text and m[4].virt_text[1] and m[4].virt_text[1][1] or ""
+  if vt:find("进行中", 1, true) then saw_doing_vt = true end
+  if vt:find("已取消", 1, true) then saw_cancel_vt = true end
+end
+check(saw_doing_vt and saw_cancel_vt, "feedback #1: checkbox virt_text labels show 进行中 and 已取消")
+local hd_txt, hd_chunks = org._line_hint(hbuf, 1, 0)
+local hd_todo_hl = nil
+for _, ch in ipairs(hd_chunks or {}) do
+  if ch[1] == "待办" then hd_todo_hl = ch[2] end
+end
+check((hd_txt or ""):find("<Space>nt", 1, true) ~= nil and hd_todo_hl == "InkstoneOrgHintTodo",
+  "feedback #2: heading task hint highlights current state with InkstoneOrgHintTodo")
+
+local cb_txt, cb_chunks = org._line_hint(hbuf, 2, 0)
+local cb_doing_hl, cb_todo_hl = nil, nil
+for _, ch in ipairs(cb_chunks or {}) do
+  if ch[1] == "[/]进行" then cb_doing_hl = ch[2] end
+  if ch[1] == "[ ]待办" then cb_todo_hl = ch[2] end
+end
+check(cb_txt ~= nil and cb_txt:find("[/]进行", 1, true) ~= nil
+  and cb_txt:find("▶", 1, true) == nil and cb_txt:find("◀", 1, true) == nil
+  and cb_doing_hl == "InkstoneOrgHintDoing" and cb_todo_hl == "InkstoneOrgCancel",
+  "feedback #2: checkbox hint uses highlight colors without arrows (doing=" .. tostring(cb_doing_hl) .. " todo=" .. tostring(cb_todo_hl) .. ")")
+check((org._line_hint(hbuf, 4, 0) or ""):find("<Space>n=", 1, true) ~= nil, "feedback #2: table hint mentions <Space>n=")
+check((org._line_hint(hbuf, 5, 6) or ""):find("gd", 1, true) ~= nil, "feedback #2: wiki-link hint mentions gd")
+check(org._line_hint(hbuf, 6, 0) == nil, "feedback #2: plain prose line stays silent")
+vim.api.nvim_buf_delete(hbuf, { force = true })
+
+-- #7: Editing a note INSIDE git-initialized notes_dir MUST still aggregate repo_dir/TODO.md!
+vim.cmd("cd " .. vim.fn.fnameescape(repo_dir))
+vim.cmd("edit " .. vim.fn.fnameescape(notes_dir .. "/sample.md"))
+org.open_agenda({ scope = "all", filter = "修复返回值" })
+local abuf2 = org._agenda_buf()
+local awin2 = org._agenda_win()
+local ag2_txt = abuf2 and table.concat(vim.api.nvim_buf_get_lines(abuf2, 0, -1, false), "\n") or ""
+local acfg2 = awin2 and vim.api.nvim_win_get_config(awin2) or {}
+local atitle2 = type(acfg2.title) == "string" and acfg2.title or (type(acfg2.title) == "table" and acfg2.title[1][1] or "")
+check(ag2_txt:find("修复返回值", 1, true) ~= nil,
+  "feedback #7: Agenda aggregates repo_dir/TODO.md even while editing inside git-initialized notes_dir")
+check(atitle2:find("Filter: 修复返回值", 1, true) ~= nil,
+  "feedback #6: Agenda window title displays active filter ('" .. atitle2 .. "')")
+vim.api.nvim_feedkeys("X", "tx", false)
+check(org._agenda_filter() == "", "feedback #6: Agenda 'X' clears active filter")
+
+-- #8: Agenda 'A' switches to Archived view & displays archived Alpha Task with @src(...)
+vim.api.nvim_feedkeys("A", "tx", false)
+local arch_view_txt = table.concat(vim.api.nvim_buf_get_lines(abuf2, 0, -1, false), "\n")
+check(org._agenda_mode() == "archived" and arch_view_txt:find("Alpha Task", 1, true) ~= nil,
+  "feedback #8: Agenda 'A' toggled to archived view and displayed Alpha Task")
+vim.api.nvim_feedkeys("q", "tx", false)
+
+-- #5: archive_subtree -> unarchive_last reverts BOTH archive.md and source buffer
+vim.cmd("edit " .. vim.fn.fnameescape(notes_dir .. "/sample.md"))
+local src_before = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+local arch_before = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+org.archive_subtree()
+local src_mid = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+local arch_mid = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
+check(src_mid ~= src_before and arch_mid ~= arch_before and arch_mid:find("@src(", 1, true) ~= nil,
+  "feedback #5: archive_subtree stamped @src and modified both files")
+org.unarchive_last()
+local src_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+local arch_after = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
+check(src_after:find("Beta Task", 1, true) ~= nil and arch_after == arch_before,
+  "feedback #5: unarchive_last reverted both source buffer and archive.md")
+
+-- :OrgHelp opens compact card
+vim.cmd("OrgHelp")
+local ohelp_ok = vim.bo[vim.api.nvim_get_current_buf()].filetype == "inkstone_help"
+check(ohelp_ok, "feedback #2: :OrgHelp opened reference card")
+if ohelp_ok then vim.api.nvim_win_close(0, true) end
+
+acp.stop({ force = true })
+vim.fn.delete(base, "rf")
+
+io.stdout:write("ORG E2E SUMMARY: " .. #failures .. " failure(s)\n")
+if #failures > 0 then vim.cmd("cquit 1") else vim.cmd("qa!") end

@@ -21,7 +21,58 @@ local plugin_modules = {
   "completion",
   "session",
   "ai",
+  "org",
+  "agent_term",
 }
+
+local reloadable_modules = {
+  "telemetry",
+  "ui",
+  "editing",
+  "statusline",
+  "picker",
+  "explorer",
+  "outline",
+  "git",
+  "org_parser",
+  "org_sync",
+  "org",
+  "agent_term",
+}
+
+---@param target string|nil  Optional short plugin module name to reload.
+function M.reload(target)
+  local list = reloadable_modules
+  if type(target) == "string" and vim.trim(target) ~= "" then
+    list = { vim.trim(target) }
+  end
+  local reloaded = {}
+  local failed = {}
+  for _, short_name in ipairs(list) do
+    local full_name = "inkstone.plugins." .. short_name
+    package.loaded[full_name] = nil
+    local ok, mod = pcall(require, full_name)
+    if not ok then
+      failed[#failed + 1] = short_name .. ": " .. tostring(mod)
+    else
+      if type(mod) == "table" and type(mod.setup) == "function" then
+        local sok, err = pcall(mod.setup, {})
+        if not sok then
+          failed[#failed + 1] = short_name .. ".setup: " .. tostring(err)
+        end
+      end
+      reloaded[#reloaded + 1] = short_name
+    end
+  end
+  pcall(vim.cmd.colorscheme, "inkstone")
+  pcall(vim.cmd, "redrawstatus")
+  if #failed > 0 then
+    vim.notify("[InkstoneReload] errors: " .. table.concat(failed, "; "), vim.log.levels.ERROR)
+    return false
+  end
+  vim.notify("[InkstoneReload] reloaded: " .. table.concat(reloaded, ", "), vim.log.levels.INFO)
+  return true
+end
 
 ---@param opts table|nil  Optional per-plugin setup options table, keyed by plugin name.
 function M.setup(opts)
@@ -76,6 +127,16 @@ function M.setup(opts)
       end
     end
   end
+
+  vim.api.nvim_create_user_command("InkstoneReload", function(args)
+    M.reload(args.args ~= "" and args.args or nil)
+  end, {
+    nargs = "?",
+    complete = function()
+      return reloadable_modules
+    end,
+    desc = "Hot-reload Inkstone plugin modules and colorscheme",
+  })
 end
 
 return M
