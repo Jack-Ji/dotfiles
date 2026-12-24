@@ -692,26 +692,92 @@ check(restored_lines[3] and restored_lines[3]:find("Middle Task", 1, true) ~= ni
   and restored_lines[5] == "## Bottom Section",
   "Agenda archive 'u' restored subtree to exact original line with no extra blank line (#36/#83, got " .. vim.inspect(restored_lines) .. ")")
 
--- #20: Space-separated multi-tag AND filtering in Agenda (+ mixed keyword & tag)
-check(org._matches_agenda_filter(":work :urgent", "deploy backend work urgent", { "work", "urgent" }) == true,
-  "multi-tag filter matches when all tags present (#20)")
-check(org._matches_agenda_filter(":work :urgent", "deploy backend work urgent", { "work" }) == false,
-  "multi-tag filter rejects when one tag missing (#20)")
-check(org._matches_agenda_filter(":work deploy", "deploy backend service", { "work" }) == true,
-  "mixed tag + keyword filter matches (#20)")
+-- #20 (#F3): Space-separated tags are OR; comma/colon-separated tags are AND; keywords are AND
+check(org._matches_agenda_filter(":work :urgent", "task", { "work" }) == true,
+  "space-separated multi-tag filter is OR (matches work only) (#20 #F3)")
+check(org._matches_agenda_filter(":work :urgent", "task", { "urgent" }) == true,
+  "space-separated multi-tag filter is OR (matches urgent only) (#20 #F3)")
+check(org._matches_agenda_filter(":work :urgent", "task", { "personal" }) == false,
+  "space-separated multi-tag filter rejects unrelated tags (#20 #F3)")
+check(org._matches_agenda_filter(":work,:urgent", "task", { "work", "urgent" }) == true,
+  "comma-separated multi-tag filter is AND (matches both) (#20 #F3)")
+check(org._matches_agenda_filter(":work,:urgent", "task", { "work" }) == false,
+  "comma-separated multi-tag filter is AND (rejects missing tag) (#20 #F3)")
+check(org._matches_agenda_filter(":work, :urgent", "task", { "work", "urgent" }) == true,
+  "comma+space multi-tag filter is AND (#20 #F3)")
+check(org._matches_agenda_filter(":work，:urgent", "task", { "work", "urgent" }) == true,
+  "fullwidth comma multi-tag filter is AND (#20 #F3)")
+check(org._matches_agenda_filter(":work,urgent", "task", { "work", "urgent" }) == true,
+  ":work,urgent multi-tag filter is AND (#20 #F3)")
+check(org._matches_agenda_filter(":work,:urgent :personal", "task", { "personal" }) == true,
+  "mixed (work AND urgent) OR personal matches personal (#20 #F3)")
+check(org._matches_agenda_filter(":work,:urgent :personal", "task", { "work" }) == false,
+  "mixed (work AND urgent) OR personal rejects work only (#20 #F3)")
+check(org._matches_agenda_filter(":work :urgent deploy", "deploy backend service", { "work" }) == true,
+  "OR tags + keyword AND filter matches (#20 #F3)")
+check(org._matches_agenda_filter(":work :urgent deploy", "other service", { "work" }) == false,
+  "OR tags + keyword AND filter rejects missing keyword (#20 #F3)")
 check(org._matches_agenda_filter(":work:urgent", "item", { "work", "urgent" }) == true,
-  "compact :work:urgent filter matches (#20)")
+  "compact :work:urgent filter is AND (#20 #F3)")
 
 local mt_file = org_dir_t .. "/multi_tag_agenda.md"
 vim.fn.writefile({
   "# Multi Tag",
   "## TODO Both Tags :work:urgent:",
   "## TODO Only Work :work:",
+  "## TODO Only Personal :personal:",
 }, mt_file)
 org.open_agenda({ mode = "active", scope = "all", filter = ":work :urgent" })
-local mt_txt = table.concat(vim.api.nvim_buf_get_lines(org._agenda_buf(), 0, -1, false), "\n")
-check(mt_txt:find("Both Tags", 1, true) ~= nil and mt_txt:find("Only Work", 1, true) == nil,
-  "Agenda filters by multiple space-separated tags ':work :urgent' (#20)")
+local mt_or = table.concat(vim.api.nvim_buf_get_lines(org._agenda_buf(), 0, -1, false), "\n")
+check(mt_or:find("Both Tags", 1, true) ~= nil and mt_or:find("Only Work", 1, true) ~= nil and mt_or:find("Only Personal", 1, true) == nil,
+  "Agenda OR filter ':work :urgent' shows Both & Only Work, excludes Only Personal (#20 #F3)")
+if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
+
+org.open_agenda({ mode = "active", scope = "all", filter = ":work,:urgent" })
+local mt_and = table.concat(vim.api.nvim_buf_get_lines(org._agenda_buf(), 0, -1, false), "\n")
+check(mt_and:find("Both Tags", 1, true) ~= nil and mt_and:find("Only Work", 1, true) == nil,
+  "Agenda AND filter ':work,:urgent' shows only Both Tags (#20 #F3)")
+if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
+
+-- #92: Agenda 'K' detail float sits adjacent to cursor and displays complete task body + @clock
+local dt_file = org_dir_t .. "/detail_k_test.md"
+vim.fn.writefile({
+  "# Detail Project",
+  "## TODO Detailed Task @due(" .. org._parser.today_str(0) .. ") @clock(25m) :work:",
+  "First paragraph explaining task details.",
+  "- [ ] sub step one",
+  "- [x] sub step two",
+  "## TODO Next Task",
+}, dt_file)
+org.open_agenda({ mode = "active", scope = "all", filter = "" })
+local dw = org._agenda_win()
+local db = org._agenda_buf()
+local drow = nil
+for i, l in ipairs(vim.api.nvim_buf_get_lines(db, 0, -1, false)) do
+  if l:find("Detailed Task", 1, true) then drow = i; break end
+end
+check(drow ~= nil, "found Detailed Task row in Agenda (#92)")
+if drow then
+  vim.api.nvim_win_set_cursor(dw, { drow, 0 })
+  vim.api.nvim_feedkeys("K", "tx", false)
+  local pw = org._agenda_preview_win()
+  check(pw ~= nil and vim.api.nvim_win_is_valid(pw), "Agenda K opened task detail float (#92)")
+  if pw and vim.api.nvim_win_is_valid(pw) then
+    local pt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(pw), 0, -1, false), "\n")
+    check(pt:find("First paragraph explaining task details", 1, true) ~= nil
+      and pt:find("sub step one", 1, true) ~= nil
+      and pt:find("@clock(25m)", 1, true) ~= nil,
+      "Agenda K detail float displays full body, subtasks, and @clock metadata (#92)")
+    local sp = vim.fn.screenpos(dw, drow, 1)
+    local cur_sr = (sp and sp.row and sp.row > 0) and (sp.row - 1) or (vim.api.nvim_win_get_position(dw)[1] + 1 + (drow - vim.fn.line("w0", dw)))
+    local fpos = vim.api.nvim_win_get_position(pw)
+    local fh = vim.api.nvim_win_get_height(pw)
+    check(fpos[1] == cur_sr + 1 or (fpos[1] + fh + 2) == cur_sr,
+      string.format("Agenda K detail float is adjacent to cursor row (float=%d h=%d cur_sr=%d) (#92)", fpos[1], fh, cur_sr))
+  end
+  vim.api.nvim_feedkeys("K", "tx", false)
+  check(org._agenda_preview_win() == nil, "pressing K again closes forced task detail float (#92)")
+end
 if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
 
 acp.stop({ force = true })

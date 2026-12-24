@@ -247,7 +247,8 @@ local function bounce_to_modal()
   end
 end
 
---- Compute a preview float row and clamped height that never overlaps the cursor line.
+--- Compute a preview float row and clamped height directly adjacent to the cursor
+--- row without overlapping it (`#92`).
 ---@param parent_win integer
 ---@param want_h integer
 ---@param opts table|nil { anchor_top = boolean|nil }
@@ -259,10 +260,13 @@ function M.place_preview_avoiding_cursor(parent_win, want_h, opts)
     return 1, ph
   end
   local ppos = vim.api.nvim_win_get_position(parent_win)
-  local p_h = vim.api.nvim_win_get_height(parent_win)
   local cur_row = vim.api.nvim_win_get_cursor(parent_win)[1]
   local top_row = vim.fn.line("w0", parent_win)
   local cur_screen_row = ppos[1] + math.max(0, cur_row - top_row)
+  local ok_sp, sp = pcall(vim.fn.screenpos, parent_win, cur_row, 1)
+  if ok_sp and type(sp) == "table" and (sp.row or 0) > 0 then
+    cur_screen_row = sp.row - 1
+  end
   local max_bottom = math.max(4, vim.o.lines - 2)
 
   if opts.anchor_top then
@@ -270,31 +274,26 @@ function M.place_preview_avoiding_cursor(parent_win, want_h, opts)
     return 1, math.min(ph, max_top_h)
   end
 
-  -- 1) Prefer placing cleanly below the parent panel.
-  local below_panel = ppos[1] + p_h + 2
-  if below_panel + ph + 2 <= max_bottom then
-    return below_panel, ph
-  end
-  -- 2) Otherwise prefer below the cursor screen row.
-  local after_cur = cur_screen_row + 2
-  if after_cur + ph + 2 <= max_bottom then
+  -- A bordered float of content height `ph` at `row` occupies screen rows [row .. row + ph + 1].
+  -- 1) Prefer directly below the cursor row (adjacent).
+  local after_cur = cur_screen_row + 1
+  if after_cur + ph + 1 <= max_bottom then
     return after_cur, ph
   end
-  -- 3) Otherwise prefer above the cursor screen row.
-  local above_cur = cur_screen_row - ph - 3
-  if above_cur >= 1 then
+  -- 2) Otherwise prefer directly above the cursor row (adjacent).
+  local above_cur = cur_screen_row - ph - 2
+  if above_cur >= 0 then
     return above_cur, ph
   end
-  -- 4) Neither fits unclipped: pick whichever side has more space and clamp height.
+  -- 3) Neither fits unclipped: pick whichever side has more space and clamp height.
+  local avail_below = math.max(0, max_bottom - (cur_screen_row + 1) - 1)
   local avail_above = math.max(0, cur_screen_row - 2)
-  local avail_below = math.max(0, max_bottom - (cur_screen_row + 2))
-  if avail_above >= avail_below then
-    local clamped = math.max(2, avail_above - 2)
-    local row = math.max(1, cur_screen_row - clamped - 3)
-    return row, math.min(ph, clamped)
+  if avail_below >= avail_above then
+    local clamped = math.max(2, math.min(ph, avail_below))
+    return cur_screen_row + 1, clamped
   else
-    local clamped = math.max(2, avail_below - 2)
-    return math.min(max_bottom - clamped - 2, cur_screen_row + 2), math.min(ph, clamped)
+    local clamped = math.max(2, math.min(ph, avail_above))
+    return math.max(0, cur_screen_row - clamped - 2), clamped
   end
 end
 

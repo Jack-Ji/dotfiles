@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 17:47:22
+- **更新时间**：2026-12-24 17:50:33
 - **累计会话**：59 次（上次 AI 分析：2026-12-24 17:40:18）
-- **修复进度**：待处理 1（Bug 0 · 改进 0 · 笔记 1）｜待确认 2｜已修复 123｜暂不处理 0
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 2｜已修复 124｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
@@ -17,14 +17,14 @@
 - **追问记录**：
   - [x] #F1 [2026-12-24 16:33:00] 增加补全提示列表供选择
     - 处理 [2026-12-24 16:33:00]：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
-  - [?] #F2 [2026-12-24 17:25:17] 支持同时搜索多个tag，用空格分割
+  - [x] #F2 [2026-12-24 17:25:17] 支持同时搜索多个tag，用空格分割
     - 处理 [2026-12-24 17:45:00]：`org.lua` 新增 `matches_agenda_filter()` 支持空格分隔多标签与关键字 AND 过滤（含归档视图）及光标感知的多标签 `<Tab>` 补全（优先排除已选标签）；已在 `verify_org.lua` 补齐断言。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 17:45:00
+  - [?] #F3 [2026-12-24 17:50:33] 空格间隔的多个tag为or关系，逗号间隔的为and关系
+    - 处理 [2026-12-24 17:55:00]：`org.lua` 更新 `matches_agenda_filter()`：空格分隔的 `:tag` 组为 OR，逗号（含全角 `，` 与两侧空格）或冒号分隔的标签为 AND，关键词保持 AND；`/` 提示与 `<Tab>` 补全同步支持逗号后继续补全。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 17:55:00
 
-- [?] `#89` [2026-12-24 17:16:29] (`ft=inkstone_help`, `model=default`, `lsp=none`): feedback/agenda/cheatsheat/dev-ai等面板中，通过ctrl-f向下翻页会导致下方出现大片空白
-  - **处理说明**：`ui.lua` 新增 `M.page_scroll()` 与 `M.attach_panel_scroll()`（兼容非折行与折行/折叠窗口，精确钳制 `topline <= max_top`），统一接入 `ui.float_win()`、`agent_term.lua`、`ai_chat.lua`（记录区/会话列表/已注入文件）、`explorer.lua`、`outline.lua`、`git.lua`、`lsp.lua`、`completion.lua` 与 `telemetry.lua` 参考浮窗；已在 `verify_nvim.lua` 与 `verify_agent_term.lua` 补齐 EOF 翻页钳制测试。
-  - **历史** [2026-12-24 17:16:29] 提出: feedback/agenda/cheatsheat/dev-ai等面板中，通过ctrl-f向下翻页会导致下方出现大片空白
-  - **历史** [2026-12-24 17:16:29] 修复: `ui.lua` 新增 `M.page_scroll()` 与 `M.attach_panel_scroll()`（兼容非折行与折行/折叠窗口，精确钳制 `topline <= max_top`），统一接入 `ui.float_win()`、`agent_term.lua`、`ai_chat.lua`（记录区/会话列表/已注入文件）、`explorer.lua`、`outline.lua`、`git.lua`、`lsp.lua`、`completion.lua` 与 `telemetry.lua` 参考浮窗；已在 `verify_nvim.lua` 与 `verify_agent_term.lua` 补齐 EOF 翻页钳制测试。
+- [?] `#92` [2026-12-24 17:44:20] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
+  - **处理说明**：`ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
 
 ## 待处理 Bug
 
@@ -36,7 +36,7 @@ _暂无待处理改进建议。_
 
 ## 随手体验笔记
 
-- [ ] `#92` [2026-12-24 17:44:20] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
+_暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
@@ -466,6 +466,10 @@ _暂无待处理改进建议。_
 
 ### 已归档体验笔记
 
+- [x] `#89` [2026-12-24 17:16:29] (`done`, 更新于 2026-12-24 17:48:37, `ft=inkstone_help`): feedback/agenda/cheatsheat/dev-ai等面板中，通过ctrl-f向下翻页会导致下方出现大片空白
+  - **处理说明**：`ui.lua` 新增 `M.page_scroll()` 与 `M.attach_panel_scroll()`（兼容非折行与折行/折叠窗口，精确钳制 `topline <= max_top`），统一接入 `ui.float_win()`、`agent_term.lua`、`ai_chat.lua`（记录区/会话列表/已注入文件）、`explorer.lua`、`outline.lua`、`git.lua`、`lsp.lua`、`completion.lua` 与 `telemetry.lua` 参考浮窗；已在 `verify_nvim.lua` 与 `verify_agent_term.lua` 补齐 EOF 翻页钳制测试。
+  - **历史** [2026-12-24 17:16:29] 提出: feedback/agenda/cheatsheat/dev-ai等面板中，通过ctrl-f向下翻页会导致下方出现大片空白
+  - **历史** [2026-12-24 17:16:29] 修复: `ui.lua` 新增 `M.page_scroll()` 与 `M.attach_panel_scroll()`（兼容非折行与折行/折叠窗口，精确钳制 `topline <= max_top`），统一接入 `ui.float_win()`、`agent_term.lua`、`ai_chat.lua`（记录区/会话列表/已注入文件）、`explorer.lua`、`outline.lua`、`git.lua`、`lsp.lua`、`completion.lua` 与 `telemetry.lua` 参考浮窗；已在 `verify_nvim.lua` 与 `verify_agent_term.lua` 补齐 EOF 翻页钳制测试。
 - [x] `#90` [2026-12-24 17:27:48] (`done`, 更新于 2026-12-24 17:47:22, `ft=inkstone_help`): feedback: 编辑follow消息时光标移动体验不完整，不支持c-f/c-b移动
   - **处理说明**：`ui.lua` `install_ui_input()` 移除 `on_scroll_ref` 对 `<C-f>`/`<C-b>` 的劫持（参考记录滚动改用 `<M-j>/<M-k>` 与 `<PageDown>/<PageUp>`），恢复 Insert 模式下完整 Readline `<C-b>`/`<C-f>` 左右移动并使 `attach_readline()` 支持多行光标跨行移动；已在 `verify_nvim.lua` 补齐 CJK 字符 `<C-b>/<C-f>` 与 `<M-j>/<M-k>` 测试。
   - **历史** [2026-12-24 17:27:48] 提出: feedback: 编辑follow消息时光标移动体验不完整，不支持c-f/c-b移动

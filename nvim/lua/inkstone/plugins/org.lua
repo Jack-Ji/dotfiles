@@ -7,6 +7,7 @@ local M = {}
 
 local org_ns = vim.api.nvim_create_namespace("InkstoneOrg")
 local agenda_ns = vim.api.nvim_create_namespace("InkstoneOrgAgenda")
+local agenda_preview_ns = vim.api.nvim_create_namespace("InkstoneOrgAgendaPreview")
 
 local buf_cache = {} -- bufnr -> { tick, fold_levels, words, todo_done, todo_total, timer }
 local fold_overview_level = 99
@@ -22,6 +23,7 @@ local agenda_state = {
   preview_win = nil,
   preview_timer = nil,
   preview_row = nil,
+  preview_forced = false,
   undo_stack = {},
 }
 local capture_state = { buf = nil, win = nil, origin_buf = nil, origin_win = nil, target = "inbox", prio = nil, ref = nil }
@@ -1241,36 +1243,64 @@ end
 -- ---------------------------------------------------------------------------
 -- Multi-Color Agenda Dashboard
 -- ---------------------------------------------------------------------------
---- Match space-separated AND tokens in Agenda filter: `:tag` tokens (and
---- compact `:tag1:tag2` forms) match against task/heading tags, plain tokens
---- match against full searchable text (`#20`).
+--- Match Agenda filter tokens (`#20` #F3):
+--- - Space-separated `:tag` tokens are ORed (`:work :urgent` => work OR urgent).
+--- - Comma- or colon-separated tags inside a token are ANDed (`:work,:urgent`,
+---   `:work, :urgent`, `:work,urgent`, `:work:urgent` => work AND urgent).
+--- - Plain keywords are ANDed alongside any tag clauses.
 local function matches_agenda_filter(filter_q, hay, tags)
-  local fq = vim.trim(filter_q or ""):lower()
+  local fq = vim.trim(filter_q or ""):lower():gsub("，", ","):gsub("%s*,%s*", ",")
   if fq == "" then
     return true
   end
   local hay_l = (hay or ""):lower()
+  local tag_clauses = {}
+  local kw_terms = {}
   for tok in fq:gmatch("%S+") do
     if tok:sub(1, 1) == ":" then
-      for want in tok:gmatch("[^:]+") do
-        local found = false
-        for _, tg in ipairs(tags or {}) do
-          if tostring(tg):lower():find(want, 1, true) then
-            found = true
-            break
-          end
+      local clause = {}
+      for want in tok:gmatch("[^,:]+") do
+        if want ~= "" then
+          clause[#clause + 1] = want
         end
-        if not found then
-          return false
-        end
+      end
+      if #clause > 0 then
+        tag_clauses[#tag_clauses + 1] = clause
       end
     else
-      if not hay_l:find(tok, 1, true) then
-        return false
-      end
+      kw_terms[#kw_terms + 1] = tok
     end
   end
-  return true
+
+  for _, kw in ipairs(kw_terms) do
+    if not hay_l:find(kw, 1, true) then
+      return false
+    end
+  end
+
+  if #tag_clauses == 0 then
+    return true
+  end
+  for _, clause in ipairs(tag_clauses) do
+    local all_ok = true
+    for _, want in ipairs(clause) do
+      local found = false
+      for _, tg in ipairs(tags or {}) do
+        if tostring(tg):lower():find(want, 1, true) then
+          found = true
+          break
+        end
+      end
+      if not found then
+        all_ok = false
+        break
+      end
+    end
+    if all_ok then
+      return true
+    end
+  end
+  return false
 end
 
 local function collect_agenda_items(bufnr, scope, filter_q)
@@ -1609,13 +1639,88 @@ end
 local function close_agenda_preview()
   stop_agenda_preview_timer()
   if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win) then
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.close_scrollbar) == "function" then
+      pcall(ui.close_scrollbar, agenda_state.preview_win)
+    end
     pcall(vim.api.nvim_win_close, agenda_state.preview_win, true)
   end
   agenda_state.preview_win = nil
   agenda_state.preview_row = nil
+  agenda_state.preview_forced = false
+end
+
+local function indent_width(line)
+  local ws = (line or ""):match("^(%s*)") or ""
+  return #ws:gsub("\t", "  ")
+end
+
+--- Extract complete task body, parent heading (for checkboxes), and raw first line (`#92`).
+local function extract_task_detail_body(entry)
+  if not entry or not entry.file then
+    return {}, nil, ""
+  end
+  local file_lines = read_file_lines(entry.file)
+  if not file_lines or #file_lines == 0 then
+    return {}, nil, ""
+  end
+  local body = {}
+  local parent_heading = nil
+  local start_l = entry.is_archived and (entry.start_lnum or 1) or (entry.task and entry.task.lnum or 1)
+  local raw_first = file_lines[start_l] or ""
+
+  if entry.is_archived then
+    local s = entry.start_lnum or start_l
+    local e = math.min(#file_lines, entry.end_lnum or s)
+    for i = s + 1, e do
+      body[#body + 1] = file_lines[i]
+    end
+  elseif entry.task and entry.task.kind == "heading" then
+    local s, e = org_parser.subtree_range(file_lines, entry.task.lnum)
+    local ss = s or entry.task.lnum
+    local ee = e or ss
+    for i = ss + 1, ee do
+      body[#body + 1] = file_lines[i]
+    end
+  else
+    local lnum = entry.task and entry.task.lnum or start_l
+    for i = lnum - 1, 1, -1 do
+      if (file_lines[i] or ""):match("^#+%s+") then
+        parent_heading = vim.trim(file_lines[i])
+        break
+      end
+    end
+    local base_ind = indent_width(file_lines[lnum] or "")
+    local pending_blanks = {}
+    for i = lnum + 1, #file_lines do
+      local l = file_lines[i] or ""
+      if l:match("^#+%s+") then
+        break
+      elseif vim.trim(l) == "" then
+        pending_blanks[#pending_blanks + 1] = ""
+      elseif indent_width(l) > base_ind then
+        for _, bl in ipairs(pending_blanks) do
+          body[#body + 1] = bl
+        end
+        pending_blanks = {}
+        body[#body + 1] = l
+      else
+        break
+      end
+    end
+  end
+
+  while #body > 0 and vim.trim(body[1]) == "" do
+    table.remove(body, 1)
+  end
+  while #body > 0 and vim.trim(body[#body]) == "" do
+    table.remove(body)
+  end
+  return body, parent_heading, raw_first
 end
 
 local function show_agenda_preview(force)
+  stop_agenda_preview_timer()
   if not agenda_state.win or not vim.api.nvim_win_is_valid(agenda_state.win)
     or not agenda_state.buf or not vim.api.nvim_buf_is_valid(agenda_state.buf) then
     close_agenda_preview()
@@ -1633,46 +1738,109 @@ local function show_agenda_preview(force)
     close_agenda_preview()
     return
   end
+
   local t = entry.task
-  local tags_s = (t.tags and #t.tags > 0) and (":" .. table.concat(t.tags, ":") .. ":") or ""
-  local plines = {
-    string.format("[%s]%s  %s:%d", t.state or "TODO", t.priority and (" [#" .. t.priority .. "]") or "", entry.rel or "", t.lnum or 1),
-    tostring(t.title or ""),
-  }
+  local body, parent_heading, raw_first = extract_task_detail_body(entry)
+  local scope_lbl = entry.scope == "project" and "[Project]" or "[Global]"
+  local clocked = (not entry.is_archived) and is_clocked_task(entry.file, t.lnum, t.title)
+  local clock_tag = raw_first:match("@clock%(([^%)]+)%)")
+  local done_tag = raw_first:match("@done%(([^%)]+)%)") or t.done
+  local arch_tag = raw_first:match("@archived%(([^%)]+)%)") or entry.archived_date
+  local src_tag = raw_first:match("@src%(([^%)]+)%)") or entry.src
+
+  local plines = {}
+  local phls = {}
+  local function add_p(txt, hl, col_e)
+    local r0 = #plines
+    plines[#plines + 1] = txt
+    if hl then
+      phls[#phls + 1] = { r0, 0, col_e or -1, hl }
+    end
+  end
+
+  local hdr = string.format("[%s]%s  %s  %s:%d%s",
+    t.state or (entry.is_archived and "ARCHIVED" or "TODO"),
+    t.priority and (" [#" .. t.priority .. "]") or "",
+    scope_lbl,
+    entry.rel or "",
+    entry.is_archived and (entry.start_lnum or 1) or (t.lnum or 1),
+    clocked and "  ⏱ 计时中" or "")
+  add_p(hdr, entry.is_archived and "InkstoneOrgDone" or state_hl_for(t.state))
+  add_p(tostring(t.title or ""), "Title")
+
   local meta_parts = {}
   if t.due then meta_parts[#meta_parts + 1] = "@due(" .. t.due .. ")" end
   if t.sched then meta_parts[#meta_parts + 1] = "@sched(" .. t.sched .. ")" end
-  if tags_s ~= "" then meta_parts[#meta_parts + 1] = tags_s end
+  if done_tag and done_tag ~= "" then meta_parts[#meta_parts + 1] = "@done(" .. done_tag .. ")" end
+  if clock_tag and clock_tag ~= "" then meta_parts[#meta_parts + 1] = "@clock(" .. clock_tag .. ")" end
+  if arch_tag and arch_tag ~= "" then meta_parts[#meta_parts + 1] = "@archived(" .. arch_tag .. ")" end
+  if src_tag and src_tag ~= "" then meta_parts[#meta_parts + 1] = "@src(" .. src_tag .. ")" end
+  if t.tags and #t.tags > 0 then meta_parts[#meta_parts + 1] = ":" .. table.concat(t.tags, ":") .. ":" end
   if #meta_parts > 0 then
-    plines[#plines + 1] = table.concat(meta_parts, "  ")
+    add_p(table.concat(meta_parts, "  "), "InkstoneOrgDate")
   end
-  local max_w = math.min(math.max(40, win_w - 4), math.max(40, vim.o.columns - 10))
+  if parent_heading and parent_heading ~= "" then
+    add_p("所属: " .. parent_heading, "Comment")
+  end
+
+  if #body > 0 then
+    local max_body_lines = 120
+    add_p(string.rep("─", 24), "FloatBorder")
+    local limit = math.min(#body, max_body_lines)
+    for i = 1, limit do
+      local bl = body[i]
+      local bhl = nil
+      if bl:match("^#+%s+") then
+        bhl = "InkstoneOrgDoing"
+      elseif bl:match("^%s*%- %[[xX]%]") then
+        bhl = "InkstoneOrgDone"
+      elseif bl:match("^%s*%- %[/%]") then
+        bhl = "InkstoneOrgDoing"
+      elseif bl:match("^%s*%- %[ %]") then
+        bhl = "InkstoneOrgTodo"
+      end
+      add_p(bl, bhl)
+    end
+    if #body > max_body_lines then
+      add_p(string.format("... (共 %d 行，按 <CR> 跳转全文)", #body), "Comment")
+    end
+  end
+
+  local max_w = math.min(math.max(44, win_w - 4), math.max(44, vim.o.columns - 10))
   local wrapped_h = 0
   for _, l in ipairs(plines) do
     wrapped_h = wrapped_h + math.max(1, math.ceil(math.max(1, vim.fn.strdisplaywidth(l)) / math.max(10, max_w)))
   end
-  local ph = math.min(math.max(2, wrapped_h), math.max(4, math.floor(vim.o.lines * 0.30)))
+  local max_h = force and math.max(6, math.floor(vim.o.lines * 0.45)) or math.max(4, math.floor(vim.o.lines * 0.28))
+  local ph = math.min(math.max(2, wrapped_h), max_h)
   local ppos = vim.api.nvim_win_get_position(agenda_state.win)
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
   local prow
   if ok_ui and type(ui.place_preview_avoiding_cursor) == "function" then
     prow, ph = ui.place_preview_avoiding_cursor(agenda_state.win, ph)
   else
-    local p_h = vim.api.nvim_win_get_height(agenda_state.win)
-    local below = ppos[1] + p_h + 2
-    prow = (below + ph + 2 <= vim.o.lines - 1) and below or math.max(1, vim.o.lines - ph - 4)
+    local cur_row = vim.api.nvim_win_get_cursor(agenda_state.win)[1]
+    local top_row = vim.fn.line("w0", agenda_state.win)
+    local cur_sr = ppos[1] + math.max(0, cur_row - top_row)
+    prow = (cur_sr + 1 + ph + 1 <= vim.o.lines - 2) and (cur_sr + 1) or math.max(0, cur_sr - ph - 2)
   end
   local pcol = math.max(0, math.min(ppos[2] + 2, vim.o.columns - max_w - 2))
 
   if not agenda_state.preview_buf or not vim.api.nvim_buf_is_valid(agenda_state.preview_buf) then
     agenda_state.preview_buf = vim.api.nvim_create_buf(false, true)
     vim.bo[agenda_state.preview_buf].bufhidden = "hide"
-    vim.b[agenda_state.preview_buf].inkstone_no_scrollbar = true
   end
   vim.bo[agenda_state.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(agenda_state.preview_buf, 0, -1, false, plines)
   vim.bo[agenda_state.preview_buf].modifiable = false
+  vim.api.nvim_buf_clear_namespace(agenda_state.preview_buf, agenda_preview_ns, 0, -1)
+  if ok_ui and type(ui.add_hl) == "function" then
+    for _, h in ipairs(phls) do
+      ui.add_hl(agenda_state.preview_buf, agenda_preview_ns, h[4], h[1], h[2], h[3])
+    end
+  end
 
+  local title = wrapped_h > ph and " 任务详情 (<M-j>/<M-k> 滚动) " or " 任务详情 "
   local cfg = {
     relative = "editor",
     width = max_w,
@@ -1683,7 +1851,7 @@ local function show_agenda_preview(force)
     border = "rounded",
     focusable = false,
     zindex = 120,
-    title = " 任务详情 ",
+    title = title,
     title_pos = "left",
   }
   if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win) then
@@ -1700,6 +1868,10 @@ local function show_agenda_preview(force)
   end
   pcall(vim.api.nvim_win_set_cursor, agenda_state.preview_win, { 1, 0 })
   agenda_state.preview_row = row
+  agenda_state.preview_forced = force == true
+  if ok_ui and type(ui.update_scrollbar) == "function" then
+    ui.update_scrollbar(agenda_state.preview_win)
+  end
   if #vim.api.nvim_list_uis() > 0 then
     pcall(vim.cmd, "redraw")
   end
@@ -1874,12 +2046,23 @@ function M.open_agenda(opts)
   end, o)
   vim.keymap.set("n", "K", function()
     local cur_row = vim.api.nvim_win_get_cursor(win)[1]
-    if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win) and agenda_state.preview_row == cur_row then
+    if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win)
+      and agenda_state.preview_row == cur_row and agenda_state.preview_forced then
       close_agenda_preview()
     else
       show_agenda_preview(true)
     end
   end, o)
+  for _, sk in ipairs({ { "<M-j>", 1 }, { "<A-j>", 1 }, { "<M-k>", -1 }, { "<A-k>", -1 } }) do
+    vim.keymap.set("n", sk[1], function()
+      if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win) then
+        local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+        if ok_ui and type(ui.page_scroll) == "function" then
+          ui.page_scroll(agenda_state.preview_win, sk[2], true)
+        end
+      end
+    end, o)
+  end
   vim.keymap.set("n", "I", function()
     local row = vim.api.nvim_win_get_cursor(win)[1]
     local entry = agenda_state.rows[row]
@@ -2065,17 +2248,22 @@ function M.open_agenda(opts)
     local tag_prefix = nil
     local tag_cands = {}
     vim.ui.input({
-      prompt = "Agenda filter (keyword / :tag1 :tag2, <Tab> 补全): ",
+      prompt = "Agenda filter (:t1 :t2=OR, :t1,:t2=AND, <Tab> 补全): ",
       default = agenda_state.filter,
       on_tab = function(inp_buf, inp_win, cur)
         local col = math.min(#cur, (inp_win and vim.api.nvim_win_is_valid(inp_win)) and vim.api.nvim_win_get_cursor(inp_win)[2] or #cur)
         local left = cur:sub(1, col)
         local right = cur:sub(col + 1)
         local pref = left:match(":([%w_%-]*)$")
+        local delim = ":"
+        if pref == nil then
+          pref = left:match(":[%w_%-,:]*[,，]([%w_%-]*)$")
+          delim = ","
+        end
         if pref == nil then return end
-        local before = left:sub(1, #left - #pref - 1)
+        local before = left:sub(1, #left - #pref - #delim)
         local used = {}
-        for t in before:gmatch(":([%w_%-]+)") do
+        for t in before:gmatch("[:,，]([%w_%-]+)") do
           used[t:lower()] = true
         end
         local matches = {}
@@ -2093,7 +2281,7 @@ function M.open_agenda(opts)
         local cands = #matches_unused > 0 and matches_unused or matches
         if #cands == 0 then return end
         if #cands == 1 then
-          local new_left = before .. ":" .. cands[1]
+          local new_left = before .. delim .. cands[1]
           local next_line = new_left .. right
           vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
           pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #new_left })
@@ -2102,7 +2290,7 @@ function M.open_agenda(opts)
         -- `#20`: Show selectable completion popup menu when multiple tags match.
         local pitems = {}
         for _, tg in ipairs(cands) do
-          pitems[#pitems + 1] = { word = tg, abbr = ":" .. tg, kind = "[Tag]" }
+          pitems[#pitems + 1] = { word = tg, abbr = delim .. tg, kind = "[Tag]" }
         end
         local start_col = #left - #pref + 1
         pcall(vim.fn.complete, start_col, pitems)

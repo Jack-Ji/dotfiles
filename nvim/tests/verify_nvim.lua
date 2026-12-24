@@ -635,6 +635,25 @@ assert_ok(cur_bot < r_bot or cur_bot > (r_bot + h_bot + 1), "preview near bottom
 pcall(vim.api.nvim_win_close, pwin_t, true)
 pcall(vim.api.nvim_buf_delete, pbuf_t, { force = true })
 
+-- #92: Short parent window places preview directly adjacent to cursor (not disconnected at panel bottom)
+do
+  local sb = vim.api.nvim_create_buf(false, true)
+  local sl = {}
+  for i = 1, 15 do sl[i] = "item " .. i end
+  vim.api.nvim_buf_set_lines(sb, 0, -1, false, sl)
+  local sw = vim.api.nvim_open_win(sb, true, {
+    relative = "editor", row = 1, col = 2, width = 40, height = 10, style = "minimal", border = "rounded",
+  })
+  vim.api.nvim_win_set_cursor(sw, { 2, 0 })
+  local sr, sh = ui_mod.place_preview_avoiding_cursor(sw, 4)
+  local sp = vim.fn.screenpos(sw, 2, 1)
+  local cur_sr = (sp and sp.row and sp.row > 0) and (sp.row - 1) or (vim.api.nvim_win_get_position(sw)[1] + 2)
+  assert_ok(sr == cur_sr + 1,
+    string.format("preview sits directly below cursor row on short panel (row=%d want=%d) (#92)", sr, cur_sr + 1))
+  pcall(vim.api.nvim_win_close, sw, true)
+  pcall(vim.api.nvim_buf_delete, sb, { force = true })
+end
+
 -- Scrollbar clamping when wrapped float buffer shrinks below prior w0 (#29)
 do
   local sbuf = vim.api.nvim_create_buf(false, true)
