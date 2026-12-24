@@ -955,6 +955,24 @@ function M.attach_panel_scroll(buf)
   vim.keymap.set("n", "<C-u>", function() M.page_scroll(0, -1, true, vim.v.count1) end, o)
 end
 
+--- Attach unified Normal-mode <M-j>/<M-k> scrolling for an associated preview/detail float (`#93`).
+---@param buf integer
+---@param get_preview_win fun(): integer|nil
+function M.attach_preview_scroll(buf, get_preview_win)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or type(get_preview_win) ~= "function" then
+    return
+  end
+  local o = { buffer = buf, silent = true, nowait = true }
+  for _, sk in ipairs({ { "<M-j>", 1 }, { "<A-j>", 1 }, { "<M-k>", -1 }, { "<A-k>", -1 } }) do
+    vim.keymap.set("n", sk[1], function()
+      local pwin = get_preview_win()
+      if pwin and vim.api.nvim_win_is_valid(pwin) then
+        M.page_scroll(pwin, sk[2], true)
+      end
+    end, o)
+  end
+end
+
 local readline_kill_ring = ""
 
 local function rl_char_to_byte(line, cidx)

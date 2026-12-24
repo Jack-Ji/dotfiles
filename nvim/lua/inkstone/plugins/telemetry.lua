@@ -3221,29 +3221,40 @@ local function stop_preview_timer()
   end
 end
 
+local panel_status_hints
+
 local function close_preview(force_unpin)
   stop_preview_timer()
   if force_unpin then
     panel.preview_pinned = false
   end
   if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) then
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.close_scrollbar) == "function" then
+      pcall(ui.close_scrollbar, panel.preview_win)
+    end
     pcall(vim.api.nvim_win_close, panel.preview_win, true)
   end
   panel.preview_win = nil
   panel.preview_row = nil
   panel.preview_sig = nil
+  if panel.buf and vim.api.nvim_buf_is_valid(panel.buf) and panel_status_hints then
+    vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
+    pcall(vim.cmd, "redrawstatus")
+  end
 end
 
 local function panel_title()
   return panel.show_archived and "Inkstone Feedback [Archived]" or "Inkstone Feedback"
 end
 
-local function panel_status_hints()
+panel_status_hints = function()
   local label = panel.show_archived and "Feedback [Archive]" or "Feedback"
   if analyzing then
     local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
     label = "Feedback " .. frame .. " 分析中"
   end
+  local preview_open = panel.preview_win ~= nil and vim.api.nvim_win_is_valid(panel.preview_win)
   local hints = panel.show_archived
     and {
       { "u", "回退" },
@@ -3266,6 +3277,14 @@ local function panel_status_hints()
       { "R", "同步" },
       { "q", "关闭" },
     }
+  if preview_open then
+    for i, h in ipairs(hints) do
+      if h[1] == "K" then
+        table.insert(hints, i + 1, { "<M-j>/<M-k>", "滚详情" })
+        break
+      end
+    end
+  end
   return {
     label = label,
     hints = hints,
@@ -3383,7 +3402,7 @@ local function show_preview_for_cursor(force, popts)
     local dw = math.max(1, vim.fn.strdisplaywidth(l))
     wrapped_h = wrapped_h + math.max(1, math.ceil(dw / math.max(10, max_w)))
   end
-  local max_h = popts.max_height or math.max(4, math.floor(vim.o.lines * 0.35))
+  local max_h = popts.max_height or (force and math.max(6, math.floor(vim.o.lines * 0.45)) or math.max(4, math.floor(vim.o.lines * 0.35)))
   local ph = math.min(math.max(2, wrapped_h), max_h)
   local ppos = vim.api.nvim_win_get_position(panel.win)
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
@@ -3435,9 +3454,17 @@ local function show_preview_for_cursor(force, popts)
     vim.wo[panel.preview_win].linebreak = false
     vim.wo[panel.preview_win].breakindent = false
   end
+  vim.w[panel.preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
   pcall(vim.api.nvim_win_set_cursor, panel.preview_win, { 1, 0 })
   panel.preview_row = row
   panel.preview_sig = sig
+  if ok_ui and type(ui.update_scrollbar) == "function" then
+    ui.update_scrollbar(panel.preview_win)
+  end
+  if panel.buf and vim.api.nvim_buf_is_valid(panel.buf) then
+    vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
+    pcall(vim.cmd, "redrawstatus")
+  end
 end
 
 local function schedule_preview()
@@ -3449,9 +3476,13 @@ local function schedule_preview()
     close_preview()
     return
   end
-  -- `#15` / `#67`: Evaluate synchronously so vertical cursor moves always trigger immediately
-  -- without racing against timers or redraws.
-  show_preview_for_cursor(false)
+  -- `#95`: Do not auto-open detail preview; close manual K preview when leaving its row.
+  if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) then
+    local cur_row = vim.api.nvim_win_get_cursor(panel.win)[1]
+    if panel.preview_row ~= cur_row then
+      close_preview()
+    end
+  end
 end
 
 local spinner_ns = vim.api.nvim_create_namespace("InkstoneTelemetrySpinner")
@@ -3556,7 +3587,7 @@ local function cycle_status(entry)
   if was_review then
     safe_notify(string.format("Confirmed & archived #%s.", tostring(item.id)), vim.log.levels.INFO)
   end
-  show_preview_for_cursor(false)
+  close_preview()
 end
 
 local function delete_entry(entry)
@@ -3611,6 +3642,9 @@ function M.open_panel()
   })
   panel.buf = buf
   panel.win = win
+  if type(ui.attach_preview_scroll) == "function" then
+    ui.attach_preview_scroll(buf, function() return panel.preview_win end)
+  end
   apply_panel_highlights(buf, hls)
   start_panel_watcher()
 
@@ -3633,7 +3667,7 @@ function M.open_panel()
       end
     end,
   })
-  vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinScrolled" }, {
+  vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
     group = wgrp,
     buffer = buf,
     callback = function()
@@ -3648,7 +3682,7 @@ function M.open_panel()
     local inp_h = tonumber(input_opts.height) or 8
     local max_ref_h = math.max(4, math.min(math.floor(vim.o.lines * 0.42), vim.o.lines - inp_h - 8))
     show_preview_for_cursor(true, {
-      title = " 原问题与完整处理记录 (<M-j>/<M-k> 滚动) ",
+      title = " 原问题与完整处理记录 ",
       max_height = max_ref_h,
       anchor_top = true,
       zindex = 130,
@@ -3699,11 +3733,7 @@ function M.open_panel()
       if type(on_submit) == "function" then
         on_submit(text)
       end
-      if panel.win and vim.api.nvim_win_is_valid(panel.win) then
-        show_preview_for_cursor(false)
-      else
-        close_preview(true)
-      end
+      close_preview(true)
     end)
   end
 

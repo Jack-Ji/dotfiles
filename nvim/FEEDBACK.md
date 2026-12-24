@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 17:50:33
-- **累计会话**：59 次（上次 AI 分析：2026-12-24 17:40:18）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 2｜已修复 124｜暂不处理 0
+- **更新时间**：2026-12-24 18:47:14
+- **累计会话**：59 次（上次 AI 分析：2026-12-24 18:41:40）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 5｜已修复 124｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
@@ -25,6 +25,15 @@
 
 - [?] `#92` [2026-12-24 17:44:20] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
   - **处理说明**：`ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
+  - **历史** [2026-12-24 17:44:20] 提出: org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
+  - **历史** [2026-12-24 17:44:20] 修复: `ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
+
+- [?] `#95` [2026-12-24 18:44:37] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
+  - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
+- [?] `#94` [2026-12-24 18:41:14] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 填写follow意见时，历史信息浮窗标题有无用的c-f/c-b提示
+  - **处理说明**：`telemetry.lua` 与 `org.lua` 为详情/参考浮窗显式设置 `vim.w[win].inkstone_scroll_hint = "<M-j>/<M-k>"` 并移除标题中的硬编码滚动提示，彻底消除 `ui.update_scrollbar()` 自动追加的无用 `<C-f>/<C-b>` 提示。
+- [?] `#93` [2026-12-24 18:39:24] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback面板中条目的详情内容过多时，支持通过M-j/M-k滚动查看；agenda的任务详情同样如此；以上操作可以作为一个基本操作体验，保持整体方案的一致性
+  - **处理说明**：`ui.lua` 新增统一复用辅助 `M.attach_preview_scroll(buf, get_preview_win)` 并接入 `telemetry.lua` 与 `org.lua`，Feedback 与 Agenda 均支持 `<M-j>/<M-k>` 钳制滚动详情浮窗、右侧滚动条与状态栏动态提示；同步更新 `DESIGN.md` 规范约定。
 
 ## 待处理 Bug
 
@@ -44,7 +53,7 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 - **AI 调用**：analyze=15 · review=0 · chat=6 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13743ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=51 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng`×6、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
+- **高频未匹配 `<Space>` 组合**：`<Space>ng`×7、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
 - **模块错误分布**：`ui`×35、`core`×21、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
 - **高频功能使用**：`ai_chat`×35、`ai_list`×8
 

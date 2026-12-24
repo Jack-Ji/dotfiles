@@ -437,35 +437,62 @@ end
 local target_r = find_row_in(pb2, "非常长的体验笔记内容")
 check(pw2 ~= nil and target_r ~= nil, "opened feedback panel with long review note")
 if pw2 and target_r then
-  -- Test vertical cursor movement triggers auto-preview (#67) and avoids cursor row (#68)
+  -- #95: Moving cursor onto long note does NOT auto-open preview; K opens it explicitly
   vim.api.nvim_win_set_cursor(pw2, { 1, 0 })
   vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
   vim.cmd("doautocmd CursorMoved")
-  local got_pv = vim.wait(400, function() return tel._preview_win() ~= nil end, 20)
-  check(got_pv, "moving vertically onto long note auto-triggered preview float (#67)")
+  vim.wait(120, function() return false end)
+  check(tel._preview_win() == nil, "moving cursor onto long note does NOT auto-open preview (#95)")
+
+  vim.api.nvim_feedkeys("K", "tx", false)
   local pv = tel._preview_win()
+  check(pv ~= nil and vim.api.nvim_win_is_valid(pv), "pressing K opens detail preview float (#95)")
   if pv and vim.api.nvim_win_is_valid(pv) then
     local pv_pos = vim.api.nvim_win_get_position(pv)
     local pv_h = vim.api.nvim_win_get_height(pv)
     local pw_pos = vim.api.nvim_win_get_position(pw2)
-    local cur_sr = pw_pos[1] + (target_r - vim.fn.line("w0", pw2))
+    local sp = vim.fn.screenpos(pw2, target_r, 1)
+    local cur_sr = (sp and sp.row and sp.row > 0) and (sp.row - 1) or (pw_pos[1] + 1 + (target_r - vim.fn.line("w0", pw2)))
     check(cur_sr < pv_pos[1] or cur_sr > (pv_pos[1] + pv_h + 1),
-      "auto preview float does not cover cursor screen row (#68)")
+      "K detail preview float does not cover cursor screen row (#68/#92)")
+    check(vim.w[pv].inkstone_scroll_hint == "<M-j>/<M-k>",
+      "K detail preview float uses <M-j>/<M-k> scroll hint (#93/#94)")
+    local mj_map = vim.fn.maparg("<M-j>", "n", false, true)
+    local mk_map = vim.fn.maparg("<M-k>", "n", false, true)
+    check(mj_map ~= nil and mj_map.buffer == 1 and mk_map ~= nil and mk_map.buffer == 1,
+      "Feedback panel binds <M-j>/<M-k> for scrolling detail float (#93)")
   end
 
-  -- Test follow-up input pins original issue + resolution preview (#5/#66)
+  -- Moving to a different row closes manual K preview (#95)
+  vim.api.nvim_win_set_cursor(pw2, { 1, 0 })
+  vim.cmd("doautocmd CursorMoved")
+  check(tel._preview_win() == nil, "moving cursor to another row closes K preview (#95)")
+  vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
+
+  -- Test follow-up input pins original issue + resolution preview (#5/#66) without <C-f>/<C-b> hint (#94)
   vim.api.nvim_feedkeys("f", "tx", false)
   vim.wait(100, function() return tel._preview_pinned() end, 10)
   local pv_pinned = tel._preview_win()
   local pv_txt = ""
+  local pv_title = ""
   if pv_pinned and vim.api.nvim_win_is_valid(pv_pinned) then
     pv_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(pv_pinned), 0, -1, false), "\n")
+    local cfg = vim.api.nvim_win_get_config(pv_pinned)
+    if type(cfg.title) == "string" then
+      pv_title = cfg.title
+    elseif type(cfg.title) == "table" then
+      local parts = {}
+      for _, ch in ipairs(cfg.title) do parts[#parts + 1] = type(ch) == "table" and (ch[1] or "") or tostring(ch) end
+      pv_title = table.concat(parts, "")
+    end
   end
   check(tel._preview_pinned() and pv_pinned ~= nil and pv_txt:find("已修复长笔记自动预览与位置避让", 1, true) ~= nil,
     "pressing f pins reference preview showing original issue and resolution (#5/#66)")
+  check(pv_pinned ~= nil and vim.w[pv_pinned].inkstone_scroll_hint == "<M-j>/<M-k>" and pv_title:find("<C-f>/<C-b>", 1, true) == nil,
+    "follow-up reference float omits spurious <C-f>/<C-b> hint (#94, title=" .. vim.inspect(pv_title) .. ")")
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
   vim.wait(100, function() return not tel._preview_pinned() end, 10)
-  check(not tel._preview_pinned(), "cancelling follow-up input unpins preview")
+  check(not tel._preview_pinned() and tel._preview_win() == nil, "cancelling follow-up input unpins and closes preview (#95)")
 
   -- Test spinner updates purely via extmark without bumping changedtick or moving cursor (#15/#69)
   vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })

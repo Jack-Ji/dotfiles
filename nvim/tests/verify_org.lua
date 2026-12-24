@@ -774,6 +774,12 @@ if drow then
     local fh = vim.api.nvim_win_get_height(pw)
     check(fpos[1] == cur_sr + 1 or (fpos[1] + fh + 2) == cur_sr,
       string.format("Agenda K detail float is adjacent to cursor row (float=%d h=%d cur_sr=%d) (#92)", fpos[1], fh, cur_sr))
+    check(vim.w[pw].inkstone_scroll_hint == "<M-j>/<M-k>",
+      "Agenda K detail float sets <M-j>/<M-k> scroll hint (#93/#94)")
+    local mj_map = vim.fn.maparg("<M-j>", "n", false, true)
+    local mk_map = vim.fn.maparg("<M-k>", "n", false, true)
+    check(mj_map ~= nil and mj_map.buffer == 1 and mk_map ~= nil and mk_map.buffer == 1,
+      "Agenda binds <M-j>/<M-k> via ui.attach_preview_scroll (#93)")
   end
   vim.api.nvim_feedkeys("K", "tx", false)
   check(org._agenda_preview_win() == nil, "pressing K again closes forced task detail float (#92)")

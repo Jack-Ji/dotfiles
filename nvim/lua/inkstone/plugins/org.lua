@@ -1840,7 +1840,6 @@ local function show_agenda_preview(force)
     end
   end
 
-  local title = wrapped_h > ph and " 任务详情 (<M-j>/<M-k> 滚动) " or " 任务详情 "
   local cfg = {
     relative = "editor",
     width = max_w,
@@ -1851,7 +1850,7 @@ local function show_agenda_preview(force)
     border = "rounded",
     focusable = false,
     zindex = 120,
-    title = title,
+    title = " 任务详情 ",
     title_pos = "left",
   }
   if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win) then
@@ -1866,6 +1865,7 @@ local function show_agenda_preview(force)
     vim.wo[agenda_state.preview_win].linebreak = false
     vim.wo[agenda_state.preview_win].breakindent = false
   end
+  vim.w[agenda_state.preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
   pcall(vim.api.nvim_win_set_cursor, agenda_state.preview_win, { 1, 0 })
   agenda_state.preview_row = row
   agenda_state.preview_forced = force == true
@@ -2053,15 +2053,9 @@ function M.open_agenda(opts)
       show_agenda_preview(true)
     end
   end, o)
-  for _, sk in ipairs({ { "<M-j>", 1 }, { "<A-j>", 1 }, { "<M-k>", -1 }, { "<A-k>", -1 } }) do
-    vim.keymap.set("n", sk[1], function()
-      if agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win) then
-        local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
-        if ok_ui and type(ui.page_scroll) == "function" then
-          ui.page_scroll(agenda_state.preview_win, sk[2], true)
-        end
-      end
-    end, o)
+  local ok_ui_ps, ui_ps = pcall(require, "inkstone.plugins.ui")
+  if ok_ui_ps and type(ui_ps.attach_preview_scroll) == "function" then
+    ui_ps.attach_preview_scroll(buf, function() return agenda_state.preview_win end)
   end
   vim.keymap.set("n", "I", function()
     local row = vim.api.nvim_win_get_cursor(win)[1]
