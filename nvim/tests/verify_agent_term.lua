@@ -237,14 +237,40 @@ if code_win then
     string.format(":InkstoneDev <C-f> clamps topline without blank tail (top=%d max=%d bot=%d tot=%d) (#89)",
       d_top, max_d_top, d_bot, tot_d))
 
-  -- #100: Terminal-mode <C-p>/<C-n> prompt history mappings and statusline hints
-  local cp_t, cn_t
+  -- #100: Terminal-mode <C-\><C-n>, <C-\><C-o>, <C-h>, <M-q>, and <C-p>/<C-n> noremap specs + helper behavior
+  local cn_esc_t, co_esc_t, ch_t, mq_t, cp_t, cn_t
   vim.api.nvim_buf_call(b2, function()
+    cn_esc_t = vim.fn.maparg("<C-\\><C-n>", "t", false, true)
+    co_esc_t = vim.fn.maparg("<C-\\><C-o>", "t", false, true)
+    ch_t = vim.fn.maparg("<C-h>", "t", false, true)
+    mq_t = vim.fn.maparg("<M-q>", "t", false, true)
     cp_t = vim.fn.maparg("<C-p>", "t", false, true)
     cn_t = vim.fn.maparg("<C-n>", "t", false, true)
   end)
-  check(cp_t ~= nil and type(cp_t.callback) == "function" and cn_t ~= nil and type(cn_t.callback) == "function",
-    ":InkstoneDev maps Terminal-mode <C-p>/<C-n> for Bash-style history (#100)")
+  check(cn_esc_t ~= nil and cn_esc_t.rhs == "<C-\\><C-n>" and cn_esc_t.noremap == 1 and cn_esc_t.buffer == 1
+    and co_esc_t ~= nil and co_esc_t.rhs == "<C-\\><C-o>" and co_esc_t.noremap == 1 and co_esc_t.buffer == 1,
+    ":InkstoneDev preserves <C-\\><C-n> and <C-\\><C-o> as buffer-local noremap t-mode escapes")
+  check(cp_t ~= nil and cp_t.rhs == "<Up>" and cp_t.noremap == 1 and cp_t.buffer == 1
+    and cn_t ~= nil and cn_t.rhs == "<Down>" and cn_t.noremap == 1 and cn_t.buffer == 1,
+    ":InkstoneDev maps <C-p>/<C-n> to native <Up>/<Down> noremap in t-mode (#100)")
+  check(ch_t ~= nil and type(ch_t.rhs) == "string" and ch_t.rhs:sub(1, 14) == "<C-\\><C-n><Cmd"
+      and ch_t.rhs:find("_leave_to_left", 1, true) ~= nil and ch_t.noremap == 1 and ch_t.buffer == 1
+    and mq_t ~= nil and type(mq_t.rhs) == "string" and mq_t.rhs:sub(1, 14) == "<C-\\><C-n><Cmd"
+      and mq_t.rhs:find("hide", 1, true) ~= nil and mq_t.noremap == 1 and mq_t.buffer == 1,
+    ":InkstoneDev maps <C-h> and <M-q> via clean <C-\\><C-n><Cmd> noremap RHS")
+
+  vim.api.nvim_set_current_win(w2)
+  agent_term._leave_to_left()
+  check(vim.api.nvim_get_current_win() ~= w2 and agent_term._state().follow == true,
+    ":InkstoneDev _leave_to_left() focuses left window and keeps follow=true")
+
+  -- Verify resolve_term_win() + hide() recovers even if term_state.win was cleared
+  _G._inkstone_agent_term_state.win = nil
+  agent_term.hide()
+  check(not vim.api.nvim_win_is_valid(w2) and agent_term._state().win == nil,
+    ":InkstoneDev hide() closes drawer window via bufwinid fallback when term_state.win is nil")
+  _, w2 = agent_term.open({ enter = false })
+
   local th = agent_term.statusline_hints("t")
   local has_hist_hint = false
   for _, h in ipairs(th.hints or {}) do

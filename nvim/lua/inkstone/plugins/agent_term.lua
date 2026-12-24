@@ -138,6 +138,20 @@ local function is_buf_valid()
   return term_state.buf ~= nil and vim.api.nvim_buf_is_valid(term_state.buf)
 end
 
+local function resolve_term_win()
+  if term_state.win ~= nil and vim.api.nvim_win_is_valid(term_state.win) then
+    return term_state.win
+  end
+  if is_buf_valid() then
+    local bw = vim.fn.bufwinid(term_state.buf)
+    if bw and bw ~= -1 and vim.api.nvim_win_is_valid(bw) then
+      term_state.win = bw
+      return bw
+    end
+  end
+  return nil
+end
+
 local function buf_content_sig(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return ""
@@ -286,26 +300,14 @@ local function setup_term_buf(buf)
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "inkstone_agent_term"
   local o = { buffer = buf, silent = true, nowait = true }
-  vim.keymap.set("t", "<C-h>", function()
-    local keys = vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true)
-    vim.api.nvim_feedkeys(keys, "nx", false)
-    term_state.in_term_mode = false
-    record_input_anchor(buf)
-    term_state.follow = true
-    snap_to_bottom()
-    pcall(vim.cmd, "wincmd h")
-  end, o)
-  vim.keymap.set("t", "<M-q>", function()
-    vim.cmd("stopinsert")
-    M.hide()
-  end, o)
-  -- `#100`: Bash-style <C-p>/<C-n> prompt history navigation in live agy CLI TUI.
-  vim.keymap.set("t", "<C-p>", function()
-    if is_job_alive() then pcall(vim.fn.chansend, term_state.job_id, "\x1b[A") end
-  end, o)
-  vim.keymap.set("t", "<C-n>", function()
-    if is_job_alive() then pcall(vim.fn.chansend, term_state.job_id, "\x1b[B") end
-  end, o)
+  -- Explicitly preserve native terminal escapes so t-mode <C-n> never intercepts <C-\><C-n>.
+  vim.keymap.set("t", "<C-\\><C-n>", "<C-\\><C-n>", o)
+  vim.keymap.set("t", "<C-\\><C-o>", "<C-\\><C-o>", o)
+  vim.keymap.set("t", "<C-h>", "<C-\\><C-n><Cmd>lua require('inkstone.plugins.agent_term')._leave_to_left()<CR>", o)
+  vim.keymap.set("t", "<M-q>", "<C-\\><C-n><Cmd>lua require('inkstone.plugins.agent_term').hide()<CR>", o)
+  -- `#100`: Bash-style <C-p>/<C-n> via native arrow keys so libvterm translates DECCKM/Kitty modes.
+  vim.keymap.set("t", "<C-p>", "<Up>", o)
+  vim.keymap.set("t", "<C-n>", "<Down>", o)
   vim.keymap.set("n", "q", M.hide, o)
   vim.keymap.set("n", "<M-q>", M.hide, o)
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
@@ -472,13 +474,24 @@ local function start_term_in_buf(buf, cmd, cwd)
   return vim.fn.jobstart(cmd, job_opts)
 end
 
+function M._leave_to_left()
+  term_state.in_term_mode = false
+  if is_buf_valid() then
+    record_input_anchor(term_state.buf)
+  end
+  term_state.follow = true
+  snap_to_bottom()
+  pcall(vim.cmd, "wincmd h")
+end
+
 function M.hide()
   if is_buf_valid() then
     term_state.hidden_sig = buf_content_sig(term_state.buf)
   end
   stop_notify_timer()
-  if is_win_open() then
-    pcall(vim.api.nvim_win_close, term_state.win, true)
+  local win = resolve_term_win()
+  if win then
+    pcall(vim.api.nvim_win_close, win, true)
   end
   term_state.win = nil
 end
@@ -529,9 +542,10 @@ function M.open(opts)
 
   if not need_restart then
     clear_unread_reply()
-    if is_win_open() then
+    local cur_win = resolve_term_win()
+    if cur_win then
       if enter then
-        vim.api.nvim_set_current_win(term_state.win)
+        vim.api.nvim_set_current_win(cur_win)
         if #vim.api.nvim_list_uis() > 0 then
           pcall(vim.cmd, "startinsert")
         end
@@ -809,6 +823,7 @@ end
 function M.setup()
   -- Re-attach buffer keymaps and follow hooks when hot-reloading over a live drawer.
   if is_buf_valid() then
+    resolve_term_win()
     setup_term_buf(term_state.buf)
   end
 
