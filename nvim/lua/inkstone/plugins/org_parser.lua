@@ -1179,8 +1179,18 @@ end
 ---@param col0 integer  0-indexed
 ---@param dir integer   1 = next cell, -1 = previous cell
 ---@return string[] new_lines, integer target_lnum, integer target_col0, boolean changed
-function M.table_cell_step(lines, lnum, col0, dir)
+--- Move to the next/previous cell in a Markdown table.
+--- By default (`extend_col = true`), Insert `<Tab>` past the last column extends a new column.
+--- With `extend_col = false` (Normal mode `#101`), `<Tab>`/`<S-Tab>` wraps across non-separator rows without mutating columns.
+---@param lines string[]
+---@param lnum integer 1-indexed
+---@param col0 integer 0-indexed
+---@param dir integer 1 or -1
+---@param opts table|nil { extend_col = boolean|nil }
+function M.table_cell_step(lines, lnum, col0, dir, opts)
   dir = dir or 1
+  opts = opts or {}
+  local extend_col = opts.extend_col ~= false
   local cur_line = lines[lnum] or ""
   if not M.is_table_line(cur_line) then
     return lines, lnum, col0, false
@@ -1205,6 +1215,20 @@ function M.table_cell_step(lines, lnum, col0, dir)
     end
     return pos
   end
+  local function step_data_row(from, step)
+    local span = e - s + 1
+    if span <= 1 then return from end
+    local r = from
+    for _ = 1, span do
+      r = r + step
+      if r > e then r = s end
+      if r < s then r = e end
+      if not M.is_table_sep_line(lines[r]) then
+        return r
+      end
+    end
+    return from
+  end
 
   local pipes = pipe_positions(cur_line)
   local cur_cell = 1
@@ -1219,26 +1243,33 @@ function M.table_cell_step(lines, lnum, col0, dir)
   end
   local max_cells = count_cells(cur_line)
   local target_cell = cur_cell + dir
+  local target_lnum = lnum
 
   local working = vim.deepcopy(lines)
   local changed = false
   if dir > 0 and target_cell > max_cells then
-    -- Extend every row in the table with one new column.
-    for r = s, e do
-      local trimmed = working[r]:gsub("%s+$", "")
-      if trimmed:match("^|%s*[-: |]+%s*|$") then
-        working[r] = trimmed .. " --- |"
-      else
-        working[r] = trimmed .. "     |"
+    if extend_col then
+      -- Extend every row in the table with one new column.
+      for r = s, e do
+        local trimmed = working[r]:gsub("%s+$", "")
+        if trimmed:match("^|%s*[-: |]+%s*|$") then
+          working[r] = trimmed .. " --- |"
+        else
+          working[r] = trimmed .. "     |"
+        end
       end
+      changed = true
+      target_cell = max_cells + 1
+    else
+      target_lnum = step_data_row(lnum, 1)
+      target_cell = 1
     end
-    changed = true
-    target_cell = max_cells + 1
-  elseif target_cell < 1 then
-    target_cell = 1
+  elseif dir < 0 and target_cell < 1 then
+    target_lnum = step_data_row(lnum, -1)
+    target_cell = count_cells(working[target_lnum] or cur_line)
   end
 
-  local fs, fe, fblock = M.format_table(working, lnum)
+  local fs, fe, fblock = M.format_table(working, target_lnum)
   if fs and fe and fblock then
     for i = fs, fe do
       local new_row = fblock[i - fs + 1]
@@ -1248,13 +1279,13 @@ function M.table_cell_step(lines, lnum, col0, dir)
       end
     end
   end
-  local new_pipes = pipe_positions(working[lnum] or "")
+  local new_pipes = pipe_positions(working[target_lnum] or "")
   local target_col0 = 0
   if new_pipes[target_cell] then
     -- Land right after `| ` (1-based pipe + 2 -> 0-based pipe + 1).
-    target_col0 = math.min(#(working[lnum] or ""), new_pipes[target_cell] + 1)
+    target_col0 = math.min(#(working[target_lnum] or ""), new_pipes[target_cell] + 1)
   end
-  return working, lnum, target_col0, changed
+  return working, target_lnum, target_col0, changed
 end
 
 --- Return supported date candidates matching `resolve_date_input()` (`#17` / `#28`).

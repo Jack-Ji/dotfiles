@@ -532,6 +532,33 @@ check(parser.smart_newline_template("- [ ] hello") == "- [ ] "
 local tbl_out, _, tbl_col, tbl_ch = parser.table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
 check(tbl_ch and select(2, tbl_out[3]:gsub("|", "")) == 4 and tbl_col > 0,
   "org_parser.table_cell_step formatted and added column past last cell (#27)")
+-- #101: Normal-mode table <Tab>/<S-Tab> wraps across non-separator rows without extending columns
+do
+  local t3 = { "| a   | b   |", "| --- | --- |", "| 1   | 2   |", "| 3   | 4   |" }
+  local o1, r1, c1 = parser.table_cell_step(t3, 1, 7, 1, { extend_col = false })
+  check(r1 == 3 and c1 == 2 and select(2, o1[1]:gsub("|", "")) == 3,
+    string.format("Normal <Tab> from header last col skips sep to row 3 cell 1 without adding col (r=%d c=%d) (#101)", r1, c1))
+  local o2, r2, c2 = parser.table_cell_step(t3, 3, 7, 1, { extend_col = false })
+  check(r2 == 4 and c2 == 2 and select(2, o2[3]:gsub("|", "")) == 3,
+    string.format("Normal <Tab> from row 3 last col moves to row 4 cell 1 (r=%d c=%d) (#101)", r2, c2))
+  local o3, r3, c3 = parser.table_cell_step(t3, 4, 7, 1, { extend_col = false })
+  check(r3 == 1 and c3 == 2 and select(2, o3[4]:gsub("|", "")) == 3,
+    string.format("Normal <Tab> from last row last col wraps to row 1 cell 1 (r=%d c=%d) (#101)", r3, c3))
+  local o4, r4, c4 = parser.table_cell_step(t3, 3, 2, -1, { extend_col = false })
+  check(r4 == 1 and c4 > 5 and select(2, o4[1]:gsub("|", "")) == 3,
+    string.format("Normal <S-Tab> from row 3 cell 1 skips sep to row 1 last col (r=%d c=%d) (#101)", r4, c4))
+
+  local nf = notes_dir .. "/normal_tab_tbl.md"
+  vim.fn.writefile({ "| a   | b   |", "| --- | --- |", "| 1   | 2   |", "| 3   | 4   |" }, nf)
+  vim.cmd("edit! " .. vim.fn.fnameescape(nf))
+  vim.api.nvim_win_set_cursor(0, { 3, 7 })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+  local npos = vim.api.nvim_win_get_cursor(0)
+  local nline = vim.api.nvim_buf_get_lines(0, 2, 3, false)[1] or ""
+  check(npos[1] == 4 and npos[2] == 2 and select(2, nline:gsub("|", "")) == 3,
+    string.format("Real Normal <Tab> on last col moved to next row cell 1 without adding col (pos=%d:%d line=%s) (#101)",
+      npos[1], npos[2], vim.inspect(nline)))
+end
 local dcands = parser.date_candidates("to")
 check(vim.tbl_contains(dcands, "today") and vim.tbl_contains(dcands, "tomorrow")
   and not vim.tbl_contains(parser.date_candidates(""), "+1m"),

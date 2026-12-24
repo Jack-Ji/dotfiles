@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 19:41:14
+- **更新时间**：2026-12-24 19:50:08
 - **累计会话**：59 次（上次 AI 分析：2026-12-24 19:15:04）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 5｜已修复 128｜暂不处理 0
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 6｜已修复 128｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
@@ -27,12 +27,20 @@
     - 处理 [2026-12-24 19:25:00]：`org.lua` `matches_agenda_filter()` 统一关键词与 `:tag` 的逻辑语义：空格分隔为 OR，逗号（含全角 `，` 与两侧空格）为 AND（如 `:work,deploy :personal,review`）；自动补全收敛到 `:` 触发以免打断逗号后的普通关键词输入。
 - **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 19:25:00
 
+- [?] `#101` [2026-12-24 19:50:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 当光标位于表格中且处于normal模式时，tab按键会移往下一个cell，哪怕位于最后一列
+  - **处理说明**：`org_parser.table_cell_step()` 新增 `opts.extend_col`（默认 `true` 保留 Insert `<Tab>` 新增列）；`org.lua` Normal 模式 `<Tab>`/`<S-Tab>` 传 `{ extend_col = false }`，位于最后一列时自动跳过分隔行并换行至下一行首格（末行循环至表头首格），不新增列。
 - [?] `#100` [2026-12-24 19:38:56] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
   - **处理说明**：`ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
+  - **历史** [2026-12-24 19:38:56] 提出: ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
+  - **历史** [2026-12-24 19:38:56] 修复: `ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
 - [?] `#99` [2026-12-24 19:34:47] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
   - **处理说明**：`colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
+  - **历史** [2026-12-24 19:34:47] 提出: agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
+  - **历史** [2026-12-24 19:34:47] 修复: `colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
 - [?] `#98` [2026-12-24 19:32:10] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
   - **处理说明**：`org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
+  - **历史** [2026-12-24 19:32:10] 提出: 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
+  - **历史** [2026-12-24 19:32:10] 修复: `org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
 - [?] `#95` [2026-12-24 18:44:37] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
   - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
   - **追问** [x] #F1 [2026-12-24 19:00:39] 本情况下，在详情的末尾不用再提示归档、提出意见的按键说明（不适用）；此外敲击esc可用于消除详情弹窗，而不是直接退出feedback面板（agenda同样使用该情况）
@@ -61,7 +69,7 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=51 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng`×7、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`ui`×35、`core`×24、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
+- **模块错误分布**：`ui`×35、`core`×25、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
 - **高频功能使用**：`ai_chat`×35、`ai_list`×8
 
 ## 已处理 / 暂不处理归档

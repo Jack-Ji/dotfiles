@@ -3211,11 +3211,11 @@ local function attach_markdown_buffer(bufnr)
     vim.wo[win].foldlevel = fold_overview_level
   end
 
-  local function step_table_cursor(dir)
+  local function step_table_cursor(dir, opts)
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local col0 = vim.api.nvim_win_get_cursor(0)[2]
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    local nl, tl, tc, changed = org_parser.table_cell_step(lines, row, col0, dir)
+    local nl, tl, tc, changed = org_parser.table_cell_step(lines, row, col0, dir, opts)
     if changed then
       vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, nl)
     end
@@ -3224,11 +3224,12 @@ local function attach_markdown_buffer(bufnr)
 
   local o = { buffer = bufnr, silent = true, nowait = true }
   -- `#53` & `#27`: NEVER hijack <C-i> on non-table lines!
+  -- `#101`: Normal <Tab> moves across cells/rows without extending a new column.
   vim.keymap.set("n", "<Tab>", function()
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
     if org_parser.is_table_line(cur) then
-      step_table_cursor(1)
+      step_table_cursor(1, { extend_col = false })
     else
       local keys = vim.api.nvim_replace_termcodes("<C-i>zz", true, false, true)
       vim.api.nvim_feedkeys(keys, "n", false)
@@ -3270,7 +3271,7 @@ local function attach_markdown_buffer(bufnr)
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
     if org_parser.is_table_line(cur) then
-      step_table_cursor(-1)
+      step_table_cursor(-1, { extend_col = false })
       return
     end
     if fold_overview_level == 99 then fold_overview_level = 0
@@ -3283,7 +3284,7 @@ local function attach_markdown_buffer(bufnr)
     local pos = vim.api.nvim_win_get_cursor(0)
     local cur = vim.api.nvim_buf_get_lines(bufnr, pos[1] - 1, pos[1], false)[1] or ""
     if org_parser.is_table_line(cur) then
-      step_table_cursor(1)
+      step_table_cursor(1, { extend_col = true })
       return
     end
     -- `#29`: Tag completion when typing `:prefix` in markdown Insert mode.
@@ -3309,7 +3310,7 @@ local function attach_markdown_buffer(bufnr)
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
     if org_parser.is_table_line(cur) then
-      step_table_cursor(-1)
+      step_table_cursor(-1, { extend_col = false })
     else
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true), "n", false)
     end
