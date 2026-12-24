@@ -2,74 +2,39 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 14:34:12
-- **累计会话**：55 次（上次 AI 分析：2026-12-24 14:34）
-- **修复进度**：待处理 4（Bug 1 · 改进 2 · 笔记 1）｜待确认 44｜已修复 53｜暂不处理 0
+- **更新时间**：2026-12-24 15:53:24
+- **累计会话**：58 次（上次 AI 分析：2026-12-24 15:53）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 40｜已修复 62｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
 
-### [?] #29 [P1] `ui` 浮窗滚动条在 buffer 缩减时未钳制 w0，易触发 E315 ml_get 错误
-- **依据**：recent_events: 'v:errmsg: E315: ml_get: Invalid lnum: 6'（level=error, count=2, ts=1798093708, module=core，发生在 14:02 批量修复之后）
-- **原因分析**：ui.lua 的 visual_line_metrics() 在 wrap=true 时直接将 top_line - 2（来自 vim.fn.line('w0', win)）作为 end_row 传入 vim.api.nvim_win_text_height(win, { start_row = 0, end_row = top_line - 2 })，未按 vim.api.nvim_buf_line_count(buf) - 1 做边界钳制；当浮窗内容行数骤减但 w0 仍停留在旧行号时，底层仍可能产生 E315 ml_get 并写入 v:errmsg。同时 telemetry.lua 的 show_preview_for_cursor() 在 CursorMoved 内同步调用 vim.cmd('redraw')，放大了...
-- **建议方案**：1) 在 ui.lua 的 visual_line_metrics() 中获取 line_count 并严格钳制 top_line 与 end_row = math.min(top_line - 2, line_count - 1)，空 buffer 或 end_row < 0 时直接跳过文本高度查询；2) 在 telemetry.lua 的 refresh_panel() 中于 nvim_buf_set_lines() 后确保光标合法且将 show_preview_for_cursor() 的同步 redraw 改为 vim.schedule 或仅在几何变化时触发。
-- **处理说明**：`ui.lua` 的 `visual_line_metrics()` 校验 `buf` 有效性与 `line_count > 0`，钳制 `top_line` 及 `end_row = math.min(top_line - 2, line_count - 1)` 仅在 `end_row >= 0` 时调用 `nvim_win_text_height()`；`telemetry.lua` `show_preview_for_cursor()` 移除 `CursorMoved` 内同步 `vim.cmd('redraw')`。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:34
+### [?] #27 [P1] `telemetry` AI 诊断与修复确认未关联 Notes，导致待确认条目大量重复
+- **依据**：Note #80（'feedback: 经AI分析后，部分bug/improve项目与notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目'）；FEEDBACK.md 当前 ## 待确认验收 含 42 条记录，存在大量同源成对条目（如 #8/#77、#9/#75、#10/#76、#13/#71/#72、...
+- **原因分析**：telemetry.lua 的 build_diagnostic_prompt() 同时下发 open_notes 与含 review 状态的 existing_insights，但提示词仅要求跳过 done/wontfix，未约束避免与 open_notes 或 review 条目重复，也未提供 note_ids 关联字段；merge_insights() 仅按 kind|module|title 精确去重，无法关联用户笔记；mark_review() 与 export_markdown() 将 insight 与 note 独立渲染为 [?]，导致同一修复生成多条冗余确认项。
+- **建议方案**：1) 在 build_diagnostic_prompt() 明确要求跳过 review/done/wontfix，且不要为已存在于 open_notes 的问题创建重复 insight（如需整合，增加可选 related_note_ids 字段）；2) 在 state.insights 支持 related_note_ids，在 merge_insights()/mark_review()/archive 流转时同步归档或折叠关联笔记，仅在 ## 待确认验收 展示一条主记录并附注来源 #note；3) 补充对应去重约定到诊断/修复流程。
+- **处理说明**：`telemetry.lua` 新增 `related_note_ids` 关联与去重：诊断提示词要求跳过 `review`/`done`/`wontfix` 并用 `related_note_ids` 关联开放笔记；`M.mark_review()` 与归档流转会自动将关联笔记置为 `done`（`已合并至 #<id>`），`export_markdown()` 与面板同步折叠重复 `[?]` 笔记并持久化 `- **关联笔记**：`。
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:34
 
-### [?] #28 [P1] `telemetry` notify 钩子将 WARN 校验提示误记为 core 错误并污染计数
-- **依据**：module_errors.core=19；recent_events 中 level=error、module=core 包含两条正常校验警告：'[Org] 当前行不是待办任务，请将光标移到 TODO/复选框行后再开始计时' (ts=1798089649) 与 '[Org] invalid date (use YYYY-MM-DD, today, tomorrow, +3d, +1w, or empty to clear)' (t...
-- **原因分析**：telemetry.lua 的 install_notify_hook() 拦截所有 level >= vim.log.levels.WARN 的通知并一律调用 M.record_error()，硬编码写入 level='error'、kind='error' 并累加 module_errors 与 new_errors_since；同时 infer_module() 未识别 [Org]/[Org Sync]/org/cursor/ui/telemetry 等模块标识，导致大量 Org 用户输入提示被错误计入 core，虚高错误数并误触发自动诊断。
-- **建议方案**：1) install_notify_hook() 按级别分流：仅 ERROR 调用 record_error() 计入 module_errors 与 new_errors_since，WARN 仅记为低权重 friction 或忽略明确的输入校验提示；2) 扩展 infer_module()，优先解析消息前缀（如 [Org]/[Org Sync] -> org/org_sync）并补齐 cursor、ui、telemetry、picker 等关键字映射。
-- **处理说明**：`telemetry.lua` `install_notify_hook()` 将 `ERROR` 与 `WARN` 分流（仅 `ERROR` 计入 `module_errors` / `new_errors_since`，`WARN` 记为 `notify_warn` friction）；扩展 `infer_module()` 优先识别 `inkstone/plugins|core/*.lua` 帧路径、`[Org]`/`[Org Sync]`/`[Feedback]` 等前缀及更多模块关键字，并新增运行期 `:messages` + `v:errmsg` 增量轮询与去重。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:34
+### [?] #31 [P2] `keymaps` 高频未匹配组合 <Space>ng 缺少相似入口引导提示
+- **依据**：stats.unmatched_leaders['<Space>ng']=4（recent_events 中 ts=1798087560 近期连续出现 3 次）；同时存在 '<Space>n|'=3
+- **原因分析**：org.lua 的 <leader>n* 命名空间下并无 <leader>ng（全文搜索为 <leader>fn / <leader>fg，Git 同步为 <leader>ns，Git 状态为 <leader>gg）；keymaps.lua 的 on_leader_unmatched() 仅输出通用的 '[Leader] 未匹配的快捷键: <Space>ng'，未能提示相近的有效入口，导致用户重复误按。
+- **建议方案**：遵循入口正交原则不新增重复别名，在 keymaps.lua 的 on_leader_unmatched() 中为高频误按组合增加轻量上下文建议映射（例如 <Space>ng 提示 '<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>ns 同步 / <leader>gg Git 状态'）。
+- **处理说明**：`keymaps.lua` 新增 `UNMATCHED_LEADER_HINTS` 与 `M._leader_hint()`，未匹配时对 `<Space>ng`、`<Space>n|`、`<Space>ag`、`<Space>ao`、`<Space>ni`、`<Space>nU` 给出相近有效入口提示而不新增冗余别名。
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:34
 
-### [?] #10 [P0] `org` <leader>nU 归档撤销在未匹配源记录时仍重复插入原文
-- **依据**：Note #76: 'org: <leader>nU功能存在问题，同一次归档可以反复多次回退'
-- **原因分析**：org.lua 的 unarchive_last() 虽然会从 archive_undo_stack pop 记录，但在 archive.md 中未找到匹配标题（rem_s/rem_e 为 nil）时，仍会继续执行后续分支把 rec.orig_lines 无条件插回源 buffer；再叠加 Note #75 中 Agenda 归档不刷新界面导致用户容易在同一位置重复触发归档压入多条相同记录，表现为同一次归档可反复回退并产生重复任务。
-- **建议方案**：1) 在 unarchive_last() 中仅当确认从 archive.md 成功移除对应块（rem_s and rem_e）时才写回源文件，否则提示归档记录已不存在并中止；2) 修复 Note #75 防止重复归档入栈；3) archive_block_from_file 写入 archive.md 时确保去重或持久化标记，必要时在撤销后立即刷新目标与当前 buffer。
-- **处理说明**：`org.lua` `unarchive_last()` 改为仅当在 `archive.md` 实际命中并移除归档记录后才写回源 buffer，否则提示跳过重复回退。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
+### [?] #30 [P2] `ui` Keymaps 速查表未同步 Org 折叠与计时快捷键变更
+- **依据**：ui.lua keymap_sections() 仍展示 '<leader>ni / no'（全局分组）与 'md: <M-z>/za fold'，与 org.lua 当前实现不一致（已移除 <M-z>，<leader>no 为全局键而 <leader>ni 仅限 markdown buffer）
+- **原因分析**：org.lua 在近期的折叠与计时键位调整中移除了 <M-z> 并统一为 za/zA/<Right> 折叠，同时将 <leader>no 设为全局键、限制 <leader>ni 仅在 markdown 文档内生效；但 ui.lua 的 keymap_sections() 未同步更新，速查表会误导用户按出无效快捷键或在非 markdown buffer 触发未绑定键。
+- **建议方案**：更新 ui.lua 中 keymap_sections() 的 Org & Notes 分组：将 <leader>no 单独列为全局键，将 <leader>ni 移入 md: 文档内提示行，并把 '<M-z>/za fold' 更新为 'za/zA/<Right> fold'。
+- **处理说明**：`ui.lua` `keymap_sections()` 已同步 Org & Notes 分组：`<leader>no` 单独列为全局 `Clock out (global)`，`md:` 提示行更新为 `za/zA/<Right> fold · tbl <Tab> · <M-h/l/j/k> · gd · ni/nt/np/nd/nU`（移除已废弃 `<M-z>`）。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:34
 
 ### [?] #9 [P0] `org` Agenda 归档已打开文件时不刷新界面且缺少二次确认
 - **依据**：Note #75: 'org: agenda中任务归档没有及时刷新界面，也没有进行二次确认'
 - **原因分析**：org.lua 的 open_agenda() 中 'a' 键回调调用 archive_block_from_file(entry.file, lines, s, e, loaded_b) 后写死 return loaded_b == nil。当任务所属文件已在 buffer 中打开（loaded_b ~= nil）时回调返回 false，导致外层 mutate_agenda_item() 跳过 refresh_agenda()，已归档条目仍滞留在界面上；且归档前没有任何确认步骤。
 - **建议方案**：在 Agenda 'a' 键处理中先弹出紧凑二次确认（确认/取消），确认后执行归档并在 loaded_b ~= nil 或 == nil 时都统一返回 true 或直接调用 refresh_agenda()，确保列表与进度即时同步。
 - **处理说明**：`org.lua` Agenda `a` 键新增紧凑二次确认（归档/取消），并在文件是否已在 buffer 打开的所有分支均统一调用 `refresh_agenda()` 即时刷新界面。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #8 [P0] `ui` 笔记编辑弹窗外反复点击鼠标触发严重错误
-- **依据**：Note #77: 'feedback: 打开note编辑窗口后，在弹窗外反复点击鼠标会触发严重错误'；相关历史 insight 仍为 open
-- **原因分析**：ui.lua 的 install_ui_input() 与 bounce_to_modal() 在 WinEnter 内通过 vim.schedule 强制 nvim_set_current_win(primary_win) 并立即执行 vim.cmd.startinsert({ bang = true })。反复点击弹窗外窗口（包括同栈下层 panel.win）会连续排队 bounce 回调，并与鼠标点击/拖拽状态、panel.win 的 BufLeave/CursorMoved 预览定时器及 Insert 模式切换竞态；且弹窗被外部关闭时 WinClosed 未触发 on_confirm(nil)，容易引发错误和状态错乱。
-- **建议方案**：在 ui.lua 的 bounce_to_modal() 中增加去抖合并（仅保留一次 pending schedule）、校验当前未处于 mouse/cmdwin/textlock 状态且仅当窗口仍有效时安全切回；在 install_ui_input() 的 WinClosed 中补齐 finished/on_confirm(nil) 清理与 modal_id 幂等弹栈；为下层模态窗口点击提供安静吞掉/提示策略，避免高频切入/退出 Insert。
-- **处理说明**：`ui.lua` 的 `bounce_to_modal()` 新增 `modal_bounce_pending` 合并去抖及 `cmdwin`/`c` 模式保护，并在 `install_ui_input()` 的 `WinClosed` 中幂等完成 `finished` 与 `on_confirm(nil)` 清理。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #19 [P1] `picker` <C-S-p> 终端不可区分且命令面板混入全部 Ex 命令
-- **依据**：Note #32 followup: 'c-s-p无法生效；命令列表只需支持inkstone内置的即可，无需支持所有nvim指令'
-- **原因分析**：picker.lua 绑定了 <C-S-p>/<C-S-P>，但在未启用 Kitty/CSI-u 键盘协议的终端（含多数 tmux/macOS 终端）中 Ctrl+Shift+P 与 <C-p> 发送相同字节序列，会直接命中文件搜索而非命令面板；同时 _build_command_palette_items() 在 Inkstone SSOT 之后又拼接了全部 nvim_get_commands({}) 与 vim.fn.getcompletion('', 'command') 的内置 Ex 命令，噪音过大。
-- **建议方案**：1) _build_command_palette_items() 仅收录 Inkstone 自有命令与子命令（来自 statusline.get_command_hints() SSOT）；2) 保留 <leader>: 作为跨终端主入口，并在 README/Keymaps 明确说明非 CSI-u 终端下 <C-S-p> 会被终端折叠为 <C-p>（避免误导绑定），如仅需单键入口可引导使用 <leader>:。
-- **处理说明**：`picker.lua` `_build_command_palette_items()` 收敛为仅收录 Inkstone 自有命令与子命令（来自 `statusline.get_command_hints()` SSOT）；`ui.lua` 速查表明确主入口 `<leader>:`（CSI-u 终端支持 `<C-S-p>`）。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #18 [P1] `cursor` 插入模式光标背景块叠加竖条且括号处闪烁失效
-- **依据**：Note #56 followup: '插入模式下的光标风格比较怪异，有时是背景块叠加竖条，有时则仅有竖条；此外当光标位于某些特殊符号上（如小括号），光标闪烁效果会一直不出现'
-- **原因分析**：cursor.lua 同时把 guicursor 设为 ver75-InkstoneCursorInsert，又在 update_glow() 中给 col < #line 的字符叠加整格高亮背景 extmark（InkstoneCursorGlowInsert, priority=200），行尾则叠加 '▌'，导致行内呈现背景块+竖条双层怪异外观、行尾仅有竖条；此外 can_osc12() 为真时去掉了 guicursor 原生 blink 尾缀，完全依赖 OSC 12 与 extmark，当光标落在括号上时 Neovim 内置 matchparen（MatchParen）与 glow extmark 冲突覆盖背...
-- **建议方案**：统一插入模式光标表现（例如仅用单一干净的 block 或 ver/hor 配合 OSC 12/原生 blinkwait-blinkoff-blinkon，不再同时叠加整格 bg extmark 与 ver75 竖条）；若保留空闲呼吸效果，确保不与 MatchParen 抢占高亮且在终端不支持/未确认 OSC 12 生效时保留原生 blink 兜底。
-- **处理说明**：`cursor.lua` 移除与 `MatchParen`/竖条冲突的 `update_glow()` extmark 叠加层，统一干净插入模式 `ver35` 光标并在 `guicursor` 中常驻慢呼吸原生 blink 尾缀。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #17 [P1] `org` 日期输入补全含非法候选且未改为实时合法性校验
-- **依据**：Note #28 followup: '实现较为生硬，不要补全了，改为对输入串的合法性进行实时校验'; recent error '[Org] invalid date (use YYYY-MM-DD, today, tomorrow, +3d, +1w, or empty to clear)' (ts=1798087407)
-- **原因分析**：org.lua 仍使用 date_input_with_tab() 通过 <Tab> 硬循环补全日期；且 org_parser.date_candidates() 返回了 '+1m'、'mon'..'sun' 等候选项，而 resolve_date_input() 根本不支持这些格式，直接触发 invalid date 错误。
-- **建议方案**：移除 date_input_with_tab() 的 <Tab> 循环补全，改为带 TextChangedI/TextChanged 实时校验的输入浮窗：每次按键调用 resolve_date_input() 校验并在标题或 footer/virt_text 实时显示解析后的 YYYY-MM-DD 或具体错误原因（非法时高亮警告且阻止回车提交错误值）。
-- **处理说明**：`org.lua` 以 `date_input_validated()` 实时校验浮窗替代 `<Tab>` 硬补全（`TextChangedI` 实时更新合法性 footer，非法拒绝回车提交）；`org_parser.date_candidates()` 移除不受支持的 `+1m`/`mon..sun`。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #16 [P1] `org` smart_newline_template 在任务标题与表头下生成错误模板
-- **依据**：Note #27 followup: '1)在任务标题下新增行应该添加的是具体任务，而不是新的任务标题；2)在表格头下新增行应该自动在数据区添加新一行数据，而不是多了一行头部'
-- **原因分析**：org_parser.lua 的 smart_newline_template() 对匹配 '^(#+)%s+[A-Z]+%s+' 的任务标题固定返回 h .. ' TODO '（又新建了一个任务标题而非具体子任务）；对表格行只按 '|' 数量返回空行，未判断下一行是否为分隔行（| --- |），导致在表头下按 o/<CR> 时把新行插在表头与分隔行之间，破坏表格结构。
-- **建议方案**：1) 当光标行是任务标题（含 TODO/DOING/WAIT/DONE/CANCEL）时，smart_newline_template() 返回 '- [ ] ' 作为具体任务项；2) 在 org.lua 的 o/Insert <CR> 与 smart_newline_template() 中传入上下文 lines/lnum，若当前行是表头且下一行是分隔行（is_sep_row），自动将新数据行插入分隔行之后并把光标定位到首个数据单元格。
-- **处理说明**：`org_parser.lua` `smart_newline_template()` 在任务标题下返回 `- [ ] ` 并导出 `is_table_sep_line()`；`org.lua` `o`/Insert `<CR>` 在表头行下自动跳过分隔行将新数据行插入数据区。
 - **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
 
 ### [?] #15 [P1] `telemetry` AI 分析 spinner 改写 buffer 且预览浮窗触发竞态闪烁
@@ -162,6 +127,8 @@
 - **补充意见**：屏蔽不够完美，鼠标仍可指向后方界面进行滚动和左右键点击
 - **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 12:20
 
+- [?] `#81` [2026-12-24 15:14] (`ft=inkstone_help`, `model=default`, `lsp=none`): org: agenda中的a、O按键失效，光标错误进入了插入状态；clock-out提供的任务状态切换确定窗口无需编辑输入区，只需在可选项里选择回车即可
+  - **处理说明**：`picker.lua` 的 `M.open()` 补齐 `zindex = 50 + layer * 10` 防止弹窗被 Agenda 遮挡；`picker.select()` 对 `<= 12` 项（或 `no_prompt = true`）改用无输入区的单窗 Normal 选择菜单（`j/k`/`1-9`/`<CR>`/`<Esc>`）。
 - [?] `#79` [2026-12-24 14:04] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 按照处理的顺序排列条目，而不是按照id编号进行排序
   - **处理说明**：`telemetry.lua` 新增 `sort_notes()` 并更新 `sort_insights()`，所有面板分组与 Markdown 导出统一按 `updated_at` 处理顺序倒序排列（不再按 ID 排序）。
 - [?] `#78` [2026-12-24 14:03] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 待确认的条目被错误归档后，回退回来应仍然位于待确认列表中
@@ -220,41 +187,83 @@
 
 ## 待处理 Bug
 
-### [ ] #30 [P2] `ui` Keymaps 速查表未同步 Org 折叠与计时快捷键变更
-- **依据**：ui.lua keymap_sections() 仍展示 '<leader>ni / no'（全局分组）与 'md: <M-z>/za fold'，与 org.lua 当前实现不一致（已移除 <M-z>，<leader>no 为全局键而 <leader>ni 仅限 markdown buffer）
-- **原因分析**：org.lua 在近期的折叠与计时键位调整中移除了 <M-z> 并统一为 za/zA/<Right> 折叠，同时将 <leader>no 设为全局键、限制 <leader>ni 仅在 markdown 文档内生效；但 ui.lua 的 keymap_sections() 未同步更新，速查表会误导用户按出无效快捷键或在非 markdown buffer 触发未绑定键。
-- **建议方案**：更新 ui.lua 中 keymap_sections() 的 Org & Notes 分组：将 <leader>no 单独列为全局键，将 <leader>ni 移入 md: 文档内提示行，并把 '<M-z>/za fold' 更新为 'za/zA/<Right> fold'。
-- **状态**：`open` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:34
+_暂无待处理 Bug。_
 
 ## 体验改进建议
 
-### [ ] #27 [P1] `telemetry` AI 诊断与修复确认未关联 Notes，导致待确认条目大量重复
-- **依据**：Note #80（'feedback: 经AI分析后，部分bug/improve项目与notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目'）；FEEDBACK.md 当前 ## 待确认验收 含 42 条记录，存在大量同源成对条目（如 #8/#77、#9/#75、#10/#76、#13/#71/#72、...
-- **原因分析**：telemetry.lua 的 build_diagnostic_prompt() 同时下发 open_notes 与含 review 状态的 existing_insights，但提示词仅要求跳过 done/wontfix，未约束避免与 open_notes 或 review 条目重复，也未提供 note_ids 关联字段；merge_insights() 仅按 kind|module|title 精确去重，无法关联用户笔记；mark_review() 与 export_markdown() 将 insight 与 note 独立渲染为 [?]，导致同一修复生成多条冗余确认项。
-- **建议方案**：1) 在 build_diagnostic_prompt() 明确要求跳过 review/done/wontfix，且不要为已存在于 open_notes 的问题创建重复 insight（如需整合，增加可选 related_note_ids 字段）；2) 在 state.insights 支持 related_note_ids，在 merge_insights()/mark_review()/archive 流转时同步归档或折叠关联笔记，仅在 ## 待确认验收 展示一条主记录并附注来源 #note；3) 补充对应去重约定到诊断/修复流程。
-- **状态**：`open` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:34
-
-### [ ] #31 [P2] `keymaps` 高频未匹配组合 <Space>ng 缺少相似入口引导提示
-- **依据**：stats.unmatched_leaders['<Space>ng']=4（recent_events 中 ts=1798087560 近期连续出现 3 次）；同时存在 '<Space>n|'=3
-- **原因分析**：org.lua 的 <leader>n* 命名空间下并无 <leader>ng（全文搜索为 <leader>fn / <leader>fg，Git 同步为 <leader>ns，Git 状态为 <leader>gg）；keymaps.lua 的 on_leader_unmatched() 仅输出通用的 '[Leader] 未匹配的快捷键: <Space>ng'，未能提示相近的有效入口，导致用户重复误按。
-- **建议方案**：遵循入口正交原则不新增重复别名，在 keymaps.lua 的 on_leader_unmatched() 中为高频误按组合增加轻量上下文建议映射（例如 <Space>ng 提示 '<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>ns 同步 / <leader>gg Git 状态'）。
-- **状态**：`open` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:34
+_暂无待处理改进建议。_
 
 ## 随手体验笔记
 
-- [ ] `#80` [2026-12-24 14:27] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 经AI分析后，部分bug/improve项目与notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目
+_暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `37ms` / 峰值 `54ms`（采样 20 次）
+- **启动耗时**：平均 `39ms` / 峰值 `54ms`（采样 20 次）
 - **AI 调用**：analyze=15 · review=0 · chat=6 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13743ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
-- **LSP**：attach=48 · 异常退出=0
+- **LSP**：attach=50 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng`×4、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`core`×19、`ai`×4、`git`×3、`cursor`×2
-- **高频功能使用**：`ai_chat`×30、`ai_list`×7
+- **模块错误分布**：`core`×19、`ui`×7、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
+- **高频功能使用**：`ai_chat`×31、`ai_list`×8
 
 ## 已处理 / 暂不处理归档
+
+### [x] #16 [P1] `org` smart_newline_template 在任务标题与表头下生成错误模板
+- **依据**：Note #27 followup: '1)在任务标题下新增行应该添加的是具体任务，而不是新的任务标题；2)在表格头下新增行应该自动在数据区添加新一行数据，而不是多了一行头部'
+- **原因分析**：org_parser.lua 的 smart_newline_template() 对匹配 '^(#+)%s+[A-Z]+%s+' 的任务标题固定返回 h .. ' TODO '（又新建了一个任务标题而非具体子任务）；对表格行只按 '|' 数量返回空行，未判断下一行是否为分隔行（| --- |），导致在表头下按 o/<CR> 时把新行插在表头与分隔行之间，破坏表格结构。
+- **建议方案**：1) 当光标行是任务标题（含 TODO/DOING/WAIT/DONE/CANCEL）时，smart_newline_template() 返回 '- [ ] ' 作为具体任务项；2) 在 org.lua 的 o/Insert <CR> 与 smart_newline_template() 中传入上下文 lines/lnum，若当前行是表头且下一行是分隔行（is_sep_row），自动将新数据行插入分隔行之后并把光标定位到首个数据单元格。
+- **处理说明**：`org_parser.lua` `smart_newline_template()` 在任务标题下返回 `- [ ] ` 并导出 `is_table_sep_line()`；`org.lua` `o`/Insert `<CR>` 在表头行下自动跳过分隔行将新数据行插入数据区。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:35
+
+### [x] #17 [P1] `org` 日期输入补全含非法候选且未改为实时合法性校验
+- **依据**：Note #28 followup: '实现较为生硬，不要补全了，改为对输入串的合法性进行实时校验'; recent error '[Org] invalid date (use YYYY-MM-DD, today, tomorrow, +3d, +1w, or empty to clear)' (ts=1798087407)
+- **原因分析**：org.lua 仍使用 date_input_with_tab() 通过 <Tab> 硬循环补全日期；且 org_parser.date_candidates() 返回了 '+1m'、'mon'..'sun' 等候选项，而 resolve_date_input() 根本不支持这些格式，直接触发 invalid date 错误。
+- **建议方案**：移除 date_input_with_tab() 的 <Tab> 循环补全，改为带 TextChangedI/TextChanged 实时校验的输入浮窗：每次按键调用 resolve_date_input() 校验并在标题或 footer/virt_text 实时显示解析后的 YYYY-MM-DD 或具体错误原因（非法时高亮警告且阻止回车提交错误值）。
+- **处理说明**：`org.lua` 以 `date_input_validated()` 实时校验浮窗替代 `<Tab>` 硬补全（`TextChangedI` 实时更新合法性 footer，非法拒绝回车提交）；`org_parser.date_candidates()` 移除不受支持的 `+1m`/`mon..sun`。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:34
+
+### [x] #18 [P1] `cursor` 插入模式光标背景块叠加竖条且括号处闪烁失效
+- **依据**：Note #56 followup: '插入模式下的光标风格比较怪异，有时是背景块叠加竖条，有时则仅有竖条；此外当光标位于某些特殊符号上（如小括号），光标闪烁效果会一直不出现'
+- **原因分析**：cursor.lua 同时把 guicursor 设为 ver75-InkstoneCursorInsert，又在 update_glow() 中给 col < #line 的字符叠加整格高亮背景 extmark（InkstoneCursorGlowInsert, priority=200），行尾则叠加 '▌'，导致行内呈现背景块+竖条双层怪异外观、行尾仅有竖条；此外 can_osc12() 为真时去掉了 guicursor 原生 blink 尾缀，完全依赖 OSC 12 与 extmark，当光标落在括号上时 Neovim 内置 matchparen（MatchParen）与 glow extmark 冲突覆盖背...
+- **建议方案**：统一插入模式光标表现（例如仅用单一干净的 block 或 ver/hor 配合 OSC 12/原生 blinkwait-blinkoff-blinkon，不再同时叠加整格 bg extmark 与 ver75 竖条）；若保留空闲呼吸效果，确保不与 MatchParen 抢占高亮且在终端不支持/未确认 OSC 12 生效时保留原生 blink 兜底。
+- **处理说明**：`cursor.lua` 移除与 `MatchParen`/竖条冲突的 `update_glow()` extmark 叠加层，统一干净插入模式 `ver35` 光标并在 `guicursor` 中常驻慢呼吸原生 blink 尾缀。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:31
+
+### [x] #19 [P1] `picker` <C-S-p> 终端不可区分且命令面板混入全部 Ex 命令
+- **依据**：Note #32 followup: 'c-s-p无法生效；命令列表只需支持inkstone内置的即可，无需支持所有nvim指令'
+- **原因分析**：picker.lua 绑定了 <C-S-p>/<C-S-P>，但在未启用 Kitty/CSI-u 键盘协议的终端（含多数 tmux/macOS 终端）中 Ctrl+Shift+P 与 <C-p> 发送相同字节序列，会直接命中文件搜索而非命令面板；同时 _build_command_palette_items() 在 Inkstone SSOT 之后又拼接了全部 nvim_get_commands({}) 与 vim.fn.getcompletion('', 'command') 的内置 Ex 命令，噪音过大。
+- **建议方案**：1) _build_command_palette_items() 仅收录 Inkstone 自有命令与子命令（来自 statusline.get_command_hints() SSOT）；2) 保留 <leader>: 作为跨终端主入口，并在 README/Keymaps 明确说明非 CSI-u 终端下 <C-S-p> 会被终端折叠为 <C-p>（避免误导绑定），如仅需单键入口可引导使用 <leader>:。
+- **处理说明**：`picker.lua` `_build_command_palette_items()` 收敛为仅收录 Inkstone 自有命令与子命令（来自 `statusline.get_command_hints()` SSOT）；`ui.lua` 速查表明确主入口 `<leader>:`（CSI-u 终端支持 `<C-S-p>`）。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:29
+
+### [x] #8 [P0] `ui` 笔记编辑弹窗外反复点击鼠标触发严重错误
+- **依据**：Note #77: 'feedback: 打开note编辑窗口后，在弹窗外反复点击鼠标会触发严重错误'；相关历史 insight 仍为 open
+- **原因分析**：ui.lua 的 install_ui_input() 与 bounce_to_modal() 在 WinEnter 内通过 vim.schedule 强制 nvim_set_current_win(primary_win) 并立即执行 vim.cmd.startinsert({ bang = true })。反复点击弹窗外窗口（包括同栈下层 panel.win）会连续排队 bounce 回调，并与鼠标点击/拖拽状态、panel.win 的 BufLeave/CursorMoved 预览定时器及 Insert 模式切换竞态；且弹窗被外部关闭时 WinClosed 未触发 on_confirm(nil)，容易引发错误和状态错乱。
+- **建议方案**：在 ui.lua 的 bounce_to_modal() 中增加去抖合并（仅保留一次 pending schedule）、校验当前未处于 mouse/cmdwin/textlock 状态且仅当窗口仍有效时安全切回；在 install_ui_input() 的 WinClosed 中补齐 finished/on_confirm(nil) 清理与 modal_id 幂等弹栈；为下层模态窗口点击提供安静吞掉/提示策略，避免高频切入/退出 Insert。
+- **处理说明**：`ui.lua` 的 `bounce_to_modal()` 新增 `modal_bounce_pending` 合并去抖及 `cmdwin`/`c` 模式保护，并在 `install_ui_input()` 的 `WinClosed` 中幂等完成 `finished` 与 `on_confirm(nil)` 清理。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:27
+
+### [x] #10 [P0] `org` <leader>nU 归档撤销在未匹配源记录时仍重复插入原文
+- **依据**：Note #76: 'org: <leader>nU功能存在问题，同一次归档可以反复多次回退'
+- **原因分析**：org.lua 的 unarchive_last() 虽然会从 archive_undo_stack pop 记录，但在 archive.md 中未找到匹配标题（rem_s/rem_e 为 nil）时，仍会继续执行后续分支把 rec.orig_lines 无条件插回源 buffer；再叠加 Note #75 中 Agenda 归档不刷新界面导致用户容易在同一位置重复触发归档压入多条相同记录，表现为同一次归档可反复回退并产生重复任务。
+- **建议方案**：1) 在 unarchive_last() 中仅当确认从 archive.md 成功移除对应块（rem_s and rem_e）时才写回源文件，否则提示归档记录已不存在并中止；2) 修复 Note #75 防止重复归档入栈；3) archive_block_from_file 写入 archive.md 时确保去重或持久化标记，必要时在撤销后立即刷新目标与当前 buffer。
+- **处理说明**：`org.lua` `unarchive_last()` 改为仅当在 `archive.md` 实际命中并移除归档记录后才写回源 buffer，否则提示跳过重复回退。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:21
+
+### [x] #28 [P1] `telemetry` notify 钩子将 WARN 校验提示误记为 core 错误并污染计数
+- **依据**：module_errors.core=19；recent_events 中 level=error、module=core 包含两条正常校验警告：'[Org] 当前行不是待办任务，请将光标移到 TODO/复选框行后再开始计时' (ts=1798089649) 与 '[Org] invalid date (use YYYY-MM-DD, today, tomorrow, +3d, +1w, or empty to clear)' (t...
+- **原因分析**：telemetry.lua 的 install_notify_hook() 拦截所有 level >= vim.log.levels.WARN 的通知并一律调用 M.record_error()，硬编码写入 level='error'、kind='error' 并累加 module_errors 与 new_errors_since；同时 infer_module() 未识别 [Org]/[Org Sync]/org/cursor/ui/telemetry 等模块标识，导致大量 Org 用户输入提示被错误计入 core，虚高错误数并误触发自动诊断。
+- **建议方案**：1) install_notify_hook() 按级别分流：仅 ERROR 调用 record_error() 计入 module_errors 与 new_errors_since，WARN 仅记为低权重 friction 或忽略明确的输入校验提示；2) 扩展 infer_module()，优先解析消息前缀（如 [Org]/[Org Sync] -> org/org_sync）并补齐 cursor、ui、telemetry、picker 等关键字映射。
+- **处理说明**：`telemetry.lua` `install_notify_hook()` 将 `ERROR` 与 `WARN` 分流（仅 `ERROR` 计入 `module_errors` / `new_errors_since`，`WARN` 记为 `notify_warn` friction）；扩展 `infer_module()` 优先识别 `inkstone/plugins|core/*.lua` 帧路径、`[Org]`/`[Org Sync]`/`[Feedback]` 等前缀及更多模块关键字，并新增运行期 `:messages` + `v:errmsg` 增量轮询与去重。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:20
+
+### [x] #29 [P1] `ui` 浮窗滚动条在 buffer 缩减时未钳制 w0，易触发 E315 ml_get 错误
+- **依据**：recent_events: 'v:errmsg: E315: ml_get: Invalid lnum: 6'（level=error, count=2, ts=1798093708, module=core，发生在 14:02 批量修复之后）
+- **原因分析**：ui.lua 的 visual_line_metrics() 在 wrap=true 时直接将 top_line - 2（来自 vim.fn.line('w0', win)）作为 end_row 传入 vim.api.nvim_win_text_height(win, { start_row = 0, end_row = top_line - 2 })，未按 vim.api.nvim_buf_line_count(buf) - 1 做边界钳制；当浮窗内容行数骤减但 w0 仍停留在旧行号时，底层仍可能产生 E315 ml_get 并写入 v:errmsg。同时 telemetry.lua 的 show_preview_for_cursor() 在 CursorMoved 内同步调用 vim.cmd('redraw')，放大了...
+- **建议方案**：1) 在 ui.lua 的 visual_line_metrics() 中获取 line_count 并严格钳制 top_line 与 end_row = math.min(top_line - 2, line_count - 1)，空 buffer 或 end_row < 0 时直接跳过文本高度查询；2) 在 telemetry.lua 的 refresh_panel() 中于 nvim_buf_set_lines() 后确保光标合法且将 show_preview_for_cursor() 的同步 redraw 改为 vim.schedule 或仅在几何变化时触发。
+- **处理说明**：`ui.lua` 的 `visual_line_metrics()` 校验 `buf` 有效性与 `line_count > 0`，钳制 `top_line` 及 `end_row = math.min(top_line - 2, line_count - 1)` 仅在 `end_row >= 0` 时调用 `nvim_win_text_height()`；`telemetry.lua` `show_preview_for_cursor()` 移除 `CursorMoved` 内同步 `vim.cmd('redraw')`。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:19
 
 ### [x] #6 [P1] `telemetry` Chat 调用遥测漏记且 v:errmsg 噪音污染 core 错误计数
 - **依据**：stats.feature_usage.ai_chat=19 但 chats=0, cancels=0; module_errors.core=15 含 E486/E21/E444
@@ -370,4 +379,6 @@
   - **处理说明**：`org.lua` `build_agenda_content()` 调整分类顺序为 `Overdue → Active → Today → Upcoming → Backlog`。
 - [x] `#42` [2026-12-23 15:16] (`done`, 更新于 2026-12-24 14:00, `ft=inkstone_help`): org: todo任务过了sched时间并处于doing状态时，在agenda中的active子类下未出现该任务
   - **处理说明**：`org.lua` `collect_agenda_items()` 调整分组判定：`DOING` 且仅 `@sched` 过期（无 `@due` 过期）的任务归入 `Active` 而非 `Overdue`。
+- [x] `#80` [2026-12-24 14:27] (`done`, 更新于 2026-12-24 14:27, `ft=inkstone_help`): feedback: 经AI分析后，部分bug/improve/notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目
+  - **处理说明**：已合并至 #27
 

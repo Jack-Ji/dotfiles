@@ -199,6 +199,19 @@ local VALID_LEADER_PREFIXES = {
   g = true, l = true, n = true, r = true, s = true, t = true,
 }
 
+local UNMATCHED_LEADER_HINTS = {
+  ["<Space>ng"] = "<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>ns Org同步 / <leader>gg Git状态",
+  ["<Space>n|"] = "表格内直接按 <Tab> 格式化并跳格",
+  ["<Space>ag"] = ":InkstoneDev 打开开发抽屉 / <leader>ac AI对话 / <leader>gg Git状态",
+  ["<Space>ao"] = "<leader>al AI建议列表 / <leader>o 符号大纲",
+  ["<Space>ni"] = "<leader>ni 仅在 Markdown/Org 文档内有效（退出计时用全局 <leader>no）",
+  ["<Space>nU"] = "<leader>nU 仅在 Markdown/Org 文档内有效",
+}
+
+function M._leader_hint(chord)
+  return UNMATCHED_LEADER_HINTS[chord]
+end
+
 local function is_leader_chord_mapped(chord)
   if vim.fn.maparg(chord, "n") ~= "" then
     return true
@@ -278,9 +291,17 @@ local function on_leader_unmatched()
     pcall(function()
       require("inkstone.plugins.telemetry").record_unmatched_leader(chord)
     end)
-    pcall(vim.api.nvim_echo, {
-      { "[Leader] 未匹配的快捷键: " .. chord, "WarningMsg" },
-    }, false, {})
+    local hint = M._leader_hint(chord)
+    if hint then
+      pcall(vim.api.nvim_echo, {
+        { "[Leader] 未匹配的快捷键: " .. chord .. "  → 试试: ", "WarningMsg" },
+        { hint, "Comment" },
+      }, false, {})
+    else
+      pcall(vim.api.nvim_echo, {
+        { "[Leader] 未匹配的快捷键: " .. chord, "WarningMsg" },
+      }, false, {})
+    end
   end
 end
 

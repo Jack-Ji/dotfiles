@@ -1314,8 +1314,8 @@ local function keymap_sections()
         { "<leader>na / nc", "Agenda / quick capture" },
         { "<leader>nj / n?", "Today journal / Org help" },
         { "<leader>ns / nw", "Git sync / AI weekly report" },
-        { "<leader>ni / no", "Clock in / clock out" },
-        { note = "  md: <M-z>/za fold · tbl <Tab> · <M-h/l/j/k> · gd · nt/np/nd/ni/no/nU" },
+        { "<leader>no", "Clock out (global)" },
+        { note = "  md: za/zA/<Right> fold · tbl <Tab> · <M-h/l/j/k> · gd · ni/nt/np/nd/nU" },
       },
     },
   }

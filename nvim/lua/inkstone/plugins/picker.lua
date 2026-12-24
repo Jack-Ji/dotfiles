@@ -463,6 +463,7 @@ function M.open(spec)
   local origin_win = vim.api.nvim_get_current_win()
   local ui_ok_l, ui_l = pcall(require, "inkstone.plugins.ui")
   local layer = (ui_ok_l and ui_l.float_depth) and (ui_l.float_depth() + 1) or 1
+  local zindex = tonumber(spec.zindex) or (50 + layer * 10)
   local wh_normal = (ui_ok_l and ui_l.float_winhighlight)
     and ui_l.float_winhighlight(layer)
     or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
@@ -526,6 +527,7 @@ function M.open(spec)
     height = results_h,
     style = "minimal",
     border = "rounded",
+    zindex = zindex,
     title = " " .. (spec.title or "Picker") .. " ",
     title_pos = "center",
   })
@@ -545,6 +547,7 @@ function M.open(spec)
       height = results_h + 3,
       style = "minimal",
       border = "rounded",
+      zindex = zindex,
       title = " Preview ",
       title_pos = "center",
     })
@@ -561,6 +564,7 @@ function M.open(spec)
     height = 1,
     style = "minimal",
     border = "rounded",
+    zindex = zindex,
     title = " > " .. (spec.prompt_title or spec.title or "Filter") .. " ",
     title_pos = "left",
   })
@@ -1533,12 +1537,145 @@ function M.select(items, opts, on_choice)
       display = format_item(item),
     }
   end
+  local title = vim.trim((opts.prompt or "Select"):gsub(":%s*$", ""))
+
+  -- Choice-only single-window Normal-mode menu for compact selections (no editable input box).
+  if opts.filterable ~= true and (opts.no_prompt == true or #wrapped <= 12) then
+    close_active()
+    local origin_win = vim.api.nvim_get_current_win()
+    local lines = {}
+    local max_w = vim.fn.strdisplaywidth(title) + 4
+    for i, entry in ipairs(wrapped) do
+      local line = string.format(" %d. %s", i, entry.display)
+      lines[i] = line
+      local dw = vim.fn.strdisplaywidth(line) + 2
+      if dw > max_w then
+        max_w = dw
+      end
+    end
+    if #lines == 0 then
+      lines = { " (empty)" }
+    end
+    local width = math.max(36, math.min(math.floor(vim.o.columns * 0.65), max_w + 4))
+    local height = math.max(1, math.min(#lines, math.floor(vim.o.lines * 0.5)))
+
+    local ui = require("inkstone.plugins.ui")
+    local buf, win = ui.float_win(lines, {
+      title = title,
+      width = width,
+      height = height,
+      cursorline = true,
+      no_q_close = true,
+      zindex = opts.zindex,
+      status_hints = {
+        label = "Select",
+        normal = {
+          { "j/k", "选" },
+          { "1-9", "快选" },
+          { "<CR>", "确认" },
+          { "q/<Esc>", "取消" },
+        },
+      },
+    })
+    for i = 1, #wrapped do
+      local pfx = string.format(" %d. ", i)
+      ui.add_hl(buf, ns, "Special", i - 1, 0, #pfx)
+    end
+    pcall(vim.cmd.stopinsert)
+
+    local s = {
+      origin_win = origin_win,
+      results_buf = buf,
+      results_win = win,
+      prompt_buf = nil,
+      prompt_win = nil,
+      is_select_menu = true,
+    }
+    active = s
+
+    local chosen = false
+    local function finish(entry)
+      if chosen then
+        return
+      end
+      chosen = true
+      if active == s then
+        active = nil
+      end
+      close_win(win)
+      if origin_win and vim.api.nvim_win_is_valid(origin_win) then
+        pcall(vim.api.nvim_set_current_win, origin_win)
+      end
+      if entry then
+        on_choice(entry.raw, entry.idx)
+      else
+        on_choice(nil, nil)
+      end
+    end
+
+    local o = { buf = buf, silent = true, nowait = true }
+    local function move(delta)
+      if #wrapped == 0 or not vim.api.nvim_win_is_valid(win) then
+        return
+      end
+      local row = vim.api.nvim_win_get_cursor(win)[1]
+      local next_row = ((row - 1 + delta) % #wrapped) + 1
+      pcall(vim.api.nvim_win_set_cursor, win, { next_row, 0 })
+    end
+    vim.keymap.set("n", "j", function() move(1) end, o)
+    vim.keymap.set("n", "<Down>", function() move(1) end, o)
+    vim.keymap.set("n", "<C-n>", function() move(1) end, o)
+    vim.keymap.set("n", "k", function() move(-1) end, o)
+    vim.keymap.set("n", "<Up>", function() move(-1) end, o)
+    vim.keymap.set("n", "<C-p>", function() move(-1) end, o)
+    for i = 1, math.min(9, #wrapped) do
+      vim.keymap.set("n", tostring(i), function()
+        finish(wrapped[i])
+      end, o)
+    end
+    vim.keymap.set("n", "<CR>", function()
+      local row = vim.api.nvim_win_get_cursor(win)[1]
+      if wrapped[row] then
+        finish(wrapped[row])
+      end
+    end, o)
+    vim.keymap.set("n", "<Space>", function()
+      local row = vim.api.nvim_win_get_cursor(win)[1]
+      if wrapped[row] then
+        finish(wrapped[row])
+      end
+    end, o)
+    for _, key in ipairs({ "q", "<Esc>", "<C-c>" }) do
+      vim.keymap.set("n", key, function()
+        finish(nil)
+      end, o)
+    end
+
+    vim.api.nvim_create_autocmd("WinClosed", {
+      pattern = tostring(win),
+      once = true,
+      callback = function()
+        if active == s then
+          active = nil
+        end
+        vim.schedule(function()
+          if not chosen then
+            chosen = true
+            on_choice(nil, nil)
+          end
+        end)
+      end,
+    })
+    return s
+  end
+
   local chosen = false
   local s = M.open({
-    title = vim.trim((opts.prompt or "Select"):gsub(":%s*$", "")),
+    title = title,
     items = wrapped,
     preview = false,
     compact = opts.compact ~= false,
+    zindex = opts.zindex,
     start_insert = opts.start_insert,
     on_choice = function(entry)
       chosen = true
@@ -1556,6 +1693,7 @@ function M.select(items, opts, on_choice)
       end)
     end,
   })
+  return s
 end
 
 --- Helper used by lsp.lua to pick among multiple locations cleanly.

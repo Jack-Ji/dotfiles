@@ -364,11 +364,38 @@ for _, it in ipairs(cp_items) do
 end
 assert_ok(#cp_items > 10 and has_ai_cp and has_org_cp and not has_generic_ex,
   "command palette includes ONLY Inkstone SSOT commands (no generic Ex/Cmd noise, #19)")
-local sel_st = picker.select({ "确认", "取消" }, { prompt = "Compact?" }, function() end)
+local ui_sel = require("inkstone.plugins.ui")
+local km_sel = require("inkstone.core.keymaps")
+local sel_chosen_raw, sel_chosen_idx = nil, nil
+local parent_buf, parent_win = ui_sel.float_win({ "parent modal line" }, { title = "ParentModal" })
+local parent_z = vim.api.nvim_win_get_config(parent_win).zindex or 50
+local sel_st = picker.select({ "确认", "取消" }, { prompt = "Compact?" }, function(raw, idx)
+  sel_chosen_raw, sel_chosen_idx = raw, idx
+end)
 local sel_active = picker._active()
 local sel_w = sel_active and sel_active.results_win and vim.api.nvim_win_is_valid(sel_active.results_win) and vim.api.nvim_win_get_width(sel_active.results_win) or 999
+local sel_z = sel_active and sel_active.results_win and vim.api.nvim_win_is_valid(sel_active.results_win) and (vim.api.nvim_win_get_config(sel_active.results_win).zindex or 50) or 0
 assert_ok(sel_w < math.floor(vim.o.columns * 0.7), "picker.select opens compact sized dialog (#21, w=" .. sel_w .. ")")
-picker.close()
+assert_ok(sel_active ~= nil and sel_active.prompt_win == nil and vim.fn.mode(1) == "n" and sel_z > parent_z,
+  string.format("picker.select opens Normal-mode single-window above parent modal (#81, prompt=%s mode=%q z=%d parent_z=%d)",
+    tostring(sel_active and sel_active.prompt_win), vim.fn.mode(1), sel_z, parent_z))
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+assert_ok(sel_chosen_raw == "确认" and sel_chosen_idx == 1 and picker._active() == nil,
+  "picker.select <CR> returns selected item and closes cleanly (#81)")
+pcall(vim.api.nvim_win_close, parent_win, true)
+pcall(vim.api.nvim_buf_delete, parent_buf, { force = true })
+
+-- Cheat sheet Org section matches org.lua (#30) & leader hint map (#31)
+local km_help = ui_sel._build_keymaps_help(120)
+local km_text = table.concat(km_help.lines or {}, "\n")
+assert_ok(km_text:find("<leader>no", 1, true) ~= nil
+  and km_text:find("Clock out (global)", 1, true) ~= nil
+  and km_text:find("za/zA/<Right> fold", 1, true) ~= nil
+  and km_text:find("<M-z>", 1, true) == nil,
+  "keymaps cheat sheet synced with Org global <leader>no and za/zA/<Right> folding (#30)")
+local ng_hint = km_sel._leader_hint("<Space>ng")
+assert_ok(type(ng_hint) == "string" and ng_hint:find("<leader>fn", 1, true) ~= nil,
+  "keymaps._leader_hint returns contextual suggestions for <Space>ng (#31)")
 local pq_tilde = picker._parse_path_query("~/foo/bar")
 local pq_abs = picker._parse_path_query("/tmp/abc")
 local pq_win = picker._parse_path_query("C:\\dev\\main")

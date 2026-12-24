@@ -843,6 +843,78 @@ local function try_decode_array(candidate)
   return nil
 end
 
+local function normalize_note_ids(val)
+  local seen = {}
+  local out = {}
+  local function add(v)
+    local n = tonumber(v)
+    if n and n > 0 then
+      n = math.floor(n)
+      if not seen[n] then
+        seen[n] = true
+        out[#out + 1] = n
+      end
+    end
+  end
+  if type(val) == "table" then
+    for _, v in ipairs(val) do
+      if type(v) == "string" then
+        for d in v:gmatch("%d+") do add(d) end
+      else
+        add(v)
+      end
+    end
+  elseif type(val) == "string" then
+    for d in val:gmatch("%d+") do add(d) end
+  elseif type(val) == "number" then
+    add(val)
+  end
+  table.sort(out)
+  return out
+end
+
+local function format_note_ids(ids)
+  local parts = {}
+  for _, nid in ipairs(normalize_note_ids(ids)) do
+    parts[#parts + 1] = "#" .. tostring(nid)
+  end
+  return table.concat(parts, ", ")
+end
+
+local function union_note_ids(a, b)
+  local merged = {}
+  for _, v in ipairs(a or {}) do merged[#merged + 1] = v end
+  for _, v in ipairs(b or {}) do merged[#merged + 1] = v end
+  return normalize_note_ids(merged)
+end
+
+local function sync_related_notes_for_insight(item)
+  if not item or type(item.related_note_ids) ~= "table" or #item.related_note_ids == 0 then
+    return 0
+  end
+  if item.status ~= "review" and item.status ~= "done" and item.status ~= "wontfix" then
+    return 0
+  end
+  local id_set = {}
+  for _, nid in ipairs(normalize_note_ids(item.related_note_ids)) do
+    id_set[nid] = true
+  end
+  local changed = 0
+  local now = os.time()
+  for _, n in ipairs(state.notes) do
+    if id_set[n.id] and (n.status == "open" or n.status == "review") then
+      n.prev_status = n.status
+      n.status = "done"
+      if not n.resolution or n.resolution == "" then
+        n.resolution = "已合并至 #" .. tostring(item.id)
+      end
+      n.updated_at = now
+      changed = changed + 1
+    end
+  end
+  return changed
+end
+
 function M._parse_insights(text)
   if type(text) ~= "string" or vim.trim(text) == "" then
     return {}, false
@@ -887,6 +959,7 @@ function M._parse_insights(text)
         evidence = sanitize_text(item.evidence or "", 300),
         detail = sanitize_text(item.detail or "", 500),
         suggestion = sanitize_text(item.suggestion or "", 500),
+        related_note_ids = normalize_note_ids(item.related_note_ids),
       }
     end
   end
@@ -918,6 +991,7 @@ local function merge_insights(new_items)
         cur.evidence = cand.evidence ~= "" and cand.evidence or cur.evidence
         cur.detail = cand.detail ~= "" and cand.detail or cur.detail
         cur.suggestion = cand.suggestion ~= "" and cand.suggestion or cur.suggestion
+        cur.related_note_ids = union_note_ids(cur.related_note_ids, cand.related_note_ids)
         cur.updated_at = now
         cur.seen_count = (tonumber(cur.seen_count) or 1) + 1
         updated = updated + 1
@@ -932,6 +1006,7 @@ local function merge_insights(new_items)
         evidence = cand.evidence,
         detail = cand.detail,
         suggestion = cand.suggestion,
+        related_note_ids = normalize_note_ids(cand.related_note_ids),
         status = "open",
         created_at = now,
         updated_at = now,
@@ -1104,13 +1179,22 @@ function M.export_markdown(path_override)
   sort_insights(open_imps)
   sort_insights(resolved)
 
+  local covered_review_notes = {}
+  for _, it in ipairs(review_insights) do
+    for _, nid in ipairs(normalize_note_ids(it.related_note_ids)) do
+      covered_review_notes[nid] = true
+    end
+  end
+
   local review_notes, open_notes, resolved_notes = {}, {}, {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
       open_notes[#open_notes + 1] = n
     elseif n.status == "review" then
-      review_notes[#review_notes + 1] = n
-      review_count = review_count + 1
+      if not covered_review_notes[n.id] then
+        review_notes[#review_notes + 1] = n
+        review_count = review_count + 1
+      end
     else
       resolved_notes[#resolved_notes + 1] = n
       if n.status == "done" then
@@ -1168,6 +1252,12 @@ function M.export_markdown(path_override)
       end
       if it.followup and it.followup ~= "" then
         lines[#lines + 1] = "- **补充意见**：" .. it.followup
+      end
+      if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
+        local rstr = format_note_ids(it.related_note_ids)
+        if rstr ~= "" then
+          lines[#lines + 1] = "- **关联笔记**：" .. rstr
+        end
       end
       lines[#lines + 1] = string.format("- **状态**：`%s` · 类型 `%s` · 出现 %d 次 · 更新于 %s",
         it.status, it.kind or "improvement", it.seen_count or 1, format_time(it.updated_at))
@@ -1477,6 +1567,7 @@ local function parse_markdown_lines(lines)
           suggestion = "",
           resolution = "",
           followup = "",
+          related_note_ids = {},
           status = mark_to_status(mark, default_st),
           seen_count = 1,
           created_at = os.time(),
@@ -1551,21 +1642,26 @@ local function parse_markdown_lines(lines)
                 if fu then
                   cur_insight.followup = vim.trim(fu)
                 else
-                  local st_line = line:match("^%-%s+%*%*状态%*%*：%s*(.*)$")
-                  if st_line then
-                    local k = st_line:match("类型%s*`(bug)`") or st_line:match("类型%s*`(improvement)`")
-                    if k then
-                      cur_insight.kind = k
-                    end
-                    local sc = st_line:match("出现%s*(%d+)%s*次")
-                    if sc then
-                      cur_insight.seen_count = tonumber(sc) or 1
-                    end
-                    local upd = st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
-                    if upd then
-                      local ts_val = parse_time_str(upd)
-                      cur_insight.updated_at = ts_val
-                      cur_insight.created_at = ts_val
+                  local rn = line:match("^%-%s+%*%*关联笔记%*%*：%s*(.*)$")
+                  if rn then
+                    cur_insight.related_note_ids = normalize_note_ids(rn)
+                  else
+                    local st_line = line:match("^%-%s+%*%*状态%*%*：%s*(.*)$")
+                    if st_line then
+                      local k = st_line:match("类型%s*`(bug)`") or st_line:match("类型%s*`(improvement)`")
+                      if k then
+                        cur_insight.kind = k
+                      end
+                      local sc = st_line:match("出现%s*(%d+)%s*次")
+                      if sc then
+                        cur_insight.seen_count = tonumber(sc) or 1
+                      end
+                      local upd = st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
+                      if upd then
+                        local ts_val = parse_time_str(upd)
+                        cur_insight.updated_at = ts_val
+                        cur_insight.created_at = ts_val
+                      end
                     end
                   end
                 end
@@ -1782,7 +1878,13 @@ local function build_diagnostic_prompt()
 
   local existing = {}
   for _, it in ipairs(state.insights) do
-    existing[#existing + 1] = { kind = it.kind, module = it.module, title = it.title, status = it.status }
+    existing[#existing + 1] = {
+      kind = it.kind,
+      module = it.module,
+      title = it.title,
+      status = it.status,
+      related_note_ids = normalize_note_ids(it.related_note_ids),
+    }
   end
 
   local open_notes = {}
@@ -1811,9 +1913,10 @@ local function build_diagnostic_prompt()
     "You are the Inkstone self-improvement diagnostic analyst.",
     "You are inspecting usage telemetry, error events, friction signals, and user notes for the Inkstone Neovim toolset (under this workspace).",
     "You may use read-only file/search tools to inspect Inkstone's Lua source files to pinpoint root causes. Do NOT edit files, do NOT run mutating commands.",
-    "Skip issues already marked done/wontfix in existing_insights unless there is genuinely new evidence.",
+    "Skip issues already marked review, done, or wontfix in existing_insights unless there is genuinely new evidence (such as a new followup comment).",
+    "Do NOT create duplicate standalone insights for items already covered by open notes; if an insight covers one or more open notes, attach their IDs via \"related_note_ids\":[<note_id>,...].",
     "Return ONLY a JSON array (empty [] if nothing actionable). Each item schema:",
-    '{"kind":"bug|improvement","priority":"P0|P1|P2","module":"<module name>","title":"<short Chinese title>","evidence":"<specific metric/event/note>","detail":"<concise Chinese root-cause analysis>","suggestion":"<actionable Chinese improvement plan>"}',
+    '{"kind":"bug|improvement","priority":"P0|P1|P2","module":"<module name>","title":"<short Chinese title>","evidence":"<specific metric/event/note>","detail":"<concise Chinese root-cause analysis>","suggestion":"<actionable Chinese improvement plan>","related_note_ids":[1]}',
     "",
   }
   if design_text ~= "" then
@@ -2066,6 +2169,9 @@ function M.mark_review(kind, id, resolution)
         item.resolution = vim.trim(resolution)
       end
       item.updated_at = os.time()
+      if kind == "insight" then
+        sync_related_notes_for_insight(item)
+      end
       M.flush()
       M.export_markdown()
       if refresh_panel then
@@ -2249,13 +2355,22 @@ local function build_panel_content()
   sort_insights(open_imps)
   sort_insights(archived_insights)
 
+  local covered_review_notes = {}
+  for _, it in ipairs(review_insights) do
+    for _, nid in ipairs(normalize_note_ids(it.related_note_ids)) do
+      covered_review_notes[nid] = true
+    end
+  end
+
   local review_notes, open_notes, archived_notes = {}, {}, {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
       open_notes[#open_notes + 1] = n
     elseif n.status == "review" then
-      review_notes[#review_notes + 1] = n
-      review_total = review_total + 1
+      if not covered_review_notes[n.id] then
+        review_notes[#review_notes + 1] = n
+        review_total = review_total + 1
+      end
     else
       archived_notes[#archived_notes + 1] = n
       if n.status == "done" then
@@ -2444,6 +2559,15 @@ local function build_panel_content()
           row_map[#lines] = { kind = "insight", item = it }
           push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
           push_hl(fx_row, #"      处理说明:" + 1, -1, "NormalFloat")
+        end
+        if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
+          local rstr = format_note_ids(it.related_note_ids)
+          if rstr ~= "" then
+            local rn_row = add_line("      关联笔记: " .. rstr)
+            row_map[#lines] = { kind = "insight", item = it }
+            push_hl(rn_row, 0, #"      关联笔记:", "InkstoneFeedbackDetail")
+            push_hl(rn_row, #"      关联笔记:" + 1, -1, "InkstoneFeedbackNoteTitle")
+          end
         end
       end
       for _, n in ipairs(review_notes) do
@@ -2998,6 +3122,9 @@ local function cycle_status(entry)
     item.status = restore_target_status(item)
   end
   item.updated_at = os.time()
+  if entry.kind == "insight" and (item.status == "done" or item.status == "wontfix") then
+    sync_related_notes_for_insight(item)
+  end
   M.flush()
   M.export_markdown()
   refresh_panel()
@@ -3804,6 +3931,8 @@ M._set_analyzing_for_test = function(flag)
   analyzing = flag == true
 end
 M._parse_markdown_lines = parse_markdown_lines
+M._build_diagnostic_prompt = build_diagnostic_prompt
+M._merge_insights = merge_insights
 M._seen_msg_errors = function() return seen_msg_errors end
 M.sync_from_markdown = M.sync_from_markdown
 M._reset_for_test = function()

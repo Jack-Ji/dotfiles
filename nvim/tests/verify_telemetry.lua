@@ -595,6 +595,56 @@ check(rt_text:find("Recent Runtime Errors:", 1, true) ~= nil
 vim.api.nvim_feedkeys("q", "tx", false)
 vim.g.inkstone_telemetry_auto_analyze = saved_auto
 
+-- Verify related_note_ids linking & deduplication in prompt, merge, mark_review, and markdown round-trip (#27/#80)
+tel._reset_for_test()
+local saved_auto2 = vim.g.inkstone_telemetry_auto_analyze
+vim.g.inkstone_telemetry_auto_analyze = false
+local linked_note_obj = tel.add_note("测试重复关联问题")
+local linked_nid = linked_note_obj and linked_note_obj.id
+local prompt_txt = tel._build_diagnostic_prompt()
+check(prompt_txt:find("review, done, or wontfix", 1, true) ~= nil
+  and prompt_txt:find("related_note_ids", 1, true) ~= nil,
+  "diagnostic prompt instructs skipping review/done/wontfix and using related_note_ids (#27)")
+local parsed_rel, ok_rel = tel._parse_insights(vim.json.encode({
+  {
+    kind = "improvement",
+    priority = "P1",
+    module = "telemetry",
+    title = "关联去重测试项",
+    evidence = "Note #" .. tostring(linked_nid),
+    detail = "root cause",
+    suggestion = "link note",
+    related_note_ids = { linked_nid },
+  },
+}))
+check(ok_rel and #parsed_rel == 1 and parsed_rel[1].related_note_ids[1] == linked_nid,
+  "M._parse_insights extracts related_note_ids (#27)")
+tel._merge_insights(parsed_rel)
+local ins_id = nil
+for _, it in ipairs(tel._state().insights) do
+  if it.title == "关联去重测试项" then ins_id = it.id end
+end
+tel.mark_review("insight", ins_id, "已关联修复")
+local linked_note = nil
+for _, n in ipairs(tel._state().notes) do
+  if n.id == linked_nid then linked_note = n end
+end
+check(linked_note ~= nil and linked_note.status == "done" and linked_note.resolution == "已合并至 #" .. tostring(ins_id),
+  "mark_review archives linked note as merged so only one [?] appears (#27/#80)")
+local rt_md = table.concat(vim.fn.readfile(fb_path), "\n")
+local rev_section = rt_md:match("## 待确认验收\n(.-)\n## 待处理 Bug") or ""
+check(rt_md:find("- **关联笔记**：#" .. tostring(linked_nid), 1, true) ~= nil
+  and rev_section:find("`#" .. tostring(linked_nid) .. "`", 1, true) == nil,
+  "FEEDBACK.md persists related_note_ids and omits duplicate [?] note in 待确认验收 (#27/#80)")
+tel.sync_from_markdown({ force = true })
+local synced_ins = nil
+for _, it in ipairs(tel._state().insights) do
+  if it.id == ins_id or it.title == "关联去重测试项" then synced_ins = it end
+end
+check(synced_ins ~= nil and synced_ins.related_note_ids and synced_ins.related_note_ids[1] == linked_nid,
+  "sync_from_markdown round-trips related_note_ids (#27)")
+vim.g.inkstone_telemetry_auto_analyze = saved_auto2
+
 -- 9. Full clear (:InkstoneFeedback! clear)
 vim.cmd("InkstoneFeedback! clear")
 check(#tel._state().insights == 0 and #tel._state().notes == 0 and #tel._events() == 0,
