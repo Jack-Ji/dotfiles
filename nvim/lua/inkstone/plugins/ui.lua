@@ -34,7 +34,18 @@ local scrollbars = {} -- parent_win -> { win = sbar_win, buf = sbar_buf }
 local checked_sig = {} -- parent_win -> layout signature string
 local title_state = {} -- parent_win -> { base_title, base_pos, applied_text, decorated }
 local sync_pending = false
+local in_sweep = false
+local active_confirm = nil
 local modal_stack = {} -- list of { id = int, wins = { [win]=true }, primary_win = win, restore_insert = bool }
+
+local function is_helper_buf(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  return vim.b[buf].inkstone_scrollbar == true
+    or vim.b[buf].inkstone_no_scrollbar == true
+    or vim.b[buf].inkstone_modal_backdrop == true
+end
 local modal_next_id = 0
 local modal_bouncing = false
 local modal_bounce_pending = false
@@ -59,7 +70,7 @@ local function ensure_modal_backdrop()
     vim.bo[buf].bufhidden = "hide"
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].swapfile = false
-    vim.b[buf].inkstone_scrollbar = true
+    vim.b[buf].inkstone_no_scrollbar = true
     vim.b[buf].inkstone_modal_backdrop = true
     local mopts = { buffer = buf, silent = true, nowait = true }
     for _, key in ipairs({
@@ -81,6 +92,7 @@ local function ensure_modal_backdrop()
     style = "minimal",
     border = "none",
     focusable = true,
+    mouse = true,
     zindex = 40,
   }
   if modal_backdrop.win and vim.api.nvim_win_is_valid(modal_backdrop.win) then
@@ -379,6 +391,9 @@ local function update_scroll_hint(win, cfg, width, top, show)
 end
 
 local function float_sig(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return ""
+  end
   local buf = vim.api.nvim_win_get_buf(win)
   local wpos = vim.api.nvim_win_get_position(win)
   local w = vim.api.nvim_win_get_width(win)
@@ -419,36 +434,59 @@ function M.close_scrollbar(parent_win)
 end
 
 local function sweep_orphaned_scrollbars()
-  for pwin in pairs(checked_sig) do
-    if not vim.api.nvim_win_is_valid(pwin) then
-      checked_sig[pwin] = nil
-    end
+  if in_sweep then
+    return
   end
-  for pwin in pairs(title_state) do
-    if not vim.api.nvim_win_is_valid(pwin) then
-      title_state[pwin] = nil
-    end
-  end
-  for pwin, entry in pairs(scrollbars) do
-    if not vim.api.nvim_win_is_valid(pwin) then
-      scrollbars[pwin] = nil
-      checked_sig[pwin] = nil
-      title_state[pwin] = nil
-      if entry and entry.win then
-        M.close_win_safe(entry.win)
+  in_sweep = true
+  pcall(function()
+    for pwin in pairs(checked_sig) do
+      if not vim.api.nvim_win_is_valid(pwin) then
+        checked_sig[pwin] = nil
       end
     end
-  end
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    local buf = vim.api.nvim_win_get_buf(win)
-    if vim.b[buf].inkstone_scrollbar == true then
-      local pwin = vim.b[buf].inkstone_scrollbar_parent
-      if not pwin or not vim.api.nvim_win_is_valid(pwin) then
-        M.close_win_safe(win)
+    for pwin in pairs(title_state) do
+      if not vim.api.nvim_win_is_valid(pwin) then
+        title_state[pwin] = nil
       end
     end
-  end
+    local to_close = {}
+    for pwin, entry in pairs(scrollbars) do
+      if not vim.api.nvim_win_is_valid(pwin) then
+        scrollbars[pwin] = nil
+        checked_sig[pwin] = nil
+        title_state[pwin] = nil
+        if entry and entry.win and vim.api.nvim_win_is_valid(entry.win) then
+          to_close[#to_close + 1] = entry.win
+        end
+      end
+    end
+    -- Snapshot orphan scrollbar windows BEFORE closing so WinClosed re-entrancy cannot invalidate IDs.
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_is_valid(win) then
+        local buf = vim.api.nvim_win_get_buf(win)
+        if vim.b[buf].inkstone_scrollbar == true
+          and vim.b[buf].inkstone_modal_backdrop ~= true
+          and vim.b[buf].inkstone_no_scrollbar ~= true
+        then
+          local pwin = vim.b[buf].inkstone_scrollbar_parent
+          if not pwin or not vim.api.nvim_win_is_valid(pwin) then
+            to_close[#to_close + 1] = win
+          end
+        end
+      end
+    end
+    local seen = {}
+    for _, w in ipairs(to_close) do
+      if not seen[w] and vim.api.nvim_win_is_valid(w) then
+        seen[w] = true
+        M.close_win_safe(w)
+      end
+    end
+  end)
+  in_sweep = false
 end
+
+M._sweep_orphaned_scrollbars = sweep_orphaned_scrollbars
 
 local function border_offsets(border)
   if type(border) == "table" then
@@ -464,6 +502,9 @@ local function border_offsets(border)
 end
 
 local function visual_line_metrics(win, buf)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return 0, 0
+  end
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return 0, 0
   end
@@ -505,7 +546,7 @@ function M.update_scrollbar(win)
     return nil
   end
   local buf = vim.api.nvim_win_get_buf(win)
-  if vim.b[buf].inkstone_scrollbar == true then
+  if is_helper_buf(buf) then
     return nil
   end
   local height = vim.api.nvim_win_get_height(win)
@@ -682,7 +723,7 @@ function M.float_depth(exclude_wins)
       local cfg = vim.api.nvim_win_get_config(w)
       if cfg and cfg.relative ~= "" and not cfg.hide and cfg.focusable ~= false then
         local b = vim.api.nvim_win_get_buf(w)
-        if vim.b[b].inkstone_scrollbar ~= true and vim.b[b].inkstone_modal_backdrop ~= true then
+        if not is_helper_buf(b) then
           n = n + 1
         end
       end
@@ -1058,6 +1099,9 @@ local function install_ui_input()
     local buf = vim.api.nvim_create_buf(false, true)
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "wipe"
+    if opts.status_hints ~= nil then
+      vim.b[buf].inkstone_status_hints = opts.status_hints
+    end
 
     local layer = M.float_depth() + 1
     local row = tonumber(opts.row) or (math.max(1, math.floor((vim.o.lines - want_height) / 2) - 1))
@@ -1110,9 +1154,30 @@ local function install_ui_input()
     end
     if type(opts.on_tab) == "function" then
       vim.keymap.set({ "i", "n" }, "<Tab>", function()
+        if vim.fn.pumvisible() == 1 then
+          vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-n>", true, false, true), "n", false)
+          return
+        end
         local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
         pcall(opts.on_tab, buf, win, cur)
       end, o)
+      vim.keymap.set("i", "<S-Tab>", function()
+        if vim.fn.pumvisible() == 1 then
+          vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-p>", true, false, true), "n", false)
+        end
+      end, o)
+    end
+    if type(opts.on_scroll_ref) == "function" then
+      for _, key in ipairs({ "<M-j>", "<A-j>", "<C-f>" }) do
+        vim.keymap.set({ "i", "n" }, key, function()
+          pcall(opts.on_scroll_ref, 1)
+        end, o)
+      end
+      for _, key in ipairs({ "<M-k>", "<A-k>", "<C-b>" }) do
+        vim.keymap.set({ "i", "n" }, key, function()
+          pcall(opts.on_scroll_ref, -1)
+        end, o)
+      end
     end
     if want_wrap then
       vim.keymap.set("i", "<C-n>", "<C-o>gj", o)
@@ -1127,6 +1192,10 @@ local function install_ui_input()
     vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set({ "i", "n" }, "<CR>", function()
+      if vim.fn.pumvisible() == 1 then
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-y>", true, false, true), "n", false)
+        return
+      end
       local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
       local text = want_wrap and vim.trim(table.concat(raw_lines, " ")) or (raw_lines[1] or "")
       finish(text)
@@ -1158,6 +1227,140 @@ local function install_ui_input()
       vim.cmd.startinsert({ bang = true })
     end
   end
+end
+
+--- Unified compact confirmation modal defaulting to Cancel (row 1).
+--- Does NOT close any parent fuzzy picker behind it.
+---@param prompt string
+---@param opts table|nil { cancel_label?, confirm_label?, confirm_msg?, cancel_msg?, silent_cancel?, zindex? }
+---@param on_decision fun(confirmed: boolean)
+function M.confirm(prompt, opts, on_decision)
+  opts = opts or {}
+  local origin_win = vim.api.nvim_get_current_win()
+  local was_insert = vim.fn.mode(1):sub(1, 1) == "i"
+  local cancel_label = opts.cancel_label or "取消"
+  local confirm_label = opts.confirm_label or "确认"
+  local title = vim.trim(tostring(prompt or "确认操作？"):gsub("\n", " "):gsub(":%s*$", ""))
+  local lines = {
+    " 1. " .. cancel_label,
+    " 2. " .. confirm_label,
+  }
+  local max_w = vim.fn.strdisplaywidth(title) + 4
+  for _, l in ipairs(lines) do
+    local dw = vim.fn.strdisplaywidth(l) + 2
+    if dw > max_w then
+      max_w = dw
+    end
+  end
+  local width = math.max(36, math.min(math.floor(vim.o.columns * 0.65), max_w + 4))
+  local buf, win = M.float_win(lines, {
+    title = title,
+    width = width,
+    height = 2,
+    cursorline = true,
+    no_q_close = true,
+    zindex = opts.zindex,
+    status_hints = {
+      label = "Confirm",
+      normal = {
+        { "j/k", "切换" },
+        { "1", "取消" },
+        { "2", "确认" },
+        { "<CR>", "执行" },
+        { "q/<Esc>", "取消" },
+      },
+    },
+  })
+  local c_ns = vim.api.nvim_create_namespace("InkstoneConfirm")
+  M.add_hl(buf, c_ns, "Comment", 0, 0, 4)
+  M.add_hl(buf, c_ns, "WarningMsg", 1, 0, 4)
+  pcall(vim.cmd.stopinsert)
+  pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+
+  local state = { win = win, buf = buf }
+  active_confirm = state
+  local finished = false
+
+  local function finish(confirmed)
+    if finished then
+      return
+    end
+    finished = true
+    if active_confirm == state then
+      active_confirm = nil
+    end
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+    if origin_win and vim.api.nvim_win_is_valid(origin_win) then
+      pcall(vim.api.nvim_set_current_win, origin_win)
+      if was_insert and not confirmed then
+        vim.schedule(function()
+          if vim.api.nvim_win_is_valid(origin_win) and vim.api.nvim_get_current_win() == origin_win then
+            pcall(vim.cmd.startinsert, { bang = true })
+          end
+        end)
+      end
+    end
+    if confirmed then
+      if opts.confirm_msg and opts.confirm_msg ~= "" then
+        pcall(vim.api.nvim_echo, { { opts.confirm_msg, "DiagnosticOk" } }, false, {})
+      end
+    elseif not opts.silent_cancel then
+      local cmsg = opts.cancel_msg or "[Inkstone] 已取消操作"
+      pcall(vim.api.nvim_echo, { { cmsg, "Comment" } }, false, {})
+    end
+    if type(on_decision) == "function" then
+      on_decision(confirmed == true)
+    end
+  end
+
+  local o = { buf = buf, silent = true, nowait = true }
+  local function move_row(delta)
+    if not vim.api.nvim_win_is_valid(win) then return end
+    local r = vim.api.nvim_win_get_cursor(win)[1]
+    local nxt = ((r - 1 + delta) % 2) + 1
+    pcall(vim.api.nvim_win_set_cursor, win, { nxt, 0 })
+  end
+  for _, k in ipairs({ "j", "<Down>", "<C-n>" }) do
+    vim.keymap.set("n", k, function() move_row(1) end, o)
+  end
+  for _, k in ipairs({ "k", "<Up>", "<C-p>" }) do
+    vim.keymap.set("n", k, function() move_row(-1) end, o)
+  end
+  vim.keymap.set("n", "1", function() finish(false) end, o)
+  vim.keymap.set("n", "2", function() finish(true) end, o)
+  for _, k in ipairs({ "<CR>", "<Space>" }) do
+    vim.keymap.set("n", k, function()
+      local r = vim.api.nvim_win_get_cursor(win)[1]
+      finish(r == 2)
+    end, o)
+  end
+  for _, k in ipairs({ "q", "<Esc>", "<C-c>" }) do
+    vim.keymap.set("n", k, function() finish(false) end, o)
+  end
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      if active_confirm == state then
+        active_confirm = nil
+      end
+      vim.schedule(function()
+        if not finished then
+          finish(false)
+        end
+      end)
+    end,
+  })
+  return state
+end
+
+M._active_confirm = function()
+  if active_confirm and active_confirm.win and vim.api.nvim_win_is_valid(active_confirm.win) then
+    return active_confirm
+  end
+  return nil
 end
 
 local function install_ui_select()
@@ -1225,7 +1428,8 @@ local function keymap_sections()
     {
       title = "Fuzzy Picker",
       rows = {
-        { "<leader>: (CSI-u <C-S-p>)", "Inkstone command palette" },
+        { "<leader>:", "Inkstone command palette" },
+        { note = "  (CSI-u / tmux extended-keys: <C-S-p>)" },
         { "<C-p> / <leader>ff", "Find files (+abs/curdir)" },
         { "<leader>fg", "Live grep" },
         { "<leader>fb", "Buffers" },
@@ -1744,7 +1948,7 @@ function M.setup()
           local cfg = vim.api.nvim_win_get_config(win)
           if cfg and cfg.relative ~= "" and not cfg.hide then
             local buf = vim.api.nvim_win_get_buf(win)
-            if vim.b[buf].inkstone_scrollbar ~= true and vim.b[buf].inkstone_modal_backdrop ~= true then
+            if not is_helper_buf(buf) then
               if checked_sig[win] ~= float_sig(win) then
                 dirty = true
                 break

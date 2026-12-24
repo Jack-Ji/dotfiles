@@ -1093,12 +1093,16 @@ local function prio_rank(p)
 end
 
 local function sort_insights(list)
-  -- `#79`: Sort by most recently updated/handled order rather than ID.
+  -- `#79` / `#39`: Sort by most recently updated/handled order rather than ID.
   table.sort(list, function(a, b)
     local ua = tonumber(a.updated_at) or tonumber(a.created_at) or 0
     local ub = tonumber(b.updated_at) or tonumber(b.created_at) or 0
     if ua ~= ub then
       return ua > ub
+    end
+    local oa, ob = tonumber(a._file_order), tonumber(b._file_order)
+    if oa and ob and oa ~= ob then
+      return oa < ob
     end
     local ra, rb = prio_rank(a.priority), prio_rank(b.priority)
     if ra ~= rb then
@@ -1110,12 +1114,16 @@ local function sort_insights(list)
 end
 
 local function sort_notes(list)
-  -- `#79`: Sort notes by most recently updated/handled order rather than ID.
+  -- `#79` / `#39`: Sort notes by most recently updated/handled order rather than ID.
   table.sort(list, function(a, b)
     local ua = tonumber(a.updated_at) or tonumber(a.ts) or 0
     local ub = tonumber(b.updated_at) or tonumber(b.ts) or 0
     if ua ~= ub then
       return ua > ub
+    end
+    local oa, ob = tonumber(a._file_order), tonumber(b._file_order)
+    if oa and ob and oa ~= ob then
+      return oa < ob
     end
     local ta = tonumber(a.ts) or 0
     local tb = tonumber(b.ts) or 0
@@ -1145,7 +1153,42 @@ local function format_time(ts)
   if ts <= 0 then
     return "never"
   end
-  return os.date("%Y-%m-%d %H:%M", ts)
+  return os.date("%Y-%m-%d %H:%M:%S", ts)
+end
+
+local HISTORY_ROLE_LABELS = {
+  open = "提出",
+  fix = "修复",
+  followup = "意见",
+}
+
+local function history_role_from_label(lbl)
+  if lbl == "修复" then return "fix"
+  elseif lbl == "意见" then return "followup"
+  end
+  return "open"
+end
+
+local function append_history(item, role, text, ts)
+  if not item or type(text) ~= "string" then
+    return
+  end
+  local clean = vim.trim(text)
+  if clean == "" then
+    return
+  end
+  if type(item.history) ~= "table" then
+    item.history = {}
+  end
+  local last = item.history[#item.history]
+  if last and last.role == role and last.text == clean then
+    return
+  end
+  item.history[#item.history + 1] = {
+    ts = tonumber(ts) or os.time(),
+    role = role or "open",
+    text = clean,
+  }
 end
 
 function M.export_markdown(path_override)
@@ -1259,6 +1302,13 @@ function M.export_markdown(path_override)
           lines[#lines + 1] = "- **关联笔记**：" .. rstr
         end
       end
+      if type(it.history) == "table" and #it.history > 0 then
+        lines[#lines + 1] = "- **历史记录**："
+        for _, h in ipairs(it.history) do
+          lines[#lines + 1] = string.format("  - [%s] %s: %s",
+            format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
+        end
+      end
       lines[#lines + 1] = string.format("- **状态**：`%s` · 类型 `%s` · 出现 %d 次 · 更新于 %s",
         it.status, it.kind or "improvement", it.seen_count or 1, format_time(it.updated_at))
       lines[#lines + 1] = ""
@@ -1281,6 +1331,12 @@ function M.export_markdown(path_override)
         end
         if n.followup and n.followup ~= "" then
           lines[#lines + 1] = "  - **补充意见**：" .. n.followup
+        end
+        if type(n.history) == "table" and #n.history > 0 then
+          for _, h in ipairs(n.history) do
+            lines[#lines + 1] = string.format("  - **历史** [%s] %s: %s",
+              format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
+          end
         end
       end
       lines[#lines + 1] = ""
@@ -1371,8 +1427,8 @@ function M.export_markdown(path_override)
     if #resolved_notes > 0 then
       lines[#lines + 1] = "### 已归档体验笔记"
       lines[#lines + 1] = ""
-      for i = #resolved_notes, 1, -1 do
-        local n = resolved_notes[i]
+      -- `#39` / `#86`: resolved_notes is already sorted newest-first; iterate forward!
+      for _, n in ipairs(resolved_notes) do
         local mark = n.status == "done" and "x" or "-"
         lines[#lines + 1] = string.format("- [%s] `#%d` [%s] (`%s`, 更新于 %s, `ft=%s`): %s",
           mark, n.id, format_time(n.ts), n.status, format_time(n.updated_at or n.ts), n.ft or "none", n.text)
@@ -1381,6 +1437,12 @@ function M.export_markdown(path_override)
         end
         if n.followup and n.followup ~= "" then
           lines[#lines + 1] = "  - **补充意见**：" .. n.followup
+        end
+        if type(n.history) == "table" and #n.history > 0 then
+          for _, h in ipairs(n.history) do
+            lines[#lines + 1] = string.format("  - **历史** [%s] %s: %s",
+              format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
+          end
         end
       end
       lines[#lines + 1] = ""
@@ -1426,7 +1488,11 @@ local function parse_time_str(s)
   if type(s) ~= "string" then
     return os.time()
   end
-  local y, mo, d, h, mi = s:match("(%d%d%d%d)%-(%d%d)%-(%d%d)%s+(%d%d):(%d%d)")
+  local y, mo, d, h, mi, se = s:match("(%d%d%d%d)%-(%d%d)%-(%d%d)%s+(%d%d):(%d%d):(%d%d)")
+  if not y then
+    y, mo, d, h, mi = s:match("(%d%d%d%d)%-(%d%d)%-(%d%d)%s+(%d%d):(%d%d)")
+    se = "0"
+  end
   if y then
     local ok, t = pcall(os.time, {
       year = tonumber(y),
@@ -1434,7 +1500,7 @@ local function parse_time_str(s)
       day = tonumber(d),
       hour = tonumber(h),
       min = tonumber(mi),
-      sec = 0,
+      sec = tonumber(se) or 0,
     })
     if ok and t then
       return t
@@ -1489,7 +1555,8 @@ local function parse_markdown_lines(lines)
         note_obj.lsp = vim.split(lsp, ",", { plain = true, trimempty = true })
       end
     end
-    local upd = meta_str:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
+    local upd = meta_str:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d:%d%d)")
+      or meta_str:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
     if upd then
       note_obj.updated_at = parse_time_str(upd)
     end
@@ -1621,7 +1688,16 @@ local function parse_markdown_lines(lines)
         last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
         last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
+      elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
+        local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
+        append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), htxt or "", parse_time_str(hts))
       elseif cur_insight then
+        local hts, hlbl, htxt = line:match("^%s+%-%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
+        if hts and htxt then
+          append_history(cur_insight, history_role_from_label(vim.trim(hlbl or "")), htxt, parse_time_str(hts))
+        elseif line:match("^%-%s+%*%*历史记录%*%*：") then
+          -- Timeline header; entries follow on indented lines.
+        else
         local ev = line:match("^%-%s+%*%*依据%*%*：%s*(.*)$")
         if ev then
           cur_insight.evidence = vim.trim(ev)
@@ -1656,7 +1732,8 @@ local function parse_markdown_lines(lines)
                       if sc then
                         cur_insight.seen_count = tonumber(sc) or 1
                       end
-                      local upd = st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
+                      local upd = st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d:%d%d)")
+                        or st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
                       if upd then
                         local ts_val = parse_time_str(upd)
                         cur_insight.updated_at = ts_val
@@ -1669,12 +1746,16 @@ local function parse_markdown_lines(lines)
             end
           end
         end
+        end
       end
     elseif section == "open_notes" or section == "archived_notes" then
       if last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
         last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
         last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
+      elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
+        local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
+        append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), htxt or "", parse_time_str(hts))
       elseif trimmed ~= "" and not trimmed:match("^_.*_$") and line:sub(1, 1) == "-" then
         local mark, body = line:match("^%-%s+%[([ xX%-%?])%]%s+(.+)$")
         if not mark then
@@ -1761,14 +1842,16 @@ function M.sync_from_markdown(opts)
   local next_ins_id = math.max(state.next_insight_id or 1, parsed.max_insight_id + 1)
   local next_note_id = math.max(state.next_note_id or 1, parsed.max_note_id + 1)
 
-  for _, it in ipairs(parsed.insights) do
+  for idx, it in ipairs(parsed.insights) do
+    it._file_order = idx
     if it.needs_id or not it.id then
       it.id = next_ins_id
       next_ins_id = next_ins_id + 1
     end
     it.needs_id = nil
   end
-  for _, n in ipairs(parsed.notes) do
+  for idx, n in ipairs(parsed.notes) do
+    n._file_order = idx
     if n.needs_id or not n.id then
       n.id = next_note_id
       next_note_id = next_note_id + 1
@@ -2164,11 +2247,18 @@ function M.mark_review(kind, id, resolution)
   local list = kind == "note" and state.notes or state.insights
   for _, item in ipairs(list) do
     if item.id == id then
+      local now = os.time()
       item.status = "review"
       if type(resolution) == "string" and vim.trim(resolution) ~= "" then
-        item.resolution = vim.trim(resolution)
+        local clean_res = vim.trim(resolution)
+        if type(item.history) ~= "table" or #item.history == 0 then
+          append_history(item, "open", kind == "note" and item.text or item.title, item.ts or item.created_at or now)
+        end
+        item.resolution = clean_res
+        append_history(item, "fix", clean_res, now)
       end
-      item.updated_at = os.time()
+      item.updated_at = now
+      item._file_order = 0
       if kind == "insight" then
         sync_related_notes_for_insight(item)
       end
@@ -2203,13 +2293,21 @@ function M.add_followup(kind, id, comment)
       if item.status ~= "review" then
         return false
       end
+      local now = os.time()
       item.status = "open"
+      if type(item.history) ~= "table" or #item.history == 0 then
+        append_history(item, "open", kind == "note" and item.text or item.title, item.ts or item.created_at or now)
+        if (item.resolution or "") ~= "" then
+          append_history(item, "fix", item.resolution, item.updated_at or now)
+        end
+      end
       if item.followup and item.followup ~= "" then
         item.followup = item.followup .. " ; " .. clean
       else
         item.followup = clean
       end
-      item.updated_at = os.time()
+      append_history(item, "followup", clean, now)
+      item.updated_at = now
       M.flush()
       M.export_markdown()
       if refresh_panel then
@@ -2238,8 +2336,15 @@ function M.edit_followup(kind, id, new_comment)
   local list = kind == "note" and state.notes or state.insights
   for _, item in ipairs(list) do
     if item.id == id then
+      local now = os.time()
       item.followup = clean
-      item.updated_at = os.time()
+      if type(item.history) == "table" and #item.history > 0 and item.history[#item.history].role == "followup" then
+        item.history[#item.history].text = clean
+        item.history[#item.history].ts = now
+      else
+        append_history(item, "followup", clean, now)
+      end
+      item.updated_at = now
       M.flush()
       M.export_markdown()
       if refresh_panel then
@@ -2861,7 +2966,7 @@ local function panel_status_hints()
     }
     or {
       { "A", "分析" },
-      { "n", "笔记" },
+      { "<C-n>", "笔记" },
       { "E", "编辑" },
       { "x", "确认/状态" },
       { "f", "退回意见" },
@@ -2950,14 +3055,26 @@ local function show_preview_for_cursor(force, popts)
       add_p("建议: " .. it.suggestion, "DiagnosticOk", #"建议:")
     end
   end
-  if has_res then
-    add_p("处理说明: " .. it.resolution, "DiagnosticOk", #"处理说明:")
-    if it.status == "review" then
-      add_p("（按 x / <CR> 确认归档 · 按 f 提出修改意见）", "InkstoneFeedbackMuted")
+  if type(it.history) == "table" and #it.history > 0 then
+    add_p("── 完整处理记录 ──", "InkstoneFeedbackHeader")
+    for _, h in ipairs(it.history) do
+      local lbl = HISTORY_ROLE_LABELS[h.role] or "提出"
+      local hhl = h.role == "fix" and "DiagnosticOk" or (h.role == "followup" and "WarningMsg" or "DiagnosticInfo")
+      local prefix_txt = string.format("[%s] %s:", format_time(h.ts), lbl)
+      add_p(prefix_txt .. " " .. tostring(h.text or ""), hhl, #prefix_txt)
+    end
+  else
+    if has_res then
+      add_p("处理说明: " .. it.resolution, "DiagnosticOk", #"处理说明:")
+    end
+    if has_fu then
+      for _, part in ipairs(vim.split(it.followup, " ; ", { plain = true, trimempty = true })) do
+        add_p("补充意见: " .. part, "WarningMsg", #"补充意见:")
+      end
     end
   end
-  if has_fu then
-    add_p("补充意见: " .. it.followup, "WarningMsg", #"补充意见:")
+  if it.status == "review" and has_res then
+    add_p("（按 x / <CR> 确认归档 · 按 f 提出修改意见）", "InkstoneFeedbackMuted")
   end
 
   local max_w = math.min(math.max(40, win_w - 4), math.max(40, vim.o.columns - 10))
@@ -2983,7 +3100,6 @@ local function show_preview_for_cursor(force, popts)
   if not panel.preview_buf or not vim.api.nvim_buf_is_valid(panel.preview_buf) then
     panel.preview_buf = vim.api.nvim_create_buf(false, true)
     vim.bo[panel.preview_buf].bufhidden = "hide"
-    vim.b[panel.preview_buf].inkstone_scrollbar = true
   end
   vim.bo[panel.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(panel.preview_buf, 0, -1, false, p_lines)
@@ -3223,7 +3339,7 @@ function M.open_panel()
     local inp_h = tonumber(input_opts.height) or 8
     local max_ref_h = math.max(4, math.min(math.floor(vim.o.lines * 0.42), vim.o.lines - inp_h - 8))
     show_preview_for_cursor(true, {
-      title = " 原问题与处理记录参考 ",
+      title = " 原问题与完整处理记录 (<M-j>/<M-k> 滚动) ",
       max_height = max_ref_h,
       anchor_top = true,
       zindex = 130,
@@ -3234,7 +3350,36 @@ function M.open_panel()
       local p_ht = vim.api.nvim_win_get_height(panel.preview_win)
       inp_row = math.min(math.max(2, vim.o.lines - inp_h - 3), p_pos[1] + p_ht + 2)
     end
-    local opts_copy = vim.tbl_extend("force", input_opts, { row = inp_row, zindex = 140 })
+    local opts_copy = vim.tbl_extend("force", input_opts, {
+      row = inp_row,
+      zindex = 140,
+      status_hints = {
+        label = "Follow-up",
+        insert = {
+          { "<M-j>/<M-k>", "滚参考" },
+          { "<CR>", "提交" },
+          { "<Esc>", "取消" },
+        },
+        normal = {
+          { "<M-j>/<M-k>", "滚参考" },
+          { "<CR>", "提交" },
+          { "<Esc>", "取消" },
+        },
+      },
+      on_scroll_ref = function(dir)
+        if not (panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win)) then
+          return
+        end
+        vim.api.nvim_win_call(panel.preview_win, function()
+          local k = dir > 0 and "<C-d>" or "<C-u>"
+          vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(k, true, false, true))
+        end)
+        local ok_ui2, ui2 = pcall(require, "inkstone.plugins.ui")
+        if ok_ui2 then
+          ui2.update_scrollbar(panel.preview_win)
+        end
+      end,
+    })
     vim.ui.input(opts_copy, function(text)
       panel.preview_pinned = false
       if type(on_submit) == "function" then
@@ -3252,7 +3397,8 @@ function M.open_panel()
   vim.keymap.set("n", "A", function()
     M.analyze({ force = true, manual = true })
   end, o)
-  vim.keymap.set("n", "n", function()
+  -- `#88`: Use <C-n> for new note so lowercase `n` stays free for `/` search navigation.
+  vim.keymap.set("n", "<C-n>", function()
     vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 8, wrap = true }, function(text)
       if text and vim.trim(text) ~= "" then
         M.add_note(text)
@@ -3428,16 +3574,17 @@ function M.open_panel()
     if not entry or not entry.item then
       return
     end
-    local pd = panel.pending_delete
-    if pd and pd.kind == entry.kind and pd.id == entry.item.id then
-      panel.pending_delete = nil
-      delete_entry(entry)
-      return
-    end
-    panel.pending_delete = { kind = entry.kind, id = entry.item.id }
-    pcall(vim.api.nvim_echo, {
-      { string.format("[Feedback] 确认永久删除 #%s？再按 D 确认，按其他键取消", tostring(entry.item.id)), "WarningMsg" },
-    }, false, {})
+    local id_s = tostring(entry.item.id)
+    require("inkstone.plugins.ui").confirm("永久删除 #" .. id_s .. "？", {
+      confirm_label = "确认删除",
+      cancel_label = "取消",
+      confirm_msg = "[Feedback] 已删除 #" .. id_s,
+      cancel_msg = "[Feedback] 已取消删除 #" .. id_s,
+    }, function(confirmed)
+      if confirmed then
+        delete_entry(entry)
+      end
+    end)
   end, o)
   schedule_preview()
 end
@@ -3486,6 +3633,7 @@ local function install_notify_hook()
         if not text:find("Inkstone feedback", 1, true)
           and not text:find("Inkstone note", 1, true)
           and not text:find("FEEDBACK.md", 1, true)
+          and not text:lower():find("^man%.lua: no manual entry for ")
         then
           in_notify_hook = true
           if lv >= vim.log.levels.ERROR then
@@ -3516,6 +3664,9 @@ local BENIGN_VIM_ERRMSG_CODES = {
 
 function M._is_benign_vim_errmsg(msg)
   if type(msg) ~= "string" or msg == "" then
+    return true
+  end
+  if msg:lower():find("^man%.lua: no manual entry for ") then
     return true
   end
   local code = msg:match("^(E%d+):")

@@ -344,19 +344,20 @@ vim.fn.writefile(ext_lines, fb_path)
 vim.api.nvim_feedkeys("R", "tx", false)
 local after_r = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
 check(after_r:find("R键外部同步测试", 1, true) ~= nil, "feedback #45: pressing R synced external FEEDBACK.md edit")
--- Delete the synced temp note and archived note #1 (double-D confirmation, #13 / #72)
+-- Delete the synced temp note and archived note #1 (ui.confirm default Cancel, '2' confirms, #13/#38)
 local r_row = find_panel_row("R键外部同步测试")
 if r_row then
   vim.api.nvim_win_set_cursor(pwin, { r_row, 0 })
-  vim.api.nvim_feedkeys("DD", "tx", false)
+  vim.api.nvim_feedkeys("D2", "tx", false)
 end
 vim.api.nvim_feedkeys("a", "tx", false)
 local note_row = find_panel_row("已修改的体验笔记")
 if note_row then
   vim.api.nvim_win_set_cursor(pwin, { note_row, 0 })
   vim.api.nvim_feedkeys("D", "tx", false)
-  check(#tel._state().notes == 1, "single 'D' prompts confirmation without deleting (#13/#72)")
-  vim.api.nvim_feedkeys("D", "tx", false)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+  check(#tel._state().notes == 1, "D + <CR> cancels deletion by default (#13/#38)")
+  vim.api.nvim_feedkeys("D2", "tx", false)
 end
 check(#tel._state().notes == 0, "second 'D' on same note row confirmed deletion (#13/#72)")
 vim.api.nvim_feedkeys("q", "tx", false)
@@ -643,6 +644,61 @@ for _, it in ipairs(tel._state().insights) do
 end
 check(synced_ins ~= nil and synced_ins.related_note_ids and synced_ins.related_note_ids[1] == linked_nid,
   "sync_from_markdown round-trips related_note_ids (#27)")
+
+-- Verify #40 benign man.lua filter, #39 same-minute archive ordering, #42 multi-round history + ref float survival, #88 <C-n>
+check(tel._is_benign_vim_errmsg("man.lua: no manual entry for odin") == true,
+  "man.lua missing entry treated as benign (#40)")
+
+local saved_auto3 = vim.g.inkstone_telemetry_auto_analyze
+vim.g.inkstone_telemetry_auto_analyze = false
+local na = tel.add_note("同分钟归档A")
+local nb = tel.add_note("同分钟归档B")
+tel.set_note_status(na.id, "done")
+vim.wait(1100, function() return false end)
+tel.set_note_status(nb.id, "done")
+tel.export_markdown()
+tel.sync_from_markdown({ force = true })
+local arch_md = table.concat(vim.fn.readfile(fb_path), "\n")
+local pos_b = arch_md:find("同分钟归档B", 1, true)
+local pos_a = arch_md:find("同分钟归档A", 1, true)
+check(pos_b ~= nil and pos_a ~= nil and pos_b < pos_a,
+  "newest archived note appears FIRST in FEEDBACK.md after round-trip (#39/#86)")
+
+-- Multi-round history timeline across mark_review -> add_followup -> mark_review (#42/#66/#87)
+local nh = tel.add_note("多轮历史测试笔记")
+tel.mark_review("note", nh.id, "第一轮修复")
+tel.add_followup("note", nh.id, "还有一点问题")
+tel.mark_review("note", nh.id, "第二轮彻底修复")
+tel.export_markdown()
+tel.sync_from_markdown({ force = true })
+local nh_rt = nil
+for _, n in ipairs(tel._state().notes) do
+  if n.id == nh.id then nh_rt = n end
+end
+check(nh_rt ~= nil and type(nh_rt.history) == "table" and #nh_rt.history >= 4,
+  "multi-round history timeline preserved across FEEDBACK.md round-trip (#42/#87, len=" .. tostring(nh_rt and nh_rt.history and #nh_rt.history) .. ")")
+
+-- Feedback panel uses <C-n> (not n) for new note & reference float survives sweep_orphaned_scrollbars (#42/#88)
+tel.open_panel()
+local pb_n = tel._panel_buf()
+local pw_n = tel._panel_win()
+local map_n = vim.fn.maparg("n", "n", false, true)
+local map_cn = vim.fn.maparg("<C-n>", "n", false, true)
+check((map_n == nil or map_n.buffer == 0 or map_n.rhs == nil or map_n.callback == nil) and map_cn ~= nil and map_cn.buffer == 1,
+  "feedback panel maps <C-n> for new note and frees 'n' for search (#88)")
+local nh_row = find_row_in(pb_n, "多轮历史测试笔记")
+if nh_row then
+  vim.api.nvim_win_set_cursor(pw_n, { nh_row, 0 })
+  vim.api.nvim_feedkeys("f", "tx", false)
+  local ref_w = tel._preview_win()
+  pcall(require("inkstone.plugins.ui")._sweep_orphaned_scrollbars)
+  local ref_alive = ref_w ~= nil and vim.api.nvim_win_is_valid(ref_w)
+  check(ref_alive, "followup reference float survives sweep_orphaned_scrollbars (#42/#66)")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+  vim.wait(40, function() return false end)
+end
+vim.api.nvim_feedkeys("q", "tx", false)
+vim.g.inkstone_telemetry_auto_analyze = saved_auto3
 vim.g.inkstone_telemetry_auto_analyze = saved_auto2
 
 -- 9. Full clear (:InkstoneFeedback! clear)

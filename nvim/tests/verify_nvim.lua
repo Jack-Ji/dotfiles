@@ -323,31 +323,17 @@ assert_ok(#otree == 4 and #otree[1].children == 0 and #otree[2].children == 0
   and #otree[4].children == 0,
   "outline drops struct fields / enum members / properties / function locals but keeps methods")
 
--- Cursor: thick Insert bar, smooth breathing fade color, and jump animation gating (#56)
-local cursor_mod = require("inkstone.plugins.cursor")
-local gc = vim.o.guicursor
-assert_ok(gc:find("n%-v%-c%-sm:block") ~= nil and gc:find("i%-ci%-ve:ver35") ~= nil
-  and gc:find("InkstoneCursorInsert", 1, true) ~= nil,
-  "guicursor uses clean ver35 Insert bar with InkstoneCursorInsert (" .. gc .. ")")
-local c_dim = cursor_mod._breathe_color("i", 0.0)
-local c_peak = cursor_mod._breathe_color("i", 0.5)
-assert_ok(c_dim == "#2d3348" and c_peak == "#ff6b3d",
-  "cursor._breathe_color interpolates smoothly between dim and vivid Insert peak (" .. c_dim .. " -> " .. c_peak .. ")")
-assert_ok(cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "n", "") == true
-  and cursor_mod._should_animate({ 2, 4 }, { 3, 6 }, "n", "") == false
-  and cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "i", "") == false
-  and cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "n", "terminal") == false,
-  "cursor glide animates only large Normal/Visual jumps outside terminals")
+-- Cursor effects removed (#37 / #84): verify cursor module is gone and default guicursor is intact
+assert_ok(not pcall(require, "inkstone.plugins.cursor"), "cursor effects module removed (#37/#84)")
+assert_ok(_G._inkstone_cursor_anim == nil, "no legacy cursor animation global state (#37/#84)")
+assert_ok(vim.o.guicursor:find("InkstoneCursor", 1, true) == nil,
+  "guicursor restored to default plain cursor (#37/#84, got " .. tostring(vim.o.guicursor) .. ")")
 
 -- Multi-layer float elevation highlights (#54)
-for _, hg in ipairs({ "InkstoneFloatLayer2", "InkstoneFloatBorder2", "InkstoneFloatTitle2", "InkstoneFloatLayer3", "InkstoneFloatBorder3", "InkstoneFloatTitle3", "InkstoneCursorInsert", "InkstoneCursorGlowInsert", "InkstoneCursorGhost1", "InkstoneCursorGhost2", "InkstoneCursorGhost3", "InkstoneCursorGhost4", "InkstoneTokenLow", "InkstoneTokenMed", "InkstoneTokenHigh", "InkstoneTokenCrit", "InkstoneTokenCritFg" }) do
+for _, hg in ipairs({ "InkstoneFloatLayer2", "InkstoneFloatBorder2", "InkstoneFloatTitle2", "InkstoneFloatLayer3", "InkstoneFloatBorder3", "InkstoneFloatTitle3", "InkstoneTokenLow", "InkstoneTokenMed", "InkstoneTokenHigh", "InkstoneTokenCrit", "InkstoneTokenCritFg" }) do
   local hv = vim.api.nvim_get_hl(0, { name = hg, link = false })
   assert_ok(type(hv) == "table" and (hv.bg ~= nil or hv.fg ~= nil), "highlight group exists: " .. hg)
 end
-assert_ok(cursor_mod._ghost_count() == 4 and cursor_mod.guicursor():find("blinkwait", 1, true) ~= nil,
-  "cursor uses 4-ghost Alucard trail and always includes native blink (#18/#25)")
-local gp = cursor_mod._compute_ghost_positions({ 2, 2 }, { 20, 40 }, 0.6)
-assert_ok(#gp == 4 and gp[1][1] >= gp[4][1], "cursor ghost positions trail progressively behind head (#25)")
 assert_ok(ui.float_winhighlight(2):find("InkstoneFloatLayer2", 1, true) ~= nil
   and ui.float_winhighlight(3):find("InkstoneFloatLayer3", 1, true) ~= nil,
   "ui.float_winhighlight returns distinct layer 2 and 3 highlight specs")
@@ -575,16 +561,47 @@ assert_ok(lk1 == "mapped", "leader guard recognizes <Space>: as mapped (got " ..
 assert_ok(lk2 == "prefix", "leader guard treats single valid prefix 'a' as prefix (got " .. tostring(lk2) .. ")")
 assert_ok(lk3 == "unmatched", "leader guard classifies <Space>zz as unmatched (got " .. tostring(lk3) .. ")")
 
--- Modal focus bounce & vim.ui.input surviving focus loss
+-- Modal focus bounce & sweep_orphaned_scrollbars resilience (#2/#32/#33)
 local base_win = vim.api.nvim_get_current_win()
 local mbuf, mwin = ui_mod.float_win({ "modal line" }, { title = "ModalTest" })
-assert_ok(ui_mod.is_modal_active() and ui_mod._backdrop_win() ~= nil, "ui.float_win registers active modal and backdrop shield (#2)")
+local bd_win = ui_mod._backdrop_win()
+assert_ok(ui_mod.is_modal_active() and bd_win ~= nil and vim.api.nvim_win_is_valid(bd_win),
+  "ui.float_win registers active modal and backdrop shield (#2)")
+local bd_buf = vim.api.nvim_win_get_buf(bd_win)
+assert_ok(vim.b[bd_buf].inkstone_no_scrollbar == true and vim.b[bd_buf].inkstone_scrollbar ~= true,
+  "modal backdrop uses inkstone_no_scrollbar instead of inkstone_scrollbar (#33)")
+local ok_sw, sw_err = pcall(ui_mod._sweep_orphaned_scrollbars)
+assert_ok(ok_sw and vim.api.nvim_win_is_valid(bd_win),
+  "sweep_orphaned_scrollbars keeps modal backdrop alive without Invalid window id (#32/#33): " .. tostring(sw_err))
 vim.api.nvim_set_current_win(base_win)
 vim.wait(100, function() return vim.api.nvim_get_current_win() == mwin end, 10)
 assert_ok(vim.api.nvim_get_current_win() == mwin, "modal WinEnter guard bounces focus back to modal float")
 pcall(vim.api.nvim_win_close, mwin, true)
 vim.wait(50, function() return not ui_mod.is_modal_active() end, 10)
 assert_ok(not ui_mod.is_modal_active() and ui_mod._backdrop_win() == nil, "closing modal window pops modal stack and removes backdrop")
+
+-- Unified ui.confirm defaults to Cancel (#38)
+local c_res1, c_res2 = nil, nil
+ui_mod.confirm("Confirm Cancel?", { cancel_label = "取消", confirm_label = "确认" }, function(ok) c_res1 = ok end)
+local cf1 = ui_mod._active_confirm()
+local cf1_lines = cf1 and vim.api.nvim_buf_get_lines(cf1.buf, 0, -1, false) or {}
+assert_ok(cf1 ~= nil and (cf1_lines[1] or ""):find("取消", 1, true) ~= nil,
+  "ui.confirm places Cancel on row 1 by default (#38)")
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+assert_ok(c_res1 == false and ui_mod._active_confirm() == nil, "ui.confirm <CR> defaults to Cancel (#38)")
+ui_mod.confirm("Confirm Accept?", { cancel_label = "取消", confirm_label = "确认" }, function(ok) c_res2 = ok end)
+vim.api.nvim_feedkeys("2", "tx", false)
+assert_ok(c_res2 == true and ui_mod._active_confirm() == nil, "ui.confirm '2' confirms action (#38)")
+
+-- Leader hint coverage for <Space>nu and fullwidth <Space>？ (#41)
+assert_ok((keymaps_mod._leader_hint("<Space>nu") or ""):find("<leader>nU", 1, true) ~= nil,
+  "keymaps._leader_hint explains <Space>nu -> <leader>nU (#41)")
+assert_ok((keymaps_mod._leader_hint("<Space>？") or ""):find("全角", 1, true) ~= nil,
+  "keymaps._leader_hint explains fullwidth <Space>？ (#41)")
+
+-- Verify lsp.lua contains no deprecated vim.lsp.with calls (#34)
+local lsp_src = table.concat(vim.fn.readfile(nvim_root .. "/lua/inkstone/plugins/lsp.lua"), "\n")
+assert_ok(lsp_src:find("vim.lsp.with", 1, true) == nil, "lsp.lua contains zero vim.lsp.with calls (#34)")
 
 local ui_input_result = "__pending__"
 vim.ui.input({ prompt = "StayOpenTest" }, function(val) ui_input_result = val end)

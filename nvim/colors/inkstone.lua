@@ -466,17 +466,8 @@ hi("InkstoneGitDelete",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bo
 hi("InkstonePickerMatch",        "#ff9e64", "NONE",    215, "NONE", 3,  "NONE", "bold")
 hi("InkstonePickerPrompt",       "#7aa2f7", "#252936", 111, 236,    12, 0,      "bold")
 hi("InkstonePickerCursor",       "#ffffff", "#33467c", 231, 24,     15, 4,      "bold")
-hi("InkstoneCursorTrail",        "#1c1e26", "#ff9e64", 234, 215,    0,  3,      "NONE")
 hi("Cursor",                     "#1c1e26", "#7e92b8", 234, 103,    0,  12,     "bold")
-hi("InkstoneCursorInsert",       "#1c1e26", "#ff6b3d", 234, 209,    0,  9,      "bold")
 hi("TermCursor",                 "#1c1e26", "#4fd6be", 234, 79,     0,  14,     "bold")
-hi("InkstoneCursorGlowNormal",   "NONE",    "#38425e", "NONE", 237,  "NONE", 0,  "NONE")
-hi("InkstoneCursorGlowInsert",   "#ffffff", "#c44d2d", 231, 166,    15, 1,      "bold")
--- Alucard-inspired afterimage trail ghosts (#25 / #70).
-hi("InkstoneCursorGhost1",       "NONE",    "#7aa2f7", "NONE", 111,  "NONE", 12, "NONE")
-hi("InkstoneCursorGhost2",       "NONE",    "#5d82d6", "NONE", 68,   "NONE", 4,  "NONE")
-hi("InkstoneCursorGhost3",       "NONE",    "#435c9c", "NONE", 61,   "NONE", 4,  "NONE")
-hi("InkstoneCursorGhost4",       "NONE",    "#2f3d66", "NONE", 237,  "NONE", 0,  "NONE")
 
 -- Context-usage heatmap highlights for AI Chat session list (#36).
 hi("InkstoneTokenLow",           "#7dcfff", "NONE",    117, "NONE",  14, "NONE", "NONE")

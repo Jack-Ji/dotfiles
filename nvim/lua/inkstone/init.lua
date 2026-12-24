@@ -15,7 +15,6 @@ local plugin_modules = {
   "telemetry",
   "ui",
   "editing",
-  "cursor",
   "statusline",
   "picker",
   "explorer",
@@ -34,7 +33,6 @@ local reloadable_modules = {
   "telemetry",
   "ui",
   "editing",
-  "cursor",
   "statusline",
   "picker",
   "explorer",
@@ -131,7 +129,32 @@ local function register_reload_command()
   })
 end
 
+local function cleanup_legacy_cursor_anim()
+  local prev = _G._inkstone_cursor_anim
+  if prev then
+    for _, t in ipairs({ prev.timer, prev.breathe_timer }) do
+      if t and not t:is_closing() then
+        pcall(function() t:stop(); t:close() end)
+      end
+    end
+    if prev.win and vim.api.nvim_win_is_valid(prev.win) then
+      pcall(vim.api.nvim_win_close, prev.win, true)
+    end
+    if prev.ghosts then
+      for _, g in ipairs(prev.ghosts) do
+        if g.win and vim.api.nvim_win_is_valid(g.win) then
+          pcall(vim.api.nvim_win_close, g.win, true)
+        end
+      end
+    end
+    _G._inkstone_cursor_anim = nil
+    pcall(vim.api.nvim_ui_send, "\x1b]112\x07")
+    pcall(vim.cmd, "set guicursor&")
+  end
+end
+
 function M._reload_impl(target)
+  cleanup_legacy_cursor_anim()
   local is_full = not (type(target) == "string" and vim.trim(target) ~= "")
   local list = is_full and reloadable_modules or { vim.trim(target) }
   local removed = {}
@@ -240,6 +263,7 @@ function M.setup(opts)
       { "Inkstone requires Neovim >= 0.13.0. Detected older version.", "WarningMsg" },
     }, true, {})
   end
+  cleanup_legacy_cursor_anim()
 
   for _, mod_name in ipairs(core_modules) do
     local ok, err = pcall(require, mod_name)

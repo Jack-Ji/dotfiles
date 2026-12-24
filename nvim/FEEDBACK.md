@@ -2,200 +2,151 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 15:53:24
-- **累计会话**：58 次（上次 AI 分析：2026-12-24 15:53）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 40｜已修复 62｜暂不处理 0
+- **更新时间**：2026-12-24 16:54:21
+- **累计会话**：58 次（上次 AI 分析：2026-12-24 16:53）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 18｜已修复 104｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
 
-### [?] #27 [P1] `telemetry` AI 诊断与修复确认未关联 Notes，导致待确认条目大量重复
-- **依据**：Note #80（'feedback: 经AI分析后，部分bug/improve项目与notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目'）；FEEDBACK.md 当前 ## 待确认验收 含 42 条记录，存在大量同源成对条目（如 #8/#77、#9/#75、#10/#76、#13/#71/#72、...
-- **原因分析**：telemetry.lua 的 build_diagnostic_prompt() 同时下发 open_notes 与含 review 状态的 existing_insights，但提示词仅要求跳过 done/wontfix，未约束避免与 open_notes 或 review 条目重复，也未提供 note_ids 关联字段；merge_insights() 仅按 kind|module|title 精确去重，无法关联用户笔记；mark_review() 与 export_markdown() 将 insight 与 note 独立渲染为 [?]，导致同一修复生成多条冗余确认项。
-- **建议方案**：1) 在 build_diagnostic_prompt() 明确要求跳过 review/done/wontfix，且不要为已存在于 open_notes 的问题创建重复 insight（如需整合，增加可选 related_note_ids 字段）；2) 在 state.insights 支持 related_note_ids，在 merge_insights()/mark_review()/archive 流转时同步归档或折叠关联笔记，仅在 ## 待确认验收 展示一条主记录并附注来源 #note；3) 补充对应去重约定到诊断/修复流程。
-- **处理说明**：`telemetry.lua` 新增 `related_note_ids` 关联与去重：诊断提示词要求跳过 `review`/`done`/`wontfix` 并用 `related_note_ids` 关联开放笔记；`M.mark_review()` 与归档流转会自动将关联笔记置为 `done`（`已合并至 #<id>`），`export_markdown()` 与面板同步折叠重复 `[?]` 笔记并持久化 `- **关联笔记**：`。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:34
+### [?] #42 [P0] `telemetry` followup 参考浮窗被误判为孤儿滚动条关闭，且缺少多轮历史与滚动
+- **依据**：Note #66 followup: '继续检查，经测试原问题与处理意见浮窗未出现 ; 历史信息仍然没有正常展示'；Note #87: '问题的提出、修复、建议、再修复、再建议...完整保留，编辑follow时给出完整记录并支持滚动查看'
+- **原因分析**：三处根因叠加：1) telemetry.lua:2963 为 panel.preview_buf 设置了 vim.b[buf].inkstone_scrollbar = true 却未设置 inkstone_scrollbar_parent；当 open_followup_input() 调用 vim.ui.input() 打开输入框触发 WinNew 时，ui.lua:442-448 的 sweep_orphaned_scrollbars() 将参考浮窗误判为孤儿滚动条并调用 close_win_safe() 立即关闭（org.lua:1633 的 agenda_state.preview_buf 存在相同误用）；2) telemetry.lua 的 mark_review()（2080 行）和 edit_followup()（...
+- **建议方案**：1) 将“免挂载滚动条”标记与“滚动条窗口本身”解耦（如新增 inkstone_no_scrollbar = true 替代复用 inkstone_scrollbar = true），同步修正 telemetry.lua:2963 与 org.lua:1633，避免参考浮窗被 sweep_orphaned_scrollbars() 误杀；2) 在 telemetry state 与 FEEDBACK.md 中为 insight/note 增加结构化 history 时间线数组（记录 ts、role/kind、text，覆盖提出/处理说明/退回意见/再处理等每轮交互），保留并展示完整过程；3...
+- **关联笔记**：#66, #87
+- **处理说明**：`telemetry.lua` 移除参考浮窗误用的 `inkstone_scrollbar` 标记避免被清扫误关；新增结构化 `history` 时间线持久化（支持多轮提出/修复/意见），`open_followup_input()` 支持 `<M-j>/<M-k>` 滚动参考记录。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:53
 
-### [?] #31 [P2] `keymaps` 高频未匹配组合 <Space>ng 缺少相似入口引导提示
-- **依据**：stats.unmatched_leaders['<Space>ng']=4（recent_events 中 ts=1798087560 近期连续出现 3 次）；同时存在 '<Space>n|'=3
-- **原因分析**：org.lua 的 <leader>n* 命名空间下并无 <leader>ng（全文搜索为 <leader>fn / <leader>fg，Git 同步为 <leader>ns，Git 状态为 <leader>gg）；keymaps.lua 的 on_leader_unmatched() 仅输出通用的 '[Leader] 未匹配的快捷键: <Space>ng'，未能提示相近的有效入口，导致用户重复误按。
-- **建议方案**：遵循入口正交原则不新增重复别名，在 keymaps.lua 的 on_leader_unmatched() 中为高频误按组合增加轻量上下文建议映射（例如 <Space>ng 提示 '<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>ns 同步 / <leader>gg Git 状态'）。
-- **处理说明**：`keymaps.lua` 新增 `UNMATCHED_LEADER_HINTS` 与 `M._leader_hint()`，未匹配时对 `<Space>ng`、`<Space>n|`、`<Space>ag`、`<Space>ao`、`<Space>ni`、`<Space>nU` 给出相近有效入口提示而不新增冗余别名。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:34
+### [?] #43 [P1] `org` Markdown 中 O 在上方插入行时误用下方标题或表头模板
+- **依据**：Note #27 新 followup: '没有区分O和o两类行插入情况，O是在上方插入，不应该根据下方标题内容确定插入效果'
+- **原因分析**：nvim/lua/inkstone/plugins/org.lua:3076-3083 的 Normal 模式 O 映射直接读取当前行 cur（即插入位置下方那一行）并传给 org_parser.smart_newline_template(cur)。当光标位于 TODO 标题行或表格表头/分隔行时，按 O 会错误地在标题上方插入 '- [ ] ' 或在表头上方插入 '|  |  |'，严重破坏文档结构。
+- **建议方案**：区分 o 与 O 的上下文来源：O 在 row-1 上方插入时不应根据下方标题、表格表头或分隔行生成模板——若当前行是标题/表格起始行（表头或分隔行）则直接插入空行；仅当上方行 prev（row-2）本身处于普通列表/复选框/引用/表格数据区等续写上下文时，才参考 prev 生成对应模板（或保持纯空行插入）。同时补充 O 在任务标题、普通标题、表头、分隔行及列表项上的回归测试。
+- **关联笔记**：#27
+- **处理说明**：`org.lua` 区分 `O` 与 `o`：Normal `O` 在标题/表头/分隔行上方始终插入空行，仅在上方为可续写内容时继承模板。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:53
 
-### [?] #30 [P2] `ui` Keymaps 速查表未同步 Org 折叠与计时快捷键变更
-- **依据**：ui.lua keymap_sections() 仍展示 '<leader>ni / no'（全局分组）与 'md: <M-z>/za fold'，与 org.lua 当前实现不一致（已移除 <M-z>，<leader>no 为全局键而 <leader>ni 仅限 markdown buffer）
-- **原因分析**：org.lua 在近期的折叠与计时键位调整中移除了 <M-z> 并统一为 za/zA/<Right> 折叠，同时将 <leader>no 设为全局键、限制 <leader>ni 仅在 markdown 文档内生效；但 ui.lua 的 keymap_sections() 未同步更新，速查表会误导用户按出无效快捷键或在非 markdown buffer 触发未绑定键。
-- **建议方案**：更新 ui.lua 中 keymap_sections() 的 Org & Notes 分组：将 <leader>no 单独列为全局键，将 <leader>ni 移入 md: 文档内提示行，并把 '<M-z>/za fold' 更新为 'za/zA/<Right> fold'。
-- **处理说明**：`ui.lua` `keymap_sections()` 已同步 Org & Notes 分组：`<leader>no` 单独列为全局 `Clock out (global)`，`md:` 提示行更新为 `za/zA/<Right> fold · tbl <Tab> · <M-h/l/j/k> · gd · ni/nt/np/nd/nU`（移除已废弃 `<M-z>`）。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:34
+### [?] #39 [P1] `telemetry` 归档条目未按处理顺序倒序排列，且同分钟归档顺序丢失
+- **依据**：Note #86: feedback：归档的条目没有按照处理顺序排列，最近归档的应该在最上面
+- **原因分析**：telemetry.lua 存在三处叠加问题：1) export_markdown() 第 1209 行调用 sort_notes(resolved_notes) 已按 updated_at 降序排列，但第 1356 行却用 for i = #resolved_notes, 1, -1 do 反向遍历写出，导致 FEEDBACK.md 中已归档笔记变成最旧在上、最新在下；2) format_time() 仅保留到分钟级（%Y-%m-%d %H:%M），parse_time_str() 将秒硬编码为 0，而 load()/open_panel()/cycle_status()/mark_review() 都会调用 sync_from_markdown() 用 Markdown 解析...
+- **建议方案**：1) 将 export_markdown() 第 1356 行改为正向遍历 for _, n in ipairs(resolved_notes) do；2) format_time/parse_time_str 支持秒级时间戳（%Y-%m-%d %H:%M:%S），或在 sync_from_markdown() 同步未变更条目时保留内存原有高精度 updated_at（并在 state 中保留归档顺序）；3) 面板 Archived 视图合并或明确按 updated_at 降序展示，同时补充同分钟连续归档并经 sync_from_markdown + export_markdown 往返后的排序回归测试。
+- **关联笔记**：#86
+- **处理说明**：`telemetry.lua` `export_markdown()` 正向写出已降序的 `resolved_notes`；时间戳升级至秒级 `%Y-%m-%d %H:%M:%S` 并保留 `_file_order` 打破同秒平局。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:43
 
-### [?] #9 [P0] `org` Agenda 归档已打开文件时不刷新界面且缺少二次确认
-- **依据**：Note #75: 'org: agenda中任务归档没有及时刷新界面，也没有进行二次确认'
-- **原因分析**：org.lua 的 open_agenda() 中 'a' 键回调调用 archive_block_from_file(entry.file, lines, s, e, loaded_b) 后写死 return loaded_b == nil。当任务所属文件已在 buffer 中打开（loaded_b ~= nil）时回调返回 false，导致外层 mutate_agenda_item() 跳过 refresh_agenda()，已归档条目仍滞留在界面上；且归档前没有任何确认步骤。
-- **建议方案**：在 Agenda 'a' 键处理中先弹出紧凑二次确认（确认/取消），确认后执行归档并在 loaded_b ~= nil 或 == nil 时都统一返回 true 或直接调用 refresh_agenda()，确保列表与进度即时同步。
-- **处理说明**：`org.lua` Agenda `a` 键新增紧凑二次确认（归档/取消），并在文件是否已在 buffer 打开的所有分支均统一调用 `refresh_agenda()` 即时刷新界面。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
+### [?] #40 [P2] `telemetry` man.lua 查无手册被重复记录为 core 错误污染计数
+- **依据**：recent_events (ts=1798099450): 'man.lua: no manual entry for odin' 与 'v:errmsg: man.lua: no manual entry for odin' 同时计入 core 错误
+- **原因分析**：在 Odin 等无系统 man 手册的文件中，若 LSP（ols）尚未 attach 或不可用时按下 K 会触发内置 :Man 查询并报 'man.lua: no manual entry for odin'。该消息既不匹配 is_error_start_line() 的 E\d+: 模式，也未被 BENIGN_VIM_ERRMSG_CODES 过滤，导致 notify_hook 与 poll_runtime_errors() 的 v:errmsg 通道先后将其各记为 1 次 core 错误，污染真实错误统计。
+- **建议方案**：在 telemetry.lua 的 _is_benign_vim_errmsg()（及 notify_hook 过滤逻辑）中识别并忽略无害的用户查询未命中消息（如 '^man%.lua: no manual entry for '），避免其同时通过 vim.notify 与 v:errmsg 重复污染 core 错误计数。
+- **处理说明**：`telemetry.lua` 在 `_is_benign_vim_errmsg()` 与 `install_notify_hook()` 中过滤 `man.lua: no manual entry for ...` 查询未命中提示。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:43
 
-### [?] #15 [P1] `telemetry` AI 分析 spinner 改写 buffer 且预览浮窗触发竞态闪烁
-- **依据**：Note #67 followup: '问题依然存在'; Note #69 followup: '已经不影响光标移动了，但是仍然在影响完整内容的浮窗展示'
-- **原因分析**：telemetry.lua 的 update_analyze_spinner_line() 每 100ms 对 panel.buf 调用 nvim_buf_set_lines() 刷新动画行并执行 redrawstatus。每次改写都会递增 changedtick，触发 ui.lua 的全局 decoration provider（checked_sig[win] ~= float_sig(win)），每 100ms 重新调度 sync_all_scrollbars() 与 nvim_win_set_config()，不断干扰/重绘 preview_win；同时 schedule_preview() 的 60ms 防抖在纵向移动经过空行/长行时与 redraw/spinner 竞态，导致浮窗有时不...
-- **建议方案**：1) 将分析中 spinner 改为纯 extmark virt_text（或仅刷新状态栏且降频至 250ms），避免每 100ms 改写 buffer 与 bumped changedtick；2) 预览浮窗定位与更新增加行号/宽度签名校验，在 CursorMoved 与 BufEnter 时先清理旧 timer 并在打开后安全刷新（不依赖后续横向移动触发）。
-- **处理说明**：`telemetry.lua` 将分析 spinner 改为纯 extmark `virt_text`（200ms 刷新，零 `changedtick` 增量，不触发装饰器重排）；`CursorMoved`/`BufEnter`/`WinScrolled` 同步评估长行预览并缓存签名防闪烁。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #14 [P1] `telemetry` open_followup_input 参考浮窗被未取消的预览定时器覆盖
-- **依据**：Note #66 followup: '继续检查，经测试'原问题与处理意见'浮窗未出现'
-- **原因分析**：telemetry.lua 的 open_followup_input() 调用 show_preview_for_cursor(true, { title = ' 原问题与处理记录参考 ', anchor_top = true }) 前未调用 stop_preview_timer()，若此前 CursorMoved 挂起的 60ms preview_timer 随后触发，会以无 popts 参数重新调用 show_preview_for_cursor(false)，将标题改回 '完整内容' 并重置窗口位置；同时 preview_win（zindex=120）与 vim.ui.input（默认 zindex=50）层级与行号未协同，且未加入 modal_stack，在...
-- **建议方案**：在 show_preview_for_cursor() 入口无条件调用 stop_preview_timer()；在 open_followup_input() 中根据 vim.o.lines 严格计算参考浮窗与输入框互不重叠的 row/height，给参考浮窗和输入框显式分配递增 zindex 并统一受 modal/结束回调生命周期管理，确保在 f 与 E（含编辑补充意见）时稳定置顶可见。
-- **处理说明**：`telemetry.lua` 的 `show_preview_for_cursor()` 入口无条件取消旧 timer 并跳过被 pinned 的参考浮窗；`open_followup_input()` 先 pin 再严格计算参考浮窗(`zindex=130`)与输入框(`zindex=140`)非重叠布局。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #13 [P1] `telemetry` 待确认条目允许 E 编辑原文且 D 删除无二次确认
-- **依据**：Note #71: 'feedback: 不允许在待确认条目上敲击E并编辑原始意见'; Note #72: 'feedback: 删除应进行二次确认，否则没有回退机会'
-- **原因分析**：telemetry.lua 的 open_panel() 中 'E' 键仅特判 status == 'open' 且 followup 非空，status == 'review'（待确认 [?]）的条目会直接落入 edit_note()/edit_insight() 修改原始文本；'D' 键则直接调用 delete_entry() 永久移除记录，没有任何二次确认或撤销机会。
-- **建议方案**：在 'E' 键处理器开头拦截 entry.item.status == 'review' 并提示使用 'f' 提退回意见或 'x/<CR>' 确认归档；为 'D' 键增加二次确认（例如再按 D 确认、其他键取消，或紧凑确认浮窗），防止误删不可恢复。
-- **处理说明**：`telemetry.lua` 拦截 `[?]` 待确认条目上的 `E` 编辑原文（提示使用 `f` 或 `x/<CR>`）；`D` 删除改为双击二次确认。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #12 [P1] `org` 子树折叠失效、提示缺 zA 且从行末按右键无法展开
-- **依据**：Note #73: 'org: 子树折叠功能失效...不要M-z...建议只保留za/zA和向右移动光标，且打开后让光标总是位于首行；...从行末移动到折叠行时向右移动光标不...'；recent error 'v:errmsg: E315: ml_get: Invalid lnum: 6' (ts=1798089015)
-- **原因分析**：org.lua 的 attach_markdown_buffer() 仅在 FileType 触发且当前窗口正好显示该 buffer 时才设置 foldmethod=expr/foldexpr，缺少 BufWinEnter 补绑，切换/分屏后折叠会失效；仍保留了多余的 <M-z> 绑定且 _line_hint() 未提示 zA；没有对 <Right> 做折叠行展开处理（从行末移动过来或位于折叠行上时默认 <Right> 不总是触发展开，且未把光标固定到首行）。另外 _foldexpr 缓存依赖 changedtick，buffer 行数缩减与折...
-- **建议方案**：1) 在 BufWinEnter 中为 markdown buffer 补设 foldmethod/foldexpr/foldenable，并在 _foldexpr() 中校验 lnum 与行数组边界；2) 移除 <M-z>，更新 _line_hint() 与 show_help() 明确 za/zA 与 <Right>；3) 为 markdown Normal 模式映射 <Right>：若 foldclosed('.') ~= -1 则执行 normal! zo 并置光标到折叠首行（col 0），避免 <Left> 误开折叠。
-- **处理说明**：`org.lua` 在 `BufWinEnter` 补设 `foldexpr`/`foldenable`，`_foldexpr()` 严格校验行号边界；移除 `<M-z>`，更新提示为 `za`/`zA`/`<Right>`，`<Right>` 从行末展开折叠并定位首行 col 0，`<Left>` 不再误开折叠。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #11 [P1] `org` <leader>no 未全局绑定导致高频未匹配且缺少计时态显示
-- **依据**：Unmatched chord: <Space>no x4 (ts=1798090140); recent error '[Org] 当前行不是待办任务...'; Note #33 followup: '<leader>no应该属于全局按键，<leader>ni属于org编辑模式下按键；agenda面板和org编辑中均没有体现任务正处于计时模式'
-- **原因分析**：org.lua 将 <leader>no 绑定在 buffer-local 的 attach_markdown_buffer() 内，而未放入全局 M.setup()，在非 markdown buffer 按 <Space>no 直接触发未匹配告警；同时 apply_buf_highlights() 和 build_agenda_content() 均未读取 clock_state.active 来标注当前正在计时的任务行。
-- **建议方案**：将 <leader>no 移回 org.lua M.setup() 全局键位，保留 <leader>ni 为 markdown buffer-local，并同步更新 show_help()；在 apply_buf_highlights() 与 build_agenda_content() 中对比 clock_state.active 的 file+lnum（或标题兜底），为计时中任务渲染醒目的 virt_text/徽章（如 '⏱ 计时中'）。
-- **处理说明**：`org.lua` 将 `<leader>no` 移回全局 `M.setup()`（保留 `<leader>ni` 为 markdown buffer-local），并在编辑器行尾 `virt_text` 与 Agenda 行中为计时中任务渲染 `⏱ 计时中` 徽章。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #26 [P2] `org_sync` Git 同步 SSH 鉴权失败缺少可操作提示
-- **依据**：recent error: '[Org Sync] push failed: git@git.sr.ht: Permission denied (publickey,keyboard-interactive). | 致命错误：无法读取远程仓库...'
-- **原因分析**：org_sync.lua 在 do_push() 收到非零退出码时直接原样转发 git stderr，未识别 Permission denied (publickey) 等常见 SSH 鉴权错误并给出排查建议，导致每次同步仅报通用错误。
-- **建议方案**：在 org_sync.lua 失败处理中匹配 'Permission denied (publickey' 等模式，附加一行中文排查提示（如检查 ssh-add -l、~/.ssh/config 或改用 :Org sync init 更新远端地址），避免用户盲目重试。
-- **处理说明**：`org_sync.lua` 新增 `M._format_sync_error()`，识别 SSH `Permission denied (publickey)` / `Could not read` / `Host key verification failed` 并附带排查建议。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #25 [P2] `cursor` 大跨度光标移动仅单格滑块，缺少多帧残影特效
-- **依据**：Note #70: '光标移动增加残影特效，类似游戏恶魔城月下里alucard移动效果'
-- **原因分析**：cursor.lua 目前在 dr >= 3 或 dc >= 12 时只维护单个 1x1 浮窗（st.win，winblend=20）沿 ease-out 轨迹移动，动画结束即隐藏，没有阶梯透明度的多段残影拖尾。
-- **建议方案**：在 cursor.lua 复用轻量浮窗池（如 3-4 个 focusable=false、noautocmd=true 的 1x1 浮窗，配全局开关 vim.g.inkstone_cursor_trail），按插值历史位置设置递增 winblend（如 25/45/65/80）与渐变色阶，动画结束统一隐藏，保持零外部依赖与低开销。
-- **处理说明**：`cursor.lua` 升级大跨度跳转为 4 格 Alucard 冷却蓝色系半透明残影池（`InkstoneCursorGhost1..4`，阶梯 `winblend = {15,38,60,78}`，支持 `vim.g.inkstone_cursor_trail` 开关）。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #24 [P2] `ai_chat` <C-d> 附加目录缺少文件清单与 token 估算预览
-- **依据**：Note #39: 'ai: 会话附加上下文内容支持通过ctrl-d指定整个目录后直接整个退出了，且搜索界面未提供目录下将被附加的文件列表，及总token数量'
-- **原因分析**：picker.lua 的 directories() 设置了 preview = false，无法展示选定目录下即将被 walk_dir_for_mention(abs, 50) 附加的文件列表、截断提醒及预估 token 总数；同时 ai_chat.lua 的 attach_dir_inline() 会先关闭双窗再打开 picker，若选中根目录时 relative_to(cwd, cwd) 返回空/nil 或异常退出，用户体验为直接退出。
-- **建议方案**：为 picker.directories() 启用右侧预览栏，实时调用共享的目录扫描逻辑（上限 50 文件、过滤二进制与忽略目录）展示待附加文件清单与预估总 token；在 attach_dir_inline() 中妥善处理根目录/相对路径回退并确保确认或取消都能稳定回到 AI Chat 输入框。
-- **处理说明**：`ai_context.lua` 导出 `preview_dir_files()`；`picker.lua` `M.directories()` 开启右侧预览栏展示待附加文件清单、截断提示及预估总 token；`ai_chat.lua` `attach_dir_inline()` 安全处理根目录并确保确认/取消均回到对话。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #23 [P2] `ai_chat` 会话热度图谱 ≥90% 排版拥挤且背景色突兀
-- **依据**：Note #36 followup: '图谱说明的大于等于90%排版有问题，字符挤到一块了，且不需要特殊背景色，很突兀'
-- **原因分析**：ai_chat.lua 第 1277 行 legend 使用东亚宽窄歧义字符 '≥'（部分终端按 1 列计宽、渲染占 2 列导致字符挤压），并且把带深红背景 #3a1f2b 的 InkstoneTokenCrit 直接套在了图谱文字上，在纯色列表中显得突兀。
-- **建议方案**：将图谱文案中的 '≥90%' 替换为 ASCII 安全且宽度稳定的 '>=90%' 并增加间隔空格；新增无背景色的前景色高亮组（如 InkstoneTokenCritFg）用于图谱说明文字，仅在需要强调的会话行或百分比徽章上保留轻度着色。
-- **处理说明**：`colors/inkstone.lua` 新增无背景色 `InkstoneTokenCritFg`；`ai_chat.lua` 会话热度图谱将 `≥90%` 改为 ASCII 安全 `>=90%` 并增加间隔空格。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #22 [P2] `org` <leader>fn 归档笔记缺少二次确认
-- **依据**：Note #46 followup: '缺少二次确认'
-- **原因分析**：org.lua 的 find_notes() 中 <C-d> 删除笔记已接入 vim.ui.select 二次确认，但 <C-a> 直接调用 archive_note_file(choice.path) 移动文件至 archive/，没有任何确认提示。
-- **建议方案**：为 find_notes() 的 <C-a> 增加与 <C-d> 一致的紧凑二次确认（确认归档/取消），防止误按移走笔记文件。
-- **处理说明**：`org.lua` `find_notes()` 的 `<C-a>` 归档笔记已接入与 `<C-d>` 一致的紧凑二次确认。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:02
-
-### [?] #21 [P2] `org` 退出计时弹窗缺取消续计项且选择框尺寸过大
-- **依据**：Note #74: 'org: 退出任务计时给的选择列表中缺少取消项（即不修改任务状态，继续计时）；此外选择框太大了，没必要'
-- **原因分析**：org.lua 的 clock_out() 在弹出 vim.ui.select 前已经清空 clock_state.active 并写入 @clock(...)，因此无法选择 '取消并继续计时'；同时 picker.select() 复用 M.open()，硬编码了 88% 宽 × 78% 高的超大弹窗，对于仅 2-3 个选项的确认列表过于臃肿。
-- **建议方案**：1) 将 clock_out() 的选择弹窗前置（或新增 '取消（不改状态，继续计时）' 选项，选中后不停止计时也不写回 @clock）；2) 在 picker.select() 增加紧凑模式（根据选项数量与最大显示宽度自适应高度与宽度，无预览栏居中展示）。
-- **处理说明**：`org.lua` `clock_out()` 将选择框前置并新增 `取消（继续计时，不修改状态）` 项；`picker.lua` 新增 `spec.compact` 自适应紧凑尺寸模式用于 `picker.select()`。
-- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 14:02
+### [?] #2 [P0] `ui` 弹窗缺少 Modal 焦点锁，鼠标点击导致焦点泄露且编辑中笔记丢失
+- **依据**：note #62; note #63; options.lua 设置 `opt.mouse = "a"`
+- **处理说明**：`ui.lua` `modal_backdrop` 改用 `inkstone_no_scrollbar` 并显式启用 `mouse = true`，避免被 `sweep_orphaned_scrollbars()` 误关且拦截浮窗外滚动/点击。
+- **补充意见**：屏蔽不够完美，鼠标仍可指向后方界面进行滚动和左右键点击 ; 经测试，feedback面板打开时，鼠标仍然可以滚动编辑器内的代码
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:35
 
 ### [?] #20 [P2] `org` Agenda 过滤框不支持冒号前缀标签 Tab 补全
 - **依据**：Note #29 followup: 'agenda中/通过冒号输入tag时，tab键不能进行自动补全'
 - **原因分析**：org.lua 中 Agenda 的 '/' 过滤直接调用通用 vim.ui.input()，而 ui.lua 的 install_ui_input() 使用 lock_float_keys(buf, { mode = 'strict' }) 将 <Tab> 屏蔽为 <Nop>，未接入 M.collect_all_tags() 补全候选。
 - **建议方案**：为 Agenda '/' 过滤提供轻量自定义输入回调或给 vim.ui.input 增加可选 complete 回调函数，当输入以 ':' 开头并按 <Tab> 时基于 M.collect_all_tags() 循环/弹出补全（与 markdown Insert 标签补全共用同一数据源）。
-- **处理说明**：`ui.lua` `install_ui_input()` 支持可选 `on_tab` 回调；`org.lua` Agenda `/` 过滤框接入 `M.collect_all_tags()` 实现 `:prefix` `<Tab>` 自动补全。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 14:02
+- **处理说明**：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
+- **补充意见**：增加补全提示列表供选择
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:33
 
-### [?] #2 [P0] `ui` 弹窗缺少 Modal 焦点锁，鼠标点击导致焦点泄露且编辑中笔记丢失
-- **依据**：note #62; note #63; options.lua 设置 `opt.mouse = "a"`
-- **处理说明**：`ui.lua` 新增全屏半透明 modal backdrop 遮罩（`zindex=40`，`winblend=78`）物理拦截所有浮窗外鼠标点击/拖拽/滚轮，彻底隔绝底层窗口交互。
-- **补充意见**：屏蔽不够完美，鼠标仍可指向后方界面进行滚动和左右键点击
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 12:20
+### [?] #36 [P1] `org` Agenda 归档视图按 u 恢复任务位置错误且多出空行
+- **依据**：Note #83: 'org: agenda面板上回退归档操作不能将任务正确恢复到原先的位置，并且会在恢复的标题块下方增加多余空行'
+- **原因分析**：org.lua 存在两处叠加缺陷：1) archive_block_from_file()（第 930 行）写入 archive.md 时在块末尾追加了空行分隔符 block[#block+1] = ''，而 collect_archived_items()（第 1380 行）调用 org_parser.subtree_range() 得到的 end_lnum 会把这段末尾空行一并算入；Agenda 的 u 处理（第 1978-1980 行）原样复制 s+1..e，导致恢复的标题块下方多出多余空行。2) Agenda 的 u（第 1998-2005 行）完全忽略 archive_undo_stack 中保存的 src...
+- **建议方案**：1) Agenda 归档视图按 u 时，先在 archive_undo_stack 中按 arch_path + first_line 匹配记录，命中则直接复用按 src_lnum 精确插回原位、移除对应栈项并调用 update_cookies() 的逻辑；2) 若为跨会话记录（无内存栈项），归档时可在标题追加可选源行元数据（如 @src_line(N)）并在恢复时剥离该标签后钳制行号插回，无行号时再兜底追加；3) 构造 restored 列表时统一剥离归档追加的末尾空白分隔行，...
+- **处理说明**：`org.lua` 归档写入 `@src_line(N)`；Agenda 归档视图按 `u` 优先匹配 `archive_undo_stack` 或按 `@src_line` 精确插回原位并剥离末尾多余空行。
+- **关联笔记**：#83
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:32
 
-- [?] `#81` [2026-12-24 15:14] (`ft=inkstone_help`, `model=default`, `lsp=none`): org: agenda中的a、O按键失效，光标错误进入了插入状态；clock-out提供的任务状态切换确定窗口无需编辑输入区，只需在可选项里选择回车即可
-  - **处理说明**：`picker.lua` 的 `M.open()` 补齐 `zindex = 50 + layer * 10` 防止弹窗被 Agenda 遮挡；`picker.select()` 对 `<= 12` 项（或 `no_prompt = true`）改用无输入区的单窗 Normal 选择菜单（`j/k`/`1-9`/`<CR>`/`<Esc>`）。
-- [?] `#79` [2026-12-24 14:04] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 按照处理的顺序排列条目，而不是按照id编号进行排序
-  - **处理说明**：`telemetry.lua` 新增 `sort_notes()` 并更新 `sort_insights()`，所有面板分组与 Markdown 导出统一按 `updated_at` 处理顺序倒序排列（不再按 ID 排序）。
-- [?] `#78` [2026-12-24 14:03] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 待确认的条目被错误归档后，回退回来应仍然位于待确认列表中
-  - **处理说明**：`telemetry.lua` 归档时记录 `prev_status` 并新增 `restore_target_status()`；归档视图按 `u` 或循环恢复时，`[?]` 来源条目自动回退至待确认 `[?]`。
-- [?] `#77` [2026-12-24 13:53] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 打开note编辑窗口后，在弹窗外反复点击鼠标会触发严重错误
-  - **处理说明**：同 `#8`：`ui.lua` 合并去抖 `bounce_to_modal()` 并保护 `cmdwin`/`c` 模式与 `WinClosed` 幂等清理。
-- [?] `#76` [2026-12-24 13:51] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: <leader>nU功能存在问题，同一次归档可以反复多次回退
-  - **处理说明**：同 `#10`：`org.lua` `unarchive_last()` 仅在 `archive.md` 命中并删除记录后才还原源 buffer。
-- [?] `#75` [2026-12-24 13:48] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: agenda中任务归档没有及时刷新界面，也没有进行二次确认
-  - **处理说明**：同 `#9`：`org.lua` Agenda `a` 键新增二次确认并在所有分支强制刷新界面。
-- [?] `#74` [2026-12-24 13:45] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 退出任务计时给的选择列表中缺少取消项（即不修改任务状态，继续计时）；此外选择框太大了，没必要
-  - **处理说明**：同 `#21`：`org.lua` `clock_out()` 选择框前置支持取消续计，`picker.select()` 启用紧凑自适应尺寸。
-- [?] `#73` [2026-12-24 13:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 子树折叠功能失效，且命令缓冲区对折叠快捷键提示不完整（没有zA）；折叠方式太多，不要M-z；折叠后的打开方式太多，既可以向左/向右移动光标打开，也可以za/zA打开，建议只保留za/zA和向右移动光标，且打开后让光标总是位于首行；另外有个bug是当光标从行末移动到折叠行时，向右移动光标不...
-  - **处理说明**：同 `#12`：`org.lua` `BufWinEnter` 补设折叠、移除 `<M-z>`、更新提示含 `zA`、`<Right>` 行末展开定位首行 col 0、`<Left>` 保持折叠。
-- [?] `#72` [2026-12-24 12:23] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 删除应进行二次确认，否则没有回退机会
-  - **处理说明**：同 `#13`：`telemetry.lua` `D` 删除改为双击二次确认。
-- [?] `#71` [2026-12-24 12:09] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 不允许在待确认条目上敲击E并编辑原始意见
-  - **处理说明**：同 `#13`：`telemetry.lua` 禁止在待确认 `[?]` 条目上按 `E` 编辑原文。
-- [?] `#70` [2026-12-24 12:02] (`ft=inkstone_help`, `model=default`, `lsp=none`): 光标移动增加残影特效，类似游戏恶魔城月下里alucard移动效果
-  - **处理说明**：同 `#25`：`cursor.lua` 升级为 4 格 Alucard 半透明残影拖尾特效。
-- [?] `#69` [2026-12-24 11:42] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 当AI分析启动时，光标无法正常移动和查看内容
-  - **处理说明**：同 `#15`：`telemetry.lua` spinner 改为纯 extmark `virt_text`（200ms 刷新，零 `changedtick` 增量）。
-  - **补充意见**：已经不影响光标移动了，但是仍然在影响完整内容的浮窗展示
-- [?] `#67` [2026-12-24 11:32] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: open note的内容过长时，光标从其它行移动过去有时不会自动出现浮窗展示完整内容，需要将光标横向移动一格才会正常触发浮窗
-  - **处理说明**：同 `#15`：`telemetry.lua` 在 `CursorMoved`/`BufEnter`/`WinScrolled` 同步评估长行预览并缓存签名。
-  - **补充意见**：问题依然存在
-- [?] `#66` [2026-12-24 11:26] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 添加编辑follow意见时，将之前的问题和处理记录也显示出来供参考
-  - **处理说明**：同 `#14`：`telemetry.lua` `open_followup_input()` 先取消 timer 并 pin 置顶参考浮窗(`zindex=130`)与输入框(`zindex=140`)。
-  - **补充意见**：继续检查，经测试'原问题与处理意见'浮窗未出现
-- [?] `#56` [2026-12-23 22:58] (`ft=inkstone_help`, `model=gemini-helium-high`, `lsp=none`): 光标闪烁没有做出来渐变消失和出现的效果，此外插入模式下光标不够明显
-  - **处理说明**：同 `#18`：`cursor.lua` 移除冲突的 `update_glow()` extmark 叠加层，统一干净插入光标与常驻慢呼吸原生 blink。
-  - **补充意见**：插入模式下的光标风格比较怪异，有时是背景块叠加竖条，有时则仅有竖条；此外当光标位于某些特殊符号上（如小括号），光标闪烁效果会一直不出现
-- [?] `#46` [2026-12-23 15:42] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 缺少写作笔记管理功能，无法归档和删除
-  - **处理说明**：同 `#22`：`org.lua` `<leader>fn` `<C-a>` 归档笔记增加紧凑二次确认。
-  - **补充意见**：缺少二次确认
-- [?] `#39` [2026-12-23 14:56] (`ft=inkstone_help`, `model=default`, `lsp=none`): ai: 会话附加上下文内容支持通过ctrl-d指定整个目录后直接整个退出了，且搜索界面未提供目录下将被附加的文件列表，及总token数量
-  - **处理说明**：同 `#24`：`picker.directories()` 新增待附加文件与 token 估算预览，`attach_dir_inline()` 安全回到对话。
-- [?] `#36` [2026-12-23 14:34] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: 统计并显示会话的token使用量，当接近上下文上限时给出提示和建议处理方式；在会话列表中根据上下文大小用不同颜色显示会话，颜色越深表明越接近上下文上限，最上方可给出颜色图谱说明
-  - **处理说明**：同 `#23`：`ai_chat.lua` 图谱 `>=90%` 改为 ASCII 安全并改用无背景色 `InkstoneTokenCritFg`。
-  - **补充意见**：图谱说明的大于等于90%排版有问题，字符挤到一块了，且不需要特殊背景色，很突兀
-- [?] `#33` [2026-12-23 14:20] (`ft=markdown`, `model=gemini-4-neon-high`, `lsp=none`): org: <leader>n?弹出的全局快捷按键说明有误（或者实现也有问题），<leader>nU/no属于org编辑模式下的快捷键，不适合作为全局按键；此外<leader>ni应该仅适用于todo任务，目前未作合理限制；当clock out后没有在任务后方显示累计消耗时间，也没有弹窗提示是否要将任务状态切换为已完成
-  - **处理说明**：同 `#11`：`<leader>no` 恢复为全局按键，编辑器与 Agenda 均渲染 `⏱ 计时中` 徽章。
-  - **补充意见**：原始问题描述有误，<leader>no应该属于全局按键，<leader>ni属于org编辑模式下按键；agenda面板和org编辑中均没有体现任务正处于计时模式
-- [?] `#32` [2026-12-23 13:33] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): 增加命令搜索执行弹窗（参考sublime），通过contrl-shift-p弹出
-  - **处理说明**：同 `#19`：命令面板仅保留 Inkstone 自有命令，速查表明确 `<leader>:` 主入口（CSI-u 下可用 `<C-S-p>`）。
-  - **补充意见**：c-s-p无法生效；命令列表只需支持inkstone内置的即可，无需支持所有nvim指令
-- [?] `#29` [2026-12-23 13:25] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 建立标签数据库，搜索标签和为标题添加标签时提供自动补全，通过冒号前缀明确表明是在搜索标签；fuzzy搜索org数据时同样支持标签搜索
-  - **处理说明**：同 `#20`：Agenda `/` 过滤框支持 `:tag` 前缀 `<Tab>` 自动补全。
-  - **补充意见**：agenda中/通过冒号输入tag时，tab键不能进行自动补全
-- [?] `#28` [2026-12-23 13:22] (`ft=markdown`, `model=gemini-4-neon-high`, `lsp=none`): org: 为todo任务编辑截止、计划日期时，通过tab提供自动补全功能
-  - **处理说明**：同 `#17`：日期输入改为 `date_input_validated()` 实时合法性校验，非法拒绝提交。
-  - **补充意见**：实现较为生硬，不要补全了，改为对输入串的合法性进行实时校验
-- [?] `#27` [2026-12-23 12:49] (`ft=markdown`, `model=gemini-4-neon-high`, `lsp=none`): org: o/O/ret等方式添加新行时根据光标上下文自动填充模板内容，如新的todo任务/表格行/列表/链接/引用；在表格内敲击tab不应该再折叠当前子树，转而采用如下表现：tab会自动格式化表格（废弃<leader>n=快捷键）和切换同行下一个cell，如果位于最后一列则增加新列，shift-tab往反方向切换cell
-  - **处理说明**：同 `#16`：任务标题下新增行生成 `- [ ] `，表头下新增行跳过分隔行插入数据区。
-  - **补充意见**：基本功能有了，但仍然有缺陷：1)在任务标题下新增行应该添加的是具体任务，而不是新的任务标题；2)在表格头下新增行应该自动在数据区添加新一行数据，而不是多了一行头部
+### [?] #35 [P1] `org` 归档任务后按 u 仅回退源 buffer，未检测并提示同步回退 archive.md
+- **依据**：Note #82: 'org: 归档任务后按u进行了不完整的回退，应该检查u回退的修改是否是归档操作，如果是则提醒是否同时回退归档操作'
+- **原因分析**：nvim/lua/inkstone/plugins/org.lua 的 archive_block_from_file()（第 899-959 行）将子树写入 archive.md 并压入 archive_undo_stack 后，通过 nvim_buf_set_lines 删除源 buffer 行，该删除会进入 Neovim 原生 undo 树；但 attach_markdown_buffer()（第 2962-3120 行）未拦截或监听 Normal 模式 u 操作。用户在源 buffer 按 u 时只会恢复原文，archive.md 中的归档副本仍保留且 archive_undo_stack 未同步清理，导致数据重复（后续再按 <le...
+- **建议方案**：1) 在 archive_undo_stack 记录中补充源 buffer 的 undotree().seq_cur（或 undo 前后 changedtick/原文行特征）；2) 在 attach_markdown_buffer() 中包装 Normal 模式 u（执行 undo 后比对 seq_cur/恢复出的行是否与栈顶归档记录一致）；3) 若命中归档操作，弹出默认选中“取消”的紧凑确认弹窗，询问是否同时从 archive.md 移除对应归档块并弹栈（若用户选择仅保留源 buffer，也应给出明确提示避免后续 <leader>n...
+- **处理说明**：`org.lua` 记录归档前后 `undo_seq_before`/`undo_seq_after`，包装 Markdown Normal `u` 检测撤销归档操作并弹出默认取消的 `ui.confirm` 询问是否同步移除 `archive.md` 副本。
+- **关联笔记**：#82
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:32
+
+### [?] #13 [P1] `telemetry` 待确认条目允许 E 编辑原文且 D 删除无二次确认
+- **依据**：Note #71: 'feedback: 不允许在待确认条目上敲击E并编辑原始意见'; Note #72: 'feedback: 删除应进行二次确认，否则没有回退机会'
+- **原因分析**：telemetry.lua 的 open_panel() 中 'E' 键仅特判 status == 'open' 且 followup 非空，status == 'review'（待确认 [?]）的条目会直接落入 edit_note()/edit_insight() 修改原始文本；'D' 键则直接调用 delete_entry() 永久移除记录，没有任何二次确认或撤销机会。
+- **建议方案**：在 'E' 键处理器开头拦截 entry.item.status == 'review' 并提示使用 'f' 提退回意见或 'x/<CR>' 确认归档；为 'D' 键增加二次确认（例如再按 D 确认、其他键取消，或紧凑确认浮窗），防止误删不可恢复。
+- **处理说明**：`telemetry.lua` `D` 删除改用统一 `ui.confirm` 弹窗（默认取消，取消后自动关闭无残留提示）。
+- **补充意见**：取消删除时缓冲区提示没有消失
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:17
+
+### [?] #33 [P0] `ui` modal 遮罩与 resize 引导线被误判为孤儿滚动条提前关闭
+- **依据**：ui.lua:60-61 为 modal_backdrop.buf 设 inkstone_scrollbar=true 但未设 inkstone_scrollbar_parent；keymaps.lua:82 为 rs.guide_buf 设 inkstone_scrollbar=true 但未设 inkstone_scrollbar_parent；ui.lua:444-447 未排除 inkstone_modal_backdrop；与 FEEDBACK.md #2 补充意见“屏蔽不够完...
+- **原因分析**：ui.lua 的 float_depth()（第 682 行）与 decoration provider（第 1728 行）均显式排除了 inkstone_modal_backdrop==true，但 sweep_orphaned_scrollbars()（第 444-447 行）只判断 inkstone_scrollbar==true 且校验 inkstone_scrollbar_parent 是否有效。由于 modal_backdrop.buf 和 keymaps.lua 的 rs.guide_buf 复用 inkstone_scrollbar=true 却没有父窗口标记，任意一次 WinNew/WinScrolled/WinResized/WinClosed 或 decoration_provider 调度都会把正在生效的全...
+- **建议方案**：1) 在 sweep_orphaned_scrollbars() 中显式跳过 vim.b[buf].inkstone_modal_backdrop == true 以及非滚动条辅助窗（或在 keymaps.lua:82 使用独立标记如 vim.b[rs.guide_buf].inkstone_resize_guide = true，并在 float_depth/decoration_provider 中一并排除，不再复用 inkstone_scrollbar）；2) 确保 modal_stack 非空期间即使触发 sync_all_scrollbars()/WinNew/WinScrolled，modal_backdrop.win 也保持存活；3) 在测试中验证打开 modal 后触发 WinScrolled 与 ...
+- **处理说明**：`ui.lua` 解耦 `inkstone_no_scrollbar` 辅助窗标记，`modal_backdrop`、`keymaps.lua` `rs.guide_buf` 与 `org.lua` `agenda_state.preview_buf` 不再复用 `inkstone_scrollbar`。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:59
+
+### [?] #32 [P0] `ui` sweep_orphaned_scrollbars 未校验窗口有效性触发 Invalid window id
+- **依据**：recent_events 近期连续 7 次报错（ts=1798097157..1798098289，占 module_errors.ui=7 全部）：vim.schedule callback: ui.lua:443: Invalid window id (1030/1035/1040/1065/1541/1549/1728) in 'nvim_win_get_buf' inside 'sweep_orphaned_scrollbars'
+- **原因分析**：nvim/lua/inkstone/plugins/ui.lua:442-449 遍历 vim.api.nvim_list_wins() 返回的快照列表时，直接调用 vim.api.nvim_win_get_buf(win) 而未先检查 vim.api.nvim_win_is_valid(win)；且在循环内调用 M.close_win_safe(win) 会同步执行 nvim_win_close 并触发 WinClosed autocmd（第 1704 行再次回调 sweep_orphaned_scrollbars），叠加前面第 432-440 行清理 scrollbars 条目，会导致列表中的后续窗口 ID 在访问前已失效。此外第 382 行 float_sig(win)...
+- **建议方案**：1) 在 sweep_orphaned_scrollbars() 遍历 nvim_list_wins() 时先判断 vim.api.nvim_win_is_valid(win)，并先收集待关闭窗口列表到局部变量、循环结束后再统一关闭，避免迭代期间重入 WinClosed 造成窗口 ID 失效；2) 可增加轻量 re-entrancy 保护标记防止 WinClosed 递归清扫；3) 在 float_sig(win) 与 visual_line_metrics() 入口补充 nvim_win_is_valid(win) 防护；4) 在回归测试中覆盖并发关闭父浮窗/辅助浮窗时调用 sync_all_scr...
+- **处理说明**：`ui.lua` `sweep_orphaned_scrollbars()` 增加 `in_sweep` 重入保护、窗口有效性校验与快照后统一关闭；`float_sig()` 与 `visual_line_metrics()` 入口校验窗口有效。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:59
+
+### [?] #34 [P1] `lsp` lsp.lua 曾因调用已移除的 vim.lsp.with 导致模块加载失败
+- **依据**：recent_events 记录 3 条错误（ts=1798095059，对应 module_errors.lsp=3）：Inkstone failed to setup module 'inkstone.plugins.lsp': ~/.config/nvim/lua/inkstone/plugins/lsp.lua:294: attempt to call field 'with' (a nil value)
+- **原因分析**：Neovim 0.13 已移除 vim.lsp.with，旧运行版本在 lsp.lua:294 调用该字段导致整个 inkstone.plugins.lsp setup 失败。经核查当前工作区 nvim/lua/inkstone/plugins/lsp.lua（共 432 行，第 294 行现为 diagnostic 键位映射）已不再包含任何 .with( 调用，推测已在 ts=1798095059 之后完成 0.13 原生迁移，但运行实例可能尚未重载或缺少回归防回退校验。
+- **建议方案**：1) 在已运行报错的 Neovim 实例中执行 :InkstoneReload 或重启会话验证 LSP 正常挂载且不再产生 module_errors.lsp；2) 确认 tests/run.sh 覆盖 inkstone.plugins.lsp setup 无报错（以及无残余 vim.lsp.with 调用），防止后续修改回退。
+- **处理说明**：`lsp.lua` 已完成 Neovim 0.13 迁移且无任何 `vim.lsp.with` 调用；在 `verify_nvim.lua` 新增防回退断言。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 15:59
+
+### [?] #44 [P1] `picker` Ctrl-Shift-P 在非 CSI-u 终端仍无法唤出命令面板
+- **依据**：Note #32 新 followup: 'ctrl-shift-p仍然不能有效唤出命令弹窗'
+- **原因分析**：nvim/lua/inkstone/plugins/picker.lua:1721-1725 仅在 Normal 模式绑定了 <C-S-p>/<C-S-P>（及 <leader>:）。在未启用 Kitty/CSI-u 键盘协议或 tmux extended-keys 的终端中，Ctrl+Shift+P 要么被终端模拟器截获，要么与 <C-p> 发送相同控制字节（0x10），导致按键实际落入 M.files 或完全无响应；目前缺乏跨终端诊断提示与多模式一致说明。
+- **建议方案**：1) 在命令面板帮助/速查与 :InkstoneHelp 中明确说明终端需开启 CSI-u / Kitty 协议（及 tmux 'set -g extended-keys on'）才能区分 <C-S-p> 与 <C-p>，并在启动/诊断中可提供按键探测说明（如 <C-v><C-S-p> 自检）；2) 保持入口正交前提下，核实是否需在 <leader>: 之外补齐 Insert/Visual 下的统一唤出体验，或通过 :InkstoneCommands / 速查表引导用户优先使用无终端兼容性问题的 <leader>:。
+- **关联笔记**：#32
+- **处理说明**：`ui.lua` 速查表与 `README.md` 明确 `<leader>:` 为无终端兼容性问题主入口，并注明 `<C-S-p>` 依赖终端 CSI-u / tmux `extended-keys`。
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:53
+
+### [?] #41 [P2] `keymaps` 未匹配按键 <Space>nu 与全角 <Space>？缺少引导提示
+- **依据**：unmatched_leaders: <Space>nu×1 (ts=1798099536，紧邻 Note #82 归档回退操作前)、<Space>？×2
+- **原因分析**：keymaps.lua 的 UNMATCHED_LEADER_HINTS 已为 <Space>nU、ng、n|、ag、ao、ni 提供引导，但未覆盖误按小写 <Space>nu（实际撤销归档为 <leader>nU）以及中文输入法状态下误按的全角 <Space>？。
+- **建议方案**：在 keymaps.lua 的 UNMATCHED_LEADER_HINTS 中补充 ['<Space>nu'] = '<leader>nU 撤销最近归档（区分大小写，仅 Markdown/Org 内有效）' 与 ['<Space>？'] = '检测到全角问号，请切换英文输入法后按 <leader>? 查看帮助'，并考虑在 on_leader_unmatched 对常见全角标点做输入法提示。
+- **处理说明**：`keymaps.lua` `UNMATCHED_LEADER_HINTS` 补充 `<Space>nu`、`<Space>？`、`<Space>：` 及全角标点输入法引导提示。
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:43
+
+### [?] #38 [P1] `ui` 二次确认交互默认选中取消，并统一补齐确认/取消底部提示
+- **依据**：Note #85: 'ai: chat会话删除二次确认时，确定或取消都没有在底部给予有效提示；且默认选项应该为取消，而不是确认；其它需要二次确认的交互也有这样的问题'
+- **原因分析**：核查源码发现多处二次确认存在一致的体验缺陷：1) ai_chat.lua open_sessions_manager()（第 1577-1598 行）按 d 第二次确认删除会话后未输出任何底部提示，move()（第 1502 行）悄悄清空 pending_delete_id 也无取消提示，大写 D 直接无确认删除，且该浮窗未设置 inkstone_status_hints；2) org.lua 中 Agenda a（第 1945 行）、find_notes <C-a>/<C-d>（第 2250、2262 行）、clock_out（第 2443 行）的 vim.ui.select 均把破坏...
+- **建议方案**：1) 在 ui.lua 提供轻量的统一确认辅助函数（复用 picker.select()，默认将“取消”排在首位并聚焦，支持可选状态栏提示，确保确认和取消分支均通过 vim.notify/echo 输出清晰底部反馈），不新增全局命令或快捷键；2) 同步改造 ai_chat.lua open_sessions_manager()（d 确认删除与取消均输出明确提示，移除或统一 D 的确认流程，并补齐 vim.b[buf].inkstone_status_hints）、org.lua（Agenda a、Agenda archived D...
+- **处理说明**：`ui.lua` 新增统一 `ui.confirm()`（第 1 行默认取消，不关上层 picker，确认与取消均给底部提示）；接入 `ai_chat.lua` 会话删除（补齐状态栏提示）、`telemetry.lua` 删除及 `org.lua` 归档/删除，`clock_out()` 默认选项置为取消。
+- **关联笔记**：#85
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:32
+
+### [?] #37 [P1] `cursor` 移除光标呼吸闪烁、easing 动画与残影特效，恢复普通光标
+- **依据**：Note #84: '经过多轮改进和测试，光标的呼吸闪烁、easing动画、残影移动没有达到理想状态，我决定取消这一功能，调整回普通光标即可'
+- **原因分析**：当前 nvim/lua/inkstone/init.lua（第 18、36 行）仍默认加载并热重载 inkstone.plugins.cursor；cursor.lua 启动了 80ms breathe_timer 发送 OSC 12 序列、定制了 guicursor（InkstoneCursorInsert 珊瑚橙竖条与 blinkwait5000-blinkoff900-blinkon1400）及 4 个 Alucard 残影浮窗池（且第 206 行同样复用 inkstone_scrollbar=true 但未设父窗口标记）。用户经多轮测试已明确决定取消整套光标特效并回归普通光标。
+- **建议方案**：遵循无历史包袱原则直接彻底清理：1) 从 init.lua 的 plugin_modules 与 reloadable_modules 中移除 cursor；2) 删除 nvim/lua/inkstone/plugins/cursor.lua（热重载或清理时确保停止旧 _G._inkstone_cursor_anim 定时器、关闭残留浮窗并发送一次 \x1b]112\x07 恢复终端默认光标色）；3) 清理 colors/inkstone.lua 中不再使用的 InkstoneCursorGhost1..4 与自定义动态光标高亮、更新 tests/ 与 DESIGN.md 文档引用，让 Neovim 使用原生...
+- **处理说明**：彻底删除 `cursor.lua` 并从 `init.lua` 移除，清理 `colors/inkstone.lua` 动态光标与残影高亮组；热重载自动清理旧定时器并发送 `\x1b]112\x07` 恢复原生光标。
+- **关联笔记**：#84
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:32
+
+### [?] #22 [P2] `org` <leader>fn 归档笔记缺少二次确认
+- **依据**：Note #46 followup: '缺少二次确认'
+- **原因分析**：org.lua 的 find_notes() 中 <C-d> 删除笔记已接入 vim.ui.select 二次确认，但 <C-a> 直接调用 archive_note_file(choice.path) 移动文件至 archive/，没有任何确认提示。
+- **建议方案**：为 find_notes() 的 <C-a> 增加与 <C-d> 一致的紧凑二次确认（确认归档/取消），防止误按移走笔记文件。
+- **处理说明**：`org.lua` `find_notes()` 的 `<C-a>`/`<C-d>` 改用 `ui.confirm()` 叠加于 fuzzy picker 之上（取消不关闭 picker，且默认选中取消）。
+- **补充意见**：二次确认时无需隐藏fuzzy窗口，且默认选项应该为取消，而不是确认
+- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:30
+
+- [?] `#88` [2026-12-24 16:54] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 将面板中新增note的快捷键改为ctrl-n，避免影响字符串搜索功能
+  - **处理说明**：`telemetry.lua` 将面板新增笔记按键改为 `<C-n>`（同步更新状态栏提示），释放小写 `n` 供 `/` 搜索跳转。
 
 ## 待处理 Bug
 
-_暂无待处理 Bug。_
-
 ## 体验改进建议
-
-_暂无待处理改进建议。_
 
 ## 随手体验笔记
 
-_暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
@@ -203,11 +154,102 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 - **AI 调用**：analyze=15 · review=0 · chat=6 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13743ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=50 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng`×4、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`core`×19、`ui`×7、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
-- **高频功能使用**：`ai_chat`×31、`ai_list`×8
+- **高频未匹配 `<Space>` 组合**：`<Space>ng`×5、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
+- **模块错误分布**：`ui`×34、`core`×21、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
+- **高频功能使用**：`ai_chat`×34、`ai_list`×8
 
 ## 已处理 / 暂不处理归档
+
+### [x] #21 [P2] `org` 退出计时弹窗缺取消续计项且选择框尺寸过大
+- **依据**：Note #74: 'org: 退出任务计时给的选择列表中缺少取消项（即不修改任务状态，继续计时）；此外选择框太大了，没必要'
+- **原因分析**：org.lua 的 clock_out() 在弹出 vim.ui.select 前已经清空 clock_state.active 并写入 @clock(...)，因此无法选择 '取消并继续计时'；同时 picker.select() 复用 M.open()，硬编码了 88% 宽 × 78% 高的超大弹窗，对于仅 2-3 个选项的确认列表过于臃肿。
+- **建议方案**：1) 将 clock_out() 的选择弹窗前置（或新增 '取消（不改状态，继续计时）' 选项，选中后不停止计时也不写回 @clock）；2) 在 picker.select() 增加紧凑模式（根据选项数量与最大显示宽度自适应高度与宽度，无预览栏居中展示）。
+- **处理说明**：`org.lua` `clock_out()` 将选择框前置并新增 `取消（继续计时，不修改状态）` 项；`picker.lua` 新增 `spec.compact` 自适应紧凑尺寸模式用于 `picker.select()`。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:33
+
+### [x] #23 [P2] `ai_chat` 会话热度图谱 ≥90% 排版拥挤且背景色突兀
+- **依据**：Note #36 followup: '图谱说明的大于等于90%排版有问题，字符挤到一块了，且不需要特殊背景色，很突兀'
+- **原因分析**：ai_chat.lua 第 1277 行 legend 使用东亚宽窄歧义字符 '≥'（部分终端按 1 列计宽、渲染占 2 列导致字符挤压），并且把带深红背景 #3a1f2b 的 InkstoneTokenCrit 直接套在了图谱文字上，在纯色列表中显得突兀。
+- **建议方案**：将图谱文案中的 '≥90%' 替换为 ASCII 安全且宽度稳定的 '>=90%' 并增加间隔空格；新增无背景色的前景色高亮组（如 InkstoneTokenCritFg）用于图谱说明文字，仅在需要强调的会话行或百分比徽章上保留轻度着色。
+- **处理说明**：`colors/inkstone.lua` 新增无背景色 `InkstoneTokenCritFg`；`ai_chat.lua` 会话热度图谱将 `≥90%` 改为 ASCII 安全 `>=90%` 并增加间隔空格。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:27
+
+### [x] #24 [P2] `ai_chat` <C-d> 附加目录缺少文件清单与 token 估算预览
+- **依据**：Note #39: 'ai: 会话附加上下文内容支持通过ctrl-d指定整个目录后直接整个退出了，且搜索界面未提供目录下将被附加的文件列表，及总token数量'
+- **原因分析**：picker.lua 的 directories() 设置了 preview = false，无法展示选定目录下即将被 walk_dir_for_mention(abs, 50) 附加的文件列表、截断提醒及预估 token 总数；同时 ai_chat.lua 的 attach_dir_inline() 会先关闭双窗再打开 picker，若选中根目录时 relative_to(cwd, cwd) 返回空/nil 或异常退出，用户体验为直接退出。
+- **建议方案**：为 picker.directories() 启用右侧预览栏，实时调用共享的目录扫描逻辑（上限 50 文件、过滤二进制与忽略目录）展示待附加文件清单与预估总 token；在 attach_dir_inline() 中妥善处理根目录/相对路径回退并确保确认或取消都能稳定回到 AI Chat 输入框。
+- **处理说明**：`ai_context.lua` 导出 `preview_dir_files()`；`picker.lua` `M.directories()` 开启右侧预览栏展示待附加文件清单、截断提示及预估总 token；`ai_chat.lua` `attach_dir_inline()` 安全处理根目录并确保确认/取消均回到对话。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:22
+
+### [x] #25 [P2] `cursor` 大跨度光标移动仅单格滑块，缺少多帧残影特效
+- **依据**：Note #70: '光标移动增加残影特效，类似游戏恶魔城月下里alucard移动效果'
+- **原因分析**：cursor.lua 目前在 dr >= 3 或 dc >= 12 时只维护单个 1x1 浮窗（st.win，winblend=20）沿 ease-out 轨迹移动，动画结束即隐藏，没有阶梯透明度的多段残影拖尾。
+- **建议方案**：在 cursor.lua 复用轻量浮窗池（如 3-4 个 focusable=false、noautocmd=true 的 1x1 浮窗，配全局开关 vim.g.inkstone_cursor_trail），按插值历史位置设置递增 winblend（如 25/45/65/80）与渐变色阶，动画结束统一隐藏，保持零外部依赖与低开销。
+- **处理说明**：`cursor.lua` 升级大跨度跳转为 4 格 Alucard 冷却蓝色系半透明残影池（`InkstoneCursorGhost1..4`，阶梯 `winblend = {15,38,60,78}`，支持 `vim.g.inkstone_cursor_trail` 开关）。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:20
+
+### [x] #12 [P1] `org` 子树折叠失效、提示缺 zA 且从行末按右键无法展开
+- **依据**：Note #73: 'org: 子树折叠功能失效...不要M-z...建议只保留za/zA和向右移动光标，且打开后让光标总是位于首行；...从行末移动到折叠行时向右移动光标不...'；recent error 'v:errmsg: E315: ml_get: Invalid lnum: 6' (ts=1798089015)
+- **原因分析**：org.lua 的 attach_markdown_buffer() 仅在 FileType 触发且当前窗口正好显示该 buffer 时才设置 foldmethod=expr/foldexpr，缺少 BufWinEnter 补绑，切换/分屏后折叠会失效；仍保留了多余的 <M-z> 绑定且 _line_hint() 未提示 zA；没有对 <Right> 做折叠行展开处理（从行末移动过来或位于折叠行上时默认 <Right> 不总是触发展开，且未把光标固定到首行）。另外 _foldexpr 缓存依赖 changedtick，buffer 行数缩减与折...
+- **建议方案**：1) 在 BufWinEnter 中为 markdown buffer 补设 foldmethod/foldexpr/foldenable，并在 _foldexpr() 中校验 lnum 与行数组边界；2) 移除 <M-z>，更新 _line_hint() 与 show_help() 明确 za/zA 与 <Right>；3) 为 markdown Normal 模式映射 <Right>：若 foldclosed('.') ~= -1 则执行 normal! zo 并置光标到折叠首行（col 0），避免 <Left> 误开折叠。
+- **处理说明**：`org.lua` 在 `BufWinEnter` 补设 `foldexpr`/`foldenable`，`_foldexpr()` 严格校验行号边界；移除 `<M-z>`，更新提示为 `za`/`zA`/`<Right>`，`<Right>` 从行末展开折叠并定位首行 col 0，`<Left>` 不再误开折叠。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:18
+
+### [x] #11 [P1] `org` <leader>no 未全局绑定导致高频未匹配且缺少计时态显示
+- **依据**：Unmatched chord: <Space>no x4 (ts=1798090140); recent error '[Org] 当前行不是待办任务...'; Note #33 followup: '<leader>no应该属于全局按键，<leader>ni属于org编辑模式下按键；agenda面板和org编辑中均没有体现任务正处于计时模式'
+- **原因分析**：org.lua 将 <leader>no 绑定在 buffer-local 的 attach_markdown_buffer() 内，而未放入全局 M.setup()，在非 markdown buffer 按 <Space>no 直接触发未匹配告警；同时 apply_buf_highlights() 和 build_agenda_content() 均未读取 clock_state.active 来标注当前正在计时的任务行。
+- **建议方案**：将 <leader>no 移回 org.lua M.setup() 全局键位，保留 <leader>ni 为 markdown buffer-local，并同步更新 show_help()；在 apply_buf_highlights() 与 build_agenda_content() 中对比 clock_state.active 的 file+lnum（或标题兜底），为计时中任务渲染醒目的 virt_text/徽章（如 '⏱ 计时中'）。
+- **处理说明**：`org.lua` 将 `<leader>no` 移回全局 `M.setup()`（保留 `<leader>ni` 为 markdown buffer-local），并在编辑器行尾 `virt_text` 与 Agenda 行中为计时中任务渲染 `⏱ 计时中` 徽章。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:18
+
+### [x] #26 [P2] `org_sync` Git 同步 SSH 鉴权失败缺少可操作提示
+- **依据**：recent error: '[Org Sync] push failed: git@git.sr.ht: Permission denied (publickey,keyboard-interactive). | 致命错误：无法读取远程仓库...'
+- **原因分析**：org_sync.lua 在 do_push() 收到非零退出码时直接原样转发 git stderr，未识别 Permission denied (publickey) 等常见 SSH 鉴权错误并给出排查建议，导致每次同步仅报通用错误。
+- **建议方案**：在 org_sync.lua 失败处理中匹配 'Permission denied (publickey' 等模式，附加一行中文排查提示（如检查 ssh-add -l、~/.ssh/config 或改用 :Org sync init 更新远端地址），避免用户盲目重试。
+- **处理说明**：`org_sync.lua` 新增 `M._format_sync_error()`，识别 SSH `Permission denied (publickey)` / `Could not read` / `Host key verification failed` 并附带排查建议。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:18
+
+### [x] #15 [P1] `telemetry` AI 分析 spinner 改写 buffer 且预览浮窗触发竞态闪烁
+- **依据**：Note #67 followup: '问题依然存在'; Note #69 followup: '已经不影响光标移动了，但是仍然在影响完整内容的浮窗展示'
+- **原因分析**：telemetry.lua 的 update_analyze_spinner_line() 每 100ms 对 panel.buf 调用 nvim_buf_set_lines() 刷新动画行并执行 redrawstatus。每次改写都会递增 changedtick，触发 ui.lua 的全局 decoration provider（checked_sig[win] ~= float_sig(win)），每 100ms 重新调度 sync_all_scrollbars() 与 nvim_win_set_config()，不断干扰/重绘 preview_win；同时 schedule_preview() 的 60ms 防抖在纵向移动经过空行/长行时与 redraw/spinner 竞态，导致浮窗有时不...
+- **建议方案**：1) 将分析中 spinner 改为纯 extmark virt_text（或仅刷新状态栏且降频至 250ms），避免每 100ms 改写 buffer 与 bumped changedtick；2) 预览浮窗定位与更新增加行号/宽度签名校验，在 CursorMoved 与 BufEnter 时先清理旧 timer 并在打开后安全刷新（不依赖后续横向移动触发）。
+- **处理说明**：`telemetry.lua` 将分析 spinner 改为纯 extmark `virt_text`（200ms 刷新，零 `changedtick` 增量，不触发装饰器重排）；`CursorMoved`/`BufEnter`/`WinScrolled` 同步评估长行预览并缓存签名防闪烁。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:15
+
+### [x] #14 [P1] `telemetry` open_followup_input 参考浮窗被未取消的预览定时器覆盖
+- **依据**：Note #66 followup: '继续检查，经测试'原问题与处理意见'浮窗未出现'
+- **原因分析**：telemetry.lua 的 open_followup_input() 调用 show_preview_for_cursor(true, { title = ' 原问题与处理记录参考 ', anchor_top = true }) 前未调用 stop_preview_timer()，若此前 CursorMoved 挂起的 60ms preview_timer 随后触发，会以无 popts 参数重新调用 show_preview_for_cursor(false)，将标题改回 '完整内容' 并重置窗口位置；同时 preview_win（zindex=120）与 vim.ui.input（默认 zindex=50）层级与行号未协同，且未加入 modal_stack，在...
+- **建议方案**：在 show_preview_for_cursor() 入口无条件调用 stop_preview_timer()；在 open_followup_input() 中根据 vim.o.lines 严格计算参考浮窗与输入框互不重叠的 row/height，给参考浮窗和输入框显式分配递增 zindex 并统一受 modal/结束回调生命周期管理，确保在 f 与 E（含编辑补充意见）时稳定置顶可见。
+- **处理说明**：`telemetry.lua` 的 `show_preview_for_cursor()` 入口无条件取消旧 timer 并跳过被 pinned 的参考浮窗；`open_followup_input()` 先 pin 再严格计算参考浮窗(`zindex=130`)与输入框(`zindex=140`)非重叠布局。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:15
+
+### [x] #9 [P0] `org` Agenda 归档已打开文件时不刷新界面且缺少二次确认
+- **依据**：Note #75: 'org: agenda中任务归档没有及时刷新界面，也没有进行二次确认'
+- **原因分析**：org.lua 的 open_agenda() 中 'a' 键回调调用 archive_block_from_file(entry.file, lines, s, e, loaded_b) 后写死 return loaded_b == nil。当任务所属文件已在 buffer 中打开（loaded_b ~= nil）时回调返回 false，导致外层 mutate_agenda_item() 跳过 refresh_agenda()，已归档条目仍滞留在界面上；且归档前没有任何确认步骤。
+- **建议方案**：在 Agenda 'a' 键处理中先弹出紧凑二次确认（确认/取消），确认后执行归档并在 loaded_b ~= nil 或 == nil 时都统一返回 true 或直接调用 refresh_agenda()，确保列表与进度即时同步。
+- **处理说明**：`org.lua` Agenda `a` 键新增紧凑二次确认（归档/取消），并在文件是否已在 buffer 打开的所有分支均统一调用 `refresh_agenda()` 即时刷新界面。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:14
+
+### [x] #30 [P2] `ui` Keymaps 速查表未同步 Org 折叠与计时快捷键变更
+- **依据**：ui.lua keymap_sections() 仍展示 '<leader>ni / no'（全局分组）与 'md: <M-z>/za fold'，与 org.lua 当前实现不一致（已移除 <M-z>，<leader>no 为全局键而 <leader>ni 仅限 markdown buffer）
+- **原因分析**：org.lua 在近期的折叠与计时键位调整中移除了 <M-z> 并统一为 za/zA/<Right> 折叠，同时将 <leader>no 设为全局键、限制 <leader>ni 仅在 markdown 文档内生效；但 ui.lua 的 keymap_sections() 未同步更新，速查表会误导用户按出无效快捷键或在非 markdown buffer 触发未绑定键。
+- **建议方案**：更新 ui.lua 中 keymap_sections() 的 Org & Notes 分组：将 <leader>no 单独列为全局键，将 <leader>ni 移入 md: 文档内提示行，并把 '<M-z>/za fold' 更新为 'za/zA/<Right> fold'。
+- **处理说明**：`ui.lua` `keymap_sections()` 已同步 Org & Notes 分组：`<leader>no` 单独列为全局 `Clock out (global)`，`md:` 提示行更新为 `za/zA/<Right> fold · tbl <Tab> · <M-h/l/j/k> · gd · ni/nt/np/nd/nU`（移除已废弃 `<M-z>`）。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 16:08
+
+### [x] #31 [P2] `keymaps` 高频未匹配组合 <Space>ng 缺少相似入口引导提示
+- **依据**：stats.unmatched_leaders['<Space>ng']=4（recent_events 中 ts=1798087560 近期连续出现 3 次）；同时存在 '<Space>n|'=3
+- **原因分析**：org.lua 的 <leader>n* 命名空间下并无 <leader>ng（全文搜索为 <leader>fn / <leader>fg，Git 同步为 <leader>ns，Git 状态为 <leader>gg）；keymaps.lua 的 on_leader_unmatched() 仅输出通用的 '[Leader] 未匹配的快捷键: <Space>ng'，未能提示相近的有效入口，导致用户重复误按。
+- **建议方案**：遵循入口正交原则不新增重复别名，在 keymaps.lua 的 on_leader_unmatched() 中为高频误按组合增加轻量上下文建议映射（例如 <Space>ng 提示 '<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>ns 同步 / <leader>gg Git 状态'）。
+- **处理说明**：`keymaps.lua` 新增 `UNMATCHED_LEADER_HINTS` 与 `M._leader_hint()`，未匹配时对 `<Space>ng`、`<Space>n|`、`<Space>ag`、`<Space>ao`、`<Space>ni`、`<Space>nU` 给出相近有效入口提示而不新增冗余别名。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:02
+
+### [x] #27 [P1] `telemetry` AI 诊断与修复确认未关联 Notes，导致待确认条目大量重复
+- **依据**：Note #80（'feedback: 经AI分析后，部分bug/improve项目与notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目'）；FEEDBACK.md 当前 ## 待确认验收 含 42 条记录，存在大量同源成对条目（如 #8/#77、#9/#75、#10/#76、#13/#71/#72、...
+- **原因分析**：telemetry.lua 的 build_diagnostic_prompt() 同时下发 open_notes 与含 review 状态的 existing_insights，但提示词仅要求跳过 done/wontfix，未约束避免与 open_notes 或 review 条目重复，也未提供 note_ids 关联字段；merge_insights() 仅按 kind|module|title 精确去重，无法关联用户笔记；mark_review() 与 export_markdown() 将 insight 与 note 独立渲染为 [?]，导致同一修复生成多条冗余确认项。
+- **建议方案**：1) 在 build_diagnostic_prompt() 明确要求跳过 review/done/wontfix，且不要为已存在于 open_notes 的问题创建重复 insight（如需整合，增加可选 related_note_ids 字段）；2) 在 state.insights 支持 related_note_ids，在 merge_insights()/mark_review()/archive 流转时同步归档或折叠关联笔记，仅在 ## 待确认验收 展示一条主记录并附注来源 #note；3) 补充对应去重约定到诊断/修复流程。
+- **处理说明**：`telemetry.lua` 新增 `related_note_ids` 关联与去重：诊断提示词要求跳过 `review`/`done`/`wontfix` 并用 `related_note_ids` 关联开放笔记；`M.mark_review()` 与归档流转会自动将关联笔记置为 `done`（`已合并至 #<id>`），`export_markdown()` 与面板同步折叠重复 `[?]` 笔记并持久化 `- **关联笔记**：`。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 16:01
 
 ### [x] #16 [P1] `org` smart_newline_template 在任务标题与表头下生成错误模板
 - **依据**：Note #27 followup: '1)在任务标题下新增行应该添加的是具体任务，而不是新的任务标题；2)在表格头下新增行应该自动在数据区添加新一行数据，而不是多了一行头部'
@@ -292,6 +334,30 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#87` [2026-12-24 16:48] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 问题的提出、修复、建议、再修复、再建议。。。直到修复成功，这个过程的记录应该完整保留，类似bug issue，在编辑follow消息时应给出完整的记录供查看，如果内容较多则需支持滚动查看
+  - **处理说明**：已合并至 #42
+- [x] `#86` [2026-12-24 16:40] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback：归档的条目没有按照处理顺序排列，最近归档的应该在最上面
+  - **处理说明**：已合并至 #39
+- [x] `#85` [2026-12-24 16:28] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: chat会话删除二次确认时，确定或取消都没有在底部给予有效提示；且默认选项应该为取消，而不是确认；其它需要二次确认的交互也有这样的问题
+  - **处理说明**：已合并至 #38
+- [x] `#84` [2026-12-24 16:22] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): 经过多轮改进和测试，光标的呼吸闪烁、easing动画、残影移动没有达到理想状态，我决定取消这一功能，调整回普通光标即可
+  - **处理说明**：已合并至 #37
+- [x] `#83` [2026-12-24 16:11] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: agenda面板上回退归档操作不能将任务正确恢复到原先的位置，并且会在恢复的标题块下方增加多余空行
+  - **处理说明**：已合并至 #36
+- [x] `#82` [2026-12-24 16:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 归档任务后按u进行了不完整的回退，应该检查u回退的修改是否是归档操作，如果是则提醒是否同时回退归档操作
+  - **处理说明**：已合并至 #35
+- [x] `#66` [2026-12-24 11:26] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 添加编辑follow意见时，将之前的问题和处理记录也显示出来供参考
+  - **处理说明**：同 `#14`：`telemetry.lua` `open_followup_input()` 先取消 timer 并 pin 置顶参考浮窗(`zindex=130`)与输入框(`zindex=140`)。
+  - **补充意见**：继续检查，经测试'原问题与处理意见'浮窗未出现 ; 历史信息仍然没有正常展示
+  - **处理说明**：已合并至 #42
+- [x] `#32` [2026-12-23 13:33] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): 增加命令搜索执行弹窗（参考sublime），通过contrl-shift-p弹出
+  - **处理说明**：同 `#19`：命令面板仅保留 Inkstone 自有命令，速查表明确 `<leader>:` 主入口（CSI-u 下可用 `<C-S-p>`）。
+  - **补充意见**：c-s-p无法生效；命令列表只需支持inkstone内置的即可，无需支持所有nvim指令 ; ctrl-shift-p仍然不能有效唤出命令弹窗
+  - **处理说明**：已合并至 #44
+- [x] `#27` [2026-12-23 12:49] (`ft=markdown`, `model=gemini-4-neon-high`, `lsp=none`): org: o/O/ret等方式添加新行时根据光标上下文自动填充模板内容，如新的todo任务/表格行/列表/链接/引用；在表格内敲击tab不应该再折叠当前子树，转而采用如下表现：tab会自动格式化表格（废弃<leader>n=快捷键）和切换同行下一个cell，如果位于最后一列则增加新列，shift-tab往反方向切换cell
+  - **处理说明**：同 `#16`：任务标题下新增行生成 `- [ ] `，表头下新增行跳过分隔行插入数据区。
+  - **补充意见**：基本功能有了，但仍然有缺陷：1)在任务标题下新增行应该添加的是具体任务，而不是新的任务标题；2)在表格头下新增行应该自动在数据区添加新一行数据，而不是多了一行头部 ; 没有区分O和o两类行插入情况，O是在上方插入，不应该根据下方标题内容确定插入效果
+  - **处理说明**：已合并至 #43
 - [x] `#9` [2026-12-22 11:12] (`done`, 更新于 2026-12-22 11:52, `ft=markdown`): InkstoneNote：编辑框太小了，建议加宽2倍，增加高度至可容纳3行文字，并自动换行
 - [x] `#11` [2026-12-22 11:16] (`done`, 更新于 2026-12-22 11:52, `ft=inkstone_help`): InkstoreFeedback: 增加E快捷键支持再次编辑修改指定条目
 - [x] `#1` [2026-12-22 10:34] (`done`, 更新于 2026-12-22 11:53, `ft=markdown`): org：不同todo状态字符的含义不够清晰，只在x状态下标识了已办结
@@ -381,4 +447,52 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
   - **处理说明**：`org.lua` `collect_agenda_items()` 调整分组判定：`DOING` 且仅 `@sched` 过期（无 `@due` 过期）的任务归入 `Active` 而非 `Overdue`。
 - [x] `#80` [2026-12-24 14:27] (`done`, 更新于 2026-12-24 14:27, `ft=inkstone_help`): feedback: 经AI分析后，部分bug/improve/notes中有重复，在分析解决时应注意不要因此产生冗余的修复确认条目
   - **处理说明**：已合并至 #27
+- [x] `#81` [2026-12-24 15:14] (`done`, 更新于 2026-12-24 16:36, `ft=inkstone_help`): org: agenda中的a、O按键失效，光标错误进入了插入状态；clock-out提供的任务状态切换确定窗口无需编辑输入区，只需在可选项里选择回车即可
+  - **处理说明**：`picker.lua` 的 `M.open()` 补齐 `zindex = 50 + layer * 10` 防止弹窗被 Agenda 遮挡；`picker.select()` 对 `<= 12` 项（或 `no_prompt = true`）改用无输入区的单窗 Normal 选择菜单（`j/k`/`1-9`/`<CR>`/`<Esc>`）。
+- [x] `#79` [2026-12-24 14:04] (`done`, 更新于 2026-12-24 16:37, `ft=inkstone_help`): feedback: 按照处理的顺序排列条目，而不是按照id编号进行排序
+  - **处理说明**：`telemetry.lua` 新增 `sort_notes()` 并更新 `sort_insights()`，所有面板分组与 Markdown 导出统一按 `updated_at` 处理顺序倒序排列（不再按 ID 排序）。
+- [x] `#76` [2026-12-24 13:51] (`done`, 更新于 2026-12-24 16:40, `ft=inkstone_help`): org: <leader>nU功能存在问题，同一次归档可以反复多次回退
+  - **处理说明**：同 `#10`：`org.lua` `unarchive_last()` 仅在 `archive.md` 命中并删除记录后才还原源 buffer。
+- [x] `#77` [2026-12-24 13:53] (`done`, 更新于 2026-12-24 16:40, `ft=inkstone_help`): feedback: 打开note编辑窗口后，在弹窗外反复点击鼠标会触发严重错误
+  - **处理说明**：同 `#8`：`ui.lua` 合并去抖 `bounce_to_modal()` 并保护 `cmdwin`/`c` 模式与 `WinClosed` 幂等清理。
+- [x] `#78` [2026-12-24 14:03] (`done`, 更新于 2026-12-24 16:40, `ft=inkstone_help`): feedback: 待确认的条目被错误归档后，回退回来应仍然位于待确认列表中
+  - **处理说明**：`telemetry.lua` 归档时记录 `prev_status` 并新增 `restore_target_status()`；归档视图按 `u` 或循环恢复时，`[?]` 来源条目自动回退至待确认 `[?]`。
+- [x] `#73` [2026-12-24 13:08] (`done`, 更新于 2026-12-24 16:41, `ft=inkstone_help`): org: 子树折叠功能失效，且命令缓冲区对折叠快捷键提示不完整（没有zA）；折叠方式太多，不要M-z；折叠后的打开方式太多，既可以向左/向右移动光标打开，也可以za/zA打开，建议只保留za/zA和向右移动光标，且打开后让光标总是位于首行；另外有个bug是当光标从行末移动到折叠行时，向右移动光标不...
+  - **处理说明**：同 `#12`：`org.lua` `BufWinEnter` 补设折叠、移除 `<M-z>`、更新提示含 `zA`、`<Right>` 行末展开定位首行 col 0、`<Left>` 保持折叠。
+- [x] `#74` [2026-12-24 13:45] (`done`, 更新于 2026-12-24 16:41, `ft=inkstone_help`): org: 退出任务计时给的选择列表中缺少取消项（即不修改任务状态，继续计时）；此外选择框太大了，没必要
+  - **处理说明**：同 `#21`：`org.lua` `clock_out()` 选择框前置支持取消续计，`picker.select()` 启用紧凑自适应尺寸。
+- [x] `#75` [2026-12-24 13:48] (`done`, 更新于 2026-12-24 16:41, `ft=inkstone_help`): org: agenda中任务归档没有及时刷新界面，也没有进行二次确认
+  - **处理说明**：同 `#9`：`org.lua` Agenda `a` 键新增二次确认并在所有分支强制刷新界面。
+- [x] `#70` [2026-12-24 12:02] (`done`, 更新于 2026-12-24 16:42, `ft=inkstone_help`): 光标移动增加残影特效，类似游戏恶魔城月下里alucard移动效果
+  - **处理说明**：同 `#25`：`cursor.lua` 升级为 4 格 Alucard 半透明残影拖尾特效。
+- [x] `#71` [2026-12-24 12:09] (`done`, 更新于 2026-12-24 16:42, `ft=inkstone_help`): feedback: 不允许在待确认条目上敲击E并编辑原始意见
+  - **处理说明**：同 `#13`：`telemetry.lua` 禁止在待确认 `[?]` 条目上按 `E` 编辑原文。
+- [x] `#72` [2026-12-24 12:23] (`done`, 更新于 2026-12-24 16:42, `ft=inkstone_help`): feedback: 删除应进行二次确认，否则没有回退机会
+  - **处理说明**：同 `#13`：`telemetry.lua` `D` 删除改为双击二次确认。
+- [x] `#67` [2026-12-24 11:32] (`done`, 更新于 2026-12-24 16:43, `ft=inkstone_help`): feedback: open note的内容过长时，光标从其它行移动过去有时不会自动出现浮窗展示完整内容，需要将光标横向移动一格才会正常触发浮窗
+  - **处理说明**：同 `#15`：`telemetry.lua` 在 `CursorMoved`/`BufEnter`/`WinScrolled` 同步评估长行预览并缓存签名。
+  - **补充意见**：问题依然存在
+- [x] `#69` [2026-12-24 11:42] (`done`, 更新于 2026-12-24 16:43, `ft=inkstone_help`): feedback: 当AI分析启动时，光标无法正常移动和查看内容
+  - **处理说明**：同 `#15`：`telemetry.lua` spinner 改为纯 extmark `virt_text`（200ms 刷新，零 `changedtick` 增量）。
+  - **补充意见**：已经不影响光标移动了，但是仍然在影响完整内容的浮窗展示
+- [x] `#56` [2026-12-23 22:58] (`done`, 更新于 2026-12-24 16:44, `ft=inkstone_help`): 光标闪烁没有做出来渐变消失和出现的效果，此外插入模式下光标不够明显
+  - **处理说明**：同 `#18`：`cursor.lua` 移除冲突的 `update_glow()` extmark 叠加层，统一干净插入光标与常驻慢呼吸原生 blink。
+  - **补充意见**：插入模式下的光标风格比较怪异，有时是背景块叠加竖条，有时则仅有竖条；此外当光标位于某些特殊符号上（如小括号），光标闪烁效果会一直不出现
+- [x] `#46` [2026-12-23 15:42] (`done`, 更新于 2026-12-24 16:45, `ft=inkstone_help`): org: 缺少写作笔记管理功能，无法归档和删除
+  - **处理说明**：同 `#22`：`org.lua` `<leader>fn` `<C-a>` 归档笔记增加紧凑二次确认。
+  - **补充意见**：缺少二次确认
+- [x] `#39` [2026-12-23 14:56] (`done`, 更新于 2026-12-24 16:46, `ft=inkstone_help`): ai: 会话附加上下文内容支持通过ctrl-d指定整个目录后直接整个退出了，且搜索界面未提供目录下将被附加的文件列表，及总token数量
+  - **处理说明**：同 `#24`：`picker.directories()` 新增待附加文件与 token 估算预览，`attach_dir_inline()` 安全回到对话。
+- [x] `#33` [2026-12-23 14:20] (`done`, 更新于 2026-12-24 16:49, `ft=markdown`): org: <leader>n?弹出的全局快捷按键说明有误（或者实现也有问题），<leader>nU/no属于org编辑模式下的快捷键，不适合作为全局按键；此外<leader>ni应该仅适用于todo任务，目前未作合理限制；当clock out后没有在任务后方显示累计消耗时间，也没有弹窗提示是否要将任务状态切换为已完成
+  - **处理说明**：同 `#11`：`<leader>no` 恢复为全局按键，编辑器与 Agenda 均渲染 `⏱ 计时中` 徽章。
+  - **补充意见**：原始问题描述有误，<leader>no应该属于全局按键，<leader>ni属于org编辑模式下按键；agenda面板和org编辑中均没有体现任务正处于计时模式
+- [x] `#36` [2026-12-23 14:34] (`done`, 更新于 2026-12-24 16:49, `ft=inkstone_help`): ai: 统计并显示会话的token使用量，当接近上下文上限时给出提示和建议处理方式；在会话列表中根据上下文大小用不同颜色显示会话，颜色越深表明越接近上下文上限，最上方可给出颜色图谱说明
+  - **处理说明**：同 `#23`：`ai_chat.lua` 图谱 `>=90%` 改为 ASCII 安全并改用无背景色 `InkstoneTokenCritFg`。
+  - **补充意见**：图谱说明的大于等于90%排版有问题，字符挤到一块了，且不需要特殊背景色，很突兀
+- [x] `#29` [2026-12-23 13:25] (`done`, 更新于 2026-12-24 16:50, `ft=inkstone_help`): org: 建立标签数据库，搜索标签和为标题添加标签时提供自动补全，通过冒号前缀明确表明是在搜索标签；fuzzy搜索org数据时同样支持标签搜索
+  - **处理说明**：同 `#20`：Agenda `/` 过滤框支持 `:tag` 前缀 `<Tab>` 自动补全。
+  - **补充意见**：agenda中/通过冒号输入tag时，tab键不能进行自动补全
+- [x] `#28` [2026-12-23 13:22] (`done`, 更新于 2026-12-24 16:50, `ft=markdown`): org: 为todo任务编辑截止、计划日期时，通过tab提供自动补全功能
+  - **处理说明**：同 `#17`：日期输入改为 `date_input_validated()` 实时合法性校验，非法拒绝提交。
+  - **补充意见**：实现较为生硬，不要补全了，改为对输入串的合法性进行实时校验
 

@@ -175,7 +175,10 @@ local function scroll_lsp_float(direction)
       local cfg = vim.api.nvim_win_get_config(win)
       if cfg.relative ~= "" and not cfg.hide then
         local buf = vim.api.nvim_win_get_buf(win)
-        if vim.b[buf].inkstone_scrollbar ~= true then
+        if vim.b[buf].inkstone_scrollbar ~= true
+          and vim.b[buf].inkstone_no_scrollbar ~= true
+          and vim.b[buf].inkstone_modal_backdrop ~= true
+        then
           local ft = vim.bo[buf].filetype
           if vim.bo[buf].buftype == "nofile" or ft == "markdown" or ft == "" then
             local h = vim.api.nvim_win_get_height(win)

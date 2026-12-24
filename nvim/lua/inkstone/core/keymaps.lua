@@ -81,7 +81,7 @@ local function draw_guide(win)
   if not (rs.guide_buf and vim.api.nvim_buf_is_valid(rs.guide_buf)) then
     rs.guide_buf = vim.api.nvim_create_buf(false, true)
     vim.bo[rs.guide_buf].bufhidden = "hide"
-    vim.b[rs.guide_buf].inkstone_scrollbar = true
+    vim.b[rs.guide_buf].inkstone_no_scrollbar = true
   end
   local bar = {}
   for i = 1, h do
@@ -206,10 +206,25 @@ local UNMATCHED_LEADER_HINTS = {
   ["<Space>ao"] = "<leader>al AI建议列表 / <leader>o 符号大纲",
   ["<Space>ni"] = "<leader>ni 仅在 Markdown/Org 文档内有效（退出计时用全局 <leader>no）",
   ["<Space>nU"] = "<leader>nU 仅在 Markdown/Org 文档内有效",
+  ["<Space>nu"] = "<leader>nU 撤销最近归档（区分大小写，仅 Markdown/Org 内有效）",
+  ["<Space>？"] = "检测到全角问号，请切换英文输入法后按 <leader>? 查看帮助",
+  ["<Space>："] = "检测到全角冒号，请切换英文输入法后按 <leader>: 打开命令面板",
 }
 
 function M._leader_hint(chord)
-  return UNMATCHED_LEADER_HINTS[chord]
+  if type(chord) ~= "string" then
+    return nil
+  end
+  local exact = UNMATCHED_LEADER_HINTS[chord]
+  if exact then
+    return exact
+  end
+  for _, fw in ipairs({ "？", "：", "｜", "，", "。", "；" }) do
+    if chord:find(fw, 1, true) then
+      return "检测到中文全角标点，请切换英文输入法后重试"
+    end
+  end
+  return nil
 end
 
 local function is_leader_chord_mapped(chord)

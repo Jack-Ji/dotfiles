@@ -918,10 +918,12 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
   local cleaned_first = lines[s]
     :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
     :gsub("%s*@src%b()", "")
+    :gsub("%s*@src_line%b()", "")
   local first_line = cleaned_first .. " @archived(" .. org_parser.today_str(0) .. ")"
   if src_label ~= "" then
     first_line = first_line .. " @src(" .. src_label .. ")"
   end
+  first_line = first_line .. " @src_line(" .. tostring(s) .. ")"
   block[#block + 1] = first_line
   for i = s + 1, e do
     block[#block + 1] = lines[i]
@@ -935,6 +937,27 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
   end
   write_file_lines(arch_path, existing)
 
+  local undo_before, undo_after = nil, nil
+  if src_bufnr and vim.api.nvim_buf_is_valid(src_bufnr) then
+    pcall(function()
+      undo_before = vim.api.nvim_buf_call(src_bufnr, function()
+        return vim.fn.undotree().seq_cur
+      end)
+    end)
+    vim.api.nvim_buf_set_lines(src_bufnr, s - 1, e, false, {})
+    pcall(function()
+      undo_after = vim.api.nvim_buf_call(src_bufnr, function()
+        return vim.fn.undotree().seq_cur
+      end)
+    end)
+    update_cookies_in_buf(src_bufnr)
+    refresh_buf_decorations(src_bufnr)
+  else
+    for i = e, s, -1 do
+      table.remove(lines, i)
+    end
+  end
+
   archive_undo_stack[#archive_undo_stack + 1] = {
     src_path = src_path,
     src_lnum = s,
@@ -943,19 +966,11 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     arch_len = #block,
     first_line = first_line,
     orig_lines = orig_lines,
+    undo_seq_before = undo_before,
+    undo_seq_after = undo_after,
   }
   while #archive_undo_stack > MAX_ARCHIVE_UNDO do
     table.remove(archive_undo_stack, 1)
-  end
-
-  if src_bufnr and vim.api.nvim_buf_is_valid(src_bufnr) then
-    vim.api.nvim_buf_set_lines(src_bufnr, s - 1, e, false, {})
-    update_cookies_in_buf(src_bufnr)
-    refresh_buf_decorations(src_bufnr)
-  else
-    for i = e, s, -1 do
-      table.remove(lines, i)
-    end
   end
   return arch_path
 end
@@ -1630,7 +1645,7 @@ local function show_agenda_preview(force)
   if not agenda_state.preview_buf or not vim.api.nvim_buf_is_valid(agenda_state.preview_buf) then
     agenda_state.preview_buf = vim.api.nvim_create_buf(false, true)
     vim.bo[agenda_state.preview_buf].bufhidden = "hide"
-    vim.b[agenda_state.preview_buf].inkstone_scrollbar = true
+    vim.b[agenda_state.preview_buf].inkstone_no_scrollbar = true
   end
   vim.bo[agenda_state.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(agenda_state.preview_buf, 0, -1, false, plines)
@@ -1874,10 +1889,14 @@ function M.open_agenda(opts)
     if #vim.api.nvim_list_uis() == 0 then
       do_archive()
     else
-      vim.ui.select({ "确认归档", "取消" }, {
-        prompt = string.format("归档任务 '%s'？", tostring(entry.task.title or "")),
-      }, function(pick)
-        if pick == "确认归档" then
+      local ui = require("inkstone.plugins.ui")
+      ui.confirm(string.format("归档任务 '%s'？", tostring(entry.task.title or "")), {
+        confirm_label = "确认归档",
+        cancel_label = "取消",
+        confirm_msg = string.format("[Org] 已归档任务 '%s'", tostring(entry.task.title or "")),
+        cancel_msg = "[Org] 已取消归档",
+      }, function(confirmed)
+        if confirmed then
           do_archive()
         end
       end)
@@ -1902,21 +1921,53 @@ function M.open_agenda(opts)
     local arch_lines = read_file_lines(entry.file)
     if not arch_lines then return end
     local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
-    local restored = {}
-    local first = (arch_lines[s] or "")
-      :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
-      :gsub("%s*@src%b()", "")
-    restored[#restored + 1] = first
-    for i = s + 1, e do
-      restored[#restored + 1] = arch_lines[i]
+    local raw_first = arch_lines[s] or ""
+
+    -- `#36` / `#83`: Match session undo stack first for exact original position & lines.
+    local matched_idx = nil
+    local norm_arch = platform.path_key(entry.file)
+    for idx = #archive_undo_stack, 1, -1 do
+      local rec = archive_undo_stack[idx]
+      if platform.path_key(rec.arch_path or "") == norm_arch and rec.first_line == raw_first then
+        matched_idx = idx
+        break
+      end
     end
-    for i = e, s, -1 do
+    local matched_rec = matched_idx and table.remove(archive_undo_stack, matched_idx) or nil
+
+    -- Remove archived block (plus any trailing blank separator line).
+    local rem_e = e
+    while rem_e < #arch_lines and vim.trim(arch_lines[rem_e + 1] or "") == "" do
+      rem_e = rem_e + 1
+      break
+    end
+    for i = rem_e, s, -1 do
       table.remove(arch_lines, i)
     end
     write_file_lines(entry.file, arch_lines)
 
-    local dst = nil
-    if entry.src and entry.src ~= "" then
+    local src_line = (matched_rec and matched_rec.src_lnum) or tonumber(raw_first:match("@src_line%((%d+)%)"))
+    local restored
+    if matched_rec and type(matched_rec.orig_lines) == "table" then
+      restored = vim.deepcopy(matched_rec.orig_lines)
+    else
+      restored = {}
+      local first = raw_first
+        :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
+        :gsub("%s*@src_line%b()", "")
+        :gsub("%s*@src%b()", "")
+      restored[#restored + 1] = first
+      for i = s + 1, e do
+        restored[#restored + 1] = arch_lines[i]
+      end
+    end
+    -- Strip trailing blank separator lines appended during archiving (#83).
+    while #restored > 1 and vim.trim(restored[#restored] or "") == "" do
+      table.remove(restored)
+    end
+
+    local dst = matched_rec and matched_rec.src_path or nil
+    if (not dst or dst == "") and entry.src and entry.src ~= "" then
       if entry.src:match("^/") or entry.src:match("^%a:[/\\]") then
         dst = platform.normalize(entry.src)
       else
@@ -1929,14 +1980,25 @@ function M.open_agenda(opts)
     end
     local dst_lines, dst_buf = read_file_lines(dst)
     dst_lines = dst_lines or { "# Inbox", "" }
-    if #dst_lines > 0 and vim.trim(dst_lines[#dst_lines]) ~= "" then
-      dst_lines[#dst_lines + 1] = ""
+    local insert_at
+    if src_line and src_line >= 1 then
+      insert_at = math.max(1, math.min(#dst_lines + 1, src_line))
+    else
+      if #dst_lines > 0 and vim.trim(dst_lines[#dst_lines]) ~= "" then
+        dst_lines[#dst_lines + 1] = ""
+      end
+      insert_at = #dst_lines + 1
     end
-    for _, l in ipairs(restored) do
-      dst_lines[#dst_lines + 1] = l
+    if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
+      vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1, false, restored)
+      update_cookies_in_buf(dst_buf)
+      refresh_buf_decorations(dst_buf)
+    else
+      for i = #restored, 1, -1 do
+        table.insert(dst_lines, insert_at, restored[i])
+      end
+      write_file_lines(dst, dst_lines)
     end
-    write_file_lines(dst, dst_lines)
-    if dst_buf then refresh_buf_decorations(dst_buf) end
     vim.notify("Restored to " .. vim.fn.fnamemodify(dst, ":t"), vim.log.levels.INFO)
     refresh_agenda()
   end, o)
@@ -1945,14 +2007,30 @@ function M.open_agenda(opts)
     local row = vim.api.nvim_win_get_cursor(win)[1]
     local entry = agenda_state.rows[row]
     if not entry or not entry.is_archived then return end
-    local arch_lines = read_file_lines(entry.file)
-    if not arch_lines then return end
-    local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
-    for i = e, s, -1 do
-      table.remove(arch_lines, i)
+    local function do_del()
+      local arch_lines = read_file_lines(entry.file)
+      if not arch_lines then return end
+      local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
+      for i = e, s, -1 do
+        table.remove(arch_lines, i)
+      end
+      write_file_lines(entry.file, arch_lines)
+      refresh_agenda()
     end
-    write_file_lines(entry.file, arch_lines)
-    refresh_agenda()
+    if #vim.api.nvim_list_uis() == 0 then
+      do_del()
+    else
+      require("inkstone.plugins.ui").confirm("永久删除该归档记录？", {
+        confirm_label = "确认删除",
+        cancel_label = "取消",
+        confirm_msg = "[Org] 已永久删除归档记录",
+        cancel_msg = "[Org] 已取消删除归档记录",
+      }, function(confirmed)
+        if confirmed then
+          do_del()
+        end
+      end)
+    end
   end, o)
   vim.keymap.set("n", "f", function()
     if agenda_state.scope == "all" then agenda_state.scope = "global"
@@ -1970,25 +2048,28 @@ function M.open_agenda(opts)
       on_tab = function(inp_buf, inp_win, cur)
         local pref = cur:match(":([%w_%-]*)$")
         if pref == nil then return end
-        if pref ~= tag_prefix then
-          tag_prefix = pref
-          tag_idx = 0
-          tag_cands = {}
-          local lp = pref:lower()
-          for _, tg in ipairs(M.collect_all_tags(0)) do
-            if lp == "" or tg:lower():sub(1, #lp) == lp then
-              tag_cands[#tag_cands + 1] = tg
-            end
+        local matches = {}
+        local lp = pref:lower()
+        for _, tg in ipairs(M.collect_all_tags(0)) do
+          if lp == "" or tg:lower():sub(1, #lp) == lp then
+            matches[#matches + 1] = tg
           end
         end
-        if #tag_cands == 0 then return end
-        tag_idx = (tag_idx % #tag_cands) + 1
-        local pick = tag_cands[tag_idx]
-        tag_prefix = pick
-        local before = cur:sub(1, #cur - #pref - 1)
-        local next_line = before .. ":" .. pick
-        vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
-        pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #next_line })
+        if #matches == 0 then return end
+        if #matches == 1 then
+          local before = cur:sub(1, #cur - #pref - 1)
+          local next_line = before .. ":" .. matches[1]
+          vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
+          pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #next_line })
+          return
+        end
+        -- `#20`: Show selectable completion popup menu when multiple tags match.
+        local pitems = {}
+        for _, tg in ipairs(matches) do
+          pitems[#pitems + 1] = { word = tg, abbr = ":" .. tg, kind = "[Tag]" }
+        end
+        local start_col = #cur - #pref + 1
+        pcall(vim.fn.complete, start_col, pitems)
       end,
     }, function(val)
       if val ~= nil then
@@ -2267,28 +2348,37 @@ function M.find_notes()
       local choice = st.filtered[st.cursor]
       if choice and choice.path then
         local target_path = choice.path
-        picker.close()
-        vim.ui.select({ "确认归档 " .. vim.fn.fnamemodify(target_path, ":t"), "取消" }, {
-          prompt = "归档笔记文件至 archive/？",
-        }, function(pick)
-          if pick and pick:sub(1, #"确认归档") == "确认归档" then
+        local fname = vim.fn.fnamemodify(target_path, ":t")
+        require("inkstone.plugins.ui").confirm("归档笔记 " .. fname .. " 至 archive/？", {
+          confirm_label = "确认归档",
+          cancel_label = "取消",
+          confirm_msg = "[Org] 已归档笔记 " .. fname,
+          cancel_msg = "[Org] 已取消归档笔记",
+        }, function(confirmed)
+          if confirmed then
+            picker.close()
             archive_note_file(target_path)
+            vim.schedule(M.find_notes)
           end
-          vim.schedule(M.find_notes)
         end)
       end
     end, po)
     vim.keymap.set({ "i", "n" }, "<C-d>", function()
       local choice = st.filtered[st.cursor]
       if choice and choice.path then
-        picker.close()
-        vim.ui.select({ "Yes, delete " .. vim.fn.fnamemodify(choice.path, ":t"), "Cancel" }, {
-          prompt = "Delete note file?",
-        }, function(pick)
-          if pick and pick:sub(1, 3) == "Yes" then
-            delete_note_file(choice.path)
+        local target_path = choice.path
+        local fname = vim.fn.fnamemodify(target_path, ":t")
+        require("inkstone.plugins.ui").confirm("永久删除笔记 " .. fname .. "？", {
+          confirm_label = "确认删除",
+          cancel_label = "取消",
+          confirm_msg = "[Org] 已删除笔记 " .. fname,
+          cancel_msg = "[Org] 已取消删除笔记",
+        }, function(confirmed)
+          if confirmed then
+            picker.close()
+            delete_note_file(target_path)
+            vim.schedule(M.find_notes)
           end
-          vim.schedule(M.find_notes)
         end)
       end
     end, po)
@@ -2438,11 +2528,11 @@ function M.clock_out(silent)
     return entry
   end
 
-  -- `#21` / `#74`: Ask BEFORE stopping clock so user can cancel and keep clocking!
+  -- `#21` / `#74` / `#38`: Default to Cancel (index 1) and ask BEFORE stopping clock!
   if not silent and act.file and act.lnum and #vim.api.nvim_list_uis() > 0 then
     local opts = dur >= 60
-      and { "结束计时并标记 DONE", "结束计时（保持当前状态）", "取消（继续计时，不修改状态）" }
-      or { "结束计时并回退原状态", "结束计时并标记 DONE", "取消（继续计时，不修改状态）" }
+      and { "取消（继续计时，不修改状态）", "结束计时（保持当前状态）", "结束计时并标记 DONE" }
+      or { "取消（继续计时，不修改状态）", "结束计时并回退原状态", "结束计时并标记 DONE" }
     vim.ui.select(opts, {
       prompt = string.format("停止计时 '%s' (%s)？", tostring(act.title or "task"), format_duration(dur)),
     }, function(choice)
@@ -2998,11 +3088,69 @@ local function attach_markdown_buffer(bufnr)
   vim.keymap.set("n", "O", function()
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
-    local tpl = org_parser.smart_newline_template(cur)
-    vim.api.nvim_buf_set_lines(bufnr, row - 1, row - 1, false, { tpl or "" })
-    local c = (tpl and org_parser.is_table_line(tpl)) and 2 or #(tpl or "")
+    local nxt = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
+    local tpl = ""
+    -- `#43` / `#27`: O inserts ABOVE cur; never inherit template from a heading or table header/sep below.
+    local below_is_block_start = cur:match("^#+%s+") ~= nil
+      or org_parser.is_table_sep_line(cur)
+      or (org_parser.is_table_line(cur) and org_parser.is_table_sep_line(nxt))
+    if not below_is_block_start and row > 1 then
+      local prev = vim.api.nvim_buf_get_lines(bufnr, row - 2, row - 1, false)[1] or ""
+      local prev_is_heading = prev:match("^#+%s+") ~= nil
+      local prev_is_tbl_hdr = org_parser.is_table_line(prev) and org_parser.is_table_sep_line(cur)
+      if not prev_is_heading and not prev_is_tbl_hdr and not org_parser.is_table_sep_line(prev) then
+        tpl = org_parser.smart_newline_template(prev) or ""
+      end
+    end
+    vim.api.nvim_buf_set_lines(bufnr, row - 1, row - 1, false, { tpl })
+    local c = (tpl ~= "" and org_parser.is_table_line(tpl)) and 2 or #tpl
     pcall(vim.api.nvim_win_set_cursor, 0, { row, c })
-    vim.cmd.startinsert({ bang = not (tpl and org_parser.is_table_line(tpl)) })
+    vim.cmd.startinsert({ bang = not (tpl ~= "" and org_parser.is_table_line(tpl)) })
+  end, o)
+  vim.keymap.set("n", "u", function()
+    local seq_before = vim.fn.undotree().seq_cur
+    local cnt = math.max(1, vim.v.count1)
+    vim.cmd("normal! " .. cnt .. "u")
+    local seq_after = vim.fn.undotree().seq_cur
+    local match_idx, rec = M._find_undo_archive_match(bufnr, seq_before, seq_after)
+    if rec and #vim.api.nvim_list_uis() > 0 then
+      require("inkstone.plugins.ui").confirm("检测到撤销了归档操作，是否同时从 archive.md 移除该归档副本？", {
+        confirm_label = "同时移除归档副本",
+        cancel_label = "取消（仅保留当前撤销）",
+        confirm_msg = "[Org] 已同步移除 archive.md 归档副本",
+        cancel_msg = "[Org] 已保留 archive.md 归档副本（仅撤销源文档）",
+      }, function(confirmed)
+        if not confirmed then
+          return
+        end
+        local arch_lines = read_file_lines(rec.arch_path)
+        if arch_lines then
+          local rem_s, rem_e = nil, nil
+          if arch_lines[rec.arch_start] == rec.first_line then
+            rem_s = rec.arch_start
+            rem_e = math.min(#arch_lines, rec.arch_start + rec.arch_len - 1)
+          else
+            for i = #arch_lines, 1, -1 do
+              if arch_lines[i] == rec.first_line then
+                local hs, he = org_parser.subtree_range(arch_lines, i)
+                rem_s = hs or i
+                rem_e = he or i
+                break
+              end
+            end
+          end
+          if rem_s and rem_e then
+            for i = rem_e, rem_s, -1 do
+              table.remove(arch_lines, i)
+            end
+            write_file_lines(rec.arch_path, arch_lines)
+          end
+        end
+        if match_idx and archive_undo_stack[match_idx] == rec then
+          table.remove(archive_undo_stack, match_idx)
+        end
+      end)
+    end
   end, o)
   vim.keymap.set("i", "<CR>", function()
     if vim.fn.pumvisible() == 1 then
@@ -3240,5 +3388,22 @@ M._agenda_filter = function() return agenda_state.filter end
 M._agenda_preview_win = function() return (agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win)) and agenda_state.preview_win or nil end
 M._agenda_undo_count = function() return #agenda_state.undo_stack end
 M._archive_undo_count = function() return #archive_undo_stack end
+M._archive_undo_top = function() return archive_undo_stack[#archive_undo_stack] end
+function M._find_undo_archive_match(bufnr, seq_before, seq_after)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil, nil
+  end
+  local key = platform.path_key(vim.api.nvim_buf_get_name(bufnr))
+  for idx = #archive_undo_stack, 1, -1 do
+    local rec = archive_undo_stack[idx]
+    if platform.path_key(rec.src_path or "") == key
+      and rec.undo_seq_after == seq_before
+      and rec.undo_seq_before == seq_after
+    then
+      return idx, rec
+    end
+  end
+  return nil, nil
+end
 
 return M

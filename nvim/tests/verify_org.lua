@@ -623,6 +623,75 @@ local ck_lines_after = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 check(ck_lines_after[3] == "- [ ] Line 3 clock target",
   "clock_out() within 60s reverted row 3 back to TODO")
 
+-- #43: Normal 'O' on TODO heading / table header inserts plain empty line above
+local org_dir_t = org._org_dir()
+local o_test_file = org_dir_t .. "/o_above_test.md"
+vim.fn.writefile({
+  "# TODO Parent Heading",
+  "- [ ] child task",
+  "| Col1 | Col2 |",
+  "| --- | --- |",
+  "| a | b |",
+}, o_test_file)
+vim.cmd("edit " .. vim.fn.fnameescape(o_test_file))
+local obuf = vim.api.nvim_get_current_buf()
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys("O", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+local l1_after = vim.api.nvim_buf_get_lines(obuf, 0, 1, false)[1]
+check(l1_after == "", "Normal 'O' on TODO heading inserts empty line above, not '- [ ] ' (#43, got " .. vim.inspect(l1_after) .. ")")
+
+-- Restore original lines and test 'O' on table header
+vim.api.nvim_buf_set_lines(obuf, 0, -1, false, {
+  "# TODO Parent Heading",
+  "- [ ] child task",
+  "| Col1 | Col2 |",
+  "| --- | --- |",
+  "| a | b |",
+})
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+vim.api.nvim_feedkeys("O", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+local lt_after = vim.api.nvim_buf_get_lines(obuf, 2, 3, false)[1]
+check(lt_after == "", "Normal 'O' on table header inserts empty line above, not table row (#43, got " .. vim.inspect(lt_after) .. ")")
+
+-- #35 & #36: archive_subtree records undo seq; Agenda archive 'u' restores at original position without extra blank line
+local a_test_file = org_dir_t .. "/restore_pos.md"
+vim.fn.writefile({
+  "# Top Note",
+  "",
+  "## TODO Middle Task @due(" .. org._parser.today_str(0) .. ")",
+  "- [ ] subitem",
+  "## Bottom Section",
+}, a_test_file)
+vim.cmd("edit! " .. vim.fn.fnameescape(a_test_file))
+local abuf = vim.api.nvim_get_current_buf()
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+org.archive_subtree()
+local top_rec = org._archive_undo_top()
+check(top_rec ~= nil and top_rec.undo_seq_before ~= nil and top_rec.undo_seq_after ~= nil,
+  "archive_subtree captured undo_seq_before/after (#35)")
+local midx, mrec = org._find_undo_archive_match(abuf, top_rec.undo_seq_after, top_rec.undo_seq_before)
+check(midx ~= nil and mrec == top_rec, "_find_undo_archive_match detects undoing an archive (#35)")
+org.open_agenda()
+local aw = org._agenda_win()
+local ab = org._agenda_buf()
+vim.api.nvim_feedkeys("A", "tx", false)
+local r_row = nil
+for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
+  if l:find("Middle Task", 1, true) then r_row = i; break end
+end
+if r_row then
+  vim.api.nvim_win_set_cursor(aw, { r_row, 0 })
+  vim.api.nvim_feedkeys("u", "tx", false)
+end
+vim.api.nvim_feedkeys("q", "tx", false)
+local restored_lines = vim.api.nvim_buf_get_lines(abuf, 0, -1, false)
+check(restored_lines[3] and restored_lines[3]:find("Middle Task", 1, true) ~= nil
+  and restored_lines[4] == "- [ ] subitem"
+  and restored_lines[5] == "## Bottom Section",
+  "Agenda archive 'u' restored subtree to exact original line with no extra blank line (#36/#83, got " .. vim.inspect(restored_lines) .. ")")
+
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")
 

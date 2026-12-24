@@ -1571,28 +1571,52 @@ function M.open_sessions_manager(opts)
       end)
     end)
   end, o)
+  vim.b[buf].inkstone_status_hints = {
+    label = "AI Sessions",
+    normal = {
+      { "j/k", "选" },
+      { "<CR>", "切换" },
+      { "n/N", "新建" },
+      { "r", "改名" },
+      { "f", "分叉" },
+      { "d", "删除" },
+      { "/", "筛选" },
+      { "q", "关" },
+    },
+  }
   vim.keymap.set("n", "d", function()
     local ridx = current_real_idx()
     local target = ridx and sessions[ridx]
     if not target then return end
-    if st.pending_delete_id == target.id then
-      st.pending_delete_id = nil
-      M.delete_session(ridx)
-      render_sessions_manager(st)
-      return
-    end
-    st.pending_delete_id = target.id
-    render_sessions_manager(st)
-    pcall(vim.api.nvim_echo, {
-      { string.format("[AI] 确认删除会话 #%d (%s)？再按 d 确认，其他键取消", target.id, target.title), "WarningMsg" },
-    }, false, {})
+    local ui = require("inkstone.plugins.ui")
+    ui.confirm(string.format("删除会话 #%d (%s)？", target.id, target.title), {
+      confirm_label = "确认删除",
+      cancel_label = "取消",
+      confirm_msg = string.format("[AI] 已删除会话 #%d (%s)", target.id, target.title),
+      cancel_msg = "[AI] 已取消删除会话",
+    }, function(confirmed)
+      if confirmed then
+        M.delete_session(ridx)
+        render_sessions_manager(st)
+      end
+    end)
   end, o)
   vim.keymap.set("n", "D", function()
-    if st.pending_delete_id then clear_confirm(); return end
     local ridx = current_real_idx()
-    if ridx and M.delete_session(ridx) then
-      render_sessions_manager(st)
-    end
+    local target = ridx and sessions[ridx]
+    if not target then return end
+    local ui = require("inkstone.plugins.ui")
+    ui.confirm(string.format("删除会话 #%d (%s)？", target.id, target.title), {
+      confirm_label = "确认删除",
+      cancel_label = "取消",
+      confirm_msg = string.format("[AI] 已删除会话 #%d (%s)", target.id, target.title),
+      cancel_msg = "[AI] 已取消删除会话",
+    }, function(confirmed)
+      if confirmed then
+        M.delete_session(ridx)
+        render_sessions_manager(st)
+      end
+    end)
   end, o)
 
   vim.api.nvim_create_autocmd("WinClosed", {

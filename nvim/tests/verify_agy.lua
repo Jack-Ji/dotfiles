@@ -948,19 +948,19 @@ local s1_helium_ok = vim.wait(4000, function()
 end, 50)
 check(s1_helium_ok, "Session #1 wire turn STILL executed on model=gemini-helium-high")
 
--- Session manager: d double-confirm cancel + dd delete
+-- Session manager: statusline hints + ui.confirm default Cancel & '2' confirms (#38/#85)
 vim.api.nvim_feedkeys("S", "tx", false)
 sm = chat._sessions_ui()
+check(sm and vim.b[sm.buf].inkstone_status_hints ~= nil,
+  "Sessions Manager registers contextual statusline hints (#38/#85)")
 local count_before_del = chat.get_state().session_count
 vim.api.nvim_feedkeys("d", "tx", false)
-check(sm and sm.pending_delete_id ~= nil and chat.get_state().session_count == count_before_del,
-  "Sessions Manager first 'd' enters delete confirm without deleting")
-vim.api.nvim_feedkeys("x", "tx", false)
-check(chat._sessions_ui() ~= nil and sm.pending_delete_id == nil and chat.get_state().session_count == count_before_del,
-  "Sessions Manager stray key cancels delete confirm without closing")
-vim.api.nvim_feedkeys("dd", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+check(chat._sessions_ui() ~= nil and chat.get_state().session_count == count_before_del,
+  "Sessions Manager 'd' + <CR> cancels deletion by default (#38/#85)")
+vim.api.nvim_feedkeys("d2", "tx", false)
 check(chat.get_state().session_count == count_before_del - 1,
-  "Sessions Manager 'dd' deleted selected session")
+  "Sessions Manager 'd' + '2' deleted selected session (#38/#85)")
 vim.api.nvim_feedkeys("q", "tx", false)
 
 -- 9d-2. Hybrid Local Snapshot + Online ACP Session Persistence (resume/fork/import/fallback)

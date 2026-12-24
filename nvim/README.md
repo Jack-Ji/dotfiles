@@ -68,7 +68,7 @@
 | `<leader>am` / `:AI model` | 切换模型（默认 `gemini-helium-high`） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
-| `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`a/<Tab>` 切归档 · `x` 确认 `[?]` · `f` 退回意见 · `K` 详情 · `R` 同步） |
+| `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见（`<M-j/k>` 滚参考） · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
 | `:InkstoneDev [sub\|id]` | 右侧保活 `agy` 抽屉（子命令 `new` / `sessions` / `send` 或会话 ID） |
 | `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
@@ -98,7 +98,7 @@
 | `<C-h/j/k/l>` / `<A-方向键>` | 切换分屏 / 调整分屏大小 |
 | `<leader>bn` / `bp` / `bd` | 下一个 / 上一个 / 删除 Buffer |
 | `<leader>q` / `gcc` / `gc` | 开关 Quickfix / 注释当前行或选区 |
-| `<leader>:`（CSI-u: `<C-S-p>`） | 命令搜索执行面板（Command Palette，仅收录 Inkstone 自有命令） |
+| `<leader>:`（需 CSI-u/tmux `extended-keys`: `<C-S-p>`） | 命令面板（仅收录 Inkstone 自有命令） |
 | `<C-p>` / `<leader>ff` | 查找文件（含当前文件目录；支持 `~/`、`/`、`C:/` 绝对路径动态浏览） |
 | `<leader>fg` / `fb` / `fr` | 全文搜索 / Buffer / 最近文件 |
 | `<leader>fd` / `fs` / `fS` | 诊断 / 当前文件符号 / 工作区符号 |
