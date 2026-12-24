@@ -192,9 +192,9 @@ function M.sync(org_dir, opts, cb)
     return
   end
   if not has_git_dir(org_dir) then
-    set_status("no_repo", "not a git repository (run :OrgSyncInit)")
+    set_status("no_repo", "not a git repository (run :Org sync init)")
     if opts.manual then
-      vim.notify("[Org Sync] " .. org_dir .. " is not a git repo. Run :OrgSyncInit [remote_url] first.", vim.log.levels.WARN)
+      vim.notify("[Org Sync] " .. org_dir .. " is not a git repo. Run :Org sync init [remote_url] first.", vim.log.levels.WARN)
     end
     if cb then
       cb(false, sync_state.last_msg)

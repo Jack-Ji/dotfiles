@@ -17,15 +17,19 @@ check(type(at_info) == "table" and at_info.desc and at_info.desc:find("auto%-ana
 check(vim.fn.maparg("<Space>ag", "n") == "", "no global <leader>ag binding registered")
 check(vim.fn.maparg("<Space>aG", "n") == "", "no global <leader>aG binding registered")
 
--- 2. Commands & autoread registered
+-- 2. Consolidated commands & autoread registered; redundant commands removed
 for _, cmd in ipairs({
   ":InkstoneDev",
-  ":InkstoneDevNew",
-  ":InkstoneDevSessions",
-  ":InkstoneDevSend",
   ":InkstoneReload",
 }) do
   check(vim.fn.exists(cmd) == 2, "command registered: " .. cmd)
+end
+for _, old_cmd in ipairs({
+  ":InkstoneDevNew",
+  ":InkstoneDevSessions",
+  ":InkstoneDevSend",
+}) do
+  check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
 end
 check(vim.o.autoread == true, "autoread option enabled for external edits")
 
@@ -59,17 +63,39 @@ local st1 = agent_term._state()
 check(b1 ~= nil and w1 ~= nil and st1.job_id ~= nil and st1.job_id > 0,
   "dev drawer opened with live PTY job (job_id=" .. tostring(st1.job_id) .. ")")
 
+-- 5b. Statusline displays dedicated InkstoneDev badge & mode-aware shortcuts when inside drawer
+local key_hl = vim.api.nvim_get_hl(0, { name = "InkstoneStatusKey", link = false })
+check(type(key_hl) == "table" and (key_hl.fg ~= nil or key_hl.ctermfg ~= nil),
+  "highlight group defined: InkstoneStatusKey")
+local statusline = require("inkstone.plugins.statusline")
+local sl_dev = statusline.render()
+check(sl_dev:find("InkstoneDev", 1, true) ~= nil
+  and sl_dev:find("<C-h>", 1, true) ~= nil
+  and sl_dev:find("<M-q>", 1, true) ~= nil
+  and sl_dev:find("InkstoneStatusKey", 1, true) ~= nil,
+  "statusline shows InkstoneDev badge and shortcut hints inside drawer")
+local t_hints = agent_term.statusline_hints("t")
+local n_hints = agent_term.statusline_hints("n")
+local t_joined, n_joined = {}, {}
+for _, h in ipairs(t_hints.hints) do t_joined[#t_joined + 1] = h[1] end
+for _, h in ipairs(n_hints.hints) do n_joined[#n_joined + 1] = h[1] end
+check(table.concat(t_joined, " "):find("<C-\\><C-n>", 1, true) ~= nil
+  and table.concat(n_joined, " "):find("q/<M-q>", 1, true) ~= nil,
+  "statusline_hints distinguishes terminal mode and normal mode shortcuts")
+
 agent_term.hide()
 local st_hidden = agent_term._state()
 check(st_hidden.win == nil and st_hidden.buf == b1 and st_hidden.job_id == st1.job_id,
   "hide() closed window while keeping PTY buffer and job alive")
+check(statusline.render():find("InkstoneDev", 1, true) == nil,
+  "statusline omits InkstoneDev hints outside drawer")
 
 local b2, w2 = agent_term.open({ enter = false })
 local st2 = agent_term._state()
 check(b2 == b1 and w2 ~= nil and st2.job_id == st1.job_id,
   "reopen reused exact same buffer and live PTY job")
 
--- 6. send_text & send_feedback_item deliver text to live PTY
+-- 6. send_text, :InkstoneDev send, & send_feedback_item deliver text to live PTY
 local sent1 = agent_term.send_text("INKSTONE_PTY_ECHO_TOKEN")
 check(sent1, "send_text returned true")
 local saw_echo = vim.wait(2000, function()
@@ -77,6 +103,13 @@ local saw_echo = vim.wait(2000, function()
   return table.concat(lines, "\n"):find("INKSTONE_PTY_ECHO_TOKEN", 1, true) ~= nil
 end, 30)
 check(saw_echo, "PTY buffer received send_text payload")
+
+vim.cmd("InkstoneDev send SUBCMD_SEND_TOKEN")
+local saw_subcmd = vim.wait(2000, function()
+  local lines = vim.api.nvim_buf_get_lines(b2, 0, -1, false)
+  return table.concat(lines, "\n"):find("SUBCMD_SEND_TOKEN", 1, true) ~= nil
+end, 30)
+check(saw_subcmd, ":InkstoneDev send delivered payload to live PTY")
 
 local sent_fb = agent_term.send_feedback_item({
   kind = "note",
@@ -89,17 +122,164 @@ local saw_fb = vim.wait(2000, function()
 end, 30)
 check(saw_fb, "PTY buffer received feedback item dispatch")
 
--- 7. :InkstoneReload reloads modules safely WITHOUT killing live drawer job
+-- 7. Auto-follow latest output when switching out from input bar / bottom view,
+--    and preserve scroll position when user scrolled up in Normal mode before leaving.
+local code_win = nil
+for _, w in ipairs(vim.api.nvim_list_wins()) do
+  if w ~= w2 then code_win = w; break end
+end
+if code_win then
+  local batch1 = {}
+  for i = 1, 35 do batch1[#batch1 + 1] = "FOLLOW_LINE_" .. i end
+  agent_term.send_text(table.concat(batch1, "\n"), { enter = false })
+  vim.wait(2000, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("FOLLOW_LINE_35", 1, true) ~= nil
+  end, 30)
+
+  -- Switch from drawer (at bottom) to code window -> follow MUST stay true
+  vim.api.nvim_set_current_win(w2)
+  local last1 = math.max(1, vim.api.nvim_buf_line_count(b2))
+  vim.api.nvim_win_set_cursor(w2, { last1, 0 })
+  vim.api.nvim_set_current_win(code_win)
+  check(agent_term._state().follow == true, "leaving drawer at bottom keeps follow=true")
+
+  local batch2 = {}
+  for i = 36, 55 do batch2[#batch2 + 1] = "FOLLOW_LINE_" .. i end
+  agent_term.send_text(table.concat(batch2, "\n"), { enter = false })
+  vim.wait(2000, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("FOLLOW_LINE_55", 1, true) ~= nil
+  end, 30)
+  vim.wait(100, function() return false end)
+  local bot_after = 0
+  vim.api.nvim_win_call(w2, function() bot_after = vim.fn.line("w$") end)
+  local cur_after = vim.api.nvim_win_get_cursor(w2)[1]
+  local total_after = vim.api.nvim_buf_line_count(b2)
+  check(bot_after >= total_after - 1 and cur_after >= total_after - 1,
+    string.format("drawer auto-scrolled to latest output while unfocused (cur=%d w$=%d total=%d)", cur_after, bot_after, total_after))
+
+  -- Explicitly scroll up in Normal mode before leaving -> follow MUST become false and stay put
+  vim.api.nvim_set_current_win(w2)
+  vim.api.nvim_win_call(w2, function()
+    vim.fn.winrestview({ lnum = 1, col = 0, topline = 1 })
+  end)
+  vim.api.nvim_set_current_win(code_win)
+  check(agent_term._state().follow == false, "leaving drawer after scrolling up sets follow=false")
+
+  local batch3 = {}
+  for i = 56, 65 do batch3[#batch3 + 1] = "FOLLOW_LINE_" .. i end
+  agent_term.send_text(table.concat(batch3, "\n"), { enter = false })
+  vim.wait(2000, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("FOLLOW_LINE_65", 1, true) ~= nil
+  end, 30)
+  vim.wait(100, function() return false end)
+  local top_after = 999
+  vim.api.nvim_win_call(w2, function() top_after = vim.fn.line("w0") end)
+  check(top_after <= 5, "drawer preserved manual scroll-up position while unfocused (w0=" .. tostring(top_after) .. ")")
+
+  -- Switching Insert -> Normal inside the input bar (e.g. 3 rows above bottom):
+  -- keep auto-scrolling AND keep cursor anchored at the input-bar offset!
+  vim.api.nvim_set_current_win(w2)
+  local before_n = math.max(1, vim.api.nvim_buf_line_count(b2))
+  local input_offset = 3
+  vim.api.nvim_win_call(w2, function()
+    local win_h = vim.api.nvim_win_get_height(0)
+    vim.fn.winrestview({
+      lnum = math.max(1, before_n - input_offset),
+      col = 0,
+      topline = math.max(1, before_n - win_h + 1),
+    })
+  end)
+  vim.api.nvim_exec_autocmds("TermLeave", { buffer = b2 })
+  local batch4 = {}
+  for i = 66, 80 do batch4[#batch4 + 1] = "NORM_FOLLOW_" .. i end
+  vim.fn.chansend(st1.job_id, table.concat(batch4, "\n") .. "\n")
+  vim.wait(2000, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("NORM_FOLLOW_80", 1, true) ~= nil
+  end, 30)
+  vim.wait(100, function() return false end)
+  local total_n = vim.api.nvim_buf_line_count(b2)
+  local cur_n = vim.api.nvim_win_get_cursor(w2)[1]
+  local bot_n = 0
+  vim.api.nvim_win_call(w2, function() bot_n = vim.fn.line("w$") end)
+  check(agent_term._state().follow == true
+    and bot_n >= total_n - 1
+    and math.abs(cur_n - math.max(1, total_n - input_offset)) <= 1,
+    string.format("Normal mode kept scrolling and cursor in input bar (cur=%d want=%d w$=%d total=%d)",
+      cur_n, math.max(1, total_n - input_offset), bot_n, total_n))
+
+  -- Moving cursor upward in Normal mode pauses auto-follow immediately.
+  local up_row = math.max(1, cur_n - 2)
+  vim.api.nvim_win_set_cursor(w2, { up_row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b2 })
+  check(agent_term._state().follow == false, "moving cursor upward in Normal mode pauses follow")
+  local batch5 = {}
+  for i = 81, 85 do batch5[#batch5 + 1] = "NORM_STOP_" .. i end
+  vim.fn.chansend(st1.job_id, table.concat(batch5, "\n") .. "\n")
+  vim.wait(2000, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("NORM_STOP_85", 1, true) ~= nil
+  end, 30)
+  vim.wait(100, function() return false end)
+  check(vim.api.nvim_win_get_cursor(w2)[1] == up_row,
+    "Normal mode kept cursor still after moving upward (cur=" .. tostring(vim.api.nvim_win_get_cursor(w2)[1]) .. " want=" .. tostring(up_row) .. ")")
+end
+
+-- 7b. Coalesced <A-Left>/<A-Right> width resize while terminal drawer is visible
+do
+  local km = require("inkstone.core.keymaps")
+  local dw = agent_term._state().win
+  local cw = nil
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if w ~= dw and vim.api.nvim_win_get_config(w).relative == "" then cw = w; break end
+  end
+  for _, target in ipairs({ { dw, "drawer" }, { cw, "code" } }) do
+    local tw = target[1]
+    if tw and vim.api.nvim_win_is_valid(tw) then
+      vim.api.nvim_set_current_win(tw)
+      local w0 = vim.api.nvim_win_get_width(tw)
+      for _ = 1, 5 do km.resize_width(-2) end
+      local rs = km._resize_state()
+      check(vim.api.nvim_win_get_width(tw) == w0 and rs.delta == -10
+        and rs.guide_win ~= nil and vim.api.nvim_win_is_valid(rs.guide_win),
+        "rapid resize on " .. target[2] .. " deferred with guide float (delta=" .. tostring(rs.delta) .. ")")
+      vim.wait(400, function() return km._resize_state().guide_win == nil end, 20)
+      check(km._resize_state().guide_win == nil and vim.api.nvim_win_get_width(tw) == w0 - 10,
+        string.format("resize on %s applied once after idle (w0=%d now=%d)", target[2], w0, vim.api.nvim_win_get_width(tw)))
+    end
+  end
+end
+
+-- 8. :InkstoneReload reloads modules safely, prunes stale/removed commands,
+--    and keeps the live drawer job intact.
+vim.api.nvim_create_user_command("OrgStaleLegacyCmd", function() end, {})
+vim.api.nvim_create_user_command("CustomTrackedOldCmd", function() end, {})
+_G._inkstone_module_commands = _G._inkstone_module_commands or {}
+_G._inkstone_module_commands.org = _G._inkstone_module_commands.org or {}
+_G._inkstone_module_commands.org.CustomTrackedOldCmd = true
+check(vim.fn.exists(":OrgStaleLegacyCmd") == 2 and vim.fn.exists(":CustomTrackedOldCmd") == 2,
+  "seeded stale and tracked legacy commands before reload")
+
 vim.cmd("InkstoneReload")
+check(vim.fn.maparg("<A-Left>", "n", false, true).callback ~= nil,
+  ":InkstoneReload reloads core keymaps (<A-Left> uses coalesced Lua resize)")
 local agent_term_after = require("inkstone.plugins.agent_term")
 local st_after_reload = agent_term_after._state()
 check(st_after_reload.buf == b1 and st_after_reload.job_id == st1.job_id and st_after_reload.win ~= nil,
   ":InkstoneReload preserved live agent_term PTY handle and window")
+check(vim.fn.exists(":OrgStaleLegacyCmd") == 0 and vim.fn.exists(":CustomTrackedOldCmd") == 0,
+  ":InkstoneReload deleted stale and previously tracked commands")
+for _, active_cmd in ipairs({
+  ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload",
+  ":AI", ":Org", ":Lsp", ":Session", ":Git",
+}) do
+  check(vim.fn.exists(active_cmd) == 2, "active command preserved after reload: " .. active_cmd)
+end
 
--- Clean shutdown so no child process holds stdio open
-agent_term_after.stop()
-check(agent_term_after._state().job_id == nil and agent_term_after._state().win == nil,
-  "stop() terminated drawer job and cleaned state")
+-- Clean shutdown so no child process holds stdio open; force stop must return quickly (#51)
+local t_stop0 = vim.uv.hrtime()
+agent_term_after.stop({ force = true })
+local stop_ms = (vim.uv.hrtime() - t_stop0) / 1e6
+check(agent_term_after._state().job_id == nil and agent_term_after._state().win == nil and stop_ms < 150,
+  string.format("stop({ force = true }) terminated drawer quickly (%.1fms)", stop_ms))
 
 io.stdout:write("AGENT TERM E2E SUMMARY: " .. #failures .. " failure(s)\n")
 if #failures > 0 then vim.cmd("cquit 1") else vim.cmd("qa!") end

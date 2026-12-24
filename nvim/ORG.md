@@ -24,7 +24,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 ~/notes/  (全局笔记库，可通过 vim.g.inkstone_org_dir 修改，标记为 [G])
 ├── inbox.md              # 默认 Capture 收件箱
 ├── journal/
-│   └── 2026-12-21.md     # 每日工作日志（:OrgJournal 自动按模板创建）
+│   └── 2026-12-21.md     # 每日工作日志（:Org journal 自动按模板创建）
 ├── reports/
 │   └── 2026-12-21-weekly.md  # AI 周报/日报导出目录
 ├── archive.md            # 归档库（默认不出现在 Agenda 中）
@@ -46,7 +46,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 ### 实验 1：打开今日日志
 
-1. 按 `<leader>nj`（或执行 `:OrgJournal`）。
+1. 按 `<leader>nj`（或执行 `:Org journal`）。
 2. 会自动创建并打开 `~/notes/journal/YYYY-MM-DD.md`，内置「今日计划 / 进展与记录 / 明日待办」模板。
 3. 观察底部状态栏右侧：在 Markdown 文件中会自动显示纯内存计算的字数与待办进度，如 `42字 1/3`。
 
@@ -118,27 +118,27 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 ### 实验 6：体验写作增强（表格 / 大纲 / 双链 / 归档）
 
-1. **表格对齐**：光标停在演示文档的 Markdown 表格任意一行，按 `<leader>n=`（免 Shift）或 `<leader>n|`，中文与英文列会按真实显示宽度自动对齐并保留左右/居中对齐符。
+1. **表格对齐**：光标停在演示文档的 Markdown 表格任意一行，按 `<leader>n=`，中文与英文列会按真实显示宽度自动对齐并保留左右/居中对齐符。
 2. **原生标题 Outline**：按 `<leader>o` 打开右侧大纲栏，写 Markdown 时无需 LSP 即可展示 `H1/H2/H3` 标题树，与光标实时联动。
 3. **双链跳转与反链**：
    - 光标停在 `[[架构笔记#核心思路]]` 上按 `gd`：若文件不存在会自动创建 `~/notes/架构笔记.md` 并跳转；再切回演示文档，把光标停在 `nvim/lua/inkstone/plugins/org.lua:1` 按 `gd`，会直接居中跳到源码行。
    - 在 `架构笔记.md` 中按 `<leader>nb` 查看所有引用它的反向链接。
    - 按 `<leader>fn` 可模糊搜索全部笔记文件与标题。
 4. **子树归档与撤销**：光标停在已完成的标题上按 `<leader>nA`，整棵子树会自动追加
-   `@archived(YYYY-MM-DD) @src(...)` 并移入 `archive.md`；按 `<leader>nU`（`:OrgUnarchive`）可同时回滚原文件与 `archive.md`。
+   `@archived(YYYY-MM-DD) @src(...)` 并移入 `archive.md`；按 `<leader>nU` 可同时回滚原文件与 `archive.md`。
 
 ### 实验 7：计时、AI 联动与 Git 双向同步
 
 1. **任务计时**：
    - 光标移到某任务行按 `<leader>ni` 开始计时，底部状态栏会高亮显示 `⏱ 0m <任务名>`。
-   - 完成后按 `<leader>no` 停止计时；执行 `:OrgClockReport` 查看今日与近 7 天耗时统计。
+   - 完成后按 `<leader>no` 停止计时；执行 `:Org clock report` 查看今日与近 7 天耗时统计。
 2. **AI 任务拆解与周报**（依赖可用 ACP 后端，默认 `agy`）：
    - 光标停在某个目标标题上按 `<leader>nB`，AI 会生成 `- [ ]` 子任务并在 `vim.diff` 浮窗预览；按 `a` 或 `<CR>` 插入并自动刷新 `[x/y]` 计数（可 `u` 撤销）。
-   - 按 `<leader>nw`（或 `:OrgAiReport daily`）自动汇总近期 `DONE/DOING` 任务、计时记录与当前仓库 `git log`，生成中文周报/日报；浮窗内按 `s` 存至 `~/notes/reports/`，`y` 复制到剪贴板。
+   - 按 `<leader>nw`（或 `:Org report daily`）自动汇总近期 `DONE/DOING` 任务、计时记录与当前仓库 `git log`，生成中文周报/日报；浮窗内按 `s` 存至 `~/notes/reports/`，`y` 复制到剪贴板。
 3. **私有 Git 仓库双向同步**（推荐多端同步）：
-   - 执行 `:OrgSyncInit <你的私有仓库URL>`（如 `git@github.com:you/notes.git`）初始化并绑定远端。
+   - 执行 `:Org sync init <你的私有仓库URL>`（如 `git@github.com:you/notes.git`）初始化并绑定远端。
    - 之后随时按 `<leader>ns` 异步执行 `add → commit → pull --rebase --autostash → push`。
-   - 执行 `:OrgSyncStatus` 查看分支、远端、最近 8 条提交与冲突状态。
+   - 执行 `:Org sync status` 查看分支、远端、最近 8 条提交与冲突状态。
 
 ---
 
@@ -164,7 +164,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 ### 日期快捷输入
 
-`:OrgDeadline` / `:OrgSchedule` / Agenda 中按 `d` 均支持：
+`<leader>nd` / `<leader>nS` / Agenda 中按 `d` 均支持：
 - `today`（或 `0`）、`tomorrow`（或 `tmr`）
 - `+Nd` / `+N`（N 天后，如 `+3d`）
 - `+Nw`（N 周后，如 `+2w`）
@@ -192,7 +192,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 `org_sync.lua` 不会强行覆盖你的任何本地改动。如果多端同时编辑同一行导致 rebase 冲突：
 1. 状态栏会显示 `ORG:conflict`；
-2. 执行 `:OrgSyncStatus` 查看冲突文件名；
+2. 执行 `:Org sync status` 查看冲突文件名；
 3. 手动编辑解决 `<<<<<<<` 冲突标记后，在终端或 `~/notes` 目录完成 `git add` 与 `git rebase --continue`（或 `git rebase --abort`）；
 4. 再次按 `<leader>ns` 恢复同步。
 
@@ -204,16 +204,16 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 | 快捷键 | 命令 | 功能 |
 | --- | --- | --- |
-| `<leader>na` | `:OrgAgenda [filter]` | 打开多色 Agenda 仪表盘 |
-| `<leader>nc` | `:OrgCapture [text]` | 快速捕获（自动附带 `file:line`） |
-| `<leader>nj` | `:OrgJournal [offset]` | 打开工作日志（可传 `-1` 看昨天） |
-| `<leader>fn` | `:OrgFind` | 模糊搜索全部笔记与标题（原 `<leader>nf`） |
-| `<leader>nU` | `:OrgUnarchive` | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
-| `<leader>n?` | `:OrgHelp` | 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
-| `<leader>ns` | `:OrgSync` | 异步 Git 双向同步 |
-| `<leader>nw` | `:OrgAiReport [daily\|weekly]` | 生成 AI 周报 / 日报 |
-| `<leader>ni` | `:OrgClockIn` | 对光标所在任务开始计时 |
-| `<leader>no` | `:OrgClockOut` | 停止计时（`:OrgClockReport` 看统计） |
+| `<leader>na` | `:Org agenda [filter]` | 打开多色 Agenda 仪表盘 |
+| `<leader>nc` | `:Org capture [text]` | 快速捕获（自动附带 `file:line`） |
+| `<leader>nj` | `:Org journal [offset]` | 打开工作日志（可传 `-1` 看昨天） |
+| `<leader>fn` | — | 模糊搜索全部笔记与标题 |
+| `<leader>nU` | — | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
+| `<leader>n?` | `:Org help` | 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
+| `<leader>ns` | `:Org sync` | 异步 Git 双向同步 |
+| `<leader>nw` | `:Org report [daily\|weekly]` | 生成 AI 周报 / 日报 |
+| `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
+| `<leader>no` | `:Org clock out` | 停止计时（`:Org clock report` 看统计） |
 
 ### Markdown 文档内快捷键（buffer-local）
 
@@ -221,17 +221,17 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | --- | --- | --- |
 | `<Tab>`（Normal） | — | 折叠/展开当前标题节 |
 | `<S-Tab>`（Normal） | — | 循环全局折叠概览（99 / 0 / 1） |
-| `gd` | `:OrgFollowLink` | 跳转 `[[双链]]` 或 `file:line`（未命中则回退 LSP） |
-| `<M-h>` / `<M-l>` | `:OrgPromote` / `:OrgDemote` | 提升 / 降低当前子树标题层级 |
-| `<M-k>` / `<M-j>` | `:OrgMoveUp` / `:OrgMoveDown` | 上移 / 下移整棵子树 |
-| `<leader>nt` | `:OrgTodo` | 循环 TODO / 复选框状态并刷新 `[x/y]` |
-| `<leader>np` | `:OrgPriority` | 循环优先级 `[#A/#B/#C]` |
-| `<leader>nd` | `:OrgDeadline [date]` | 设置 / 清除 `@due(...)` |
-| `<leader>nS` | `:OrgSchedule [date]` | 设置 / 清除 `@sched(...)` |
-| `<leader>nA` | `:OrgArchive` | 归档当前子树到 `archive.md`（带 `@src(...)`） |
-| `<leader>n=` / `<leader>n\|` | `:OrgTableFormat` | 中文宽字符安全表格对齐（`n=` 免 Shift） |
-| `<leader>nb` | `:OrgBacklinks` | 查看引用当前笔记的反向链接 |
-| `<leader>nB` | `:OrgAiBreakdown` | AI 拆解子任务（Diff 预览后插入） |
+| `gd` | — | 跳转 `[[双链]]` 或 `file:line`（未命中则回退 LSP） |
+| `<M-h>` / `<M-l>` | — | 提升 / 降低当前子树标题层级 |
+| `<M-k>` / `<M-j>` | — | 上移 / 下移整棵子树 |
+| `<leader>nt` | — | 循环 TODO / 复选框状态并刷新 `[x/y]` |
+| `<leader>np` | — | 循环优先级 `[#A/#B/#C]` |
+| `<leader>nd` | — | 设置 / 清除 `@due(...)` |
+| `<leader>nS` | — | 设置 / 清除 `@sched(...)` |
+| `<leader>nA` | — | 归档当前子树到 `archive.md`（带 `@src(...)`） |
+| `<leader>n=` | — | 中文宽字符安全表格对齐 |
+| `<leader>nb` | — | 查看引用当前笔记的反向链接 |
+| `<leader>nB` | — | AI 拆解子任务（Diff 预览后插入） |
 
 ### 浮窗内部按键
 
@@ -244,7 +244,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | **AI 拆解预览** | `<CR>` 或 `a` 插入子任务 · `q` 放弃 |
 | **同步状态** | `s` 立即同步 · `q` 关闭 |
 
-其他辅助命令：`:OrgSyncInit [remote_url]`、`:OrgSyncStatus`。
+其他辅助命令：`:Org sync init [remote_url]`、`:Org sync status`。
 
 ---
 
@@ -279,7 +279,7 @@ vim.g.inkstone_org_cursor_hint = true      -- 编辑时在底部显示光标行�
 - **刚打开 `.md` 文档会不会全部折叠成一团？**
   不会。默认 `foldlevel = 99`（全部展开），只有主动按 `<Tab>` 或 `<S-Tab>` 才会折叠。
 - **为什么 `archive.md` 里的任务没有出现在 Agenda？**
-  `collect_source_files()` 在扫描 Agenda 时会自动跳过 `archive.md`，避免历史任务干扰当下视线；但 `:OrgFind` 和 `:OrgBacklinks` 仍可检索到它。
+  `collect_source_files()` 在扫描 Agenda 时会自动跳过 `archive.md`，避免历史任务干扰当下视线；但 `<leader>fn` 和 `<leader>nb` 仍可检索到它。
 - **Windows 上 `~/notes` 路径是否可用？**
   可以。`org.lua` 会经 `vim.fn.expand` 与 `platform.normalize` 统一规范化路径分隔符。
 - **计时记录保存在哪？会丢吗？**

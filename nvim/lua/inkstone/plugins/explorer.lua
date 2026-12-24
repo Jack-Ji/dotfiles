@@ -635,14 +635,6 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_user_command("Explorer", function(args)
-    if args.args ~= "" then
-      M.open(args.args)
-    else
-      M.toggle()
-    end
-  end, { nargs = "?", complete = "dir", desc = "Toggle project file explorer" })
-
   vim.keymap.set("n", "<leader>e", M.toggle, { desc = "Explorer: toggle project sidebar" })
   vim.keymap.set("n", "<leader>E", M.reveal, { desc = "Explorer: reveal current file" })
 end

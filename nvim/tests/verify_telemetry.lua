@@ -32,13 +32,12 @@ vim.g.inkstone_feedback_path = fb_path
 
 tel.clear(true)
 
--- 1. User commands registered
-check(vim.fn.exists(":InkstoneFeedback") == 2
-  and vim.fn.exists(":InkstoneNote") == 2
-  and vim.fn.exists(":InkstoneFeedbackAnalyze") == 2
-  and vim.fn.exists(":InkstoneFeedbackExport") == 2
-  and vim.fn.exists(":InkstoneFeedbackClear") == 2,
-  "all :Inkstone* feedback commands registered")
+-- 1. Consolidated :InkstoneFeedback & :InkstoneNote registered; fragmented commands removed
+check(vim.fn.exists(":InkstoneFeedback") == 2 and vim.fn.exists(":InkstoneNote") == 2,
+  "consolidated :InkstoneFeedback and :InkstoneNote commands registered")
+for _, old_cmd in ipairs({ ":InkstoneFeedbackAnalyze", ":InkstoneFeedbackExport", ":InkstoneFeedbackClear" }) do
+  check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
+end
 
 -- 2. Signal capture, vim.notify hook (no recursion), privacy sanitization, and context snapshot
 local home = vim.env.HOME or vim.fn.expand("~")
@@ -139,7 +138,6 @@ check(pbuf ~= nil and pwin ~= nil and vim.api.nvim_win_is_valid(pwin), "Inkstone
 local hls_open = collect_panel_hls(pbuf)
 for _, req_hg in ipairs({
   "InkstoneFeedbackHeader",
-  "InkstoneFeedbackMenuKey",
   "InkstoneFeedbackMenuDesc",
   "InkstoneFeedbackBugTitle",
   "InkstoneFeedbackImpTitle",
@@ -153,15 +151,20 @@ for _, req_hg in ipairs({
 end
 
 local panel_text = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
-check(panel_text:find("Progress: Open 3 (bug 1 · imp 1 · note 1) | Done 0 | Wontfix 0 (0% resolved)", 1, true) ~= nil,
+check(panel_text:find("Progress: Open 3 (bug 1 · imp 1 · note 1) | Review 0 | Done 0 | Wontfix 0 (0% resolved)", 1, true) ~= nil,
   "panel displays Progress repair-progress summary line")
+check(panel_text:find("Keys:", 1, true) == nil, "panel omits redundant header Keys: line (#52)")
 check(panel_text:find("✎ Open Notes (1)", 1, true) ~= nil and panel_text:find("[ ] #1 ", 1, true) ~= nil,
   "panel displays open note with [ ] checkbox")
-
--- Yank while note is open: MUST include open note
-vim.api.nvim_feedkeys("y", "tx", false)
-local yanked_open = vim.fn.getreg('"')
-check(yanked_open:find("光标跳转有点卡", 1, true) ~= nil, "yank includes open note")
+-- Clean title (#26) & removed g/e/y bindings (#21/#24/#25)
+local ptitle = vim.api.nvim_win_get_config(pwin).title
+if type(ptitle) == "table" then ptitle = ptitle[1][1] end
+check(vim.trim(tostring(ptitle or "")) == "Inkstone Feedback",
+  "panel title is concise without hotkeys (got '" .. tostring(ptitle) .. "')")
+check(vim.fn.maparg("g", "n", false, true).callback == nil
+  and vim.fn.maparg("e", "n", false, true).callback == nil
+  and vim.fn.maparg("y", "n", false, true).callback == nil,
+  "panel does not bind g, e, or y")
 
 local bug_row = nil
 for i, line in ipairs(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)) do
@@ -176,8 +179,19 @@ if bug_row then
   vim.api.nvim_feedkeys("x", "tx", false)
 end
 
+-- Archived items are hidden in default view (#23); press 'a' to toggle archived view!
+local active_after_bug = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
+check(tel._show_archived() == false
+  and active_after_bug:find("模拟补全弹窗异常", 1, true) == nil
+  and active_after_bug:find("Archived: 1 items hidden", 1, true) ~= nil,
+  "default panel hides archived bug and shows toggle hint")
+vim.api.nvim_feedkeys("a", "tx", false)
+check(tel._show_archived() == true, "pressing 'a' switches panel to archived view")
 local hls_done = collect_panel_hls(pbuf)
-check(hls_done["InkstoneFeedbackArchiveTitle"] == true, "panel applied InkstoneFeedbackArchiveTitle after marking done")
+check(hls_done["InkstoneFeedbackArchiveTitle"] == true, "archived view applied InkstoneFeedbackArchiveTitle")
+-- Toggle back to active view with <Tab>
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+check(tel._show_archived() == false, "pressing <Tab> switches panel back to active view")
 
 local done_bug = nil
 for _, it in ipairs(tel._state().insights) do
@@ -190,7 +204,15 @@ check(md_after_done:find("## 已处理 / 暂不处理归档", 1, true) ~= nil
   and md_after_done:find("### [x]", 1, true) ~= nil,
   "FEEDBACK.md updated automatically to archive done bug")
 
--- 4b. Toggle note status with 'x': open -> done -> wontfix -> open
+-- 4b. Pending review workflow (#30): [?] + resolution + float preview (#40) -> 'x' confirms to done
+check(tel.mark_review("note", 1, "已优化跳转防抖并验证通过"), "mark_review moved note #1 to review with resolution")
+local md_review = table.concat(vim.fn.readfile(fb_path), "\n")
+check(md_review:find("## 待确认验收", 1, true) ~= nil
+  and md_review:find("- [?] `#1`", 1, true) ~= nil
+  and md_review:find("处理说明**：已优化跳转防抖并验证通过", 1, true) ~= nil
+  and md_review:find("待确认 1", 1, true) ~= nil,
+  "FEEDBACK.md wrote Pending Review section with [?] and resolution")
+
 local function find_panel_row(needle)
   for i, line in ipairs(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)) do
     if line:find(needle, 1, true) then
@@ -200,23 +222,42 @@ local function find_panel_row(needle)
   return nil, nil
 end
 
-local nrow1 = find_panel_row("光标跳转有点卡")
-check(nrow1 ~= nil, "found open note row in panel")
-vim.api.nvim_win_set_cursor(pwin, { nrow1, 0 })
+local rv_row, rv_line = find_panel_row("光标跳转有点卡")
+check(rv_row ~= nil and rv_line and rv_line:find("[?] #1 ", 1, true) ~= nil,
+  "panel renders pending review note with [?] badge")
+vim.api.nvim_win_set_cursor(pwin, { rv_row, 0 })
+vim.api.nvim_feedkeys("K", "tx", false)
+local prev_win = tel._preview_win()
+local prev_txt = prev_win and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(prev_win), 0, -1, false), "\n") or ""
+check(prev_win ~= nil and prev_txt:find("已优化跳转防抖并验证通过", 1, true) ~= nil,
+  "detail preview float shows full resolution text")
+check(prev_win ~= nil and vim.wo[prev_win].winhighlight:find("InkstoneFloatLayer2", 1, true) ~= nil,
+  "detail preview float uses elevated Layer 2 colors (#54)")
+
+-- Follow-up comment (#55, #58, #59): restricted to [?] review items, edits followup on E
+check(tel.add_followup("note", 1, "还希望保留上次光标位置"), "add_followup reopened note #1 with comment")
+check(tel.add_followup("note", 1, "非待确认不可再追加") == false, "add_followup rejected non-review item (#59)")
+local md_fu = table.concat(vim.fn.readfile(fb_path), "\n")
+check(tel._state().notes[1].status == "open"
+  and md_fu:find("补充意见**：还希望保留上次光标位置", 1, true) ~= nil,
+  "add_followup wrote 补充意见 to FEEDBACK.md and reopened status to open")
+check(tel.edit_followup("note", 1, "已修改的补充意见"), "edit_followup updated followup text (#58)")
+check(table.concat(vim.fn.readfile(fb_path), "\n"):find("补充意见**：已修改的补充意见", 1, true) ~= nil,
+  "edit_followup persisted updated 补充意见 to FEEDBACK.md (#58)")
+-- Re-mark review before testing confirm -> done
+check(tel.mark_review("note", 1, "已优化跳转防抖并验证通过"), "re-marked note #1 review")
+rv_row = find_panel_row("光标跳转有点卡")
+vim.api.nvim_win_set_cursor(pwin, { rv_row, 0 })
+
+-- Confirm [?] -> done with 'x'
 vim.api.nvim_feedkeys("x", "tx", false)
-local nrow_done, line_done = find_panel_row("光标跳转有点卡")
-check(tel._state().notes[1].status == "done" and line_done and line_done:find("[✓] #1 [note]", 1, true) ~= nil,
-  "pressing 'x' on note marked it done and moved it to Archived with [✓]")
+check(tel._state().notes[1].status == "done", "pressing 'x' on review note confirmed it to done")
 local md_note_done = table.concat(vim.fn.readfile(fb_path), "\n")
 check(md_note_done:find("### 已归档体验笔记", 1, true) ~= nil
   and md_note_done:find("- [x] `#1`", 1, true) ~= nil
-  and md_note_done:find("已修复 2", 1, true) ~= nil,
-  "FEEDBACK.md archived done note with [x] and updated repair progress count")
-
--- Yank while note is done: MUST omit done note
-vim.api.nvim_feedkeys("y", "tx", false)
-local yanked_done = vim.fn.getreg('"')
-check(yanked_done:find("光标跳转有点卡", 1, true) == nil, "yank omits done note")
+  and md_note_done:find("已修复 2", 1, true) ~= nil
+  and md_note_done:find("已优化跳转防抖并验证通过", 1, true) ~= nil,
+  "FEEDBACK.md archived confirmed note with [x], progress count, and kept resolution")
 
 -- Re-run analyze while note #1 is done: done note MUST be omitted from diagnostic prompt (note=0)!
 local re_done = false
@@ -233,8 +274,9 @@ check(imp_after and imp_after.status == "open" and (imp_after.seen_count or 1) =
 check(imp_after and imp_after.evidence:find("note=0", 1, true) ~= nil,
   "re-analyze skipped done note in diagnostic prompt (evidence=" .. tostring(imp_after and imp_after.evidence) .. ")")
 
--- Cycle done -> wontfix -> open
-nrow_done = find_panel_row("光标跳转有点卡")
+-- Switch to archived view to cycle done -> wontfix -> open -> done
+vim.api.nvim_feedkeys("a", "tx", false)
+local nrow_done = find_panel_row("光标跳转有点卡")
 vim.api.nvim_win_set_cursor(pwin, { nrow_done, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
 local nrow_wf, line_wf = find_panel_row("光标跳转有点卡")
@@ -246,17 +288,18 @@ check(md_note_wf:find("- [-] `#1`", 1, true) ~= nil and md_note_wf:find("暂不�
 
 vim.api.nvim_win_set_cursor(pwin, { nrow_wf, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
-local _, line_reopen = find_panel_row("光标跳转有点卡")
-check(tel._state().notes[1].status == "open" and line_reopen and line_reopen:find("[ ] #1 ", 1, true) ~= nil,
-  "third 'x' on archived note restored it to open with [ ]")
+check(tel._state().notes[1].status == "open", "third 'x' on archived note restored it to open")
 
--- Mark note done again to verify cold reload preserves note status
-local nrow_re = find_panel_row("光标跳转有点卡")
+-- Switch back to active view and mark note done again before persistence test
+vim.api.nvim_feedkeys("a", "tx", false)
+local nrow_re, line_reopen = find_panel_row("光标跳转有点卡")
+check(nrow_re ~= nil and line_reopen and line_reopen:find("[ ] #1 ", 1, true) ~= nil,
+  "reopened note appears in active view with [ ]")
 vim.api.nvim_win_set_cursor(pwin, { nrow_re, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
 check(tel._state().notes[1].status == "done", "re-marked note done before persistence test")
 
--- 5. Edit (#11), wider 3-line wrapped note input (#9), export ('e'), delete ('D'), close ('q')
+-- 5. Edit (#11), wider 8-line wrapped note input (#22), R sync (#45), delete ('D'), close ('q')
 local edited_note = tel.edit_note(1, "已修改的体验笔记")
 check(edited_note and tel._state().notes[1].text == "已修改的体验笔记", "feedback #11: edit_note updated note text")
 local md_after_edit = table.concat(vim.fn.readfile(fb_path), "\n")
@@ -265,13 +308,17 @@ local edited_ins = tel.edit_insight(2, "优化快捷键提示文案")
 check(edited_ins and table.concat(vim.fn.readfile(fb_path), "\n"):find("优化快捷键提示文案", 1, true) ~= nil,
   "feedback #11: edit_insight updated insight and FEEDBACK.md")
 
--- Check wider 3-line wrapped vim.ui.input (#9)
+-- Check wider 8-line wrapped vim.ui.input (#22)
 vim.o.columns = 120
-vim.ui.input({ prompt = "Note", width = 84, height = 3, wrap = true }, function() end)
+vim.ui.input({ prompt = "Note", width = 84, height = 8, wrap = true }, function() end)
 local iw = vim.api.nvim_get_current_win()
+local ib = vim.api.nvim_win_get_buf(iw)
 local icfg = vim.api.nvim_win_get_config(iw)
-check(icfg.height == 3 and icfg.width >= 80 and vim.wo[iw].wrap == true,
-  string.format("feedback #9: wrapped vim.ui.input opened 3-line wide float (w=%s h=%s wrap=%s)", tostring(icfg.width), tostring(icfg.height), tostring(vim.wo[iw].wrap)))
+check(icfg.height == 8 and icfg.width >= 80 and vim.wo[iw].wrap == true and vim.wo[iw].linebreak == false,
+  string.format("feedback #22: wrapped vim.ui.input opened 8-line wide float without linebreak (w=%s h=%s)", tostring(icfg.width), tostring(icfg.height)))
+check(vim.fn.maparg("<C-n>", "i", false, true).rhs == "<C-o>gj"
+  and vim.fn.maparg("<C-p>", "i", false, true).rhs == "<C-o>gk",
+  "feedback #22: wrapped vim.ui.input maps <C-n>/<C-p> to visual line movement")
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
 vim.wait(40, function() return false end)
 
@@ -282,19 +329,36 @@ tel.load({ reload = true })
 check(#tel._state().notes == 1 and tel._state().notes[1].status == "done",
   "cold reload restored note status 'done' from disk")
 
--- Reopen panel after reload and delete note with 'D'
+-- Reopen panel after reload, verify R sync (#45) and delete note with 'D' in archived view
 tel.open_panel()
 pbuf = tel._panel_buf()
 pwin = tel._panel_win()
+local ext_lines = vim.fn.readfile(fb_path)
+for i, l in ipairs(ext_lines) do
+  if l:find("## 随手体验笔记", 1, true) then
+    table.insert(ext_lines, i + 2, "- R键外部同步测试")
+    break
+  end
+end
+vim.fn.writefile(ext_lines, fb_path)
+vim.api.nvim_feedkeys("R", "tx", false)
+local after_r = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
+check(after_r:find("R键外部同步测试", 1, true) ~= nil, "feedback #45: pressing R synced external FEEDBACK.md edit")
+-- Delete the synced temp note and archived note #1
+local r_row = find_panel_row("R键外部同步测试")
+if r_row then
+  vim.api.nvim_win_set_cursor(pwin, { r_row, 0 })
+  vim.api.nvim_feedkeys("D", "tx", false)
+end
+vim.api.nvim_feedkeys("a", "tx", false)
 local note_row = find_panel_row("已修改的体验笔记")
 if note_row then
   vim.api.nvim_win_set_cursor(pwin, { note_row, 0 })
   vim.api.nvim_feedkeys("D", "tx", false)
 end
 check(#tel._state().notes == 0, "pressing 'D' on note row deleted note")
-vim.api.nvim_feedkeys("e", "tx", false)
 vim.api.nvim_feedkeys("q", "tx", false)
-check(tel._panel_win() == nil, "pressing 'q' closed feedback panel")
+check(tel._panel_win() == nil and tel._preview_win() == nil, "pressing 'q' closed feedback panel and preview float")
 
 -- 6. Persistence across cold reload
 tel.flush()
@@ -345,10 +409,83 @@ check(saw_bare, "SSOT: hand-written bare note imported with auto-assigned #id")
 local md_norm = table.concat(vim.fn.readfile(fb_path), "\n")
 check(md_norm:find("`#%d+`.-手写的新想法") ~= nil, "SSOT: bare note normalized back into FEEDBACK.md with #id")
 
--- 8. Full clear (:InkstoneFeedbackClear!)
-vim.cmd("InkstoneFeedbackClear!")
+-- 7b. Regression checks: benign v:errmsg filter (#6), spinner cursor stability (#69),
+-- long note vertical preview (#67/#68), and follow-up pinned reference preview (#5/#66).
+check(tel._is_benign_vim_errmsg("E486: Pattern not found: foo") == true, "benign v:errmsg filters E486")
+check(tel._is_benign_vim_errmsg("E21: Cannot make changes, 'modifiable' is off") == true, "benign v:errmsg filters E21")
+check(tel._is_benign_vim_errmsg("E444: Cannot close last window") == true, "benign v:errmsg filters E444")
+check(tel._is_benign_vim_errmsg("E5108: Error executing lua boom.lua:10") == false, "real Lua error E5108 is NOT filtered")
+
+local long_note_text = string.rep("非常长的体验笔记内容用于测试纵向移动自动浮窗预览。", 6)
+tel.add_note(long_note_text)
+local nid_long = tel._state().notes[#tel._state().notes].id
+tel.mark_review("note", nid_long, "已修复长笔记自动预览与位置避让")
+tel.open_panel()
+local pw2 = tel._panel_win()
+local pb2 = tel._panel_buf()
+local function find_row_in(buf, needle)
+  local ls = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for i, l in ipairs(ls) do
+    if l:find(needle, 1, true) then return i end
+  end
+  return nil
+end
+local target_r = find_row_in(pb2, "非常长的体验笔记内容")
+check(pw2 ~= nil and target_r ~= nil, "opened feedback panel with long review note")
+if pw2 and target_r then
+  -- Test vertical cursor movement triggers auto-preview (#67) and avoids cursor row (#68)
+  vim.api.nvim_win_set_cursor(pw2, { 1, 0 })
+  vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
+  vim.cmd("doautocmd CursorMoved")
+  local got_pv = vim.wait(400, function() return tel._preview_win() ~= nil end, 20)
+  check(got_pv, "moving vertically onto long note auto-triggered preview float (#67)")
+  local pv = tel._preview_win()
+  if pv and vim.api.nvim_win_is_valid(pv) then
+    local pv_pos = vim.api.nvim_win_get_position(pv)
+    local pv_h = vim.api.nvim_win_get_height(pv)
+    local pw_pos = vim.api.nvim_win_get_position(pw2)
+    local cur_sr = pw_pos[1] + (target_r - vim.fn.line("w0", pw2))
+    check(cur_sr < pv_pos[1] or cur_sr > (pv_pos[1] + pv_h + 1),
+      "auto preview float does not cover cursor screen row (#68)")
+  end
+
+  -- Test follow-up input pins original issue + resolution preview (#5/#66)
+  vim.api.nvim_feedkeys("f", "tx", false)
+  vim.wait(100, function() return tel._preview_pinned() end, 10)
+  local pv_pinned = tel._preview_win()
+  local pv_txt = ""
+  if pv_pinned and vim.api.nvim_win_is_valid(pv_pinned) then
+    pv_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(pv_pinned), 0, -1, false), "\n")
+  end
+  check(tel._preview_pinned() and pv_pinned ~= nil and pv_txt:find("已修复长笔记自动预览与位置避让", 1, true) ~= nil,
+    "pressing f pins reference preview showing original issue and resolution (#5/#66)")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+  vim.wait(100, function() return not tel._preview_pinned() end, 10)
+  check(not tel._preview_pinned(), "cancelling follow-up input unpins preview")
+
+  -- Test spinner updates in-place without moving cursor (#69)
+  vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
+  tel._set_analyzing_for_test(true)
+  local ls_now = vim.api.nvim_buf_get_lines(pb2, 0, -1, false)
+  local spin_before = tel._spinner_line_idx()
+  if spin_before == nil then
+    -- Insert a mock spinner line via refresh by opening panel briefly in analyzing state
+    vim.api.nvim_feedkeys("R", "tx", false)
+    vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
+    spin_before = tel._spinner_line_idx()
+  end
+  tel._update_spinner_line()
+  local cur_after = vim.api.nvim_win_get_cursor(pw2)[1]
+  tel._set_analyzing_for_test(false)
+  check(spin_before ~= nil and cur_after == target_r,
+    "in-place spinner tick preserved cursor row during AI analysis (#69)")
+  vim.api.nvim_feedkeys("q", "tx", false)
+end
+
+-- 8. Full clear (:InkstoneFeedback! clear)
+vim.cmd("InkstoneFeedback! clear")
 check(#tel._state().insights == 0 and #tel._state().notes == 0 and #tel._events() == 0,
-  ":InkstoneFeedbackClear! reset all persisted telemetry state")
+  ":InkstoneFeedback! clear reset all persisted telemetry state")
 
 acp.stop({ force = true })
 vim.fn.delete(tmp_dir, "rf")

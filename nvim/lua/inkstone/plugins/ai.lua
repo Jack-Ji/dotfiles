@@ -432,6 +432,16 @@ local function extract_array_payload(decoded)
   return nil
 end
 
+local function clean_json_candidate(candidate)
+  if type(candidate) ~= "string" then
+    return ""
+  end
+  local s = candidate:gsub("^\239\187\191", "")
+  -- Remove trailing commas right before closing ] or } (common LLM formatting mistake).
+  s = s:gsub(",(%s*[%]}])", "%1")
+  return s
+end
+
 local function try_decode_findings(candidate)
   if type(candidate) ~= "string" then
     return nil
@@ -443,6 +453,13 @@ local function try_decode_findings(candidate)
   local ok, decoded = pcall(vim.json.decode, trimmed)
   if ok then
     return extract_array_payload(decoded)
+  end
+  local cleaned = clean_json_candidate(trimmed)
+  if cleaned ~= trimmed then
+    local ok2, decoded2 = pcall(vim.json.decode, cleaned)
+    if ok2 then
+      return extract_array_payload(decoded2)
+    end
   end
   return nil
 end
@@ -505,8 +522,12 @@ function M._parse_findings(text, max_line, opts)
   end
 
   local raw_items = nil
+  local blocks = {}
   for block in text:gmatch("```[%w_%-]*%s*\r?\n(.-)\r?\n```") do
-    raw_items = try_decode_findings(block)
+    blocks[#blocks + 1] = block
+  end
+  for i = #blocks, 1, -1 do
+    raw_items = try_decode_findings(blocks[i])
     if raw_items ~= nil then
       break
     end
@@ -515,8 +536,9 @@ function M._parse_findings(text, max_line, opts)
     raw_items = try_decode_findings(text)
   end
   if raw_items == nil then
-    for _, arr in ipairs(extract_balanced_arrays(text)) do
-      raw_items = try_decode_findings(arr)
+    local arrays = extract_balanced_arrays(text)
+    for i = #arrays, 1, -1 do
+      raw_items = try_decode_findings(arrays[i])
       if raw_items ~= nil then
         break
       end
@@ -1243,7 +1265,24 @@ function M.analyze(bufnr, opts)
 
   local total = vim.api.nvim_buf_line_count(bufnr)
   local start_line = opts.start_line or 1
-  local end_line = opts.end_line or math.min(total, start_line + config.max_lines - 1)
+  local end_line = opts.end_line
+  if not end_line then
+    if not opts.manual and not opts.start_line then
+      local auto_max = math.max(120, tonumber(vim.g.inkstone_ai_auto_max_lines) or 600)
+      if total > auto_max then
+        local cur_win = vim.api.nvim_get_current_win()
+        local cur_line = (vim.api.nvim_win_get_buf(cur_win) == bufnr) and vim.api.nvim_win_get_cursor(cur_win)[1] or 1
+        local half = math.floor(auto_max / 2)
+        start_line = math.max(1, cur_line - half)
+        end_line = math.min(total, start_line + auto_max - 1)
+        start_line = math.max(1, end_line - auto_max + 1)
+      else
+        end_line = total
+      end
+    else
+      end_line = math.min(total, start_line + config.max_lines - 1)
+    end
+  end
   if total == 0 or start_line > end_line then
     return
   end
@@ -1305,7 +1344,8 @@ function M.analyze(bufnr, opts)
     rules_injected_sids[sid] = true
     analysis_session.turns = analysis_session.turns + 1
     acp.prompt(sid, prompt, {
-      on_done = function(perr, full_text)
+      replace_queued = true,
+      on_done = function(perr, full_text, res)
         vim.schedule(function()
           if s.req_seq ~= my_seq then
             return
@@ -1315,8 +1355,12 @@ function M.analyze(bufnr, opts)
           s.in_flight_opts = nil
           s.seen_suspend = false
           set_activity(nil)
+          local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
+          if type(res) == "table" and res.stopReason == "cancelled" then
+            telemetry_call("record_ai_call", "analyze", elapsed_ms, { cancelled = true })
+            return
+          end
           if perr then
-            local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
             if was_susp then
               local ropts = { force = true, manual = opts.manual, start_line = start_line, end_line = end_line }
               if is_suspended then
@@ -1350,9 +1394,15 @@ function M.analyze(bufnr, opts)
           s.restored_from_store = true
           local line_count = vim.api.nvim_buf_line_count(bufnr)
           local findings, ok_parsed = M._parse_findings(full_text, line_count)
-          local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
           if not ok_parsed and vim.trim(full_text or "") ~= "" then
-            telemetry_call("record_ai_call", "analyze", elapsed_ms, { parse_error = true })
+            local detail = string.format(
+              "len=%d stop=%s fence=%s arr=%s",
+              #full_text,
+              tostring(type(res) == "table" and res.stopReason or "none"),
+              tostring(full_text:find("```", 1, true) ~= nil),
+              tostring(full_text:find("[", 1, true) ~= nil)
+            )
+            telemetry_call("record_ai_call", "analyze", elapsed_ms, { parse_error = true, detail = detail })
             if opts.manual then
               notify_or_defer("AI analysis returned unparseable output.", vim.log.levels.WARN)
             end
@@ -1452,10 +1502,14 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
       review_session.turns = review_session.turns + 1
       rules_injected_sids[sid] = true
       acp.prompt(sid, prompt, {
-        on_done = function(perr, full_text)
+        on_done = function(perr, full_text, res)
           vim.schedule(function()
             set_activity(nil)
             local rev_elapsed = (vim.uv.hrtime() - rev_start_hr) / 1e6
+            if type(res) == "table" and res.stopReason == "cancelled" then
+              telemetry_call("record_ai_call", "review", rev_elapsed, { cancelled = true })
+              return
+            end
             if perr then
               telemetry_call("record_ai_call", "review", rev_elapsed, { err = perr.message or tostring(perr) })
               notify_or_defer("AI review error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
@@ -1468,7 +1522,14 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
               default_file = default_file,
             })
             if not ok_parsed and vim.trim(full_text or "") ~= "" then
-              telemetry_call("record_ai_call", "review", rev_elapsed, { parse_error = true })
+              local detail = string.format(
+                "len=%d stop=%s fence=%s arr=%s",
+                #full_text,
+                tostring(type(res) == "table" and res.stopReason or "none"),
+                tostring(full_text:find("```", 1, true) ~= nil),
+                tostring(full_text:find("[", 1, true) ~= nil)
+              )
+              telemetry_call("record_ai_call", "review", rev_elapsed, { parse_error = true, detail = detail })
               notify_or_defer("AI review returned unparseable output.", vim.log.levels.WARN)
               return
             end
@@ -1607,6 +1668,10 @@ local function close_suggestions_popup()
     return
   end
   active_popup = nil
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok and ui.pop_modal and p.modal_id then
+    ui.pop_modal(p.modal_id)
+  end
   p.preview_timer = stop_timer(p.preview_timer)
   close_win_with_sbar(p.prompt_win)
   close_win_with_sbar(p.list_win)
@@ -2346,6 +2411,24 @@ function M.list_suggestions(opts)
 
   local prompt_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[prompt_buf].bufhidden = "wipe"
+  vim.b[prompt_buf].inkstone_status_hints = {
+    label = "AI Suggestions",
+    normal = {
+      { "<C-n>/<C-p>", "选" },
+      { "Y/y", "应用" },
+      { "U/u", "回退" },
+      { "D/d", "删" },
+      { "S", "范围" },
+      { "/", "检索" },
+      { "<CR>", "跳转" },
+      { "q", "关闭" },
+    },
+    insert = {
+      { "<C-n>/<C-p>", "选" },
+      { "<M-j>/<M-k>", "预览" },
+      { "<Esc>", "操作态" },
+    },
+  }
 
   local list_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[list_buf].bufhidden = "wipe"
@@ -2471,6 +2554,9 @@ function M.list_suggestions(opts)
 
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
+    if type(ui.push_modal) == "function" then
+      p.modal_id = ui.push_modal({ wins = { prompt_win }, primary_win = prompt_win, restore_insert = false })
+    end
     if type(ui.lock_float_keys) == "function" then
       ui.lock_float_keys(prompt_buf, {
         mode = "strict",
@@ -2822,8 +2908,8 @@ function M.list_suggestions(opts)
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = prompt_buf,
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(prompt_win),
     once = true,
     callback = function()
       if active_popup == p then
@@ -3826,73 +3912,64 @@ function M.setup()
     end,
   })
 
-  -- Backend-agnostic user commands (:Ai*)
-  vim.api.nvim_create_user_command("AiAnalyze", function(args)
-    if args.range > 0 then
-      M.analyze(0, { force = true, manual = true, start_line = args.line1, end_line = args.line2 })
-    else
-      M.analyze(0, { force = true, manual = true })
-    end
-  end, { range = true, desc = "Analyze buffer or selection via ACP" })
-  vim.api.nvim_create_user_command("AiFix", M.fix_at_cursor, { desc = "Preview and apply AI fix at cursor" })
-  vim.api.nvim_create_user_command("AiList", M.list_suggestions, { desc = "List AI suggestions in picker" })
-  vim.api.nvim_create_user_command("AiRefactor", function(args)
-    local opts = {}
-    if args.range > 0 then
-      opts.start_line = args.line1
-      opts.end_line = args.line2
-    end
-    if args.args ~= "" then
-      opts.instruction = args.args
-    end
-    M.refactor(opts)
-  end, { nargs = "?", range = true, desc = "Refactor selection or block via ACP" })
-  vim.api.nvim_create_user_command("AiReview", function(args)
-    M.review({ focus = args.args ~= "" and args.args or nil })
-  end, { nargs = "?", desc = "Deep repository-aware AI code review (read-only tools)" })
-  vim.api.nvim_create_user_command("AiReviewDiff", function(args)
-    M.review_diff({ focus = args.args ~= "" and args.args or nil })
-  end, { nargs = "?", desc = "Review uncommitted git diff across files via ACP" })
-  vim.api.nvim_create_user_command("AiContext", function()
-    local b = resolve_bufnr(0)
-    ai_context.open_tray({ bufnr = b, root = find_root(b), diag_ns = diag_ns })
-  end, { desc = "Open AI Context Tray (@file/@diff/@buffers/@refs/@diag/@tree)" })
-  vim.api.nvim_create_user_command("AiAsk", function(args)
-    local opts = {}
-    if args.range > 0 then
-      opts.start_line = args.line1
-      opts.end_line = args.line2
-    end
-    if args.args ~= "" then
-      opts.question = args.args
-    end
-    M.ask(opts)
-  end, { nargs = "?", range = true, desc = "Open persistent multi-turn AI Chat" })
-  vim.api.nvim_create_user_command("AiChat", function(args)
-    M.ask({ question = args.args ~= "" and args.args or nil })
-  end, { nargs = "?", desc = "Open persistent multi-turn AI Chat" })
-  vim.api.nvim_create_user_command("AiChatNew", function()
-    ai_chat.new_session()
-  end, { desc = "Create a new AI Chat session (preserving existing sessions)" })
-  vim.api.nvim_create_user_command("AiChatSessions", function()
-    ai_chat.open_sessions_manager({ reopen_chat = true })
-  end, { desc = "Manage AI Chat sessions (switch/create/delete)" })
-  vim.api.nvim_create_user_command("AiToggle", M.toggle_auto, { desc = "Toggle real-time AI auto-analysis" })
-  vim.api.nvim_create_user_command("AiModel", function(args)
-    M.select_model(args.args)
-  end, { nargs = "?", desc = "Select or switch ACP model (default: Helium)" })
-  vim.api.nvim_create_user_command("AiClear", function(args) M.clear(0, args.bang) end, { bang = true, desc = "Clear AI diagnostics (:AiClear! clears all)" })
-  vim.api.nvim_create_user_command("AiCancel", M.cancel, { desc = "Cancel in-flight ACP request" })
-  vim.api.nvim_create_user_command("AiStatus", M.show_status, { desc = "Show ACP server status" })
-  vim.api.nvim_create_user_command("AiRestart", function()
-    acp.restart(function(err)
-      if err then
-        vim.notify("ACP restart failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
-      else
-        vim.notify("ACP restarted.", vim.log.levels.INFO)
+  -- Consolidated backend-agnostic command (:AI) — frequent actions live on <leader>a*
+  local ai_subcmds = { "status", "clear", "cancel", "restart", "model", "chat", "context", "review", "diff" }
+  vim.api.nvim_create_user_command("AI", function(args)
+    local raw = vim.trim(args.args or "")
+    local sub, rest = raw:match("^(%S+)%s*(.*)$")
+    sub = sub or "status"
+    rest = vim.trim(rest or "")
+    if sub == "status" then
+      M.show_status()
+    elseif sub == "clear" or sub == "clear!" then
+      M.clear(0, args.bang or sub == "clear!")
+    elseif sub == "cancel" then
+      M.cancel()
+    elseif sub == "restart" then
+      acp.restart(function(err)
+        if err then
+          vim.notify("ACP restart failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
+        else
+          vim.notify("ACP restarted.", vim.log.levels.INFO)
+        end
+      end)
+    elseif sub == "model" then
+      M.select_model(rest)
+    elseif sub == "chat" then
+      local opts = {}
+      if args.range > 0 then
+        opts.start_line = args.line1
+        opts.end_line = args.line2
       end
-    end)
-  end, { desc = "Restart ACP server" })
+      if rest ~= "" then
+        opts.question = rest
+      end
+      M.ask(opts)
+    elseif sub == "context" then
+      local b = resolve_bufnr(0)
+      ai_context.open_tray({ bufnr = b, root = find_root(b), diag_ns = diag_ns })
+    elseif sub == "review" then
+      M.review({ focus = rest ~= "" and rest or nil })
+    elseif sub == "diff" then
+      M.review_diff({ focus = rest ~= "" and rest or nil })
+    else
+      vim.notify("Usage: :AI [status|clear|cancel|restart|model|chat|context|review|diff]", vim.log.levels.WARN)
+    end
+  end, {
+    bang = true,
+    nargs = "*",
+    range = true,
+    complete = function(arg_lead, cmd_line)
+      local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
+      if #words <= 1 or (#words == 2 and arg_lead ~= "") then
+        return vim.tbl_filter(function(s)
+          return s:sub(1, #arg_lead) == arg_lead
+        end, ai_subcmds)
+      end
+      return {}
+    end,
+    desc = "AI (ACP) meta-command (:AI [status|clear|cancel|restart|model|chat|context|review|diff])",
+  })
 
   -- Keymaps (<leader>a* namespace — verified conflict-free)
   local map = vim.keymap.set

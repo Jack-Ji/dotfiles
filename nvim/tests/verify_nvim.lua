@@ -185,10 +185,15 @@ vim.api.nvim_buf_delete(cbuf, { force = true })
 local editing = require("inkstone.plugins.editing")
 assert_ok(type(editing.smart_cr()) == "string", "editing.smart_cr() returned string")
 
--- 11. LSP registry, :LspInfo, and real clangd attach
+-- 11. LSP registry, :Lsp info, orthogonal command surface, and real clangd attach
 local lsp = require("inkstone.plugins.lsp")
 assert_ok(lsp.servers.gopls ~= nil and lsp.servers.clangd ~= nil and lsp.servers.ols ~= nil and lsp.servers.goose ~= nil, "lsp.servers registry populated")
-vim.cmd("LspInfo")
+assert_ok(vim.fn.exists(":Lsp") == 2 and vim.fn.exists(":Session") == 2 and vim.fn.exists(":Git") == 2,
+  "consolidated :Lsp, :Session, :Git commands registered")
+for _, old_cmd in ipairs({ ":LspInfo", ":LspRestart", ":Format", ":OR", ":Explorer", ":Outline", ":Picker", ":KeymapsHelp", ":SessionSave", ":SessionLoad", ":SessionRestore", ":SessionDelete" }) do
+  assert_ok(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
+end
+vim.cmd("Lsp info")
 local lspinfo_ok = false
 for _, w in ipairs(vim.api.nvim_list_wins()) do
   if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "lspinfo" then
@@ -196,7 +201,7 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
     vim.api.nvim_win_close(w, true)
   end
 end
-assert_ok(lspinfo_ok, ":LspInfo opened and closed cleanly")
+assert_ok(lspinfo_ok, ":Lsp info opened and closed cleanly")
 
 local test_c = tmp_test_dir .. "/test.c"
 vim.fn.writefile({
@@ -274,8 +279,98 @@ assert_ok(vim.fn.maparg("<Space>aC", "n") == ""
   "redundant <leader>aC/aN/aS keymaps are unmapped")
 ui.show_keymaps_help()
 local help_win = vim.api.nvim_get_current_win()
-assert_ok(vim.bo[vim.api.nvim_win_get_buf(help_win)].filetype == "inkstone_help", "show_keymaps_help opened float")
+local help_buf = vim.api.nvim_win_get_buf(help_win)
+assert_ok(vim.bo[help_buf].filetype == "inkstone_help", "show_keymaps_help opened float")
+assert_ok(type(vim.b[help_buf].inkstone_status_hints) == "table" and vim.b[help_buf].inkstone_status_hints.label == "Keymaps",
+  "cheat sheet opens on Keymaps tab")
+vim.api.nvim_feedkeys("c", "tx", false)
+local cmd_text = table.concat(vim.api.nvim_buf_get_lines(help_buf, 0, -1, false), "\n")
+assert_ok(vim.b[help_buf].inkstone_status_hints.label == "Commands"
+  and cmd_text:find(":InkstoneDev", 1, true) ~= nil and cmd_text:find("(默认)", 1, true) ~= nil,
+  "pressing c switches cheat sheet to Commands tab")
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+assert_ok(vim.b[help_buf].inkstone_status_hints.label == "Keymaps"
+  and vim.api.nvim_buf_get_lines(help_buf, 0, 1, false)[1]:find("Keymaps", 1, true) ~= nil,
+  "pressing <Tab> switches cheat sheet back to Keymaps tab")
 vim.api.nvim_win_close(help_win, true)
+
+local cmds_help = ui._build_commands_help(120)
+local cmds_joined = table.concat(cmds_help.lines, "\n")
+for _, c in ipairs({ ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload", ":AI", ":Org", ":Lsp", ":Session", ":Git" }) do
+  assert_ok(cmds_joined:find(c, 1, true) ~= nil, "commands cheat sheet lists " .. c)
+end
+assert_ok(vim.fn.exists(":AI") == 2 and vim.fn.exists(":Ai") == 0, ":AI command registered and legacy :Ai removed")
+assert_ok(cmds_joined:find("weekly(默认)", 1, true) ~= nil and cmds_joined:find("status (默认)", 1, true) ~= nil,
+  "commands cheat sheet marks default subcommands")
+for _, k in ipairs({ "<leader>as", "<leader>ac", "<leader>na", "<leader>nw", "<leader>ns", "<leader>sl", "<leader>gg" }) do
+  assert_ok(cmds_joined:find(k, 1, true) ~= nil, "commands cheat sheet shows paired keymap " .. k)
+end
+
+-- Outline hides struct fields, enum members and function locals
+local outline_mod = require("inkstone.plugins.outline")
+local SK = vim.lsp.protocol.SymbolKind
+local function sym(name, kind, line, children)
+  return { name = name, kind = SK[kind], range = { start = { line = line, character = 0 }, ["end"] = { line = line + 3, character = 0 } }, children = children }
+end
+local otree = outline_mod._normalize_lsp_tree({
+  sym("Config", "Struct", 0, { sym("Name", "Field", 1), sym("Port", "Field", 2) }),
+  sym("Color", "Enum", 5, { sym("Red", "EnumMember", 6) }),
+  sym("Server", "Class", 10, { sym("addr", "Property", 11), sym("Start", "Method", 12, { sym("tmp", "Variable", 13) }) }),
+  sym("main", "Function", 20, { sym("x", "Variable", 21) }),
+})
+assert_ok(#otree == 4 and #otree[1].children == 0 and #otree[2].children == 0
+  and #otree[3].children == 1 and otree[3].children[1].name == "Start" and #otree[3].children[1].children == 0
+  and #otree[4].children == 0,
+  "outline drops struct fields / enum members / properties / function locals but keeps methods")
+
+-- Cursor: thick Insert bar, smooth breathing fade color, and jump animation gating (#56)
+local cursor_mod = require("inkstone.plugins.cursor")
+local gc = vim.o.guicursor
+assert_ok(gc:find("n%-v%-c%-sm:block") ~= nil and gc:find("i%-ci%-ve:ver75") ~= nil
+  and gc:find("InkstoneCursorInsert", 1, true) ~= nil,
+  "guicursor uses thick ver75 Insert bar with InkstoneCursorInsert (" .. gc .. ")")
+local c_dim = cursor_mod._breathe_color("i", 0.0)
+local c_peak = cursor_mod._breathe_color("i", 0.5)
+assert_ok(c_dim == "#2d3348" and c_peak == "#ff6b3d",
+  "cursor._breathe_color interpolates smoothly between dim and vivid Insert peak (" .. c_dim .. " -> " .. c_peak .. ")")
+assert_ok(cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "n", "") == true
+  and cursor_mod._should_animate({ 2, 4 }, { 3, 6 }, "n", "") == false
+  and cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "i", "") == false
+  and cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "n", "terminal") == false,
+  "cursor glide animates only large Normal/Visual jumps outside terminals")
+
+-- Multi-layer float elevation highlights (#54)
+for _, hg in ipairs({ "InkstoneFloatLayer2", "InkstoneFloatBorder2", "InkstoneFloatTitle2", "InkstoneFloatLayer3", "InkstoneFloatBorder3", "InkstoneFloatTitle3", "InkstoneCursorInsert", "InkstoneCursorGlowInsert", "InkstoneTokenLow", "InkstoneTokenMed", "InkstoneTokenHigh", "InkstoneTokenCrit" }) do
+  local hv = vim.api.nvim_get_hl(0, { name = hg, link = false })
+  assert_ok(type(hv) == "table" and (hv.bg ~= nil or hv.fg ~= nil), "highlight group exists: " .. hg)
+end
+assert_ok(ui.float_winhighlight(2):find("InkstoneFloatLayer2", 1, true) ~= nil
+  and ui.float_winhighlight(3):find("InkstoneFloatLayer3", 1, true) ~= nil,
+  "ui.float_winhighlight returns distinct layer 2 and 3 highlight specs")
+
+-- Command palette (#32) & fuzzy file absolute-path / current-file-dir (#48)
+assert_ok(vim.fn.maparg("<C-S-p>", "n") ~= "" or vim.fn.maparg("<C-S-P>", "n") ~= "", "command palette mapped on <C-S-p>")
+assert_ok(vim.fn.maparg("<Space>:", "n") ~= "", "command palette mapped on <leader>:")
+local cp_items = picker._build_command_palette_items()
+local has_ai_cp, has_org_cp = false, false
+for _, it in ipairs(cp_items) do
+  if it.exec == "AI model" then has_ai_cp = true end
+  if it.exec == "Org agenda" then has_org_cp = true end
+end
+assert_ok(#cp_items > 10 and has_ai_cp and has_org_cp, "command palette includes Inkstone SSOT subcommands and Ex commands")
+local pq_tilde = picker._parse_path_query("~/foo/bar")
+local pq_abs = picker._parse_path_query("/tmp/abc")
+local pq_win = picker._parse_path_query("C:\\dev\\main")
+local pq_dot = picker._parse_path_query("./lua/ink", nvim_root)
+local pq_up = picker._parse_path_query("../dot", nvim_root)
+assert_ok(pq_tilde ~= nil and pq_tilde.filter == "bar" and pq_abs ~= nil and pq_abs.dir == "/tmp" and pq_abs.filter == "abc"
+  and pq_win ~= nil and pq_win.dir == "C:/dev" and pq_win.filter == "main"
+  and pq_dot ~= nil and pq_dot.filter == "ink" and pq_dot.dir:find("/lua", 1, true) ~= nil
+  and pq_up ~= nil and pq_up.filter == "dot"
+  and picker._parse_path_query("relative/path.lua") == nil,
+  "picker._parse_path_query parses ~/, /, C:\\, ./, and ../ queries while ignoring plain relative queries")
+local dir_entries = picker._list_dir_entries(nvim_root .. "/lua/inkstone")
+assert_ok(#dir_entries >= 2 and dir_entries[1].is_dir == true, "picker._list_dir_entries lists directories first")
 
 -- 14. In-window directory tree (:vsplit <dir>) opens inside that split without forcing left sidebar
 local exp = require("inkstone.plugins.explorer")
@@ -341,6 +436,149 @@ if vim.api.nvim_win_is_valid(dir_win) and #vim.api.nvim_tabpage_list_wins(0) > 1
   vim.api.nvim_win_close(dir_win, true)
 end
 vim.fn.delete(tmp_dir, "rf")
+
+-- 15. Unified contextual statusline shortcut hints across panels & narrow-width trimming
+local saved_cols = vim.o.columns
+vim.o.columns = 140
+local ctx_buf = vim.api.nvim_create_buf(false, true)
+vim.api.nvim_set_current_buf(ctx_buf)
+for _, spec in ipairs({
+  { "inkstone_explorer", "Explorer", "<CR>/l" },
+  { "inkstone_dir", "Dir", "g<CR>" },
+  { "inkstone_outline", "Outline", "<Space>" },
+  { "inkstone_git", "Git", "暂存" },
+  { "inkstone_help", "Help", "<C-f>/<C-b>" },
+}) do
+  vim.bo[ctx_buf].filetype = spec[1]
+  local rendered = statusline.render()
+  assert_ok(rendered:find(spec[2], 1, true) ~= nil
+    and rendered:find("InkstoneStatusKey", 1, true) ~= nil
+    and rendered:find(spec[3], 1, true) ~= nil,
+    "contextual statusline rendered for " .. spec[1])
+end
+statusline.register_context("inkstone_custom_test", {
+  label = "Custom 100%",
+  hints = { { "x", "100%测试" }, { "q", "关闭" } },
+})
+vim.bo[ctx_buf].filetype = "inkstone_custom_test"
+local custom_sl = statusline.render()
+assert_ok(custom_sl:find("Custom 100%%", 1, true) ~= nil and custom_sl:find("100%%测试", 1, true) ~= nil,
+  "statusline.register_context escaped % and rendered custom hints")
+
+vim.o.columns = 55
+vim.bo[ctx_buf].filetype = "inkstone_explorer"
+local narrow_sl = statusline.render()
+assert_ok(narrow_sl:find("Explorer", 1, true) ~= nil and narrow_sl:find("InkstoneStatusKey", 1, true) ~= nil
+  and narrow_sl:find("隐藏文件", 1, true) == nil,
+  "contextual statusline trimmed overflow hints cleanly on narrow terminal")
+vim.o.columns = saved_cols
+vim.api.nvim_buf_delete(ctx_buf, { force = true })
+
+picker.buffers()
+local pb = picker._active()
+if pb and pb.prompt_buf and vim.api.nvim_buf_is_valid(pb.prompt_buf) then
+  vim.api.nvim_set_current_win(pb.prompt_win)
+  local psl = statusline.render()
+  assert_ok(psl:find("Picker", 1, true) ~= nil and psl:find("InkstoneStatusKey", 1, true) ~= nil,
+    "contextual statusline rendered for Picker prompt buffer")
+  picker.close()
+end
+
+-- 16. Command-line subcommand hints (prefix filter, level-2 drill-down, range, bang, custom)
+local org_spec = statusline._cmdline_context_spec("Org ")
+assert_ok(org_spec ~= nil and org_spec.label == ":Org" and #org_spec.hints >= 6,
+  "cmdline hint shows all :Org subcommands")
+local org_f = statusline._cmdline_context_spec("Org s")
+assert_ok(org_f ~= nil and #org_f.hints == 1 and org_f.hints[1][1] == "sync" and org_f.hints[1][2] == "Git同步",
+  "cmdline hint prefix-filters ':Org s' to sync")
+local org_l2 = statusline._cmdline_context_spec("Org sync ")
+assert_ok(org_l2 ~= nil and org_l2.label == ":Org sync" and #org_l2.hints == 3
+  and org_l2.hints[1][1] == "(默认)" and org_l2.hints[2][1] == "init" and org_l2.hints[3][1] == "status",
+  "cmdline hint drills down to level-2 ':Org sync' subcommands with default first")
+for _, case in ipairs({
+  { "Org ", "agenda(默认)" },
+  { "Org report ", "weekly(默认)" },
+  { "Org clock ", "report(默认)" },
+  { "AI ", "status(默认)" },
+  { "Lsp ", "info(默认)" },
+  { "Session ", "load(默认)" },
+  { "InkstoneDev ", "(默认)" },
+  { "InkstoneFeedback ", "(默认)" },
+  { "InkstoneNote ", "(默认)" },
+  { "InkstoneReload ", "(默认)" },
+  { "Git ", "(默认)" },
+}) do
+  local sp = statusline._cmdline_context_spec(case[1])
+  assert_ok(sp ~= nil and sp.hints[1][1] == case[2],
+    "cmdline hint marks default first for ':" .. case[1] .. "' (got " .. tostring(sp and sp.hints[1][1]) .. ")")
+end
+local dev_r = statusline._cmdline_context_spec("'<,'>InkstoneDev send")
+assert_ok(dev_r ~= nil and dev_r.label == ":InkstoneDev" and dev_r.hints[1][1] == "send",
+  "cmdline hint strips Ex range for :'<,'>InkstoneDev send")
+local ai_b = statusline._cmdline_context_spec("AI! clear")
+assert_ok(ai_b ~= nil and ai_b.label == ":AI!" and ai_b.hints[1][1] == "clear",
+  "cmdline hint strips bang for :AI! clear")
+assert_ok(statusline._cmdline_context_spec("e Foo.lua") == nil
+  and statusline._cmdline_context_spec("s/Org/Ai/") == nil,
+  "cmdline hint ignores non-Inkstone Ex commands")
+statusline.register_command_hints("MyCmd", { subcommands = { { "run", "运行测试" } } })
+local my_c = statusline._cmdline_context_spec("MyCmd ")
+assert_ok(my_c ~= nil and my_c.label == ":MyCmd" and my_c.hints[1][2] == "运行测试",
+  "statusline.register_command_hints registered custom command hint")
+
+-- 17. Modal focus lock (#2/#62/#63), leader guard (#7), and cursor-avoiding preview placement (#68)
+local ui_mod = require("inkstone.plugins.ui")
+local keymaps_mod = require("inkstone.core.keymaps")
+assert_ok(vim.o.timeoutlen >= 600, "timeoutlen relaxed to >= 600ms (got " .. vim.o.timeoutlen .. ")")
+local lk1 = keymaps_mod._classify_leader_chord({ ":" })
+local lk2 = keymaps_mod._classify_leader_chord({ "a" })
+local lk3 = keymaps_mod._classify_leader_chord({ "z", "z" })
+assert_ok(lk1 == "mapped", "leader guard recognizes <Space>: as mapped (got " .. tostring(lk1) .. ")")
+assert_ok(lk2 == "prefix", "leader guard treats single valid prefix 'a' as prefix (got " .. tostring(lk2) .. ")")
+assert_ok(lk3 == "unmatched", "leader guard classifies <Space>zz as unmatched (got " .. tostring(lk3) .. ")")
+
+-- Modal focus bounce & vim.ui.input surviving focus loss
+local base_win = vim.api.nvim_get_current_win()
+local mbuf, mwin = ui_mod.float_win({ "modal line" }, { title = "ModalTest" })
+assert_ok(ui_mod.is_modal_active(), "ui.float_win registers active modal")
+vim.api.nvim_set_current_win(base_win)
+vim.wait(100, function() return vim.api.nvim_get_current_win() == mwin end, 10)
+assert_ok(vim.api.nvim_get_current_win() == mwin, "modal WinEnter guard bounces focus back to modal float")
+pcall(vim.api.nvim_win_close, mwin, true)
+vim.wait(50, function() return not ui_mod.is_modal_active() end, 10)
+assert_ok(not ui_mod.is_modal_active(), "closing modal window pops modal stack")
+
+local ui_input_result = "__pending__"
+vim.ui.input({ prompt = "StayOpenTest" }, function(val) ui_input_result = val end)
+local input_win = vim.api.nvim_get_current_win()
+assert_ok(input_win ~= base_win, "vim.ui.input opened modal input float")
+vim.api.nvim_set_current_win(base_win)
+vim.wait(100, function() return vim.api.nvim_get_current_win() == input_win end, 10)
+assert_ok(vim.api.nvim_win_is_valid(input_win) and ui_input_result == "__pending__",
+  "vim.ui.input survived BufLeave / outside focus shift without discarding draft")
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+vim.wait(100, function() return ui_input_result ~= "__pending__" end, 10)
+assert_ok(ui_input_result == nil, "vim.ui.input closes cleanly on <Esc>")
+
+-- Cursor-avoiding preview placement
+local pbuf_t = vim.api.nvim_create_buf(false, true)
+local plines_t = {}
+for i = 1, 30 do plines_t[i] = "line " .. i end
+vim.api.nvim_buf_set_lines(pbuf_t, 0, -1, false, plines_t)
+local pwin_t = vim.api.nvim_open_win(pbuf_t, true, {
+  relative = "editor", row = 1, col = 1, width = 40, height = math.max(8, vim.o.lines - 5), style = "minimal", border = "rounded",
+})
+vim.api.nvim_win_set_cursor(pwin_t, { 1, 0 })
+local r_top, h_top = ui_mod.place_preview_avoiding_cursor(pwin_t, 5)
+local cur_top = vim.api.nvim_win_get_position(pwin_t)[1]
+assert_ok(cur_top < r_top or cur_top > (r_top + h_top + 1), "preview near top cursor does not cover cursor row")
+local bot_l = vim.api.nvim_win_get_height(pwin_t)
+vim.api.nvim_win_set_cursor(pwin_t, { bot_l, 0 })
+local r_bot, h_bot = ui_mod.place_preview_avoiding_cursor(pwin_t, 5)
+local cur_bot = vim.api.nvim_win_get_position(pwin_t)[1] + (bot_l - vim.fn.line("w0", pwin_t))
+assert_ok(cur_bot < r_bot or cur_bot > (r_bot + h_bot + 1), "preview near bottom cursor does not cover cursor row")
+pcall(vim.api.nvim_win_close, pwin_t, true)
+pcall(vim.api.nvim_buf_delete, pbuf_t, { force = true })
 
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")

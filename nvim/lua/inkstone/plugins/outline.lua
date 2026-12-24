@@ -39,16 +39,26 @@ local kind_abbrev = {
   TypeParameter = "TPar",
 }
 
-local function normalize_lsp_tree(items, out, depth, parent_id)
+-- Struct/class fields, enum members and function-local variables make the outline
+-- far too long; keep only navigable top-level declarations and methods.
+local hidden_kinds = { Field = true, Property = true, EnumMember = true }
+local local_hidden_parents = { Function = true, Method = true, Constructor = true }
+local local_kinds = { Variable = true, Constant = true, Object = true, Array = true,
+  String = true, Number = true, Boolean = true, Key = true, Null = true }
+
+local function normalize_lsp_tree(items, out, depth, parent_id, parent_kind)
   out = out or {}
   depth = depth or 0
   for _, sym in ipairs(items or {}) do
+    local kind_name = vim.lsp.protocol.SymbolKind[sym.kind] or "Sym"
+    if hidden_kinds[kind_name] or (parent_kind and local_hidden_parents[parent_kind] and local_kinds[kind_name]) then
+      goto continue
+    end
     local range = sym.selectionRange or sym.range or (sym.location and sym.location.range)
     local lnum = range and (range.start.line + 1) or 1
     local col = range and (range.start.character + 1) or 1
     local full_range = sym.range or range
     local end_lnum = full_range and (full_range["end"].line + 1) or lnum
-    local kind_name = vim.lsp.protocol.SymbolKind[sym.kind] or "Sym"
     local id = string.format("%s:%s:%d", parent_id or "", sym.name or "?", lnum)
     local node = {
       id = id,
@@ -61,9 +71,10 @@ local function normalize_lsp_tree(items, out, depth, parent_id)
       children = {},
     }
     if sym.children and #sym.children > 0 then
-      normalize_lsp_tree(sym.children, node.children, depth + 1, id)
+      normalize_lsp_tree(sym.children, node.children, depth + 1, id, kind_name)
     end
     out[#out + 1] = node
+    ::continue::
   end
   return out
 end
@@ -151,6 +162,10 @@ local function fetch_ctags(src_buf)
     if res.code == 0 and res.stdout then
       for line in res.stdout:gmatch("[^\r\n]+") do
         local name, kind, lnum = line:match("^(%S+)%s+(%S+)%s+(%d+)")
+        local kl = kind and kind:lower() or ""
+        if kl == "member" or kl == "field" or kl == "enumerator" or kl == "local" or kl == "property" then
+          name = nil
+        end
         if name and lnum then
           local ln = tonumber(lnum) or 1
           nodes[#nodes + 1] = {
@@ -349,8 +364,9 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_user_command("Outline", M.toggle, { desc = "Toggle LSP symbol outline" })
   vim.keymap.set("n", "<leader>o", M.toggle, { desc = "Outline: toggle" })
 end
+
+M._normalize_lsp_tree = normalize_lsp_tree
 
 return M

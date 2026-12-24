@@ -446,6 +446,7 @@ hi("InkstoneStatusCommand",      "#1c1e26", "#e5c07b", 234, 222, 0,  11, "bold")
 hi("InkstoneStatusTerminal",     "#1c1e26", "#4fd6be", 234, 79,  0,  14, "bold")
 hi("InkstoneStatusMuted",        "#9aa5ce", "#2b3040", 146, 237, 7,  0,  "NONE")
 hi("InkstoneStatusSection",      "#d8dee9", "#343b50", 253, 238, 15, 0,  "NONE")
+hi("InkstoneStatusKey",          "#ff9e64", "#2b3040", 215, 237, 3,  0,  "bold")
 
 hi("InkstoneGitAdd",             "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "bold")
 hi("InkstoneGitChange",          "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bold")
@@ -454,6 +455,26 @@ hi("InkstoneGitDelete",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bo
 hi("InkstonePickerMatch",        "#ff9e64", "NONE",    215, "NONE", 3,  "NONE", "bold")
 hi("InkstonePickerPrompt",       "#7aa2f7", "#252936", 111, 236,    12, 0,      "bold")
 hi("InkstonePickerCursor",       "#ffffff", "#33467c", 231, 24,     15, 4,      "bold")
+hi("InkstoneCursorTrail",        "#1c1e26", "#ff9e64", 234, 215,    0,  3,      "NONE")
+hi("Cursor",                     "#1c1e26", "#7e92b8", 234, 103,    0,  12,     "bold")
+hi("InkstoneCursorInsert",       "#1c1e26", "#ff6b3d", 234, 209,    0,  9,      "bold")
+hi("TermCursor",                 "#1c1e26", "#4fd6be", 234, 79,     0,  14,     "bold")
+hi("InkstoneCursorGlowNormal",   "NONE",    "#38425e", "NONE", 237,  "NONE", 0,  "NONE")
+hi("InkstoneCursorGlowInsert",   "#ffffff", "#c44d2d", 231, 166,    15, 1,      "bold")
+
+-- Context-usage heatmap highlights for AI Chat session list (#36).
+hi("InkstoneTokenLow",           "#7dcfff", "NONE",    117, "NONE",  14, "NONE", "NONE")
+hi("InkstoneTokenMed",           "#e0af68", "NONE",    179, "NONE",  11, "NONE", "NONE")
+hi("InkstoneTokenHigh",          "#ff7a45", "NONE",    209, "NONE",  3,  "NONE", "bold")
+hi("InkstoneTokenCrit",          "#f7768e", "#3a1f2b", 211, 52,      9,  1,      "bold")
+
+-- Elevated floating window layers (visual separation for stacked dialogs).
+hi("InkstoneFloatLayer2",        "#d8dee9", "#2d3348", 253, 236,    15, 0,      "NONE")
+hi("InkstoneFloatBorder2",       "#7aa2f7", "#2d3348", 111, 236,    12, 0,      "NONE")
+hi("InkstoneFloatTitle2",        "#1c1e26", "#7aa2f7", 234, 111,    0,  12,     "bold")
+hi("InkstoneFloatLayer3",        "#e5eaf5", "#363d54", 255, 237,    15, 8,      "NONE")
+hi("InkstoneFloatBorder3",       "#ff9e64", "#363d54", 215, 237,    3,  8,      "NONE")
+hi("InkstoneFloatTitle3",        "#1c1e26", "#ff9e64", 234, 215,    0,  3,      "bold")
 
 hi("InkstoneExplorerDir",          "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
 hi("InkstoneExplorerGitModified",  "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "NONE")
@@ -474,6 +495,12 @@ hi("InkstoneAiTargetInfo",       "NONE",    "#202d42", "NONE", 17, "NONE", 4, "N
 hi("InkstoneAiTargetHint",       "NONE",    "#1e3034", "NONE", 23, "NONE", 6, "NONE")
 hi("InkstoneAiAccepted",         "#9ece6a", "NONE",    114, "NONE", 10, "NONE", "NONE")
 hi("InkstoneAiAcceptedCursor",   "#b5e383", "#24362e", 114, 23,     10, 2,      "bold")
+
+-- AI Chat bubble backgrounds & headers (#4 / #65).
+hi("InkstoneChatUserBg",          "#e2e8f5", "#263650", 254, 24,     15, 4,      "NONE")
+hi("InkstoneChatUserHeader",      "#7aa2f7", "#263650", 111, 24,     12, 4,      "bold")
+hi("InkstoneChatAssistantBg",     "#d8dee9", "#242836", 253, 236,    7,  0,      "NONE")
+hi("InkstoneChatAssistantHeader", "#4fd6be", "#242836", 79,  236,    14, 0,      "bold")
 
 hi("InkstoneFeedbackHeader",       "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
 hi("InkstoneFeedbackMenuKey",      "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "bold")
@@ -502,8 +529,8 @@ hi("InkstoneOrgToday",             "#e5c07b", "NONE",    222, "NONE", 11, "NONE"
 hi("InkstoneOrgCookie",            "#9aa5ce", "NONE",    146, "NONE", 7,  "NONE", "bold")
 hi("InkstoneOrgLink",              "#4fd6be", "NONE",    79,  "NONE", 14, "NONE", "underline")
 hi("InkstoneOrgClock",             "#1c1e26", "#e5c07b", 234, 222,    0,  11,     "bold")
-hi("InkstoneOrgHintTodo",          "#1c1e26", "#f7768e", 234, 211,    0,  9,      "bold")
-hi("InkstoneOrgHintDoing",         "#1c1e26", "#e5c07b", 234, 222,    0,  11,     "bold")
-hi("InkstoneOrgHintWait",          "#1c1e26", "#bb9af7", 234, 141,    0,  13,     "bold")
-hi("InkstoneOrgHintDone",          "#1c1e26", "#9ece6a", 234, 114,    0,  10,     "bold")
-hi("InkstoneOrgHintCancel",        "#1c1e26", "#828bb8", 234, 103,    0,  7,      "bold")
+hi("InkstoneOrgHintTodo",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bold")
+hi("InkstoneOrgHintDoing",         "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bold")
+hi("InkstoneOrgHintWait",          "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "bold")
+hi("InkstoneOrgHintDone",          "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "bold")
+hi("InkstoneOrgHintCancel",        "#828bb8", "NONE", 103, "NONE", 7,  "NONE", "bold")

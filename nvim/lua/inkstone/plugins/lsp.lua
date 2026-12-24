@@ -391,26 +391,31 @@ function M.setup()
     end,
   })
 
-  -- User commands.
-  vim.api.nvim_create_user_command("Format", function()
-    vim.lsp.buf.format({ async = true })
-  end, { desc = "Format current buffer via LSP" })
-
-  vim.api.nvim_create_user_command("OR", function()
-    organize_imports(vim.api.nvim_get_current_buf())
-  end, { desc = "Organize imports via LSP" })
-
-  vim.api.nvim_create_user_command("LspInfo", M.show_info, { desc = "Show LSP client and server status" })
-
-  vim.api.nvim_create_user_command("LspRestart", function()
-    local bufnr = vim.api.nvim_get_current_buf()
-    for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
-      client.stop()
+  -- Consolidated LSP command (:Lsp) — frequent actions live on <leader>l* / gd / <leader>rn / <leader>ca.
+  vim.api.nvim_create_user_command("Lsp", function(args)
+    local sub = vim.trim(args.args or "")
+    if sub == "" or sub == "info" then
+      M.show_info()
+    elseif sub == "restart" then
+      local bufnr = vim.api.nvim_get_current_buf()
+      for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
+        client.stop()
+      end
+      vim.defer_fn(function()
+        start_for_buf(bufnr)
+      end, 250)
+    else
+      vim.notify("Usage: :Lsp [info|restart]", vim.log.levels.WARN)
     end
-    vim.defer_fn(function()
-      start_for_buf(bufnr)
-    end, 250)
-  end, { desc = "Restart LSP clients for current buffer" })
+  end, {
+    nargs = "?",
+    complete = function(arg_lead)
+      return vim.tbl_filter(function(s)
+        return s:sub(1, #arg_lead) == arg_lead
+      end, { "info", "restart" })
+    end,
+    desc = "LSP client status & restart (:Lsp [info|restart])",
+  })
 
   -- Attach to any buffer already loaded when setup runs.
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do

@@ -14,10 +14,12 @@ local ai = require("inkstone.plugins.ai")
 local lsp = require("inkstone.plugins.lsp")
 local statusline = require("inkstone.plugins.statusline")
 
--- 0. Verify generic :Ai* commands exist and legacy :Agy* commands are gone
-check(vim.fn.exists(":AiAnalyze") == 2 and vim.fn.exists(":AiFix") == 2 and vim.fn.exists(":AiAsk") == 2 and vim.fn.exists(":AiStatus") == 2,
-  ":Ai* commands registered")
-check(vim.fn.exists(":AgyAnalyze") == 0, "legacy :AgyAnalyze removed")
+-- 0. Verify consolidated :AI command exists and legacy fragmented commands are gone
+check(vim.fn.exists(":AI") == 2, "consolidated :AI command registered")
+check(vim.fn.exists(":Ai") == 0, "legacy :Ai command removed")
+for _, old_cmd in ipairs({ ":AgyAnalyze", ":AiAnalyze", ":AiFix", ":AiList", ":AiRefactor", ":AiReview", ":AiReviewDiff", ":AiContext", ":AiAsk", ":AiChat", ":AiChatNew", ":AiChatSessions", ":AiToggle", ":AiModel", ":AiClear", ":AiCancel", ":AiStatus", ":AiRestart" }) do
+  check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
+end
 
 -- 1. Pure parser tests
 local parsed = ai._parse_findings('```json\n[{"line":3,"end_line":4,"severity":"error","category":"bug","title":"NPE","message":"可能为空","suggestion":"if x ~= nil then"}]\n```', 10)
@@ -124,18 +126,18 @@ if mp then
   picker.close()
 end
 
-vim.cmd("AiModel neon")
+vim.cmd("AI model neon")
 local sw_ok = vim.wait(2000, function()
   return acp.models().current == "gemini-4-neon-high"
 end, 50)
-check(sw_ok, ":AiModel neon switched active model to gemini-4-neon-high (got " .. tostring(acp.models().current) .. ")")
+check(sw_ok, ":Ai model neon switched active model to gemini-4-neon-high (got " .. tostring(acp.models().current) .. ")")
 check(statusline.render():find("AI(neon-h):2", 1, true) ~= nil, "statusline updated to AI(neon-h):2")
 
 -- Switch back to helium-high via direct command
-vim.cmd("AiModel gemini-helium-high")
+vim.cmd("AI model gemini-helium-high")
 vim.wait(2000, function() return acp.models().current == "gemini-helium-high" end, 50)
 vim.wait(80, function() return false end)
-check(acp.models().current == "gemini-helium-high", ":AiModel switched back to gemini-helium-high")
+check(acp.models().current == "gemini-helium-high", ":Ai model switched back to gemini-helium-high")
 -- Regression: config_option_update with fewer base model families MUST NOT shrink available models!
 check(#acp.models().available == 4,
   "config_option_update did NOT shrink available models list (got " .. #acp.models().available .. ")")
@@ -637,10 +639,7 @@ check(cur2 == 85 and math.abs(wl2 - math.ceil(wh / 2)) <= 1,
 local ctx = ai._context
 local chat = ai._chat
 
-check(vim.fn.exists(":AiReview") == 2 and vim.fn.exists(":AiReviewDiff") == 2
-  and vim.fn.exists(":AiContext") == 2 and vim.fn.exists(":AiChat") == 2
-  and vim.fn.exists(":AiChatNew") == 2,
-  "P0/P1/P2 user commands registered")
+check(vim.fn.exists(":AI") == 2, ":AI command registered for P0/P1/P2 subcommands")
 check(ctx.budget_chars() == 100000, "ai_context default budget is 100000 (got " .. tostring(ctx.budget_chars()) .. ")")
 
 -- 9a. Semantic range & file header extraction
@@ -774,7 +773,7 @@ if fx_opened then
   check(sel_cnt == 2, "AiChat <C-x> <Tab><Tab> selected 2 files (got " .. tostring(sel_cnt) .. ")")
   local chosen_names = {}
   for _, it in ipairs(picker._active().selected) do
-    chosen_names[#chosen_names + 1] = "@" .. (type(it) == "string" and it or it.path)
+    chosen_names[#chosen_names + 1] = "@" .. (type(it) == "string" and it or (it.display or it.path))
   end
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
   vim.wait(100, function() return false end)
@@ -1306,10 +1305,90 @@ check(rpop ~= nil and #ai._review_findings() == 2 and #rpop.filtered == 2 and rp
   "9f: AiList restored 2 workspace review findings after cold restart (rev=" .. #ai._review_findings() .. " filt=" .. tostring(rpop and #rpop.filtered) .. " scope=" .. tostring(rpop and rpop.scope) .. ")")
 ai._close_suggestions_popup()
 
--- :AiClear! clears all findings AND dismissed fingerprints
-vim.cmd("AiClear!")
+-- 9g. Batch 3 AI Chat & Context checks (#35, #36, #37, #38, #39, #57)
+check(ctx.tray_select_all(tmp_repo) == true and #ctx.tray_items() == 6,
+  "9g: tray_select_all selected all 6 context kinds (#37)")
+check(ctx.tray_select_all(tmp_repo) == false and #ctx.tray_items() == 0,
+  "9g: second tray_select_all cleared all context kinds (#37)")
+local dm_res = ctx.parse_mentions("@dir:" .. tmp_repo, tmp_repo)
+check(#dm_res.items >= 3, "9g: parse_mentions expanded @dir: recursively (" .. #dm_res.items .. " files) (#39)")
+local cur_sid = chat.get_state().active_session_id
+check(chat.rename_session(cur_sid, "重构网络层") == true and chat.get_state().sessions[chat.get_state().active_idx].title == "重构网络层",
+  "9g: rename_session updated session title (#35)")
+local tstats = chat._session_token_stats()
+check(type(tstats) == "table" and tstats.hl ~= nil and tstats.limit >= 4000,
+  "9g: _session_token_stats computed token usage and heatmap hl (#36)")
+local st_ui = chat.open_sessions_manager({ reopen_chat = false })
+local sbuf_txt = table.concat(vim.api.nvim_buf_get_lines(st_ui.buf, 0, -1, false), "\n")
+check(sbuf_txt:find("图谱:", 1, true) ~= nil and sbuf_txt:find("重构网络层", 1, true) ~= nil,
+  "9g: sessions manager renders token heatmap legend and renamed session (#35/#36)")
+vim.api.nvim_win_close(st_ui.win, true)
+local f_ui = chat.open_files_viewer({ reopen_chat = false })
+local fbuf_txt = table.concat(vim.api.nvim_buf_get_lines(f_ui.buf, 0, -1, false), "\n")
+check(fbuf_txt:find("tokens", 1, true) ~= nil and fbuf_txt:find("个文件", 1, true) ~= nil,
+  "9g: files viewer shows file count and total token summary (#38)")
+vim.api.nvim_win_close(f_ui.win, true)
+
+-- 9h. Batch 5 checks: tolerant JSON parsing (#3), AI Chat bubbles (#4/#65), chat telemetry (#6), ACP queue (#1/#64)
+local parsed_tc, ok_tc = ai._parse_findings('Some intro\n```json\n[{"line":1,"title":"old","message":"stale"}]\n```\nRevised:\n```json\n[{"line":2,"title":"fixed","message":"ok",},]\n```', 10)
+check(ok_tc and #parsed_tc == 1 and parsed_tc[1].title == "fixed",
+  "9h: _parse_findings strips trailing commas and prefers last valid JSON array (#3)")
+
+-- Verify AI Chat renders right-aligned user bubble & left-aligned assistant bubble with distinct bg highlights
+local prev_tel_headless = vim.g.inkstone_telemetry_headless
+vim.g.inkstone_telemetry_headless = true
+chat.open({ focus = "input", keep_context = true, start_insert = false })
+local t_before = chat.get_state()
+local prev_chats = require("inkstone.plugins.telemetry")._state().stats.ai.chats or 0
+chat.send("这是一条用于验证右侧气泡对齐和最大宽度换行限制的测试消息，确保不会铺满整个对话框。")
+local q_done = vim.wait(4000, function()
+  local st = chat.get_state()
+  return not st.streaming and st.history_count >= t_before.history_count + 2
+end, 50)
+check(q_done, "9h: chat.send completed reply for bubble layout check")
+local tbuf = chat.get_transcript_buf()
+local twin = chat.get_transcript_win()
+if tbuf and twin then
+  local tlines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
+  local marks = vim.api.nvim_buf_get_extmarks(tbuf, chat._chat_ns, 0, -1, { details = true })
+  local saw_user_hl, saw_asst_hl, user_right_aligned = false, false, false
+  for _, m in ipairs(marks) do
+    local row0, col0, det = m[2], m[3], m[4]
+    if det.hl_group == "InkstoneChatUserBg" or det.hl_group == "InkstoneChatUserHeader" then
+      saw_user_hl = true
+      if col0 > 0 then user_right_aligned = true end
+    elseif det.hl_group == "InkstoneChatAssistantBg" or det.hl_group == "InkstoneChatAssistantHeader" then
+      saw_asst_hl = true
+    end
+  end
+  check(saw_user_hl and saw_asst_hl and user_right_aligned,
+    "9h: chat transcript renders right-aligned user bubble & left-aligned assistant bubble (#4/#65)")
+  check(#tlines >= 4, "9h: chat bubble transcript populated lines")
+end
+chat.hide()
+local new_chats = require("inkstone.plugins.telemetry")._state().stats.ai.chats or 0
+vim.g.inkstone_telemetry_headless = prev_tel_headless
+check(new_chats >= prev_chats + 1, "9h: chat.send recorded telemetry stats.ai.chats (#6)")
+
+-- Verify rapid consecutive chat.send() calls queue cleanly and BOTH receive replies (#1/#64)
+local before_cnt = chat.get_state().history_count
+chat.send("rapid first message")
+chat.send("rapid second message")
+local both_done = vim.wait(6000, function()
+  local st = chat.get_state()
+  return not st.streaming and st.history_count >= before_cnt + 4
+end, 50)
+local st_after = chat.get_state()
+local h_len = #st_after.history
+local r1_ok = h_len >= 4 and (st_after.history[h_len - 2].text or "") ~= ""
+local r2_ok = h_len >= 4 and (st_after.history[h_len].text or "") ~= ""
+check(both_done and r1_ok and r2_ok, "9h: rapid consecutive chat.send queued and delivered both replies (#1/#64)")
+chat.hide()
+
+-- :AI! clear clears all findings AND dismissed fingerprints
+vim.cmd("AI! clear")
 check(#ai._review_findings() == 0 and astore.dismissed_count(tmp_repo) == 0,
-  "9f: :AiClear! cleared all persisted findings and dismissed fingerprints")
+  "9f: :Ai! clear cleared all persisted findings and dismissed fingerprints")
 
 ai.clear(0, true)
 acp.stop({ force = true })

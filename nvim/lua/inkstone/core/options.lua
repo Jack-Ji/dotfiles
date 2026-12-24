@@ -52,7 +52,7 @@ opt.smartindent = true
 -- Responsiveness & files
 opt.hidden = true
 opt.updatetime = 250
-opt.timeoutlen = 400
+opt.timeoutlen = 650
 opt.backup = false
 opt.writebackup = false
 opt.swapfile = false

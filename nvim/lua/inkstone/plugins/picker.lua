@@ -49,6 +49,10 @@ local function close_active()
   end
   local s = active
   active = nil
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok and ui.pop_modal and s.modal_id then
+    ui.pop_modal(s.modal_id)
+  end
   local on_cancel = s.on_cancel
   s.on_cancel = nil
   if s.timer then
@@ -252,28 +256,22 @@ local function render_results(s)
   update_preview(s)
 end
 
-local function apply_filter(s, query)
-  s.query = query or ""
+local function filter_items(s, items, query)
   s.match_pos = {}
-
-  if s.dynamic_query then
-    s.dynamic_query(s, s.query)
-    return
-  end
-
-  if s.query == "" then
-    s.filtered = s.items
+  local list = items or {}
+  if not query or query == "" then
+    s.filtered = list
   else
     local texts = {}
-    for i, item in ipairs(s.items) do
+    for i, item in ipairs(list) do
       texts[i] = s.format(item)
     end
-    local ok, res = pcall(vim.fn.matchfuzzypos, texts, s.query, { limit = 200 })
+    local ok, res = pcall(vim.fn.matchfuzzypos, texts, query, { limit = 200 })
     if ok and type(res) == "table" and type(res[1]) == "table" then
       local matched_texts = res[1]
       local positions = res[2] or {}
       local lookup = {}
-      for idx, item in ipairs(s.items) do
+      for idx, item in ipairs(list) do
         local t = texts[idx]
         if not lookup[t] then
           lookup[t] = {}
@@ -293,9 +291,9 @@ local function apply_filter(s, query)
       end
       s.filtered = filtered
     else
-      local q = s.query:lower()
+      local q = query:lower()
       local filtered = {}
-      for _, item in ipairs(s.items) do
+      for _, item in ipairs(list) do
         if s.format(item):lower():find(q, 1, true) then
           filtered[#filtered + 1] = item
         end
@@ -305,6 +303,18 @@ local function apply_filter(s, query)
   end
   s.cursor = 1
   render_results(s)
+end
+
+local function apply_filter(s, query)
+  s.query = query or ""
+  s.match_pos = {}
+
+  if s.dynamic_query then
+    s.dynamic_query(s, s.query)
+    return
+  end
+
+  filter_items(s, s.items, s.query)
 end
 
 local function move_cursor(s, delta)
@@ -367,8 +377,23 @@ local function toggle_select(s, move_delta)
   render_results(s)
 end
 
+local function set_prompt(s, text)
+  if not s.prompt_buf or not vim.api.nvim_buf_is_valid(s.prompt_buf) then
+    return
+  end
+  vim.api.nvim_buf_set_lines(s.prompt_buf, 0, -1, false, { text })
+  if s.prompt_win and vim.api.nvim_win_is_valid(s.prompt_win) then
+    pcall(vim.api.nvim_win_set_cursor, s.prompt_win, { 1, #text })
+  end
+  apply_filter(s, text)
+end
+
 local function confirm(s, split_cmd)
   local choice = s.filtered[s.cursor]
+  if type(choice) == "table" and choice.is_dir and s.on_dir then
+    s.on_dir(s, choice)
+    return
+  end
   local on_choice = s.on_choice
   local on_choices = s.on_choices
   local is_multi = s.multi
@@ -414,6 +439,14 @@ function M.open(spec)
   close_active()
 
   local origin_win = vim.api.nvim_get_current_win()
+  local ui_ok_l, ui_l = pcall(require, "inkstone.plugins.ui")
+  local layer = (ui_ok_l and ui_l.float_depth) and (ui_l.float_depth() + 1) or 1
+  local wh_normal = (ui_ok_l and ui_l.float_winhighlight)
+    and ui_l.float_winhighlight(layer)
+    or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  local wh_prompt = (ui_ok_l and ui_l.float_winhighlight)
+    and ui_l.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil)
+    or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
   local show_preview = spec.preview ~= false and vim.o.columns >= 80
   local total_w = math.min(math.floor(vim.o.columns * 0.88), 140)
   local total_h = math.min(math.floor(vim.o.lines * 0.78), 38)
@@ -426,6 +459,24 @@ function M.open(spec)
 
   local prompt_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[prompt_buf].bufhidden = "wipe"
+  local picker_ins = { { "<C-n>/<C-p>", "选" } }
+  local picker_norm = { { "j/k", "选" } }
+  if spec.multi then
+    picker_ins[#picker_ins + 1] = { "<Tab>", "多选" }
+    picker_norm[#picker_norm + 1] = { "<Space>", "多选" }
+  end
+  picker_ins[#picker_ins + 1] = { "<CR>", "确认" }
+  picker_ins[#picker_ins + 1] = { "<C-v>/<C-x>", "分屏" }
+  picker_ins[#picker_ins + 1] = { "<M-j>/<M-k>", "预览" }
+  picker_ins[#picker_ins + 1] = { "<Esc>", "关闭" }
+  picker_norm[#picker_norm + 1] = { "<CR>", "确认" }
+  picker_norm[#picker_norm + 1] = { "i", "输入" }
+  picker_norm[#picker_norm + 1] = { "q/<Esc>", "关闭" }
+  vim.b[prompt_buf].inkstone_status_hints = {
+    label = "Picker",
+    insert = picker_ins,
+    normal = picker_norm,
+  }
 
   local results_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[results_buf].bufhidden = "wipe"
@@ -442,7 +493,7 @@ function M.open(spec)
     title = " " .. (spec.title or "Picker") .. " ",
     title_pos = "center",
   })
-  vim.wo[results_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[results_win].winhighlight = wh_normal
   vim.w[results_win].inkstone_scroll_hint = "<C-n>/<C-p>"
 
   local preview_buf, preview_win
@@ -461,7 +512,7 @@ function M.open(spec)
       title = " Preview ",
       title_pos = "center",
     })
-    vim.wo[preview_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+    vim.wo[preview_win].winhighlight = wh_normal
     vim.wo[preview_win].number = true
     vim.w[preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
   end
@@ -477,7 +528,7 @@ function M.open(spec)
     title = " > " .. (spec.prompt_title or spec.title or "Filter") .. " ",
     title_pos = "left",
   })
-  vim.wo[prompt_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+  vim.wo[prompt_win].winhighlight = wh_prompt
 
   local s = {
     spec = spec,
@@ -501,6 +552,7 @@ function M.open(spec)
     on_choice = spec.on_choice,
     on_choices = spec.on_choices,
     on_cancel = spec.on_cancel,
+    on_dir = spec.on_dir,
     dynamic_query = spec.dynamic_query,
     loading = spec.loading == true,
   }
@@ -512,6 +564,13 @@ function M.open(spec)
 
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
+    if type(ui.push_modal) == "function" then
+      s.modal_id = ui.push_modal({
+        wins = { prompt_win },
+        primary_win = prompt_win,
+        restore_insert = spec.start_insert ~= false,
+      })
+    end
     if type(ui.lock_float_keys) == "function" then
       ui.lock_float_keys(prompt_buf, { mode = "strict" })
     end
@@ -555,7 +614,14 @@ function M.open(spec)
     vim.keymap.set({ "i", "n" }, "<S-Tab>", function() toggle_select(s, -1) end, map_opts)
     vim.keymap.set("n", "<Space>", function() toggle_select(s, 0) end, map_opts)
   else
-    vim.keymap.set({ "i", "n" }, "<Tab>", function() move_cursor(s, 1) end, map_opts)
+    vim.keymap.set({ "i", "n" }, "<Tab>", function()
+      local item = s.filtered[s.cursor]
+      if type(item) == "table" and item.is_dir and s.on_dir then
+        s.on_dir(s, item)
+      else
+        move_cursor(s, 1)
+      end
+    end, map_opts)
     vim.keymap.set({ "i", "n" }, "<S-Tab>", function() move_cursor(s, -1) end, map_opts)
   end
   vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_preview(s, 8) end, map_opts)
@@ -584,8 +650,8 @@ function M.open(spec)
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = prompt_buf,
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(prompt_win),
     once = true,
     callback = function()
       if active == s then
@@ -666,12 +732,152 @@ local function lua_walk_files(root, limit)
   return results
 end
 
+local function shorten_home(abs_path)
+  local home = vim.uv.os_homedir() or vim.fn.expand("~")
+  if home and home ~= "" then
+    local nh = platform.normalize(home):gsub("/+$", "")
+    local np = platform.normalize(abs_path)
+    if np == nh then
+      return "~"
+    end
+    if np:sub(1, #nh + 1) == nh .. "/" then
+      return "~" .. np:sub(#nh + 1)
+    end
+  end
+  return platform.normalize(abs_path)
+end
+
+--- Parse an absolute/home/relative path query (~/..., /..., C:/..., ./..., ../...) into { dir, filter, exists }.
+---@param query string
+---@param base_dir string|nil
+---@return table|nil
+function M._parse_path_query(query, base_dir)
+  if type(query) ~= "string" then
+    return nil
+  end
+  local q = query:gsub("\\", "/")
+  local is_abs = q:sub(1, 1) == "/"
+    or q:sub(1, 2) == "~/"
+    or q:match("^%a:/") ~= nil
+  local is_rel_dot = q:sub(1, 2) == "./" or q:sub(1, 3) == "../"
+  if not is_abs and not is_rel_dot then
+    return nil
+  end
+  local expanded = q
+  if q:sub(1, 1) == "~" then
+    local home = platform.normalize(vim.uv.os_homedir() or vim.fn.expand("~")):gsub("/+$", "")
+    expanded = home .. q:sub(2)
+  elseif is_rel_dot then
+    local base = platform.normalize(base_dir or vim.fn.getcwd()):gsub("/+$", "")
+    expanded = vim.fs.normalize(base .. "/" .. q)
+    if q:sub(-1) == "/" and expanded:sub(-1) ~= "/" then
+      expanded = expanded .. "/"
+    end
+  end
+  local slash_pos = expanded:match("^.*()/")
+  local dir, filter
+  if not slash_pos then
+    dir = expanded
+    filter = ""
+  elseif slash_pos == 1 then
+    dir = "/"
+    filter = expanded:sub(2)
+  elseif expanded:match("^%a:/$") or (slash_pos == 3 and expanded:match("^%a:/")) then
+    dir = expanded:sub(1, 3)
+    filter = expanded:sub(4)
+  else
+    dir = expanded:sub(1, slash_pos - 1)
+    filter = expanded:sub(slash_pos + 1)
+  end
+  return {
+    dir = dir,
+    filter = filter,
+    exists = vim.fn.isdirectory(dir) == 1,
+  }
+end
+
+--- List immediate children of `dir` (directories first with trailing '/'), capped at 2000.
+---@param dir string
+---@return table[]
+function M._list_dir_entries(dir)
+  local norm_dir = platform.normalize(dir)
+  local dirs, files = {}, {}
+  local iter = vim.fs.dir(norm_dir)
+  if iter then
+    local count = 0
+    for name, ftype in iter do
+      local abs = platform.join(norm_dir, name)
+      if ftype == "directory" then
+        dirs[#dirs + 1] = {
+          path = abs,
+          display = shorten_home(abs):gsub("/+$", "") .. "/",
+          is_dir = true,
+        }
+      elseif ftype == "file" or ftype == "link" then
+        if not is_ignored_file(name) then
+          files[#files + 1] = {
+            path = abs,
+            display = shorten_home(abs),
+            is_dir = false,
+          }
+        end
+      end
+      count = count + 1
+      if count >= 2000 then
+        break
+      end
+    end
+  end
+  table.sort(dirs, function(a, b) return a.display:lower() < b.display:lower() end)
+  table.sort(files, function(a, b) return a.display:lower() < b.display:lower() end)
+  for _, f in ipairs(files) do
+    dirs[#dirs + 1] = f
+  end
+  return dirs
+end
+
 -- ---------------------------------------------------------------------------
 -- Built-in Pickers
 -- ---------------------------------------------------------------------------
 function M.files(opts)
   opts = opts or {}
-  local cwd = opts.cwd or vim.fn.getcwd()
+  local cwd = platform.normalize(opts.cwd or vim.fn.getcwd())
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local cur_file = (vim.bo[cur_buf].buftype == "" and vim.api.nvim_buf_get_name(cur_buf)) or ""
+  local cur_dir = (cur_file ~= "" and vim.fn.fnamemodify(cur_file, ":h")) or nil
+  if cur_dir and cur_dir ~= "" and vim.fn.isdirectory(cur_dir) == 1 then
+    cur_dir = platform.normalize(cur_dir)
+    local rel = platform.relative_to(cur_dir, cwd)
+    if platform.path_key(cur_dir) == platform.path_key(cwd) or (rel ~= nil and rel ~= "") then
+      cur_dir = nil
+    end
+  else
+    cur_dir = nil
+  end
+
+  local dir_cache = {}
+  local base_items = {}
+  local seen = {}
+
+  local function append_item(abs_path, display)
+    local k = platform.path_key(abs_path)
+    if seen[k] then
+      return
+    end
+    seen[k] = true
+    base_items[#base_items + 1] = { path = abs_path, display = display }
+  end
+
+  local function merge_cur_dir()
+    if not cur_dir then
+      return
+    end
+    for _, rel in ipairs(lua_walk_files(cur_dir, 2000)) do
+      local abs = platform.join(cur_dir, rel)
+      append_item(abs, shorten_home(abs))
+    end
+  end
+
   local s = M.open({
     title = opts.title or "Files",
     items = {},
@@ -681,6 +887,32 @@ function M.files(opts)
     on_choices = opts.on_choices,
     on_cancel = opts.on_cancel,
     start_insert = opts.start_insert,
+    on_dir = function(st, entry)
+      set_prompt(st, entry.display)
+    end,
+    dynamic_query = function(st, query)
+      local pq = M._parse_path_query(query, cwd)
+      if pq then
+        if not pq.exists then
+          st.items = {}
+          st.filtered = {}
+          st.cursor = 1
+          render_results(st)
+          return
+        end
+        local ck = platform.path_key(pq.dir)
+        local entries = dir_cache[ck]
+        if not entries then
+          entries = M._list_dir_entries(pq.dir)
+          dir_cache[ck] = entries
+        end
+        st.items = entries
+        filter_items(st, entries, pq.filter)
+        return
+      end
+      st.items = base_items
+      filter_items(st, base_items, query)
+    end,
   })
 
   local cmd
@@ -696,22 +928,29 @@ function M.files(opts)
     vim.system(cmd, { cwd = cwd, text = true }, function(res)
       vim.schedule(function()
         if active ~= s then return end
-        local items = {}
         if res.code == 0 and res.stdout then
           for line in res.stdout:gmatch("[^\r\n]+") do
             if line ~= "" and not is_ignored_file(line) then
-              items[#items + 1] = line
+              append_item(platform.join(cwd, line), line)
             end
           end
         else
-          items = lua_walk_files(cwd)
+          for _, rel in ipairs(lua_walk_files(cwd)) do
+            append_item(platform.join(cwd, rel), rel)
+          end
         end
-        M.set_items(s, items)
+        merge_cur_dir()
+        s.loading = false
+        apply_filter(s, s.query)
       end)
     end)
   else
-    local items = lua_walk_files(cwd)
-    M.set_items(s, items)
+    for _, rel in ipairs(lua_walk_files(cwd)) do
+      append_item(platform.join(cwd, rel), rel)
+    end
+    merge_cur_dir()
+    s.loading = false
+    apply_filter(s, s.query)
   end
 end
 
@@ -1007,29 +1246,208 @@ function M.lsp_workspace_symbols()
   })
 end
 
-function M.commands()
-  local cmds = vim.api.nvim_get_commands({ builtin = true })
-  local items = {}
-  for name, info in pairs(cmds) do
-    local desc = info.definition or ""
-    if #desc > 50 then
-      desc = desc:sub(1, 50) .. "..."
+--- Recursive directory picker supporting ./, ../, ~/, /, C:/ dynamic completion (#39).
+---@param opts table|nil
+function M.directories(opts)
+  opts = opts or {}
+  local cwd = platform.normalize(opts.cwd or vim.fn.getcwd())
+  local base_dirs = { { path = cwd, display = "./", is_dir = true } }
+  local stack = { "" }
+  local limit = 2000
+  while #stack > 0 and #base_dirs < limit do
+    local rel_dir = table.remove(stack)
+    local abs_dir = rel_dir == "" and cwd or platform.join(cwd, rel_dir)
+    local iter = vim.fs.dir(abs_dir)
+    if iter then
+      for name, ftype in iter do
+        if ftype == "directory" and not ignore_dirs[name] then
+          local sub = rel_dir == "" and name or (rel_dir .. "/" .. name)
+          local abs = platform.join(cwd, sub)
+          base_dirs[#base_dirs + 1] = { path = abs, display = sub .. "/", is_dir = true }
+          stack[#stack + 1] = sub
+          if #base_dirs >= limit then
+            break
+          end
+        end
+      end
     end
-    items[#items + 1] = {
-      cmd = name,
-      display = desc ~= "" and string.format("%-24s %s", name, desc) or name,
-    }
   end
-  table.sort(items, function(a, b) return a.cmd < b.cmd end)
-  M.open({
-    title = "Commands",
-    items = items,
+  table.sort(base_dirs, function(a, b) return a.display:lower() < b.display:lower() end)
+
+  local dir_cache = {}
+  local s = M.open({
+    title = opts.title or "Directories (<CR>: 附加, <Tab>: 进入子目录)",
+    prompt_title = opts.prompt_title or "Directory",
+    items = base_dirs,
     preview = false,
+    start_insert = opts.start_insert ~= false,
+    on_choice = opts.on_choice,
+    on_cancel = opts.on_cancel,
+    dynamic_query = function(st, query)
+      local pq = M._parse_path_query(query, cwd)
+      if pq then
+        if not pq.exists then
+          st.items = {}
+          st.filtered = {}
+          st.cursor = 1
+          render_results(st)
+          return
+        end
+        local ck = platform.path_key(pq.dir)
+        local entries = dir_cache[ck]
+        if not entries then
+          local all = M._list_dir_entries(pq.dir)
+          entries = {}
+          for _, e in ipairs(all) do
+            if e.is_dir then
+              entries[#entries + 1] = e
+            end
+          end
+          dir_cache[ck] = entries
+        end
+        st.items = entries
+        filter_items(st, entries, pq.filter)
+        return
+      end
+      st.items = base_dirs
+      filter_items(st, base_dirs, query)
+    end,
+  })
+  -- Override <Tab> to drill into highlighted directory without losing <CR> confirm.
+  if s and s.prompt_buf and vim.api.nvim_buf_is_valid(s.prompt_buf) then
+    vim.keymap.set({ "i", "n" }, "<Tab>", function()
+      local item = s.filtered[s.cursor]
+      if type(item) == "table" and item.path then
+        local target = item.display
+        if not target:match("^[/~]") and not target:match("^%a:/") and not target:match("^%.%.?/") then
+          target = "./" .. target
+        end
+        set_prompt(s, target)
+      end
+    end, { buffer = s.prompt_buf, silent = true, nowait = true })
+  end
+  return s
+end
+
+--- Build Sublime-style command palette items (Inkstone SSOT + all Ex commands).
+---@return table[]
+function M._build_command_palette_items()
+  local items = {}
+  local seen = {}
+
+  local ok_sl, statusline = pcall(require, "inkstone.plugins.statusline")
+  if ok_sl and type(statusline.get_command_hints) == "function" then
+    local meta = statusline.get_command_hints()
+    for _, name in ipairs(meta.order or {}) do
+      local spec = meta.commands[name]
+      if spec then
+        seen[name] = true
+        for _, sub in ipairs(spec.subcommands or {}) do
+          local sname = tostring(sub[1] or "")
+          if sname ~= "!" then
+            local is_empty = (sname == "(空)")
+            local is_arg = sname:sub(1, 1) == "<" or sname:sub(1, 1) == "["
+            local exec = (is_empty or is_arg) and name or (name .. " " .. sname)
+            local needs_arg = is_arg or (sub.usage and sub.usage:find("[", 1, true) ~= nil and sname == "send")
+            local key_suffix = sub.key and ("  (" .. sub.key .. ")") or ""
+            local label = exec .. (needs_arg and " …" or "")
+            items[#items + 1] = {
+              cmd = exec,
+              exec = exec,
+              needs_arg = needs_arg,
+              display = string.format("[Inkstone] %-26s %s%s", label, tostring(sub[2] or spec.desc or ""), key_suffix),
+            }
+            if type(sub.sub) == "table" then
+              for _, l2 in ipairs(sub.sub) do
+                local l2name = tostring(l2[1] or "")
+                local l2_empty = (l2name == "(空)")
+                local l2_exec = l2_empty and (name .. " " .. sname) or (name .. " " .. sname .. " " .. l2name)
+                local l2_arg = (l2name == "init")
+                local l2_key = l2.key and ("  (" .. l2.key .. ")") or ""
+                if not l2_empty then
+                  items[#items + 1] = {
+                    cmd = l2_exec,
+                    exec = l2_exec,
+                    needs_arg = l2_arg,
+                    display = string.format("[Inkstone] %-26s %s%s", l2_exec .. (l2_arg and " …" or ""), tostring(l2[2] or ""), l2_key),
+                  }
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local user_cmds = vim.api.nvim_get_commands({})
+  local others = {}
+  local added = {}
+  for name, info in pairs(user_cmds) do
+    if not seen[name] then
+      added[name] = true
+      local desc = (info.definition or ""):gsub("\n", " ")
+      if #desc > 50 then
+        desc = desc:sub(1, 50) .. "..."
+      end
+      others[#others + 1] = {
+        cmd = name,
+        exec = name,
+        needs_arg = false,
+        display = desc ~= "" and string.format("[Cmd] %-24s %s", name, desc) or ("[Cmd] " .. name),
+      }
+    end
+  end
+  local ok_bc, builtins = pcall(vim.fn.getcompletion, "", "command")
+  if ok_bc and type(builtins) == "table" then
+    for _, name in ipairs(builtins) do
+      if not seen[name] and not added[name] and name:match("^[%a_][%w_]*$") then
+        added[name] = true
+        others[#others + 1] = {
+          cmd = name,
+          exec = name,
+          needs_arg = false,
+          display = "[Ex]  " .. name,
+        }
+      end
+    end
+  end
+  table.sort(others, function(a, b) return a.cmd < b.cmd end)
+  for _, o in ipairs(others) do
+    items[#items + 1] = o
+  end
+  return items
+end
+
+function M.command_palette()
+  local all_items = M._build_command_palette_items()
+  M.open({
+    title = "Command Palette",
+    prompt_title = "Command Palette",
+    items = all_items,
+    preview = false,
+    dynamic_query = function(st, query)
+      -- Allow typing commands with or without a leading ':'.
+      local clean = (query or ""):gsub("^%s*:+", "")
+      filter_items(st, all_items, clean)
+    end,
     on_choice = function(choice)
-      vim.cmd(choice.cmd)
+      if not choice or not choice.exec then
+        return
+      end
+      if choice.needs_arg then
+        vim.api.nvim_feedkeys(":" .. choice.exec .. " ", "n", false)
+      else
+        local ok, err = pcall(vim.cmd, choice.exec)
+        if not ok then
+          vim.notify("[Command Palette] " .. tostring(err), vim.log.levels.ERROR)
+        end
+      end
     end,
   })
 end
+
+M.commands = M.command_palette
 
 function M.keymaps()
   local items = {}
@@ -1132,41 +1550,12 @@ function M.locations(title, locations)
   })
 end
 
-local subcommands = {
-  files = M.files,
-  grep = M.live_grep,
-  buffers = M.buffers,
-  recent = M.recent,
-  diagnostics = M.diagnostics,
-  symbols = M.lsp_symbols,
-  workspace_symbols = M.lsp_workspace_symbols,
-  commands = M.commands,
-  keymaps = M.keymaps,
-  help = M.help,
-  resume = M.resume,
-}
-
 function M.setup()
-  vim.api.nvim_create_user_command("Picker", function(args)
-    local name = args.args ~= "" and args.args or "files"
-    local fn = subcommands[name]
-    if fn then
-      fn()
-    else
-      vim.notify("Unknown picker: " .. name, vim.log.levels.WARN)
-    end
-  end, {
-    nargs = "?",
-    complete = function()
-      local keys = vim.tbl_keys(subcommands)
-      table.sort(keys)
-      return keys
-    end,
-    desc = "Open floating fuzzy picker",
-  })
-
   local map = vim.keymap.set
   map("n", "<C-p>", M.files, { desc = "Picker: find files" })
+  map("n", "<C-S-p>", M.command_palette, { desc = "Picker: command palette" })
+  map("n", "<C-S-P>", M.command_palette, { desc = "Picker: command palette" })
+  map("n", "<leader>:", M.command_palette, { desc = "Picker: command palette" })
   map("n", "<leader>ff", M.files, { desc = "Picker: find files" })
   map("n", "<leader>fg", M.live_grep, { desc = "Picker: live grep" })
   map("n", "<leader>fb", M.buffers, { desc = "Picker: buffers" })

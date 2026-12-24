@@ -109,29 +109,49 @@ local function pick_session(prompt, cb)
 end
 
 function M.setup()
-  vim.api.nvim_create_user_command("SessionSave", function(args)
-    M.save(args.args ~= "" and args.args or nil)
-  end, { nargs = "?", desc = "Save current session" })
-
-  vim.api.nvim_create_user_command("SessionLoad", function(args)
-    if args.args ~= "" then
-      M.load(args.args)
+  local session_subcmds = { "save", "load", "restore", "delete" }
+  vim.api.nvim_create_user_command("Session", function(args)
+    local raw = vim.trim(args.args or "")
+    local sub, name = raw:match("^(%S+)%s*(.*)$")
+    sub = sub or "load"
+    name = vim.trim(name or "")
+    if sub == "save" then
+      M.save(name ~= "" and name or nil)
+    elseif sub == "load" then
+      if name ~= "" then
+        M.load(name)
+      else
+        pick_session("Load session", M.load)
+      end
+    elseif sub == "restore" then
+      M.load(M.cwd_session_name())
+    elseif sub == "delete" then
+      if name ~= "" then
+        M.delete(name)
+      else
+        pick_session("Delete session", M.delete)
+      end
     else
-      pick_session("Load session", M.load)
+      vim.notify("Usage: :Session <save|load|restore|delete> [name]", vim.log.levels.WARN)
     end
-  end, { nargs = "?", complete = function() return M.list() end, desc = "Load a saved session" })
-
-  vim.api.nvim_create_user_command("SessionRestore", function()
-    M.load(M.cwd_session_name())
-  end, { desc = "Restore session for current directory" })
-
-  vim.api.nvim_create_user_command("SessionDelete", function(args)
-    if args.args ~= "" then
-      M.delete(args.args)
-    else
-      pick_session("Delete session", M.delete)
-    end
-  end, { nargs = "?", complete = function() return M.list() end, desc = "Delete a saved session" })
+  end, {
+    nargs = "*",
+    complete = function(arg_lead, cmd_line)
+      local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
+      if #words <= 1 or (#words == 2 and arg_lead ~= "") then
+        return vim.tbl_filter(function(s)
+          return s:sub(1, #arg_lead) == arg_lead
+        end, session_subcmds)
+      end
+      if words[2] == "load" or words[2] == "delete" then
+        return vim.tbl_filter(function(s)
+          return s:sub(1, #arg_lead) == arg_lead
+        end, M.list())
+      end
+      return {}
+    end,
+    desc = "Manage sessions (:Session <save|load|restore|delete> [name])",
+  })
 
   vim.keymap.set("n", "<leader>ss", function() M.save() end, { desc = "Session: save cwd session" })
   vim.keymap.set("n", "<leader>sl", function() pick_session("Load session", M.load) end, { desc = "Session: load" })

@@ -179,10 +179,485 @@ local function ai_segment(bufnr)
   return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
 end
 
+local context_providers = {
+  inkstone_agent_term = function(_, mode)
+    local ok_at, agent_term = pcall(require, "inkstone.plugins.agent_term")
+    if ok_at and type(agent_term.statusline_hints) == "function" then
+      return agent_term.statusline_hints(mode)
+    end
+    return { label = "InkstoneDev", hints = { { "<C-h>", "回代码" }, { "<M-q>", "隐藏" } } }
+  end,
+  inkstone_explorer = {
+    label = "Explorer",
+    hints = {
+      { "<CR>/l", "打开" },
+      { "h", "收起" },
+      { "v/s", "分屏" },
+      { "a", "新建" },
+      { "r", "重命名" },
+      { "d", "删除" },
+      { ".", "隐藏文件" },
+      { "R", "刷新" },
+      { "<C-l>", "回代码" },
+      { "q", "关闭" },
+    },
+  },
+  inkstone_dir = {
+    label = "Dir",
+    hints = {
+      { "<CR>/l", "展开/打开" },
+      { "g<CR>", "进目录" },
+      { "-", "上级" },
+      { "v/s", "分屏" },
+      { "a", "新建" },
+      { "r", "重命名" },
+      { "d", "删除" },
+      { ".", "隐藏" },
+      { "R", "刷新" },
+    },
+  },
+  inkstone_outline = {
+    label = "Outline",
+    hints = {
+      { "<CR>", "跳转" },
+      { "o", "预览" },
+      { "<Space>", "折叠" },
+      { "<C-h>", "回代码" },
+      { "R", "刷新" },
+      { "q", "关闭" },
+    },
+  },
+  inkstone_git = {
+    label = "Git",
+    hints = {
+      { "s", "暂存" },
+      { "u", "取消暂存" },
+      { "d", "差异" },
+      { "c", "提交" },
+      { "R", "刷新" },
+      { "q", "关闭" },
+    },
+  },
+  inkstone_blame = {
+    label = "Blame",
+    hints = {
+      { "j/k", "浏览" },
+      { "<C-f>/<C-b>", "翻页" },
+      { "q", "关闭" },
+    },
+  },
+  inkstone_ai_sessions = {
+    label = "AI Sessions",
+    hints = {
+      { "<CR>", "切换" },
+      { "r", "命名" },
+      { "/", "搜索" },
+      { "N", "新建" },
+      { "f", "分叉" },
+      { "L", "导入" },
+      { "d/D", "删除" },
+      { "q", "返回" },
+    },
+  },
+  inkstone_ai_files = {
+    label = "AI Files",
+    hints = {
+      { "<CR>", "跳转" },
+      { "q", "返回" },
+    },
+  },
+  inkstone_ai_context = {
+    label = "AI Context",
+    hints = {
+      { "<Space>/<CR>", "勾选" },
+      { "A", "全选" },
+      { "b/d/s/r/D/t", "快选" },
+      { "c", "清空" },
+      { "q", "返回" },
+    },
+  },
+  inkstone_help = {
+    label = "Help",
+    hints = {
+      { "j/k", "滚动" },
+      { "<C-f>/<C-b>", "翻页" },
+      { "q", "关闭" },
+    },
+  },
+  qf = {
+    label = "Quickfix",
+    hints = {
+      { "<CR>", "跳转" },
+      { "j/k", "浏览" },
+      { "q", "关闭" },
+    },
+  },
+  help = {
+    label = "Help",
+    hints = {
+      { "<C-]>", "跳转" },
+      { "<C-o>", "返回" },
+      { "<C-f>/<C-b>", "翻页" },
+      { "q", "关闭" },
+    },
+  },
+  man = {
+    label = "Man",
+    hints = {
+      { "<C-f>/<C-b>", "翻页" },
+      { "q", "关闭" },
+    },
+  },
+  lspinfo = {
+    label = "LSP Info",
+    hints = {
+      { "<C-f>/<C-b>", "翻页" },
+      { "q", "关闭" },
+    },
+  },
+}
+
+--- Register a pure-memory contextual shortcut hint provider for a filetype.
+---@param ft string
+---@param provider table|function
+function M.register_context(ft, provider)
+  if type(ft) == "string" and ft ~= "" and (type(provider) == "table" or type(provider) == "function") then
+    context_providers[ft] = provider
+  end
+end
+
+local function esc_stl(str)
+  return tostring(str or ""):gsub("%%", "%%%%")
+end
+
+local function resolve_context_spec(bufnr, mode)
+  local bspec = vim.b[bufnr].inkstone_status_hints
+  if type(bspec) == "function" then
+    local ok, res = pcall(bspec, bufnr, mode)
+    if ok and type(res) == "table" then
+      return res
+    end
+  elseif type(bspec) == "table" then
+    return bspec
+  end
+  local ft = vim.bo[bufnr].filetype
+  local provider = ft ~= "" and context_providers[ft] or nil
+  if type(provider) == "function" then
+    local ok, res = pcall(provider, bufnr, mode)
+    if ok and type(res) == "table" then
+      return res
+    end
+  elseif type(provider) == "table" then
+    return provider
+  end
+  return nil
+end
+
+local function render_context_statusline(info, spec, mode)
+  local label = tostring(spec.label or "Inkstone")
+  local label_hl = spec.hl or "InkstoneAiBadge"
+  local lead = mode:sub(1, 1)
+  local list
+  if lead == "t" then
+    list = spec.terminal or spec.hints
+  elseif lead == "i" then
+    list = spec.insert or spec.hints
+  else
+    list = spec.normal or spec.hints
+  end
+
+  local avail = vim.o.columns - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - 14
+  local used = 0
+  local hint_parts = {}
+  for _, h in ipairs(list or {}) do
+    local key = tostring(h[1] or "")
+    local desc = tostring(h[2] or "")
+    local item_w = vim.fn.strdisplaywidth(key) + 1 + vim.fn.strdisplaywidth(desc)
+    local sep_w = #hint_parts > 0 and 3 or 0
+    if (#hint_parts == 0 and avail > 8) or (used + sep_w + item_w <= avail) then
+      hint_parts[#hint_parts + 1] = "%#InkstoneStatusKey#" .. esc_stl(key) .. "%#InkstoneStatusMuted# " .. esc_stl(desc)
+      used = used + sep_w + item_w
+    else
+      break
+    end
+  end
+
+  local left = table.concat({
+    "%#" .. info[2] .. "# " .. info[1] .. " ",
+    "%#" .. label_hl .. "# " .. esc_stl(label) .. " %#StatusLine#",
+  })
+  local right_hints = #hint_parts > 0
+    and (" " .. table.concat(hint_parts, "%#InkstoneStatusMuted# · ") .. " ")
+    or ""
+  local right = table.concat({
+    right_hints,
+    "%#" .. info[2] .. "# %p%% ",
+  })
+  return left .. "%=" .. right
+end
+
+local cmd_order = {
+  "InkstoneDev",
+  "InkstoneFeedback",
+  "InkstoneNote",
+  "InkstoneReload",
+  "AI",
+  "Org",
+  "Lsp",
+  "Session",
+  "Git",
+}
+
+local cmd_hints = {
+  InkstoneDev = {
+    category = "Inkstone 元命令",
+    sig = ":InkstoneDev[!] [sub|<id>]",
+    desc = "右侧保活 agy 开发抽屉（支持选区范围）",
+    subcommands = {
+      { "(空)", "开关/续聊", default = true },
+      { "new", "新建会话" },
+      { "sessions", "选历史会话" },
+      { "send", "发文本或选区", usage = "send [text]" },
+      { "<id>", "接管指定会话" },
+      { "!", "强制重启" },
+    },
+  },
+  InkstoneFeedback = {
+    category = "Inkstone 元命令",
+    sig = ":InkstoneFeedback[!] [sub]",
+    desc = "体验反馈、AI 自诊与 FEEDBACK.md 面板",
+    subcommands = {
+      { "(空)", "打开反馈面板", default = true },
+      { "analyze", "AI自我诊断" },
+      { "clear", "清空遥测与笔记", usage = "clear (加!全清)" },
+    },
+  },
+  InkstoneNote = {
+    category = "Inkstone 元命令",
+    sig = ":InkstoneNote [text]",
+    desc = "快速记录体验痛点或改进想法",
+    subcommands = {
+      { "(空)", "弹窗输入笔记", default = true },
+      { "[text]", "直接记录体验笔记" },
+    },
+  },
+  InkstoneReload = {
+    category = "Inkstone 元命令",
+    sig = ":InkstoneReload [module]",
+    desc = "热重载模块与主题（保活 agy 抽屉）",
+    subcommands = {
+      { "(空)", "热重载全部模块与主题", default = true },
+      { "[module]", "重载指定模块" },
+    },
+  },
+  AI = {
+    category = "AI (ACP)",
+    sig = ":AI[!] [sub] [args]",
+    desc = "ACP 代码分析、多轮对话与模型管理",
+    subcommands = {
+      { "status", "状态与配额", default = true, key = "<leader>as" },
+      { "clear", "清当前诊断", usage = "clear (加!清忽略指纹)", key = "<leader>ax" },
+      { "cancel", "取消在途请求" },
+      { "restart", "重启ACP" },
+      { "model", "切换模型", usage = "model [query]", key = "<leader>am" },
+      { "chat", "多轮对话", usage = "chat [question]", key = "<leader>ac" },
+      { "context", "Context Tray" },
+      { "review", "深度审查", usage = "review [focus]", key = "<leader>aA" },
+      { "diff", "审查Git Diff", usage = "diff [focus]", key = "<leader>aD" },
+    },
+  },
+  Org = {
+    category = "Org 与写作",
+    sig = ":Org [sub] [args]",
+    desc = "任务仪表盘、捕获、日志、计时、周报与同步",
+    subcommands = {
+      { "agenda", "仪表盘", usage = "agenda [filter]", default = true, key = "<leader>na" },
+      { "capture", "快速捕获", usage = "capture [text]", key = "<leader>nc" },
+      { "journal", "工作日志", usage = "journal [±天]", key = "<leader>nj" },
+      {
+        "report",
+        "AI周/日报",
+        sub = {
+          { "weekly", "生成周报", default = true, key = "<leader>nw" },
+          { "daily", "生成日报" },
+        },
+      },
+      {
+        "clock",
+        "任务计时",
+        sub = {
+          { "report", "耗时统计", default = true },
+          { "in", "开始计时", key = "<leader>ni" },
+          { "out", "结束计时", key = "<leader>no" },
+        },
+      },
+      {
+        "sync",
+        "Git同步",
+        sub = {
+          { "(空)", "立即双向同步", default = true, key = "<leader>ns" },
+          { "init", "初始化远端 [url]" },
+          { "status", "同步状态" },
+        },
+      },
+      { "help", "速查卡", key = "<leader>n?" },
+    },
+  },
+  Lsp = {
+    category = "开发、Git 与会话",
+    sig = ":Lsp [sub]",
+    desc = "查看或重启当前语言服务器",
+    subcommands = {
+      { "info", "客户端与服务状态", default = true },
+      { "restart", "重启当前LSP" },
+    },
+  },
+  Session = {
+    category = "开发、Git 与会话",
+    sig = ":Session [sub] [name]",
+    desc = "保存、加载、恢复与删除工作区会话",
+    subcommands = {
+      { "load", "加载会话", usage = "load [name]", default = true, key = "<leader>sl" },
+      { "save", "保存会话", usage = "save [name]", key = "<leader>ss" },
+      { "restore", "恢复cwd会话", key = "<leader>sr" },
+      { "delete", "删除会话", usage = "delete [name]", key = "<leader>sd" },
+    },
+  },
+  Git = {
+    category = "开发、Git 与会话",
+    sig = ":Git [args...]",
+    desc = "Git 状态面板或透传 git 子命令",
+    subcommands = {
+      { "(空)", "状态面板", default = true, key = "<leader>gg" },
+      { "<args>", "执行git子命令" },
+    },
+  },
+}
+
+--- Register live subcommand hints for a `:` user command.
+---@param name string
+---@param spec table  { subcommands = { { name, desc, usage?, default?, sub? }, ... }, category?, sig?, desc? }
+function M.register_command_hints(name, spec)
+  if type(name) == "string" and name ~= "" and type(spec) == "table" and type(spec.subcommands) == "table" then
+    cmd_hints[name] = spec
+    if not vim.tbl_contains(cmd_order, name) then
+      cmd_order[#cmd_order + 1] = name
+    end
+  end
+end
+
+--- Return a deep copy of registered command metadata & ordering (SSOT for Commands Cheat Sheet).
+---@return table { order = string[], commands = table<string, table> }
+function M.get_command_hints()
+  return {
+    order = vim.deepcopy(cmd_order),
+    commands = vim.deepcopy(cmd_hints),
+  }
+end
+
+local function cmd_entries_to_pairs(list)
+  local out = {}
+  for _, e in ipairs(list or {}) do
+    local key = tostring(e[1] or "")
+    if e.default == true then
+      key = (key == "(空)") and "(默认)" or (key .. "(默认)")
+    end
+    out[#out + 1] = { key, e[2] }
+  end
+  return out
+end
+
+local function filter_cmd_prefix(list, prefix)
+  local p = tostring(prefix or ""):lower()
+  if p == "" then
+    return list
+  end
+  local matched = {}
+  for _, e in ipairs(list or {}) do
+    local name = tostring(e[1] or "")
+    local first = name:sub(1, 1)
+    if first ~= "(" and first ~= "<" and first ~= "[" and first ~= "!" then
+      if name:lower():sub(1, #p) == p then
+        matched[#matched + 1] = e
+      end
+    end
+  end
+  return #matched > 0 and matched or list
+end
+
+local function find_cmd_entry(list, token)
+  local low = tostring(token or ""):lower()
+  for _, e in ipairs(list or {}) do
+    if tostring(e[1] or ""):lower() == low then
+      return e
+    end
+  end
+  return nil
+end
+
+function M._cmdline_context_spec(cmdline)
+  if type(cmdline) ~= "string" or cmdline == "" then
+    return nil
+  end
+  local cmd_name, bang, rest = cmdline:match("^[%s%d%.,%$%%'<>%+%-]*([A-Z][%w_]*)(!?)(.*)$")
+  if not cmd_name then
+    return nil
+  end
+  local spec = cmd_hints[cmd_name]
+  if not spec or type(spec.subcommands) ~= "table" then
+    return nil
+  end
+
+  local has_space = rest:match("%s+$") ~= nil
+  local trimmed = vim.trim(rest)
+  local tokens = trimmed ~= "" and vim.split(trimmed, "%s+", { trimempty = true }) or {}
+  local base_label = ":" .. cmd_name .. (bang ~= "" and "!" or "")
+
+  if #tokens == 0 then
+    return { label = base_label, hints = cmd_entries_to_pairs(spec.subcommands) }
+  end
+  if #tokens == 1 and not has_space then
+    return { label = base_label, hints = cmd_entries_to_pairs(filter_cmd_prefix(spec.subcommands, tokens[1])) }
+  end
+
+  local sub1 = find_cmd_entry(spec.subcommands, tokens[1])
+  if sub1 then
+    if type(sub1.sub) == "table" and #sub1.sub > 0 then
+      local label2 = ":" .. cmd_name .. " " .. sub1[1]
+      if #tokens == 1 then
+        return { label = label2, hints = cmd_entries_to_pairs(sub1.sub) }
+      end
+      if #tokens == 2 and not has_space then
+        return { label = label2, hints = cmd_entries_to_pairs(filter_cmd_prefix(sub1.sub, tokens[2])) }
+      end
+      local sub2 = find_cmd_entry(sub1.sub, tokens[2])
+      if sub2 then
+        return { label = label2 .. " " .. sub2[1], hints = { { sub2.usage or sub2[1], sub2[2] } } }
+      end
+      return { label = label2, hints = cmd_entries_to_pairs(sub1.sub) }
+    end
+    return { label = ":" .. cmd_name .. " " .. sub1[1], hints = { { sub1.usage or sub1[1], sub1[2] } } }
+  end
+
+  return { label = ":" .. cmd_name, hints = cmd_entries_to_pairs(spec.subcommands) }
+end
+
 function M.render()
   local bufnr = vim.api.nvim_get_current_buf()
   local m = vim.api.nvim_get_mode().mode
   local info = mode_map[m] or mode_map[m:sub(1, 1)] or { m:upper(), "InkstoneStatusNormal" }
+
+  if m:sub(1, 1) == "c" and vim.fn.getcmdtype() == ":" then
+    local cmd_spec = M._cmdline_context_spec(vim.fn.getcmdline())
+    if cmd_spec then
+      return render_context_statusline(info, cmd_spec, m)
+    end
+  end
+
+  local ctx_spec = resolve_context_spec(bufnr, m)
+  if ctx_spec then
+    return render_context_statusline(info, ctx_spec, m)
+  end
 
   local left = table.concat({
     "%#" .. info[2] .. "# " .. info[1] .. " ",
@@ -216,6 +691,20 @@ function M.setup()
     group = group,
     callback = function(ev)
       refresh_branch(ev.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "CmdlineEnter", "CmdlineChanged" }, {
+    group = group,
+    callback = function()
+      if vim.fn.getcmdtype() == ":" then
+        pcall(vim.cmd, "redrawstatus")
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("CmdlineLeave", {
+    group = group,
+    callback = function()
+      pcall(vim.cmd, "redrawstatus")
     end,
   })
   refresh_branch(vim.api.nvim_get_current_buf())

@@ -10,8 +10,23 @@ _G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
   job_id = nil,
   conv_id = nil,
   cwd = nil,
+  follow = true,
+  in_term_mode = false,
+  anchor_offset = 0,
+  anchor_col = 0,
+  anchor_lnum = nil,
+  last_topline = 1,
 }
 local term_state = _G._inkstone_agent_term_state
+if term_state.follow == nil then
+  term_state.follow = true
+end
+term_state.in_term_mode = term_state.in_term_mode == true
+term_state.anchor_offset = tonumber(term_state.anchor_offset) or 0
+term_state.anchor_col = tonumber(term_state.anchor_col) or 0
+term_state.last_topline = tonumber(term_state.last_topline) or 1
+local snap_pending = false
+local internal_snap = false
 
 local function resolve_realpath(p)
   if not p or p == "" then
@@ -117,18 +132,197 @@ local function is_buf_valid()
   return term_state.buf ~= nil and vim.api.nvim_buf_is_valid(term_state.buf)
 end
 
+local function snap_to_bottom()
+  if not is_buf_valid() or not is_win_open() then
+    return
+  end
+  local last = math.max(1, vim.api.nvim_buf_line_count(term_state.buf))
+  local offset = tonumber(term_state.anchor_offset) or 0
+  local target_lnum = math.max(1, last - offset)
+  local line = vim.api.nvim_buf_get_lines(term_state.buf, target_lnum - 1, target_lnum, false)[1] or ""
+  local target_col = math.min(tonumber(term_state.anchor_col) or 0, math.max(0, #line - 1))
+
+  internal_snap = true
+  pcall(function()
+    term_state.anchor_lnum = target_lnum
+    vim.api.nvim_win_call(term_state.win, function()
+      local win_h = vim.api.nvim_win_get_height(0)
+      local next_top = math.max(1, last - win_h + 1)
+      vim.fn.winrestview({
+        lnum = target_lnum,
+        col = target_col,
+        topline = next_top,
+      })
+      term_state.last_topline = vim.fn.line("w0")
+    end)
+  end)
+  internal_snap = false
+end
+
+local function can_auto_snap()
+  if not term_state.follow or not is_win_open() or not is_buf_valid() then
+    return false
+  end
+  if vim.api.nvim_get_current_win() ~= term_state.win then
+    return true
+  end
+  return (not term_state.in_term_mode) and vim.fn.mode(1):sub(1, 1) == "n"
+end
+
+local function schedule_snap_to_bottom()
+  if snap_pending then
+    return
+  end
+  snap_pending = true
+  -- Throttle: collapse SIGWINCH / TUI redraw bursts into a single snap.
+  local t = term_state.snap_timer
+  if not t or t:is_closing() then
+    t = vim.uv.new_timer()
+    term_state.snap_timer = t
+  end
+  t:stop()
+  t:start(35, 0, vim.schedule_wrap(function()
+    snap_pending = false
+    if can_auto_snap() then
+      snap_to_bottom()
+    end
+  end))
+end
+
+local function is_viewport_at_bottom(win, buf)
+  local at_bottom = true
+  pcall(vim.api.nvim_win_call, win, function()
+    local last = math.max(1, vim.api.nvim_buf_line_count(buf))
+    local win_h = vim.api.nvim_win_get_height(0)
+    local top = vim.fn.line("w0")
+    local max_top = math.max(1, last - win_h + 1)
+    at_bottom = top >= (max_top - 1)
+  end)
+  return at_bottom
+end
+
+local function record_input_anchor(buf)
+  if not is_win_open() or vim.api.nvim_get_current_win() ~= term_state.win then
+    return
+  end
+  local last = math.max(1, vim.api.nvim_buf_line_count(buf))
+  local pos = vim.api.nvim_win_get_cursor(term_state.win)
+  if is_viewport_at_bottom(term_state.win, buf) then
+    term_state.anchor_offset = math.max(0, last - pos[1])
+    term_state.anchor_col = pos[2]
+    term_state.anchor_lnum = pos[1]
+    pcall(vim.api.nvim_win_call, term_state.win, function()
+      term_state.last_topline = vim.fn.line("w0")
+    end)
+    term_state.follow = true
+  end
+end
+
 local function setup_term_buf(buf)
   vim.bo[buf].buflisted = false
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "inkstone_agent_term"
   local o = { buffer = buf, silent = true, nowait = true }
-  vim.keymap.set("t", "<C-h>", [[<C-\><C-n><C-w>h]], o)
+  vim.keymap.set("t", "<C-h>", function()
+    local keys = vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true)
+    vim.api.nvim_feedkeys(keys, "nx", false)
+    term_state.in_term_mode = false
+    record_input_anchor(buf)
+    term_state.follow = true
+    snap_to_bottom()
+    pcall(vim.cmd, "wincmd h")
+  end, o)
   vim.keymap.set("t", "<M-q>", function()
     vim.cmd("stopinsert")
     M.hide()
   end, o)
   vim.keymap.set("n", "q", M.hide, o)
   vim.keymap.set("n", "<M-q>", M.hide, o)
+
+  local fgrp = vim.api.nvim_create_augroup("InkstoneAgentTermFollow", { clear = true })
+  vim.api.nvim_create_autocmd("TermEnter", {
+    group = fgrp,
+    buffer = buf,
+    callback = function()
+      term_state.in_term_mode = true
+      term_state.follow = true
+    end,
+  })
+  vim.api.nvim_create_autocmd("TermLeave", {
+    group = fgrp,
+    buffer = buf,
+    callback = function()
+      term_state.in_term_mode = false
+      record_input_anchor(buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = fgrp,
+    buffer = buf,
+    callback = function()
+      if internal_snap or term_state.in_term_mode then
+        return
+      end
+      if not is_win_open() or vim.api.nvim_get_current_win() ~= term_state.win then
+        return
+      end
+      local last = math.max(1, vim.api.nvim_buf_line_count(buf))
+      local pos = vim.api.nvim_win_get_cursor(term_state.win)
+      local cur_top = 1
+      pcall(vim.api.nvim_win_call, term_state.win, function()
+        cur_top = vim.fn.line("w0")
+      end)
+      local anchor_row = math.max(1, last - (tonumber(term_state.anchor_offset) or 0))
+      local prev_lnum = term_state.anchor_lnum or anchor_row
+      local prev_top = term_state.last_topline or cur_top
+      local shrank = last < (term_state.last_line_count or last)
+      term_state.last_line_count = last
+      if shrank and is_viewport_at_bottom(term_state.win, buf) then
+        -- Buffer reflowed shorter (e.g. widened drawer): keep following.
+        term_state.follow = true
+        term_state.anchor_lnum = pos[1]
+        term_state.last_topline = cur_top
+      elseif pos[1] < prev_lnum or cur_top < prev_top then
+        term_state.follow = false
+      elseif pos[1] >= anchor_row or is_viewport_at_bottom(term_state.win, buf) then
+        term_state.follow = true
+        term_state.anchor_lnum = pos[1]
+        term_state.anchor_col = pos[2]
+        term_state.last_topline = cur_top
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinLeave", {
+    group = fgrp,
+    buffer = buf,
+    callback = function()
+      if is_win_open() and vim.api.nvim_get_current_win() == term_state.win then
+        if term_state.in_term_mode or (term_state.follow and is_viewport_at_bottom(term_state.win, buf)) then
+          term_state.follow = true
+          snap_to_bottom()
+        elseif not is_viewport_at_bottom(term_state.win, buf) then
+          term_state.follow = false
+        end
+      end
+    end,
+  })
+
+  if vim.b[buf].inkstone_follow_attached ~= true then
+    vim.b[buf].inkstone_follow_attached = true
+    vim.api.nvim_buf_attach(buf, false, {
+      on_lines = function()
+        if buf ~= term_state.buf then
+          return true
+        end
+        if snap_pending or not term_state.follow then
+          return
+        end
+        if can_auto_snap() then
+          schedule_snap_to_bottom()
+        end
+      end,
+    })
+  end
 end
 
 local function apply_win_opts(win)
@@ -182,12 +376,30 @@ function M.hide()
   term_state.win = nil
 end
 
-function M.stop()
+function M.stop(opts)
+  opts = opts or {}
   local jid = term_state.job_id
   term_state.job_id = nil
+  if term_state.snap_timer and not term_state.snap_timer:is_closing() then
+    term_state.snap_timer:stop()
+    term_state.snap_timer:close()
+  end
+  term_state.snap_timer = nil
+  snap_pending = false
   if jid and jid > 0 then
-    pcall(vim.fn.jobstop, jid)
-    pcall(vim.fn.jobwait, { jid }, 250)
+    if opts.force then
+      local ok, pid = pcall(vim.fn.jobpid, jid)
+      if ok and pid and pid > 0 then
+        if not platform.is_win then
+          pcall(vim.uv.kill, -pid, "sigkill")
+        end
+        pcall(vim.uv.kill, pid, "sigkill")
+      end
+      pcall(vim.fn.jobstop, jid)
+    else
+      pcall(vim.fn.jobstop, jid)
+      pcall(vim.fn.jobwait, { jid }, 250)
+    end
   end
   M.hide()
   if is_buf_valid() then
@@ -217,6 +429,9 @@ function M.open(opts)
       end
     else
       open_right_split(term_state.buf, enter)
+      if term_state.follow ~= false then
+        snap_to_bottom()
+      end
       if enter and #vim.api.nvim_list_uis() > 0 then
         pcall(vim.cmd, "startinsert")
       end
@@ -244,7 +459,12 @@ function M.open(opts)
     pass_flags = opts.pass_flags,
   })
   local buf = vim.api.nvim_create_buf(false, true)
-  setup_term_buf(buf)
+  term_state.follow = true
+  term_state.in_term_mode = false
+  term_state.anchor_offset = 0
+  term_state.anchor_col = 0
+  term_state.anchor_lnum = nil
+  term_state.last_topline = 1
 
   local prev_win = vim.api.nvim_get_current_win()
   local win
@@ -274,6 +494,7 @@ function M.open(opts)
   term_state.job_id = jid
   term_state.conv_id = want_conv
   term_state.cwd = cwd
+  setup_term_buf(buf)
 
   if old_buf and old_buf ~= buf and vim.api.nvim_buf_is_valid(old_buf) then
     pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
@@ -447,53 +668,98 @@ function M.pick_session()
   )
 end
 
+function M.statusline_hints(mode)
+  local label = "InkstoneDev"
+  if term_state.conv_id and term_state.conv_id ~= "" then
+    label = label .. "(" .. term_state.conv_id:sub(1, 8) .. ")"
+  end
+  local is_term = type(mode) == "string" and mode:sub(1, 1) == "t"
+  local hints
+  if is_term then
+    hints = {
+      { "<C-h>", "回代码" },
+      { "<M-q>", "隐藏" },
+      { "<C-\\><C-n>", "滚屏" },
+    }
+  else
+    hints = {
+      { "i", "输入" },
+      { "<C-h>", "回代码" },
+      { "q/<M-q>", "隐藏" },
+    }
+  end
+  if vim.o.columns >= 90 then
+    hints[#hints + 1] = { ":InkstoneReload", "热重载" }
+  end
+  return { label = label, hints = hints }
+end
+
 function M.setup()
+  -- Re-attach buffer keymaps and follow hooks when hot-reloading over a live drawer.
+  if is_buf_valid() then
+    setup_term_buf(term_state.buf)
+  end
+
   local group = vim.api.nvim_create_augroup("InkstoneAgentTerm", { clear = true })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      M.stop()
+      M.stop({ force = true })
     end,
   })
 
   -- Command-only interface (no global <leader> bindings per user preference).
   vim.api.nvim_create_user_command("InkstoneDev", function(args)
-    local cid = vim.trim(args.args or "")
-    if cid ~= "" then
-      M.open({ conv_id = cid, mode = "resume", force_restart = args.bang or (cid ~= term_state.conv_id) })
-    elseif args.bang then
-      M.open({ force_restart = true })
-    else
-      M.toggle()
-    end
-  end, { bang = true, nargs = "?", desc = "Toggle embedded agy dev drawer (:InkstoneDev [conv-id])" })
-
-  vim.api.nvim_create_user_command("InkstoneDevNew", function()
-    M.open({ mode = "new", force_restart = true })
-  end, { desc = "Start a fresh agy conversation in the dev drawer" })
-
-  vim.api.nvim_create_user_command("InkstoneDevSessions", function()
-    M.pick_session()
-  end, { desc = "Pick and resume a saved agy conversation" })
-
-  vim.api.nvim_create_user_command("InkstoneDevSend", function(args)
-    if args.args ~= "" then
-      if args.range > 0 then
-        local ref = string.format(
-          "@%s:L%d-L%d ",
-          platform.relative_to(vim.api.nvim_buf_get_name(0), term_state.cwd or default_cwd())
-            or vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"),
-          args.line1,
-          args.line2
-        )
-        M.send_text(ref .. args.args)
+    local raw = vim.trim(args.args or "")
+    if raw == "" then
+      if args.bang then
+        M.open({ force_restart = true })
       else
-        M.send_text(args.args)
+        M.toggle()
+      end
+      return
+    end
+    local sub, rest = raw:match("^(%S+)%s*(.*)$")
+    rest = vim.trim(rest or "")
+    if sub == "new" then
+      M.open({ mode = "new", force_restart = true })
+    elseif sub == "sessions" then
+      M.pick_session()
+    elseif sub == "send" then
+      if rest ~= "" then
+        if args.range > 0 then
+          local ref = string.format(
+            "@%s:L%d-L%d ",
+            platform.relative_to(vim.api.nvim_buf_get_name(0), term_state.cwd or default_cwd())
+              or vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"),
+            args.line1,
+            args.line2
+          )
+          M.send_text(ref .. rest)
+        else
+          M.send_text(rest)
+        end
+      else
+        M.send_selection(args.range > 0)
       end
     else
-      M.send_selection(args.range > 0)
+      M.open({ conv_id = sub, mode = "resume", force_restart = args.bang or (sub ~= term_state.conv_id) })
     end
-  end, { range = true, nargs = "*", desc = "Send text or line/range reference to agy dev drawer" })
+  end, {
+    bang = true,
+    range = true,
+    nargs = "*",
+    complete = function(arg_lead, cmd_line)
+      local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
+      if #words <= 1 or (#words == 2 and arg_lead ~= "") then
+        return vim.tbl_filter(function(s)
+          return s:sub(1, #arg_lead) == arg_lead
+        end, { "new", "sessions", "send" })
+      end
+      return {}
+    end,
+    desc = "Embedded agy dev drawer (:InkstoneDev [new|sessions|send|<conv-id>])",
+  })
 end
 
 M._state = function()
@@ -503,6 +769,7 @@ M._state = function()
     job_id = is_job_alive() and term_state.job_id or nil,
     conv_id = term_state.conv_id,
     cwd = term_state.cwd,
+    follow = term_state.follow,
   }
 end
 M._build_launch_cmd = build_launch_cmd

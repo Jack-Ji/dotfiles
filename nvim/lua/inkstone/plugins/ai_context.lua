@@ -829,6 +829,36 @@ function M.tray_clear()
   tray = {}
 end
 
+--- Toggle all 6 context kinds in the tray (`#37`): select all if any missing, else clear.
+---@param root string|nil
+---@return boolean selected_all
+function M.tray_select_all(root)
+  root = platform.normalize(root or vim.fn.getcwd())
+  local present = {}
+  for _, it in ipairs(tray) do
+    present[it.kind] = true
+  end
+  local all_on = true
+  for _, spec in ipairs(kind_specs) do
+    if not present[spec.kind] then
+      all_on = false
+      break
+    end
+  end
+  if all_on then
+    tray = {}
+    return false
+  end
+  tray = {}
+  for _, spec in ipairs(kind_specs) do
+    local item = make_item(spec.kind, root)
+    if item then
+      tray[#tray + 1] = item
+    end
+  end
+  return true
+end
+
 local function is_readable_or_loaded(abs_path)
   if not abs_path then
     return false
@@ -845,8 +875,48 @@ local function is_readable_or_loaded(abs_path)
   return vim.fn.filereadable(abs_path) == 1
 end
 
+local dir_ignore = {
+  [".git"] = true, [".hg"] = true, [".svn"] = true,
+  ["node_modules"] = true, ["zig-out"] = true, ["zig-cache"] = true, ["target"] = true,
+}
+local dir_bin_ext = {
+  exe = true, pdb = true, so = true, dll = true, o = true, obj = true, dylib = true, a = true,
+  png = true, jpg = true, jpeg = true, gif = true, pdf = true, zip = true, tar = true, gz = true,
+}
+
+local function walk_dir_for_mention(dir_abs, limit)
+  limit = limit or 50
+  local out = {}
+  local stack = { dir_abs }
+  while #stack > 0 and #out < limit do
+    local cur = table.remove(stack)
+    local iter = vim.fs.dir(cur)
+    if iter then
+      local names = {}
+      for name, ftype in iter do
+        names[#names + 1] = { name, ftype }
+      end
+      table.sort(names, function(a, b) return a[1] < b[1] end)
+      for _, pair in ipairs(names) do
+        local name, ftype = pair[1], pair[2]
+        local full = platform.join(cur, name)
+        if ftype == "directory" and not dir_ignore[name] then
+          stack[#stack + 1] = full
+        elseif ftype == "file" then
+          local ext = name:match("%.([^./\\]+)$")
+          if not (ext and dir_bin_ext[ext:lower()]) then
+            out[#out + 1] = full
+            if #out >= limit then break end
+          end
+        end
+      end
+    end
+  end
+  return out
+end
+
 --- Parse inline @mentions (@buffers, @diff, @staged, @refs, @diagnostics, @tree,
---- @file:<path>, or @<relative-path>). Ignores email-like tokens such as foo@bar.com.
+--- @file:<path>, @dir:<path>, or @<path>). Ignores email-like tokens such as foo@bar.com.
 ---@param text string
 ---@param root string|nil
 ---@return table { items = table[], labels = string[] }
@@ -870,7 +940,7 @@ function M.parse_mentions(text, root)
   local pos = 1
   local len = #text
   while pos <= len do
-    local s, e, token = text:find("@([%w_%-%./\\:]+)", pos)
+    local s, e, token = text:find("@([~%w_%-%./\\:]+)", pos)
     if not s then
       break
     end
@@ -889,6 +959,14 @@ function M.parse_mentions(text, root)
         push(make_item("diagnostics", root))
       elseif low == "tree" or low == "repo" then
         push(make_item("tree", root))
+      elseif low:sub(1, 4) == "dir:" and #token > 4 then
+        local raw_p = token:sub(5):gsub("[%,%;%.%)%]]+$", "")
+        local abs = resolve_abs_path(raw_p, root)
+        if abs and vim.fn.isdirectory(abs) == 1 then
+          for _, fpath in ipairs(walk_dir_for_mention(abs, 50)) do
+            push(make_item("file", root, fpath))
+          end
+        end
       elseif low:sub(1, 5) == "file:" and #token > 5 then
         local raw_p = token:sub(6):gsub("[%,%;%.%)%]]+$", "")
         local abs = resolve_abs_path(raw_p, root)
@@ -898,7 +976,11 @@ function M.parse_mentions(text, root)
       else
         local raw_p = token:gsub("[%,%;%.%)%]]+$", "")
         local abs = resolve_abs_path(raw_p, root)
-        if is_readable_or_loaded(abs) then
+        if abs and vim.fn.isdirectory(abs) == 1 then
+          for _, fpath in ipairs(walk_dir_for_mention(abs, 50)) do
+            push(make_item("file", root, fpath))
+          end
+        elseif is_readable_or_loaded(abs) then
           push(make_item("file", root, abs))
         end
       end
@@ -1360,6 +1442,9 @@ local function close_tray()
   local on_close = ui_state.on_close
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
+    if ui.pop_modal and ui_state.modal_id then
+      ui.pop_modal(ui_state.modal_id)
+    end
     ui.close_scrollbar(win)
   end
   if win and vim.api.nvim_win_is_valid(win) then
@@ -1451,7 +1536,7 @@ function M.open_tray(opts)
     title = " AI Context Tray (直接勾选注入项) ",
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[win].winhighlight = ui.float_winhighlight(2)
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 
@@ -1467,6 +1552,9 @@ function M.open_tray(opts)
   }
   tray_ui = st
 
+  if type(ui.push_modal) == "function" then
+    st.modal_id = ui.push_modal({ wins = { win }, primary_win = win })
+  end
   ui.lock_float_keys(buf, { mode = "strict" })
 
   local function finish_close()
@@ -1518,13 +1606,17 @@ function M.open_tray(opts)
       toggle_kind(spec.kind, idx)
     end, o)
   end
+  vim.keymap.set("n", "A", function()
+    M.tray_select_all(root)
+    render_tray(st)
+  end, o)
   vim.keymap.set("n", "C", function()
     M.tray_clear()
     render_tray(st)
   end, o)
 
-  vim.api.nvim_create_autocmd("BufLeave", {
-    buffer = buf,
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
     once = true,
     callback = function()
       if tray_ui == st then

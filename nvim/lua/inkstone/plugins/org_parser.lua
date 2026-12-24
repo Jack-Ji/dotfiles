@@ -1020,4 +1020,268 @@ function M.link_at_cursor(line, col0)
   return nil
 end
 
+local CHECKBOX_BY_STATE = {
+  TODO = " ",
+  DOING = "/",
+  WAIT = "/",
+  DONE = "x",
+  CANCEL = "-",
+}
+
+--- Force a task line (heading or checkbox) to a specific state (`TODO`/`DOING`/`WAIT`/`DONE`/`CANCEL`).
+---@param line string
+---@param target_state string
+---@return string new_line, boolean changed
+function M.set_state_on_line(line, target_state)
+  if type(line) ~= "string" or not CHECKBOX_BY_STATE[target_state] then
+    return line, false
+  end
+  local indent, bullet, mark, rest = line:match("^(%s*)([%-%*%+])%s+%[([ /xX%-])%]%s*(.*)$")
+  if indent then
+    local nmark = CHECKBOX_BY_STATE[target_state]
+    if mark == nmark then
+      return line, false
+    end
+    local out = string.format("%s%s [%s] %s", indent, bullet, nmark, rest)
+    return out, out ~= line
+  end
+  local hashes, kw, hrest = line:match("^(#+)%s+([A-Z]+)%s+(.*)$")
+  if hashes and CHECKBOX_BY_STATE[kw] then
+    if kw == target_state then
+      return line, false
+    end
+    local out = string.format("%s %s %s", hashes, target_state, hrest)
+    return out, out ~= line
+  end
+  local h2, r2 = line:match("^(#+)%s+(.*)$")
+  if h2 and r2 then
+    local out = string.format("%s %s %s", h2, target_state, r2)
+    return out, out ~= line
+  end
+  return line, false
+end
+
+local function format_clock_compact(sec)
+  sec = math.max(1, math.floor(tonumber(sec) or 0))
+  local h = math.floor(sec / 3600)
+  local m = math.floor((sec % 3600) / 60)
+  local s = sec % 60
+  if h > 0 then
+    return m > 0 and string.format("%dh%dm", h, m) or string.format("%dh", h)
+  elseif m > 0 then
+    return string.format("%dm", m)
+  end
+  return string.format("%ds", s)
+end
+
+local function parse_clock_compact(str)
+  local total = 0
+  local h = str:match("(%d+)h")
+  local m = str:match("(%d+)m")
+  local s = str:match("(%d+)s")
+  if h then total = total + tonumber(h) * 3600 end
+  if m then total = total + tonumber(m) * 60 end
+  if s then total = total + tonumber(s) end
+  return total
+end
+
+--- Append or accumulate `@clock(<duration>)` on a task line (`#33`, `#50`).
+---@param line string
+---@param add_sec integer
+---@return string new_line, integer total_sec
+function M.add_clock_on_line(line, add_sec)
+  add_sec = math.max(1, math.floor(tonumber(add_sec) or 0))
+  if type(line) ~= "string" then
+    return tostring(line or ""), add_sec
+  end
+  local prev = line:match("@clock%(([^%)]+)%)")
+  local total = (prev and parse_clock_compact(prev) or 0) + add_sec
+  local tag = "@clock(" .. format_clock_compact(total) .. ")"
+  if prev then
+    return (line:gsub("@clock%([^%)]+%)", tag, 1)), total
+  end
+  local clean = line:gsub("%s+$", "")
+  return clean .. " " .. tag, total
+end
+
+--- Return true when `line` looks like a Markdown table row (`| a | b |`).
+---@param line string
+---@return boolean
+function M.is_table_line(line)
+  if type(line) ~= "string" then
+    return false
+  end
+  local t = vim.trim(line)
+  return t:sub(1, 1) == "|" and t:find("|", 2, true) ~= nil
+end
+
+--- Return contextual auto-prefix template for a new line created after `line` (`#27`).
+---@param line string
+---@return string|nil prefix
+function M.smart_newline_template(line)
+  if type(line) ~= "string" then
+    return nil
+  end
+  if M.is_table_line(line) then
+    local pipes = 0
+    for _ in line:gmatch("|") do pipes = pipes + 1 end
+    local cols = math.max(1, pipes - 1)
+    local cells = {}
+    for _ = 1, cols do cells[#cells + 1] = "  " end
+    return "|" .. table.concat(cells, "|") .. "|"
+  end
+  local indent, bullet, rest = line:match("^(%s*)([%-%*%+])%s+%[[ /xX%-]%]%s*(.*)$")
+  if indent then
+    if vim.trim(rest) == "" then return "" end
+    return indent .. bullet .. " [ ] "
+  end
+  local h = line:match("^(#+)%s+[A-Z]+%s+")
+  if h then
+    return h .. " TODO "
+  end
+  local bi, bb, br = line:match("^(%s*)([%-%*%+])%s+(.*)$")
+  if bi then
+    if vim.trim(br) == "" then return "" end
+    if br:match("^%[%[") then
+      return bi .. bb .. " [["
+    end
+    return bi .. bb .. " "
+  end
+  local oi, on, or_ = line:match("^(%s*)(%d+)%.%s+(.*)$")
+  if oi then
+    if vim.trim(or_) == "" then return "" end
+    return string.format("%s%d. ", oi, (tonumber(on) or 1) + 1)
+  end
+  local qi, qr = line:match("^(%s*>%s*)(.*)$")
+  if qi then
+    if vim.trim(qr) == "" then return "" end
+    return qi
+  end
+  return nil
+end
+
+--- Format the table at `lnum` and compute cursor column for next/prev cell (`#27`).
+--- When stepping forward past the last column, appends a new empty column across the table.
+---@param lines string[]
+---@param lnum integer  1-indexed
+---@param col0 integer  0-indexed
+---@param dir integer   1 = next cell, -1 = previous cell
+---@return string[] new_lines, integer target_lnum, integer target_col0, boolean changed
+function M.table_cell_step(lines, lnum, col0, dir)
+  dir = dir or 1
+  local cur_line = lines[lnum] or ""
+  if not M.is_table_line(cur_line) then
+    return lines, lnum, col0, false
+  end
+  local s, e = lnum, lnum
+  while s > 1 and M.is_table_line(lines[s - 1]) do s = s - 1 end
+  while e < #lines and M.is_table_line(lines[e + 1]) do e = e + 1 end
+
+  local function count_cells(row)
+    local n = 0
+    for _ in vim.trim(row):gmatch("|") do n = n + 1 end
+    return math.max(1, n - 1)
+  end
+  local function pipe_positions(row)
+    local pos = {}
+    local p = 1
+    while true do
+      local i = row:find("|", p, true)
+      if not i then break end
+      pos[#pos + 1] = i
+      p = i + 1
+    end
+    return pos
+  end
+
+  local pipes = pipe_positions(cur_line)
+  local cur_cell = 1
+  local col1 = (tonumber(col0) or 0) + 1
+  for i = 1, #pipes - 1 do
+    if col1 >= pipes[i] and col1 < pipes[i + 1] then
+      cur_cell = i
+      break
+    elseif col1 >= pipes[#pipes] then
+      cur_cell = math.max(1, #pipes - 1)
+    end
+  end
+  local max_cells = count_cells(cur_line)
+  local target_cell = cur_cell + dir
+
+  local working = vim.deepcopy(lines)
+  local changed = false
+  if dir > 0 and target_cell > max_cells then
+    -- Extend every row in the table with one new column.
+    for r = s, e do
+      local trimmed = working[r]:gsub("%s+$", "")
+      if trimmed:match("^|%s*[-: |]+%s*|$") then
+        working[r] = trimmed .. " --- |"
+      else
+        working[r] = trimmed .. "     |"
+      end
+    end
+    changed = true
+    target_cell = max_cells + 1
+  elseif target_cell < 1 then
+    target_cell = 1
+  end
+
+  local fs, fe, fblock = M.format_table(working, lnum)
+  if fs and fe and fblock then
+    for i = fs, fe do
+      local new_row = fblock[i - fs + 1]
+      if new_row and new_row ~= working[i] then
+        working[i] = new_row
+        changed = true
+      end
+    end
+  end
+  local new_pipes = pipe_positions(working[lnum] or "")
+  local target_col0 = 0
+  if new_pipes[target_cell] then
+    -- Land right after `| ` (1-based pipe + 2 -> 0-based pipe + 1).
+    target_col0 = math.min(#(working[lnum] or ""), new_pipes[target_cell] + 1)
+  end
+  return working, lnum, target_col0, changed
+end
+
+--- Return tab-completion date candidates (`#28`).
+---@param prefix string|nil
+---@return string[]
+function M.date_candidates(prefix)
+  local today = M.today_str(0)
+  local base = {
+    today,
+    M.today_str(1),
+    M.today_str(3),
+    M.today_str(7),
+    "today",
+    "tomorrow",
+    "+1d",
+    "+3d",
+    "+7d",
+    "+14d",
+    "+1w",
+    "+1m",
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun",
+  }
+  local p = vim.trim(tostring(prefix or "")):lower()
+  if p == "" then
+    return base
+  end
+  local out = {}
+  for _, c in ipairs(base) do
+    if c:lower():sub(1, #p) == p then
+      out[#out + 1] = c
+    end
+  end
+  return #out > 0 and out or base
+end
+
 return M

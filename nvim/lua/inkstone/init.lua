@@ -1,6 +1,9 @@
 -- Unified entrypoint for the Inkstone pure-Lua Neovim toolset (0.10+ / 0.11+ ready).
 local M = {}
 
+-- Persist per-module registered command names across :InkstoneReload.
+_G._inkstone_module_commands = _G._inkstone_module_commands or {}
+
 local core_modules = {
   "inkstone.core.options",
   "inkstone.core.filetypes",
@@ -12,6 +15,7 @@ local plugin_modules = {
   "telemetry",
   "ui",
   "editing",
+  "cursor",
   "statusline",
   "picker",
   "explorer",
@@ -25,29 +29,151 @@ local plugin_modules = {
   "agent_term",
 }
 
+-- Keep acp and completion out of reloadable_modules so live ACP sessions stay alive.
 local reloadable_modules = {
   "telemetry",
   "ui",
   "editing",
+  "cursor",
   "statusline",
   "picker",
   "explorer",
   "outline",
   "git",
+  "lsp",
+  "session",
+  "ai",
   "org_parser",
   "org_sync",
   "org",
   "agent_term",
 }
 
----@param target string|nil  Optional short plugin module name to reload.
-function M.reload(target)
-  local list = reloadable_modules
-  if type(target) == "string" and vim.trim(target) ~= "" then
-    list = { vim.trim(target) }
+local legacy_exact_commands = {
+  Explorer = true,
+  Outline = true,
+  Picker = true,
+  KeymapsHelp = true,
+  Format = true,
+  OR = true,
+  Git = true,
+  Ai = true,
+}
+
+local function snapshot_commands()
+  local map = {}
+  local ok, cmds = pcall(vim.api.nvim_get_commands, {})
+  if ok and type(cmds) == "table" then
+    for name in pairs(cmds) do
+      map[name] = true
+    end
   end
+  return map
+end
+
+local function del_command_safe(name)
+  if type(name) == "string" and name ~= "" and name ~= "InkstoneReload" then
+    pcall(vim.api.nvim_del_user_command, name)
+  end
+end
+
+local function is_inkstone_managed_command(name)
+  if name == "InkstoneReload" then
+    return false
+  end
+  if legacy_exact_commands[name] then
+    return true
+  end
+  for _, prefix in ipairs({ "Inkstone", "AI", "Ai", "Org", "Lsp", "Session" }) do
+    if name:sub(1, #prefix) == prefix then
+      return true
+    end
+  end
+  return false
+end
+
+local function clear_module_commands(short_name)
+  local prev = _G._inkstone_module_commands[short_name]
+  if type(prev) == "table" then
+    for name in pairs(prev) do
+      del_command_safe(name)
+    end
+  end
+  _G._inkstone_module_commands[short_name] = {}
+end
+
+local function setup_plugin_tracked(short_name, mod, cfg)
+  clear_module_commands(short_name)
+  local before = snapshot_commands()
+  local ok, err = pcall(mod.setup, cfg)
+  local after = snapshot_commands()
+  local added = {}
+  for name in pairs(after) do
+    if not before[name] then
+      added[name] = true
+    end
+  end
+  _G._inkstone_module_commands[short_name] = added
+  return ok, err
+end
+
+local function register_reload_command()
+  vim.api.nvim_create_user_command("InkstoneReload", function(args)
+    require("inkstone").reload(args.args ~= "" and args.args or nil)
+  end, {
+    nargs = "?",
+    complete = function(arg_lead)
+      return vim.tbl_filter(function(s)
+        return s:sub(1, #arg_lead) == arg_lead
+      end, reloadable_modules)
+    end,
+    desc = "Hot-reload Inkstone plugin modules, prune stale commands, and reload colorscheme",
+  })
+end
+
+function M._reload_impl(target)
+  local is_full = not (type(target) == "string" and vim.trim(target) ~= "")
+  local list = is_full and reloadable_modules or { vim.trim(target) }
+  local removed = {}
+
+  if is_full then
+    -- Sweep commands previously tracked by Inkstone modules plus any stale legacy commands.
+    for mod_name, cmds in pairs(_G._inkstone_module_commands) do
+      if type(cmds) == "table" then
+        for name in pairs(cmds) do
+          if name ~= "InkstoneReload" and vim.fn.exists(":" .. name) == 2 then
+            del_command_safe(name)
+            removed[name] = true
+          end
+        end
+      end
+      _G._inkstone_module_commands[mod_name] = {}
+    end
+    for name in pairs(snapshot_commands()) do
+      if is_inkstone_managed_command(name) then
+        del_command_safe(name)
+        removed[name] = true
+      end
+    end
+  else
+    clear_module_commands(list[1])
+  end
+
   local reloaded = {}
   local failed = {}
+  if is_full then
+    -- Idempotent core modules (augroups clear=true, keymaps overwrite) so keymap/autocmd
+    -- fixes such as coalesced <A-Left>/<A-Right> resize take effect without restarting.
+    for _, core_name in ipairs({ "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
+      package.loaded[core_name] = nil
+      local cok, cerr = pcall(require, core_name)
+      if cok then
+        reloaded[#reloaded + 1] = core_name:gsub("^inkstone%.", "")
+      else
+        failed[#failed + 1] = core_name .. ": " .. tostring(cerr)
+      end
+    end
+  end
   for _, short_name in ipairs(list) do
     local full_name = "inkstone.plugins." .. short_name
     package.loaded[full_name] = nil
@@ -56,7 +182,7 @@ function M.reload(target)
       failed[#failed + 1] = short_name .. ": " .. tostring(mod)
     else
       if type(mod) == "table" and type(mod.setup) == "function" then
-        local sok, err = pcall(mod.setup, {})
+        local sok, err = setup_plugin_tracked(short_name, mod, {})
         if not sok then
           failed[#failed + 1] = short_name .. ".setup: " .. tostring(err)
         end
@@ -64,14 +190,38 @@ function M.reload(target)
       reloaded[#reloaded + 1] = short_name
     end
   end
+
+  register_reload_command()
   pcall(vim.cmd.colorscheme, "inkstone")
   pcall(vim.cmd, "redrawstatus")
+
+  -- Count commands that were actually dropped (present before reload, absent after).
+  local pruned = {}
+  local after_cmds = snapshot_commands()
+  for name in pairs(removed) do
+    if not after_cmds[name] then
+      pruned[#pruned + 1] = name
+    end
+  end
+  table.sort(pruned)
+
   if #failed > 0 then
     vim.notify("[InkstoneReload] errors: " .. table.concat(failed, "; "), vim.log.levels.ERROR)
     return false
   end
-  vim.notify("[InkstoneReload] reloaded: " .. table.concat(reloaded, ", "), vim.log.levels.INFO)
+  local msg = "[InkstoneReload] reloaded: " .. table.concat(reloaded, ", ")
+  if #pruned > 0 then
+    msg = msg .. string.format(" (pruned %d stale cmd: %s)", #pruned, table.concat(pruned, ", "))
+  end
+  vim.notify(msg, vim.log.levels.INFO)
   return true
+end
+
+---@param target string|nil  Optional short plugin module name to reload.
+function M.reload(target)
+  -- Re-load inkstone entrypoint itself so edits to init.lua take effect on :InkstoneReload.
+  package.loaded["inkstone"] = nil
+  return require("inkstone")._reload_impl(target)
 end
 
 ---@param opts table|nil  Optional per-plugin setup options table, keyed by plugin name.
@@ -114,7 +264,7 @@ function M.setup(opts)
           vim.log.levels.ERROR
         )
       elseif type(mod) == "table" and type(mod.setup) == "function" then
-        local sok, err = pcall(mod.setup, type(cfg) == "table" and cfg or {})
+        local sok, err = setup_plugin_tracked(short_name, mod, type(cfg) == "table" and cfg or {})
         if not sok then
           pcall(function()
             require("inkstone.plugins.telemetry").record_error(short_name, tostring(err))
@@ -128,15 +278,7 @@ function M.setup(opts)
     end
   end
 
-  vim.api.nvim_create_user_command("InkstoneReload", function(args)
-    M.reload(args.args ~= "" and args.args or nil)
-  end, {
-    nargs = "?",
-    complete = function()
-      return reloadable_modules
-    end,
-    desc = "Hot-reload Inkstone plugin modules and colorscheme",
-  })
+  register_reload_command()
 end
 
 return M

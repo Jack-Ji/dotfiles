@@ -25,10 +25,51 @@ local last_v_errmsg = ""
 local orig_notify = nil
 local in_notify_hook = false
 local panel_ns = vim.api.nvim_create_namespace("InkstoneTelemetryPanel")
-local panel = { buf = nil, win = nil, rows = {} } -- rows: row_idx (1-based) -> { kind = "insight"|"note", item = tbl }
+local panel = {
+  buf = nil,
+  win = nil,
+  rows = {},
+  show_archived = false,
+  preview_buf = nil,
+  preview_win = nil,
+  preview_timer = nil,
+  preview_row = nil,
+  preview_pinned = false,
+  spinner_line_idx = nil,
+} -- rows: row_idx (1-based) -> { kind = "insight"|"note", item = tbl }
 local last_md_sig = nil
 local panel_watcher = nil
 local panel_watch_timer = nil
+local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local analyze_spinner_timer = nil
+local analyze_spinner_idx = 1
+
+local function stop_analyze_spinner()
+  if analyze_spinner_timer then
+    pcall(function()
+      analyze_spinner_timer:stop()
+      analyze_spinner_timer:close()
+    end)
+    analyze_spinner_timer = nil
+  end
+end
+
+local function start_analyze_spinner(refresh_cb)
+  stop_analyze_spinner()
+  analyze_spinner_idx = 1
+  analyze_spinner_timer = vim.uv.new_timer()
+  analyze_spinner_timer:start(100, 100, vim.schedule_wrap(function()
+    if not analyzing then
+      stop_analyze_spinner()
+      return
+    end
+    analyze_spinner_idx = (analyze_spinner_idx % #SPINNER_FRAMES) + 1
+    if refresh_cb then
+      pcall(refresh_cb)
+    end
+    pcall(vim.cmd, "redrawstatus")
+  end))
+end
 
 local function cfg_bool(key, default)
   local v = vim.g[key]
@@ -574,7 +615,8 @@ function M.record_ai_call(kind, duration_ms, opts)
   elseif opts.parse_error then
     ai_s.parse_failures = ai_s.parse_failures + 1
     state.meta.new_errors_since = state.meta.new_errors_since + 1
-    push_event("ai_parse_error", "ai", "error", string.format("AI %s returned unparseable output", tostring(kind)))
+    local suffix = (type(opts.detail) == "string" and opts.detail ~= "") and (" (" .. opts.detail .. ")") or ""
+    push_event("ai_parse_error", "ai", "error", string.format("AI %s returned unparseable output%s", tostring(kind), suffix))
     arm_idle_timer()
   elseif opts.cancelled then
     ai_s.cancels = ai_s.cancels + 1
@@ -641,6 +683,7 @@ local function current_context_snapshot()
 end
 
 local refresh_panel
+local update_analyze_spinner_line
 
 function M.add_note(text)
   local clean = sanitize_text(text, 400)
@@ -659,6 +702,8 @@ function M.add_note(text)
     updated_at = now,
     status = "open",
     text = clean,
+    resolution = "",
+    followup = "",
     ft = snap.ft,
     model = snap.model,
     lsp = snap.lsp,
@@ -954,8 +999,8 @@ function M.export_markdown(path_override)
   local target = (type(path_override) == "string" and path_override ~= "") and path_override or feedback_path()
   local c = get_config()
 
-  local open_bugs, open_imps, resolved = {}, {}, {}
-  local done_count, wontfix_count = 0, 0
+  local review_insights, open_bugs, open_imps, resolved = {}, {}, {}, {}
+  local review_count, done_count, wontfix_count = 0, 0, 0
   for _, it in ipairs(state.insights) do
     if it.status == "open" then
       if it.kind == "bug" then
@@ -963,6 +1008,9 @@ function M.export_markdown(path_override)
       else
         open_imps[#open_imps + 1] = it
       end
+    elseif it.status == "review" then
+      review_insights[#review_insights + 1] = it
+      review_count = review_count + 1
     else
       resolved[#resolved + 1] = it
       if it.status == "done" then
@@ -972,14 +1020,18 @@ function M.export_markdown(path_override)
       end
     end
   end
+  sort_insights(review_insights)
   sort_insights(open_bugs)
   sort_insights(open_imps)
   sort_insights(resolved)
 
-  local open_notes, resolved_notes = {}, {}
+  local review_notes, open_notes, resolved_notes = {}, {}, {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
       open_notes[#open_notes + 1] = n
+    elseif n.status == "review" then
+      review_notes[#review_notes + 1] = n
+      review_count = review_count + 1
     else
       resolved_notes[#resolved_notes + 1] = n
       if n.status == "done" then
@@ -998,25 +1050,26 @@ function M.export_markdown(path_override)
     string.format("- **更新时间**：%s", os.date("%Y-%m-%d %H:%M:%S")),
     string.format("- **累计会话**：%d 次（上次 AI 分析：%s）", state.stats.sessions, format_time(state.meta.last_analyzed_at)),
     string.format(
-      "- **修复进度**：待处理 %d（Bug %d · 改进 %d · 笔记 %d）｜已修复 %d｜暂不处理 %d",
+      "- **修复进度**：待处理 %d（Bug %d · 改进 %d · 笔记 %d）｜待确认 %d｜已修复 %d｜暂不处理 %d",
       #open_bugs + #open_imps + #open_notes, #open_bugs, #open_imps, #open_notes,
-      done_count, wontfix_count
+      review_count, done_count, wontfix_count
     ),
     string.format("- **自动分析阈值**：errors ≥ %d · frictions ≥ %d · notes ≥ %d · sessions ≥ %d（冷却 %ds）",
       c.error_threshold, c.friction_threshold, c.note_threshold, c.session_threshold, c.cooldown_sec),
-    "",
-    "## 待处理 Bug",
     "",
   }
 
   local function append_items(items, empty_text)
     if #items == 0 then
-      lines[#lines + 1] = empty_text
-      lines[#lines + 1] = ""
+      if empty_text ~= "" then
+        lines[#lines + 1] = empty_text
+        lines[#lines + 1] = ""
+      end
       return
     end
     for _, it in ipairs(items) do
-      local status_mark = it.status == "done" and "x" or (it.status == "wontfix" and "-" or " ")
+      local status_mark = it.status == "done" and "x"
+        or (it.status == "wontfix" and "-" or (it.status == "review" and "?" or " "))
       lines[#lines + 1] = string.format("### [%s] #%d [%s] `%s` %s", status_mark, it.id, it.priority, it.module, it.title)
       if it.evidence ~= "" then
         lines[#lines + 1] = "- **依据**：" .. it.evidence
@@ -1027,12 +1080,43 @@ function M.export_markdown(path_override)
       if it.suggestion ~= "" then
         lines[#lines + 1] = "- **建议方案**：" .. it.suggestion
       end
+      if it.resolution and it.resolution ~= "" then
+        lines[#lines + 1] = "- **处理说明**：" .. it.resolution
+      end
+      if it.followup and it.followup ~= "" then
+        lines[#lines + 1] = "- **补充意见**：" .. it.followup
+      end
       lines[#lines + 1] = string.format("- **状态**：`%s` · 类型 `%s` · 出现 %d 次 · 更新于 %s",
         it.status, it.kind or "improvement", it.seen_count or 1, format_time(it.updated_at))
       lines[#lines + 1] = ""
     end
   end
 
+  if #review_insights > 0 or #review_notes > 0 then
+    lines[#lines + 1] = "## 待确认验收"
+    lines[#lines + 1] = ""
+    if #review_insights > 0 then
+      append_items(review_insights, "")
+    end
+    if #review_notes > 0 then
+      for i = #review_notes, 1, -1 do
+        local n = review_notes[i]
+        local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
+        lines[#lines + 1] = string.format("- [?] `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
+          n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
+        if n.resolution and n.resolution ~= "" then
+          lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
+        end
+        if n.followup and n.followup ~= "" then
+          lines[#lines + 1] = "  - **补充意见**：" .. n.followup
+        end
+      end
+      lines[#lines + 1] = ""
+    end
+  end
+
+  lines[#lines + 1] = "## 待处理 Bug"
+  lines[#lines + 1] = ""
   append_items(open_bugs, "_暂无待处理 Bug。_")
 
   lines[#lines + 1] = "## 体验改进建议"
@@ -1050,6 +1134,12 @@ function M.export_markdown(path_override)
       local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
       lines[#lines + 1] = string.format("- [ ] `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
         n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
+      if n.resolution and n.resolution ~= "" then
+        lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
+      end
+      if n.followup and n.followup ~= "" then
+        lines[#lines + 1] = "  - **补充意见**：" .. n.followup
+      end
     end
     lines[#lines + 1] = ""
   end
@@ -1115,6 +1205,12 @@ function M.export_markdown(path_override)
         local mark = n.status == "done" and "x" or "-"
         lines[#lines + 1] = string.format("- [%s] `#%d` [%s] (`%s`, 更新于 %s, `ft=%s`): %s",
           mark, n.id, format_time(n.ts), n.status, format_time(n.updated_at or n.ts), n.ft or "none", n.text)
+        if n.resolution and n.resolution ~= "" then
+          lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
+        end
+        if n.followup and n.followup ~= "" then
+          lines[#lines + 1] = "  - **补充意见**：" .. n.followup
+        end
       end
       lines[#lines + 1] = ""
     end
@@ -1181,6 +1277,8 @@ local function mark_to_status(mark, fallback)
     return "done"
   elseif mark == "-" then
     return "wontfix"
+  elseif mark == "?" then
+    return "review"
   elseif mark == " " then
     return "open"
   end
@@ -1192,6 +1290,7 @@ local function parse_markdown_lines(lines)
   local notes = {}
   local section = nil
   local cur_insight = nil
+  local last_note = nil
   local max_insight_id = 0
   local max_note_id = 0
   local had_bare_items = false
@@ -1224,7 +1323,7 @@ local function parse_markdown_lines(lines)
       note_obj.updated_at = parse_time_str(upd)
     end
     if not note_obj._has_mark then
-      local st_tag = meta_str:match("`(done)`") or meta_str:match("`(wontfix)`") or meta_str:match("`(open)`")
+      local st_tag = meta_str:match("`(done)`") or meta_str:match("`(wontfix)`") or meta_str:match("`(review)`") or meta_str:match("`(open)`")
       if st_tag then
         note_obj.status = st_tag
       end
@@ -1238,8 +1337,11 @@ local function parse_markdown_lines(lines)
     local h2 = line:match("^##%s+(.+)$")
     if h2 then
       flush_insight()
+      last_note = nil
       local h2t = vim.trim(h2)
-      if h2t:find("待处理 Bug", 1, true) then
+      if h2t:find("待确认", 1, true) then
+        section = "review"
+      elseif h2t:find("待处理 Bug", 1, true) then
         section = "open_bugs"
       elseif h2t:find("体验改进建议", 1, true) then
         section = "open_imps"
@@ -1254,11 +1356,13 @@ local function parse_markdown_lines(lines)
       end
     elseif section == "archived" and line:match("^###%s+已归档体验笔记") then
       flush_insight()
+      last_note = nil
       section = "archived_notes"
-    elseif section == "open_bugs" or section == "open_imps" or section == "archived" then
-      local mark, rest = line:match("^###%s+%[([ xX%-])%]%s+(.+)$")
+    elseif section == "review" or section == "open_bugs" or section == "open_imps" or section == "archived" then
+      local mark, rest = line:match("^###%s+%[([ xX%-%?])%]%s+(.+)$")
       if mark and rest then
         flush_insight()
+        last_note = nil
         local id_str, after_id = rest:match("^#(%d+)%s+(.+)$")
         local item_id = id_str and tonumber(id_str) or nil
         if item_id and item_id > max_insight_id then
@@ -1279,6 +1383,7 @@ local function parse_markdown_lines(lines)
           title = vim.trim(after_prio)
         end
         local default_kind = section == "open_bugs" and "bug" or "improvement"
+        local default_st = section == "review" and "review" or "open"
         cur_insight = {
           id = item_id,
           needs_id = item_id == nil,
@@ -1289,11 +1394,61 @@ local function parse_markdown_lines(lines)
           evidence = "",
           detail = "",
           suggestion = "",
-          status = mark_to_status(mark, "open"),
+          resolution = "",
+          followup = "",
+          status = mark_to_status(mark, default_st),
           seen_count = 1,
           created_at = os.time(),
           updated_at = os.time(),
         }
+      elseif section == "review" and line:sub(1, 1) == "-" and line:match("^%-%s+%[([ xX%-%?])%]%s+(.+)$") then
+        flush_insight()
+        local nmark, body = line:match("^%-%s+%[([ xX%-%?])%]%s+(.+)$")
+        local id_s, ts_s, meta_s, text_s = body:match("^`#(%d+)`%s+%[([^%]]+)%]%s+%((.-)%):%s*(.*)$")
+        if id_s then
+          local nid = tonumber(id_s)
+          if nid and nid > max_note_id then max_note_id = nid end
+          local ts_val = parse_time_str(ts_s)
+          local note_obj = {
+            id = nid,
+            ts = ts_val,
+            updated_at = ts_val,
+            status = mark_to_status(nmark, "review"),
+            text = vim.trim(text_s or ""),
+            resolution = "",
+            ft = "none",
+            model = "default",
+            lsp = {},
+            recent_events = {},
+            _has_mark = true,
+          }
+          parse_note_meta(meta_s, note_obj)
+          note_obj._has_mark = nil
+          notes[#notes + 1] = note_obj
+          last_note = note_obj
+        else
+          local now = os.time()
+          had_bare_items = true
+          local note_obj = {
+            id = nil,
+            needs_id = true,
+            ts = now,
+            updated_at = now,
+            status = mark_to_status(nmark, "review"),
+            text = sanitize_text(body, 400),
+            resolution = "",
+            ft = "none",
+            model = "default",
+            lsp = {},
+            recent_events = {},
+          }
+          notes[#notes + 1] = note_obj
+          last_note = note_obj
+        end
+      elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
+        last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
+      elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
+        last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
       elseif cur_insight then
         local ev = line:match("^%-%s+%*%*依据%*%*：%s*(.*)$")
         if ev then
@@ -1307,21 +1462,31 @@ local function parse_markdown_lines(lines)
             if sg then
               cur_insight.suggestion = vim.trim(sg)
             else
-              local st_line = line:match("^%-%s+%*%*状态%*%*：%s*(.*)$")
-              if st_line then
-                local k = st_line:match("类型%s*`(bug)`") or st_line:match("类型%s*`(improvement)`")
-                if k then
-                  cur_insight.kind = k
-                end
-                local sc = st_line:match("出现%s*(%d+)%s*次")
-                if sc then
-                  cur_insight.seen_count = tonumber(sc) or 1
-                end
-                local upd = st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
-                if upd then
-                  local ts_val = parse_time_str(upd)
-                  cur_insight.updated_at = ts_val
-                  cur_insight.created_at = ts_val
+              local rs = line:match("^%-%s+%*%*处理说明%*%*：%s*(.*)$")
+              if rs then
+                cur_insight.resolution = vim.trim(rs)
+              else
+                local fu = line:match("^%-%s+%*%*补充意见%*%*：%s*(.*)$")
+                if fu then
+                  cur_insight.followup = vim.trim(fu)
+                else
+                  local st_line = line:match("^%-%s+%*%*状态%*%*：%s*(.*)$")
+                  if st_line then
+                    local k = st_line:match("类型%s*`(bug)`") or st_line:match("类型%s*`(improvement)`")
+                    if k then
+                      cur_insight.kind = k
+                    end
+                    local sc = st_line:match("出现%s*(%d+)%s*次")
+                    if sc then
+                      cur_insight.seen_count = tonumber(sc) or 1
+                    end
+                    local upd = st_line:match("更新于%s*(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
+                    if upd then
+                      local ts_val = parse_time_str(upd)
+                      cur_insight.updated_at = ts_val
+                      cur_insight.created_at = ts_val
+                    end
+                  end
                 end
               end
             end
@@ -1329,8 +1494,12 @@ local function parse_markdown_lines(lines)
         end
       end
     elseif section == "open_notes" or section == "archived_notes" then
-      if trimmed ~= "" and not trimmed:match("^_.*_$") and line:sub(1, 1) == "-" then
-        local mark, body = line:match("^%-%s+%[([ xX%-])%]%s+(.+)$")
+      if last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
+        last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
+      elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
+        last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
+      elseif trimmed ~= "" and not trimmed:match("^_.*_$") and line:sub(1, 1) == "-" then
+        local mark, body = line:match("^%-%s+%[([ xX%-%?])%]%s+(.+)$")
         if not mark then
           body = line:match("^%-%s+(.+)$")
         end
@@ -1349,6 +1518,7 @@ local function parse_markdown_lines(lines)
               updated_at = ts_val,
               status = mark_to_status(mark, default_st),
               text = vim.trim(text_s or ""),
+              resolution = "",
               ft = "none",
               model = "default",
               lsp = {},
@@ -1358,23 +1528,27 @@ local function parse_markdown_lines(lines)
             parse_note_meta(meta_s, note_obj)
             note_obj._has_mark = nil
             notes[#notes + 1] = note_obj
+            last_note = note_obj
           else
             -- Hand-written bare list item (no #id yet): import & normalize later.
             local now = os.time()
             local default_st = section == "archived_notes" and "done" or "open"
             had_bare_items = true
-            notes[#notes + 1] = {
+            local note_obj = {
               id = nil,
               needs_id = true,
               ts = now,
               updated_at = now,
               status = mark_to_status(mark, default_st),
               text = sanitize_text(body, 400),
+              resolution = "",
               ft = "none",
               model = "default",
               lsp = {},
               recent_events = {},
             }
+            notes[#notes + 1] = note_obj
+            last_note = note_obj
           end
         end
       end
@@ -1616,11 +1790,24 @@ function M.analyze(opts)
   end
 
   analyzing = true
+  if refresh_panel then
+    refresh_panel()
+  end
+  start_analyze_spinner(function()
+    if update_analyze_spinner_line then
+      update_analyze_spinner_line()
+    end
+  end)
   local cwd = inkstone_root()
   local prompt = build_diagnostic_prompt()
 
   local function finish(err, full_text)
     analyzing = false
+    stop_analyze_spinner()
+    panel.spinner_line_idx = nil
+    if refresh_panel then
+      refresh_panel()
+    end
     if err then
       if opts.manual then
         safe_notify("Inkstone feedback analysis failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
@@ -1756,7 +1943,7 @@ function M.edit_note(note_id, new_text)
 end
 
 function M.set_note_status(note_id, status)
-  if status ~= "open" and status ~= "done" and status ~= "wontfix" then
+  if status ~= "open" and status ~= "review" and status ~= "done" and status ~= "wontfix" then
     return false
   end
   ensure_loaded()
@@ -1767,6 +1954,103 @@ function M.set_note_status(note_id, status)
     if n.id == note_id then
       n.status = status
       n.updated_at = os.time()
+      M.flush()
+      M.export_markdown()
+      if refresh_panel then
+        refresh_panel()
+      end
+      return true
+    end
+  end
+  return false
+end
+
+--- Mark a feedback insight or note as pending user confirmation (`[?]`) with explanation.
+---@param kind "insight"|"note"
+---@param id integer
+---@param resolution string
+---@return boolean
+function M.mark_review(kind, id, resolution)
+  ensure_loaded()
+  if vim.fn.filereadable(feedback_path()) == 1 then
+    M.sync_from_markdown({ normalize = false })
+  end
+  local list = kind == "note" and state.notes or state.insights
+  for _, item in ipairs(list) do
+    if item.id == id then
+      item.status = "review"
+      if type(resolution) == "string" and vim.trim(resolution) ~= "" then
+        item.resolution = vim.trim(resolution)
+      end
+      item.updated_at = os.time()
+      M.flush()
+      M.export_markdown()
+      if refresh_panel then
+        refresh_panel()
+      end
+      return true
+    end
+  end
+  return false
+end
+
+--- Reopen an item with a follow-up comment from the user (`#55`).
+---@param kind "insight"|"note"
+---@param id integer
+---@param comment string
+---@return boolean
+function M.add_followup(kind, id, comment)
+  local clean = sanitize_text(comment, 400)
+  if clean == "" then
+    return false
+  end
+  ensure_loaded()
+  if vim.fn.filereadable(feedback_path()) == 1 then
+    M.sync_from_markdown({ normalize = false })
+  end
+  local list = kind == "note" and state.notes or state.insights
+  for _, item in ipairs(list) do
+    if item.id == id then
+      if item.status ~= "review" then
+        return false
+      end
+      item.status = "open"
+      if item.followup and item.followup ~= "" then
+        item.followup = item.followup .. " ; " .. clean
+      else
+        item.followup = clean
+      end
+      item.updated_at = os.time()
+      M.flush()
+      M.export_markdown()
+      if refresh_panel then
+        refresh_panel()
+      end
+      return true
+    end
+  end
+  return false
+end
+
+--- Edit the follow-up comment on an item (`#58`).
+---@param kind "insight"|"note"
+---@param id integer
+---@param new_comment string
+---@return boolean
+function M.edit_followup(kind, id, new_comment)
+  local clean = sanitize_text(new_comment, 400)
+  if clean == "" then
+    return false
+  end
+  ensure_loaded()
+  if vim.fn.filereadable(feedback_path()) == 1 then
+    M.sync_from_markdown({ normalize = false })
+  end
+  local list = kind == "note" and state.notes or state.insights
+  for _, item in ipairs(list) do
+    if item.id == id then
+      item.followup = clean
+      item.updated_at = os.time()
       M.flush()
       M.export_markdown()
       if refresh_panel then
@@ -1859,11 +2143,14 @@ local function build_panel_content()
     hl_substr(r0, status_line, spec[1], spec[2] and "WarningMsg" or "InkstoneFeedbackMuted")
   end
 
-  local open_bugs, open_imps, archived_insights = {}, {}, {}
-  local done_total, wontfix_total = 0, 0
+  local review_insights, open_bugs, open_imps, archived_insights = {}, {}, {}, {}
+  local review_total, done_total, wontfix_total = 0, 0, 0
   for _, it in ipairs(state.insights) do
     if it.status == "open" then
       if it.kind == "bug" then open_bugs[#open_bugs + 1] = it else open_imps[#open_imps + 1] = it end
+    elseif it.status == "review" then
+      review_insights[#review_insights + 1] = it
+      review_total = review_total + 1
     else
       archived_insights[#archived_insights + 1] = it
       if it.status == "done" then
@@ -1873,14 +2160,18 @@ local function build_panel_content()
       end
     end
   end
+  sort_insights(review_insights)
   sort_insights(open_bugs)
   sort_insights(open_imps)
   sort_insights(archived_insights)
 
-  local open_notes, archived_notes = {}, {}
+  local review_notes, open_notes, archived_notes = {}, {}, {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
       open_notes[#open_notes + 1] = n
+    elseif n.status == "review" then
+      review_notes[#review_notes + 1] = n
+      review_total = review_total + 1
     else
       archived_notes[#archived_notes + 1] = n
       if n.status == "done" then
@@ -1892,31 +2183,34 @@ local function build_panel_content()
   end
 
   local open_total = #open_bugs + #open_imps + #open_notes
-  local all_total = open_total + done_total + wontfix_total
+  local archived_total = #archived_insights + #archived_notes
+  local all_total = open_total + review_total + done_total + wontfix_total
 
   local exp_path = feedback_path()
-  local meta_line = string.format("Last analyzed: %s | Export: %s", format_time(state.meta.last_analyzed_at), exp_path)
+  local meta_line = string.format("Last analyzed: %s | Source: %s", format_time(state.meta.last_analyzed_at), exp_path)
   r0 = add_line(meta_line)
   hl_substr(r0, meta_line, "Last analyzed:", "InkstoneFeedbackMenuDesc")
   hl_substr(r0, meta_line, format_time(state.meta.last_analyzed_at), "InkstoneFeedbackMuted")
   hl_substr(r0, meta_line, "|", "FloatBorder")
-  hl_substr(r0, meta_line, "Export:", "InkstoneFeedbackMenuDesc")
+  hl_substr(r0, meta_line, "Source:", "InkstoneFeedbackMenuDesc")
   hl_substr(r0, meta_line, exp_path, "Directory")
 
   local pct = all_total > 0 and math.floor(((done_total + wontfix_total) / all_total) * 100 + 0.5) or 0
   local prog_line
   if all_total > 0 then
     prog_line = string.format(
-      "Progress: Open %d (bug %d · imp %d · note %d) | Done %d | Wontfix %d (%d%% resolved)",
-      open_total, #open_bugs, #open_imps, #open_notes, done_total, wontfix_total, pct
+      "Progress: Open %d (bug %d · imp %d · note %d) | Review %d | Done %d | Wontfix %d (%d%% resolved)",
+      open_total, #open_bugs, #open_imps, #open_notes, review_total, done_total, wontfix_total, pct
     )
   else
-    prog_line = "Progress: Open 0 (bug 0 · imp 0 · note 0) | Done 0 | Wontfix 0"
+    prog_line = "Progress: Open 0 (bug 0 · imp 0 · note 0) | Review 0 | Done 0 | Wontfix 0"
   end
   r0 = add_line(prog_line)
   local ppos = 1
   ppos = hl_substr(r0, prog_line, "Progress:", "InkstoneFeedbackMenuDesc", ppos)
   ppos = hl_substr(r0, prog_line, "Open " .. tostring(open_total), open_total > 0 and "WarningMsg" or "DiagnosticOk", ppos)
+  ppos = hl_substr(r0, prog_line, "|", "FloatBorder", ppos)
+  ppos = hl_substr(r0, prog_line, "Review " .. tostring(review_total), review_total > 0 and "DiagnosticInfo" or "InkstoneFeedbackMuted", ppos)
   ppos = hl_substr(r0, prog_line, "|", "FloatBorder", ppos)
   ppos = hl_substr(r0, prog_line, "Done " .. tostring(done_total), done_total > 0 and "DiagnosticOk" or "InkstoneFeedbackMuted", ppos)
   ppos = hl_substr(r0, prog_line, "|", "FloatBorder", ppos)
@@ -1925,45 +2219,17 @@ local function build_panel_content()
     hl_substr(r0, prog_line, string.format("(%d%% resolved)", pct), pct == 100 and "DiagnosticOk" or "DiagnosticInfo", ppos)
   end
 
-  local menu_items = {
-    { "A", "analyze" },
-    { "n", "note" },
-    { "E", "edit" },
-    { "x/<CR>", "cycle status" },
-    { "D", "delete" },
-    { "g", "agy" },
-    { "R", "sync" },
-    { "e", "export" },
-    { "y", "yank" },
-    { "q", "close" },
-  }
-  local menu_parts = { "Keys: " }
-  local menu_spans = { { 0, 5, "InkstoneFeedbackMenuDesc" } }
-  local pos = #"Keys: "
-  for i, it in ipairs(menu_items) do
-    if i > 1 then
-      local sep = " · "
-      menu_parts[#menu_parts + 1] = sep
-      menu_spans[#menu_spans + 1] = { pos, pos + #sep, "FloatBorder" }
-      pos = pos + #sep
+  if analyzing then
+    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    local sr = add_line(string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame))
+    panel.spinner_line_idx = sr
+    push_hl(sr, 0, -1, "WarningMsg")
+  else
+    panel.spinner_line_idx = nil
+    if M.should_auto_analyze() then
+      local br = add_line("⚡ 已达到自动分析阈值 — 按 A 立即执行 AI 自我诊断")
+      push_hl(br, 0, -1, "WarningMsg")
     end
-    local k, desc = it[1], it[2]
-    menu_parts[#menu_parts + 1] = k
-    menu_spans[#menu_spans + 1] = { pos, pos + #k, "InkstoneFeedbackMenuKey" }
-    pos = pos + #k
-    local dtxt = " " .. desc
-    menu_parts[#menu_parts + 1] = dtxt
-    menu_spans[#menu_spans + 1] = { pos + 1, pos + #dtxt, "InkstoneFeedbackMenuDesc" }
-    pos = pos + #dtxt
-  end
-  r0 = add_line(table.concat(menu_parts, ""))
-  for _, sp in ipairs(menu_spans) do
-    push_hl(r0, sp[1], sp[2], sp[3])
-  end
-
-  if M.should_auto_analyze() then
-    local br = add_line("⚡ 已达到自动分析阈值 — 按 A 立即执行 AI 自我诊断")
-    push_hl(br, 0, -1, "WarningMsg")
   end
 
   add_line("")
@@ -2053,47 +2319,136 @@ local function build_panel_content()
             push_hl(fx_row, #fx_label + 1, -1, "NormalFloat")
           end
         end
+        if it.followup and it.followup ~= "" then
+          local fu_row = add_line("      补充意见: " .. it.followup)
+          row_map[#lines] = { kind = "insight", item = it }
+          push_hl(fu_row, 0, #"      补充意见:", "WarningMsg")
+          push_hl(fu_row, #"      补充意见:" + 1, -1, "NormalFloat")
+        end
       end
     end
     add_line("")
   end
 
-  render_group("● Open Bugs", "InkstoneFeedbackBugTitle", open_bugs, false)
-  render_group("◆ Open Improvements", "InkstoneFeedbackImpTitle", open_imps, false)
-
-  local nrow_h = add_line(string.format("✎ Open Notes (%d)", #open_notes))
-  push_hl(nrow_h, 0, -1, "InkstoneFeedbackNoteTitle")
-  if #open_notes == 0 then
-    local erow = add_line("  (none — press 'n' or run :InkstoneNote <text>)")
-    push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
-  else
-    for i = #open_notes, 1, -1 do
-      local n = open_notes[i]
-      local prefix = "  "
-      local box = "[ ]"
-      local id_str = "#" .. tostring(n.id)
-      local ts_str = "[" .. format_time(n.ts) .. "]"
-      local ft_str = "(ft=" .. tostring(n.ft or "none") .. ")"
-      local full = table.concat({ prefix, box, " ", id_str, " ", ts_str, " ", ft_str, " ", tostring(n.text) })
-      local nrow = add_line(full)
-      row_map[#lines] = { kind = "note", item = n }
-      local c = #prefix
-      push_hl(nrow, c, c + #box, "FloatBorder")
-      c = c + #box + 1
-      push_hl(nrow, c, c + #id_str, "InkstoneFeedbackNoteTitle")
-      c = c + #id_str + 1
-      push_hl(nrow, c, c + #ts_str, "InkstoneFeedbackMuted")
-      c = c + #ts_str + 1
-      push_hl(nrow, c, c + #ft_str, "DiagnosticInfo")
-      c = c + #ft_str + 1
-      push_hl(nrow, c, #full, "NormalFloat")
+  if not panel.show_archived then
+    if review_total > 0 then
+      local rvh = add_line(string.format("⏳ Pending Review (press x/<CR> to confirm & archive) (%d)", review_total))
+      push_hl(rvh, 0, -1, "WarningMsg")
+      for _, it in ipairs(review_insights) do
+        local prefix = "  "
+        local box = "[?]"
+        local id_str = "#" .. tostring(it.id)
+        local tag_str = string.format("[%s/%s]", tostring(it.priority), tostring(it.kind))
+        local mod_str = tostring(it.module) .. ":"
+        local full = table.concat({ prefix, box, " ", id_str, " ", tag_str, " ", mod_str, " ", tostring(it.title) })
+        local rrow = add_line(full)
+        row_map[#lines] = { kind = "insight", item = it }
+        local c = #prefix
+        push_hl(rrow, c, c + #box, "WarningMsg")
+        c = c + #box + 1
+        push_hl(rrow, c, c + #id_str, "InkstoneFeedbackNoteTitle")
+        c = c + #id_str + 1
+        push_hl(rrow, c, c + #tag_str, "DiagnosticInfo")
+        c = c + #tag_str + 1
+        push_hl(rrow, c, c + #mod_str, "InkstoneFeedbackModule")
+        if it.resolution and it.resolution ~= "" then
+          local fx_row = add_line("      处理说明: " .. it.resolution)
+          row_map[#lines] = { kind = "insight", item = it }
+          push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
+          push_hl(fx_row, #"      处理说明:" + 1, -1, "NormalFloat")
+        end
+      end
+      for i = #review_notes, 1, -1 do
+        local n = review_notes[i]
+        local prefix = "  "
+        local box = "[?]"
+        local id_str = "#" .. tostring(n.id)
+        local ts_str = "[" .. format_time(n.ts) .. "]"
+        local ft_str = "(ft=" .. tostring(n.ft or "none") .. ")"
+        local full = table.concat({ prefix, box, " ", id_str, " ", ts_str, " ", ft_str, " ", tostring(n.text) })
+        local rrow = add_line(full)
+        row_map[#lines] = { kind = "note", item = n }
+        local c = #prefix
+        push_hl(rrow, c, c + #box, "WarningMsg")
+        c = c + #box + 1
+        push_hl(rrow, c, c + #id_str, "InkstoneFeedbackNoteTitle")
+        c = c + #id_str + 1
+        push_hl(rrow, c, c + #ts_str, "InkstoneFeedbackMuted")
+        c = c + #ts_str + 1
+        push_hl(rrow, c, c + #ft_str, "DiagnosticInfo")
+        if n.resolution and n.resolution ~= "" then
+          local fx_row = add_line("      处理说明: " .. n.resolution)
+          row_map[#lines] = { kind = "note", item = n }
+          push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
+          push_hl(fx_row, #"      处理说明:" + 1, -1, "NormalFloat")
+        end
+        if n.followup and n.followup ~= "" then
+          local fu_row = add_line("      补充意见: " .. n.followup)
+          row_map[#lines] = { kind = "note", item = n }
+          push_hl(fu_row, 0, #"      补充意见:", "WarningMsg")
+          push_hl(fu_row, #"      补充意见:" + 1, -1, "NormalFloat")
+        end
+      end
+      add_line("")
     end
-  end
-  add_line("")
 
-  if #archived_insights + #archived_notes > 0 then
-    local ah_row = add_line(string.format("✓ Archived (done / wontfix) (%d)", #archived_insights + #archived_notes))
+    render_group("● Open Bugs", "InkstoneFeedbackBugTitle", open_bugs, false)
+    render_group("◆ Open Improvements", "InkstoneFeedbackImpTitle", open_imps, false)
+
+    local nrow_h = add_line(string.format("✎ Open Notes (%d)", #open_notes))
+    push_hl(nrow_h, 0, -1, "InkstoneFeedbackNoteTitle")
+    if #open_notes == 0 then
+      local erow = add_line("  (none — press 'n' or run :InkstoneNote <text>)")
+      push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
+    else
+      for i = #open_notes, 1, -1 do
+        local n = open_notes[i]
+        local prefix = "  "
+        local box = "[ ]"
+        local id_str = "#" .. tostring(n.id)
+        local ts_str = "[" .. format_time(n.ts) .. "]"
+        local ft_str = "(ft=" .. tostring(n.ft or "none") .. ")"
+        local full = table.concat({ prefix, box, " ", id_str, " ", ts_str, " ", ft_str, " ", tostring(n.text) })
+        local nrow = add_line(full)
+        row_map[#lines] = { kind = "note", item = n }
+        local c = #prefix
+        push_hl(nrow, c, c + #box, "FloatBorder")
+        c = c + #box + 1
+        push_hl(nrow, c, c + #id_str, "InkstoneFeedbackNoteTitle")
+        c = c + #id_str + 1
+        push_hl(nrow, c, c + #ts_str, "InkstoneFeedbackMuted")
+        c = c + #ts_str + 1
+        push_hl(nrow, c, c + #ft_str, "DiagnosticInfo")
+        c = c + #ft_str + 1
+        push_hl(nrow, c, #full, "NormalFloat")
+        if n.resolution and n.resolution ~= "" then
+          local rs_row = add_line("      上次处理: " .. n.resolution)
+          row_map[#lines] = { kind = "note", item = n }
+          push_hl(rs_row, 0, #"      上次处理:", "InkstoneFeedbackMuted")
+          push_hl(rs_row, #"      上次处理:" + 1, -1, "Comment")
+        end
+        if n.followup and n.followup ~= "" then
+          local fu_row = add_line("      补充意见: " .. n.followup)
+          row_map[#lines] = { kind = "note", item = n }
+          push_hl(fu_row, 0, #"      补充意见:", "WarningMsg")
+          push_hl(fu_row, #"      补充意见:" + 1, -1, "NormalFloat")
+        end
+      end
+    end
+    add_line("")
+
+    if archived_total > 0 then
+      local hint_row = add_line(string.format("  (Archived: %d items hidden — press 'a' or <Tab> to view)", archived_total))
+      push_hl(hint_row, 0, -1, "InkstoneFeedbackMuted")
+      add_line("")
+    end
+  else
+    local ah_row = add_line(string.format("✓ Archived (done / wontfix) (%d)  —  press 'a' or <Tab> to return", archived_total))
     push_hl(ah_row, 0, -1, "InkstoneFeedbackArchiveTitle")
+    if archived_total == 0 then
+      local erow = add_line("  (no archived items)")
+      push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
+    end
     for _, it in ipairs(archived_insights) do
       local mark = it.status == "done" and "✓" or "-"
       local prefix = "  "
@@ -2132,6 +2487,11 @@ local function build_panel_content()
         row_map[#lines] = { kind = "insight", item = it }
         push_hl(fx_row, 0, -1, "InkstoneFeedbackMuted")
       end
+      if it.resolution and it.resolution ~= "" then
+        local rs_row = add_line("      处理说明: " .. it.resolution)
+        row_map[#lines] = { kind = "insight", item = it }
+        push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
+      end
     end
     for i = #archived_notes, 1, -1 do
       local n = archived_notes[i]
@@ -2151,6 +2511,11 @@ local function build_panel_content()
         push_hl(arow, c + #box, -1, "InkstoneFeedbackMuted")
       else
         push_hl(arow, 0, -1, "InkstoneFeedbackMuted")
+      end
+      if n.resolution and n.resolution ~= "" then
+        local rs_row = add_line("      处理说明: " .. n.resolution)
+        row_map[#lines] = { kind = "note", item = n }
+        push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
       end
     end
     add_line("")
@@ -2212,6 +2577,230 @@ local function build_panel_content()
   return lines, row_map, hls
 end
 
+local function stop_preview_timer()
+  if panel.preview_timer then
+    pcall(function()
+      panel.preview_timer:stop()
+      panel.preview_timer:close()
+    end)
+    panel.preview_timer = nil
+  end
+end
+
+local function close_preview(force_unpin)
+  stop_preview_timer()
+  if force_unpin then
+    panel.preview_pinned = false
+  end
+  if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) then
+    pcall(vim.api.nvim_win_close, panel.preview_win, true)
+  end
+  panel.preview_win = nil
+  panel.preview_row = nil
+end
+
+local function panel_title()
+  return panel.show_archived and "Inkstone Feedback [Archived]" or "Inkstone Feedback"
+end
+
+local function panel_status_hints()
+  local label = panel.show_archived and "Feedback [Archive]" or "Feedback"
+  if analyzing then
+    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    label = "Feedback " .. frame .. " 分析中"
+  end
+  return {
+    label = label,
+    hints = {
+      { "A", "分析" },
+      { "n", "笔记" },
+      { "E", "编辑" },
+      { "x", "状态/确认" },
+      { "f", "退回意见" },
+      { "a/<Tab>", panel.show_archived and "待处理" or "归档" },
+      { "K", "详情" },
+      { "D", "删除" },
+      { "R", "同步" },
+      { "q", "关闭" },
+    },
+  }
+end
+
+local function status_label_cn(st)
+  if st == "review" then return "待确认"
+  elseif st == "done" then return "已归档"
+  elseif st == "wontfix" then return "暂不处理"
+  end
+  return "待处理"
+end
+
+local function show_preview_for_cursor(force, popts)
+  popts = popts or {}
+  if not panel.win or not vim.api.nvim_win_is_valid(panel.win) or not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
+    close_preview()
+    return
+  end
+  if not force and not panel.preview_pinned and vim.api.nvim_get_current_win() ~= panel.win then
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(panel.win)[1]
+  local entry = panel.rows[row]
+  if not entry or not entry.item then
+    close_preview()
+    return
+  end
+  local line_text = vim.api.nvim_buf_get_lines(panel.buf, row - 1, row, false)[1] or ""
+  local win_w = vim.api.nvim_win_get_width(panel.win)
+  local has_res = (entry.item.resolution or "") ~= ""
+  local has_fu = (entry.item.followup or "") ~= ""
+  local overflows = vim.fn.strdisplaywidth(line_text) > math.max(10, win_w - 4)
+  if not force and not has_res and not has_fu and not overflows then
+    close_preview()
+    return
+  end
+
+  local it = entry.item
+  local p_lines = {}
+  local p_hls = {}
+  local function add_p(text, hl_group, hl_len)
+    local r = #p_lines
+    p_lines[#p_lines + 1] = text
+    if hl_group then
+      p_hls[#p_hls + 1] = { r, 0, hl_len or -1, hl_group }
+    end
+  end
+
+  local st_txt = status_label_cn(it.status)
+  local st_hl = it.status == "review" and "WarningMsg"
+    or (it.status == "done" and "DiagnosticOk" or (it.status == "wontfix" and "InkstoneFeedbackMuted" or "DiagnosticInfo"))
+  if entry.kind == "note" then
+    add_p(string.format("#%d · 体验笔记 · [%s] · %s (ft=%s)", it.id or 0, st_txt, format_time(it.ts), it.ft or "none"), st_hl)
+    add_p(tostring(it.text or ""), "NormalFloat")
+  else
+    add_p(string.format("#%d · [%s/%s] `%s` · [%s]", it.id or 0, tostring(it.priority), tostring(it.kind), tostring(it.module), st_txt), st_hl)
+    add_p(tostring(it.title or ""), "NormalFloat")
+    if (it.evidence or "") ~= "" then
+      add_p("依据: " .. it.evidence, "InkstoneFeedbackDetail", #"依据:")
+    end
+    if (it.detail or "") ~= "" then
+      add_p("原因: " .. it.detail, "InkstoneFeedbackDetail", #"原因:")
+    end
+    if (it.suggestion or "") ~= "" then
+      add_p("建议: " .. it.suggestion, "DiagnosticOk", #"建议:")
+    end
+  end
+  if has_res then
+    add_p("处理说明: " .. it.resolution, "DiagnosticOk", #"处理说明:")
+    if it.status == "review" then
+      add_p("（按 x / <CR> 确认归档 · 按 f 提出修改意见）", "InkstoneFeedbackMuted")
+    end
+  end
+  if has_fu then
+    add_p("补充意见: " .. it.followup, "WarningMsg", #"补充意见:")
+  end
+
+  local max_w = math.min(math.max(40, win_w - 4), math.max(40, vim.o.columns - 10))
+  local wrapped_h = 0
+  for _, l in ipairs(p_lines) do
+    local dw = math.max(1, vim.fn.strdisplaywidth(l))
+    wrapped_h = wrapped_h + math.max(1, math.ceil(dw / math.max(10, max_w)))
+  end
+  local max_h = popts.max_height or math.max(4, math.floor(vim.o.lines * 0.35))
+  local ph = math.min(math.max(2, wrapped_h), max_h)
+  local ppos = vim.api.nvim_win_get_position(panel.win)
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  local prow
+  if ok_ui and type(ui.place_preview_avoiding_cursor) == "function" then
+    prow, ph = ui.place_preview_avoiding_cursor(panel.win, ph, { anchor_top = popts.anchor_top })
+  else
+    local ph_parent = vim.api.nvim_win_get_height(panel.win)
+    local below_row = ppos[1] + ph_parent + 2
+    prow = (below_row + ph + 2 <= vim.o.lines - 1) and below_row or math.max(1, vim.o.lines - ph - 4)
+  end
+  local pcol = math.max(0, math.min(ppos[2] + 2, vim.o.columns - max_w - 2))
+
+  if not panel.preview_buf or not vim.api.nvim_buf_is_valid(panel.preview_buf) then
+    panel.preview_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[panel.preview_buf].bufhidden = "hide"
+    vim.b[panel.preview_buf].inkstone_scrollbar = true
+  end
+  vim.bo[panel.preview_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(panel.preview_buf, 0, -1, false, p_lines)
+  vim.bo[panel.preview_buf].modifiable = false
+  vim.api.nvim_buf_clear_namespace(panel.preview_buf, panel_ns, 0, -1)
+  for _, h in ipairs(p_hls) do
+    pcall(vim.api.nvim_buf_add_highlight, panel.preview_buf, panel_ns, h[4], h[1], h[2], h[3])
+  end
+
+  local cfg = {
+    relative = "editor",
+    width = max_w,
+    height = ph,
+    row = prow,
+    col = pcol,
+    style = "minimal",
+    border = "rounded",
+    focusable = false,
+    zindex = 120,
+    title = popts.title or " 完整内容 ",
+    title_pos = "left",
+  }
+  if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) then
+    pcall(vim.api.nvim_win_set_config, panel.preview_win, cfg)
+  else
+    cfg.noautocmd = true
+    panel.preview_win = vim.api.nvim_open_win(panel.preview_buf, false, cfg)
+    vim.wo[panel.preview_win].winhighlight = (ok_ui and ui.float_winhighlight)
+      and ui.float_winhighlight(2)
+      or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:DiagnosticInfo"
+    vim.wo[panel.preview_win].wrap = true
+    vim.wo[panel.preview_win].linebreak = false
+    vim.wo[panel.preview_win].breakindent = false
+  end
+  pcall(vim.api.nvim_win_set_cursor, panel.preview_win, { 1, 0 })
+  panel.preview_row = row
+  if #vim.api.nvim_list_uis() > 0 then
+    pcall(vim.cmd, "redraw")
+  end
+end
+
+local function schedule_preview()
+  stop_preview_timer()
+  if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
+    close_preview()
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(panel.win)[1]
+  if not panel.rows[row] and not panel.preview_pinned then
+    close_preview()
+    return
+  end
+  panel.preview_timer = vim.uv.new_timer()
+  panel.preview_timer:start(60, 0, vim.schedule_wrap(function()
+    stop_preview_timer()
+    show_preview_for_cursor(false)
+  end))
+end
+
+local spinner_ns = vim.api.nvim_create_namespace("InkstoneTelemetrySpinner")
+update_analyze_spinner_line = function()
+  if not analyzing or not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
+    return
+  end
+  vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
+  local idx = panel.spinner_line_idx
+  if idx ~= nil and idx < vim.api.nvim_buf_line_count(panel.buf) then
+    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
+    vim.bo[panel.buf].modifiable = true
+    vim.api.nvim_buf_set_lines(panel.buf, idx, idx + 1, false, { text })
+    vim.bo[panel.buf].modifiable = false
+    vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
+    pcall(vim.api.nvim_buf_add_highlight, panel.buf, spinner_ns, "WarningMsg", idx, 0, -1)
+  end
+  pcall(vim.cmd, "redrawstatus")
+end
+
 refresh_panel = function()
   if not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
     return
@@ -2223,13 +2812,19 @@ refresh_panel = function()
   vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)
   vim.bo[panel.buf].modifiable = false
   apply_panel_highlights(panel.buf, hls)
+  vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
   if panel.win and vim.api.nvim_win_is_valid(panel.win) then
+    pcall(vim.api.nvim_win_set_config, panel.win, {
+      title = " " .. panel_title() .. " ",
+      title_pos = "center",
+    })
     pcall(vim.api.nvim_win_set_cursor, panel.win, { math.min(cur, #lines), 0 })
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     if ok_ui then
       ui.update_scrollbar(panel.win)
     end
   end
+  pcall(vim.cmd, "redrawstatus")
 end
 
 local function find_by_id(list, id)
@@ -2250,7 +2845,8 @@ local function cycle_status(entry)
   if not item then
     return
   end
-  if item.status == "open" then
+  local was_review = item.status == "review"
+  if item.status == "review" or item.status == "open" then
     item.status = "done"
   elseif item.status == "done" then
     item.status = "wontfix"
@@ -2261,6 +2857,10 @@ local function cycle_status(entry)
   M.flush()
   M.export_markdown()
   refresh_panel()
+  if was_review then
+    safe_notify(string.format("Confirmed & archived #%s.", tostring(item.id)), vim.log.levels.INFO)
+  end
+  show_preview_for_cursor(false)
 end
 
 local function delete_entry(entry)
@@ -2286,28 +2886,7 @@ local function delete_entry(entry)
   M.flush()
   M.export_markdown()
   refresh_panel()
-end
-
-local function yank_open_markdown()
-  ensure_loaded()
-  local chunks = { "# Inkstone 待处理反馈", "" }
-  for _, it in ipairs(state.insights) do
-    if it.status == "open" then
-      chunks[#chunks + 1] = string.format("- [%s/%s] `%s` %s — %s",
-        it.priority, it.kind, it.module, it.title, it.suggestion ~= "" and it.suggestion or it.detail)
-    end
-  end
-  for i = #state.notes, 1, -1 do
-    local n = state.notes[i]
-    if n.status == "open" then
-      chunks[#chunks + 1] = string.format("- [note #%d] (ft=%s) %s", n.id, n.ft or "none", n.text)
-    end
-  end
-  local text = table.concat(chunks, "\n")
-  pcall(vim.fn.setreg, '"', text)
-  pcall(vim.fn.setreg, "+", text)
-  pcall(vim.fn.setreg, "*", text)
-  safe_notify("Copied open Inkstone feedback items to clipboard.", vim.log.levels.INFO)
+  close_preview()
 end
 
 function M.open_panel()
@@ -2315,6 +2894,7 @@ function M.open_panel()
   if vim.fn.filereadable(feedback_path()) == 1 then
     M.sync_from_markdown({ force = true })
   end
+  close_preview()
   if panel.win and vim.api.nvim_win_is_valid(panel.win) then
     pcall(vim.api.nvim_win_close, panel.win, true)
   end
@@ -2325,11 +2905,12 @@ function M.open_panel()
     return
   end
   local buf, win = ui.float_win(lines, {
-    title = "Inkstone Feedback (A: analyze, n: note, x: status, g: agy, R: sync, q: close)",
+    title = panel_title(),
     filetype = "inkstone_help",
     width = math.min(math.max(76, vim.o.columns - 10), 116),
     height = math.min(math.max(14, #lines + 2), math.floor(vim.o.lines * 0.80)),
     cursorline = true,
+    status_hints = panel_status_hints(),
   })
   panel.buf = buf
   panel.win = win
@@ -2342,15 +2923,58 @@ function M.open_panel()
     buffer = buf,
     callback = function()
       stop_panel_watcher()
+      close_preview(true)
     end,
   })
+  vim.api.nvim_create_autocmd("BufLeave", {
+    group = wgrp,
+    buffer = buf,
+    callback = function()
+      if not panel.preview_pinned then
+        close_preview()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinScrolled" }, {
+    group = wgrp,
+    buffer = buf,
+    callback = schedule_preview,
+  })
+
+  local function open_followup_input(input_opts, on_submit)
+    show_preview_for_cursor(true, {
+      title = " 原问题与处理记录参考 ",
+      max_height = math.max(5, math.floor(vim.o.lines * 0.42)),
+      anchor_top = true,
+    })
+    panel.preview_pinned = true
+    local inp_h = tonumber(input_opts.height) or 8
+    local inp_row = nil
+    if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) then
+      local p_pos = vim.api.nvim_win_get_position(panel.preview_win)
+      local p_ht = vim.api.nvim_win_get_height(panel.preview_win)
+      inp_row = math.min(math.max(2, vim.o.lines - inp_h - 3), p_pos[1] + p_ht + 2)
+    end
+    local opts_copy = vim.tbl_extend("force", input_opts, { row = inp_row })
+    vim.ui.input(opts_copy, function(text)
+      panel.preview_pinned = false
+      if type(on_submit) == "function" then
+        on_submit(text)
+      end
+      if panel.win and vim.api.nvim_win_is_valid(panel.win) then
+        show_preview_for_cursor(false)
+      else
+        close_preview(true)
+      end
+    end)
+  end
 
   local o = { buffer = buf, silent = true, nowait = true }
   vim.keymap.set("n", "A", function()
     M.analyze({ force = true, manual = true })
   end, o)
   vim.keymap.set("n", "n", function()
-    vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 3, wrap = true }, function(text)
+    vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 8, wrap = true }, function(text)
       if text and vim.trim(text) ~= "" then
         M.add_note(text)
       end
@@ -2365,13 +2989,28 @@ function M.open_panel()
     if not entry then
       return
     end
+    if entry.item.status == "open" and (entry.item.followup or "") ~= "" then
+      local eid, ekind = entry.item.id, entry.kind
+      open_followup_input({
+        prompt = "Edit follow-up #" .. tostring(eid) .. ": ",
+        default = entry.item.followup,
+        width = 84,
+        height = 8,
+        wrap = true,
+      }, function(text)
+        if text and vim.trim(text) ~= "" then
+          M.edit_followup(ekind, eid, text)
+        end
+      end)
+      return
+    end
     if entry.kind == "note" then
       local note_id = entry.item.id
       vim.ui.input({
         prompt = "Edit note #" .. tostring(note_id) .. ": ",
         default = entry.item.text or "",
         width = 84,
-        height = 3,
+        height = 8,
         wrap = true,
       }, function(text)
         if text and vim.trim(text) ~= "" then
@@ -2384,7 +3023,7 @@ function M.open_panel()
         prompt = "Edit insight #" .. tostring(insight_id) .. ": ",
         default = entry.item.title or "",
         width = 84,
-        height = 3,
+        height = 8,
         wrap = true,
       }, function(text)
         if text and vim.trim(text) ~= "" then
@@ -2405,32 +3044,73 @@ function M.open_panel()
   end
   vim.keymap.set("n", "x", toggle_cursor, o)
   vim.keymap.set("n", "<CR>", toggle_cursor, o)
-  vim.keymap.set("n", "g", function()
+  vim.keymap.set("n", "f", function()
     if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
       return
     end
     local row = vim.api.nvim_win_get_cursor(panel.win)[1]
     local entry = panel.rows[row]
-    if not entry then
+    if not entry or not entry.item then
       return
     end
-    if vim.api.nvim_win_is_valid(panel.win) then
-      pcall(vim.api.nvim_win_close, panel.win, true)
+    if entry.item.status ~= "review" then
+      pcall(vim.api.nvim_echo, {
+        { "[Feedback] 仅待确认 [?] 条目支持按 f 提出修改意见", "WarningMsg" },
+      }, false, {})
+      return
     end
-    local ok_at, agent_term = pcall(require, "inkstone.plugins.agent_term")
-    if ok_at and type(agent_term.send_feedback_item) == "function" then
-      agent_term.send_feedback_item(entry)
+    local eid, ekind = entry.item.id, entry.kind
+    open_followup_input({
+      prompt = "Follow-up feedback for #" .. tostring(eid) .. ": ",
+      width = 84,
+      height = 8,
+      wrap = true,
+    }, function(text)
+      if text and vim.trim(text) ~= "" then
+        if M.add_followup(ekind, eid, text) then
+          safe_notify("Reopened #" .. tostring(eid) .. " with follow-up feedback.", vim.log.levels.INFO)
+        end
+      end
+    end)
+  end, o)
+  local function toggle_archived()
+    panel.show_archived = not panel.show_archived
+    close_preview()
+    refresh_panel()
+    if panel.win and vim.api.nvim_win_is_valid(panel.win) then
+      pcall(vim.api.nvim_win_set_cursor, panel.win, { 1, 0 })
+    end
+  end
+  vim.keymap.set("n", "a", toggle_archived, o)
+  vim.keymap.set("n", "<Tab>", toggle_archived, o)
+  vim.keymap.set("n", "K", function()
+    local cur_row = (panel.win and vim.api.nvim_win_is_valid(panel.win)) and vim.api.nvim_win_get_cursor(panel.win)[1] or nil
+    if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) and panel.preview_row == cur_row then
+      close_preview()
     else
-      safe_notify("agent_term module not available.", vim.log.levels.WARN)
+      show_preview_for_cursor(true)
     end
   end, o)
   vim.keymap.set("n", "R", function()
-    if M.sync_from_markdown({ force = true }) then
-      refresh_panel()
-      safe_notify("Synced Inkstone feedback from " .. feedback_path(), vim.log.levels.INFO)
+    local fp = feedback_path()
+    if vim.fn.filereadable(fp) == 0 then
+      M.export_markdown(fp)
     else
-      refresh_panel()
+      M.sync_from_markdown({ force = true })
     end
+    M.flush()
+    refresh_panel()
+    local rev, op, ar = 0, 0, 0
+    for _, list in ipairs({ state.insights, state.notes }) do
+      for _, item in ipairs(list) do
+        if item.status == "review" then rev = rev + 1
+        elseif item.status == "open" then op = op + 1
+        else ar = ar + 1 end
+      end
+    end
+    pcall(vim.api.nvim_echo, {
+      { string.format("[Feedback] 已同步 FEEDBACK.md（待确认 %d · 待处理 %d · 已归档 %d）", rev, op, ar), "DiagnosticInfo" },
+    }, false, {})
   end, o)
   vim.keymap.set("n", "D", function()
     if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
@@ -2442,21 +3122,16 @@ function M.open_panel()
       delete_entry(entry)
     end
   end, o)
-  vim.keymap.set("n", "e", function()
-    local ok, p = M.export_markdown()
-    if ok then
-      safe_notify("Exported Inkstone feedback to " .. p, vim.log.levels.INFO)
-    else
-      safe_notify("Failed to export Inkstone feedback.", vim.log.levels.ERROR)
-    end
-  end, o)
-  vim.keymap.set("n", "y", yank_open_markdown, o)
+  schedule_preview()
 end
 
 function M.clear(reset_all)
   ensure_loaded()
   stop_idle_timer()
   stop_panel_watcher()
+  stop_analyze_spinner()
+  close_preview()
+  panel.show_archived = false
   events = {}
   state.notes = {}
   last_md_sig = nil
@@ -2500,6 +3175,27 @@ local function install_notify_hook()
     end
     return res
   end
+end
+
+local BENIGN_VIM_ERRMSG_CODES = {
+  E20 = true,  -- Mark not set
+  E21 = true,  -- Cannot make changes, 'modifiable' is off
+  E31 = true,  -- No such mapping
+  E37 = true,  -- No write since last change
+  E42 = true,  -- No Errors
+  E353 = true, -- Nothing in register
+  E384 = true, -- Search hit TOP without match
+  E385 = true, -- Search hit BOTTOM without match
+  E444 = true, -- Cannot close last window
+  E486 = true, -- Pattern not found
+}
+
+function M._is_benign_vim_errmsg(msg)
+  if type(msg) ~= "string" or msg == "" then
+    return true
+  end
+  local code = msg:match("^(E%d+):")
+  return code ~= nil and BENIGN_VIM_ERRMSG_CODES[code] == true
 end
 
 function M.setup()
@@ -2568,10 +3264,13 @@ function M.setup()
     callback = function()
       stop_idle_timer()
       stop_panel_watcher()
+      stop_analyze_spinner()
       local errmsg = vim.v.errmsg
       if type(errmsg) == "string" and errmsg ~= "" and errmsg ~= last_v_errmsg then
         last_v_errmsg = errmsg
-        pcall(M.record_error, infer_module(errmsg), "v:errmsg: " .. errmsg)
+        if not M._is_benign_vim_errmsg(errmsg) then
+          pcall(M.record_error, infer_module(errmsg), "v:errmsg: " .. errmsg)
+        end
       end
       if dirty then
         M.flush()
@@ -2579,35 +3278,40 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_user_command("InkstoneFeedback", function()
-    M.open_panel()
-  end, { desc = "Open Inkstone UX feedback & self-diagnosis panel" })
+  vim.api.nvim_create_user_command("InkstoneFeedback", function(args)
+    local sub = vim.trim(args.args or "")
+    if sub == "" then
+      M.open_panel()
+    elseif sub == "analyze" then
+      M.analyze({ force = true, manual = true })
+    elseif sub == "clear" or sub == "clear!" then
+      local full = args.bang or sub == "clear!"
+      M.clear(full)
+      safe_notify(full and "Inkstone telemetry fully cleared." or "Inkstone telemetry events & notes cleared.", vim.log.levels.INFO)
+    else
+      safe_notify("Usage: :InkstoneFeedback [analyze|clear] (:InkstoneFeedback! clear resets all)", vim.log.levels.WARN)
+    end
+  end, {
+    bang = true,
+    nargs = "?",
+    complete = function(arg_lead)
+      return vim.tbl_filter(function(s)
+        return s:sub(1, #arg_lead) == arg_lead
+      end, { "analyze", "clear" })
+    end,
+    desc = "Inkstone UX feedback panel & actions (:InkstoneFeedback [analyze|clear])",
+  })
   vim.api.nvim_create_user_command("InkstoneNote", function(args)
     if args.args ~= "" then
       M.add_note(args.args)
     else
-      vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 3, wrap = true }, function(text)
+      vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 8, wrap = true }, function(text)
         if text and vim.trim(text) ~= "" then
           M.add_note(text)
         end
       end)
     end
   end, { nargs = "?", desc = "Record a quick UX note for Inkstone improvement" })
-  vim.api.nvim_create_user_command("InkstoneFeedbackAnalyze", function()
-    M.analyze({ force = true, manual = true })
-  end, { desc = "Run AI self-diagnosis on collected Inkstone telemetry" })
-  vim.api.nvim_create_user_command("InkstoneFeedbackExport", function()
-    local ok, p = M.export_markdown()
-    if ok then
-      safe_notify("Exported Inkstone feedback to " .. p, vim.log.levels.INFO)
-    else
-      safe_notify("Failed to export Inkstone feedback.", vim.log.levels.ERROR)
-    end
-  end, { desc = "Export Inkstone feedback to FEEDBACK.md" })
-  vim.api.nvim_create_user_command("InkstoneFeedbackClear", function(args)
-    M.clear(args.bang)
-    safe_notify(args.bang and "Inkstone telemetry fully cleared." or "Inkstone telemetry events & notes cleared.", vim.log.levels.INFO)
-  end, { bang = true, desc = "Clear Inkstone telemetry (:InkstoneFeedbackClear! resets all)" })
 end
 
 -- Expose internals for headless testing.
@@ -2624,12 +3328,28 @@ M._feedback_path = feedback_path
 M._inkstone_root = inkstone_root
 M._panel_buf = function() return (panel.buf and vim.api.nvim_buf_is_valid(panel.buf)) and panel.buf or nil end
 M._panel_win = function() return (panel.win and vim.api.nvim_win_is_valid(panel.win)) and panel.win or nil end
+M._preview_win = function() return (panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win)) and panel.preview_win or nil end
+M._show_archived = function() return panel.show_archived end
 M._panel_ns = panel_ns
+M._preview_pinned = function() return panel.preview_pinned end
+M._spinner_line_idx = function() return panel.spinner_line_idx end
+M._update_spinner_line = function()
+  if update_analyze_spinner_line then
+    update_analyze_spinner_line()
+  end
+end
+M._set_analyzing_for_test = function(flag)
+  analyzing = flag == true
+end
 M._parse_markdown_lines = parse_markdown_lines
 M.sync_from_markdown = M.sync_from_markdown
 M._reset_for_test = function()
   stop_idle_timer()
   stop_panel_watcher()
+  stop_analyze_spinner()
+  close_preview(true)
+  panel.show_archived = false
+  panel.spinner_line_idx = nil
   analyzing = false
   feedback_session = { cwd = nil, sid = nil }
   last_error_sig = nil

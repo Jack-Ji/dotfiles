@@ -7,6 +7,175 @@ local scrollbars = {} -- parent_win -> { win = sbar_win, buf = sbar_buf }
 local checked_sig = {} -- parent_win -> layout signature string
 local title_state = {} -- parent_win -> { base_title, base_pos, applied_text, decorated }
 local sync_pending = false
+local modal_stack = {} -- list of { id = int, wins = { [win]=true }, primary_win = win, restore_insert = bool }
+local modal_next_id = 0
+local modal_bouncing = false
+
+local function prune_modals()
+  for i = #modal_stack, 1, -1 do
+    local entry = modal_stack[i]
+    local any_valid = false
+    local fallback = nil
+    for w in pairs(entry.wins) do
+      if vim.api.nvim_win_is_valid(w) then
+        any_valid = true
+        if not fallback then
+          fallback = w
+        end
+      else
+        entry.wins[w] = nil
+      end
+    end
+    if not any_valid then
+      table.remove(modal_stack, i)
+    elseif not entry.primary_win or not vim.api.nvim_win_is_valid(entry.primary_win) then
+      entry.primary_win = fallback
+    end
+  end
+end
+
+local function in_lower_modal(win)
+  for i = 1, #modal_stack - 1 do
+    if modal_stack[i].wins[win] then
+      return true
+    end
+  end
+  return false
+end
+
+--- Register a modal dialog window group so mouse clicks cannot leak focus to underlying buffers.
+---@param spec table { wins = integer[], primary_win = integer|nil, restore_insert = boolean|nil }
+---@return integer modal_id
+function M.push_modal(spec)
+  spec = spec or {}
+  prune_modals()
+  modal_next_id = modal_next_id + 1
+  local wins_set = {}
+  local primary = spec.primary_win
+  for _, w in ipairs(spec.wins or {}) do
+    if w and vim.api.nvim_win_is_valid(w) then
+      wins_set[w] = true
+      if not primary then
+        primary = w
+      end
+    end
+  end
+  if primary and vim.api.nvim_win_is_valid(primary) then
+    wins_set[primary] = true
+  end
+  local id = modal_next_id
+  modal_stack[#modal_stack + 1] = {
+    id = id,
+    wins = wins_set,
+    primary_win = primary,
+    restore_insert = spec.restore_insert == true,
+  }
+  return id
+end
+
+---@param id integer|nil
+function M.pop_modal(id)
+  if not id then
+    return
+  end
+  for i = #modal_stack, 1, -1 do
+    if modal_stack[i].id == id then
+      table.remove(modal_stack, i)
+      return
+    end
+  end
+end
+
+---@return table|nil
+function M.top_modal()
+  prune_modals()
+  return modal_stack[#modal_stack]
+end
+
+---@return boolean
+function M.is_modal_active()
+  return M.top_modal() ~= nil
+end
+
+local function bounce_to_modal()
+  if modal_bouncing then
+    return
+  end
+  local top = M.top_modal()
+  if not top then
+    return
+  end
+  local cur = vim.api.nvim_get_current_win()
+  if top.wins[cur] then
+    top.primary_win = cur
+    return
+  end
+  if vim.api.nvim_win_is_valid(cur) then
+    local cfg = vim.api.nvim_win_get_config(cur)
+    if cfg and cfg.relative ~= "" and not in_lower_modal(cur) then
+      return
+    end
+  end
+  if top.primary_win and vim.api.nvim_win_is_valid(top.primary_win) then
+    modal_bouncing = true
+    pcall(vim.api.nvim_set_current_win, top.primary_win)
+    if top.restore_insert and #vim.api.nvim_list_uis() > 0 then
+      pcall(vim.cmd.startinsert, { bang = true })
+    end
+    modal_bouncing = false
+  end
+end
+
+--- Compute a preview float row and clamped height that never overlaps the cursor line.
+---@param parent_win integer
+---@param want_h integer
+---@param opts table|nil { anchor_top = boolean|nil }
+---@return integer row, integer height
+function M.place_preview_avoiding_cursor(parent_win, want_h, opts)
+  opts = opts or {}
+  local ph = math.max(2, want_h or 2)
+  if not parent_win or not vim.api.nvim_win_is_valid(parent_win) then
+    return 1, ph
+  end
+  local ppos = vim.api.nvim_win_get_position(parent_win)
+  local p_h = vim.api.nvim_win_get_height(parent_win)
+  local cur_row = vim.api.nvim_win_get_cursor(parent_win)[1]
+  local top_row = vim.fn.line("w0", parent_win)
+  local cur_screen_row = ppos[1] + math.max(0, cur_row - top_row)
+  local max_bottom = math.max(4, vim.o.lines - 2)
+
+  if opts.anchor_top then
+    local max_top_h = math.max(2, math.floor(vim.o.lines * 0.45) - 2)
+    return 1, math.min(ph, max_top_h)
+  end
+
+  -- 1) Prefer placing cleanly below the parent panel.
+  local below_panel = ppos[1] + p_h + 2
+  if below_panel + ph + 2 <= max_bottom then
+    return below_panel, ph
+  end
+  -- 2) Otherwise prefer below the cursor screen row.
+  local after_cur = cur_screen_row + 2
+  if after_cur + ph + 2 <= max_bottom then
+    return after_cur, ph
+  end
+  -- 3) Otherwise prefer above the cursor screen row.
+  local above_cur = cur_screen_row - ph - 3
+  if above_cur >= 1 then
+    return above_cur, ph
+  end
+  -- 4) Neither fits unclipped: pick whichever side has more space and clamp height.
+  local avail_above = math.max(0, cur_screen_row - 2)
+  local avail_below = math.max(0, max_bottom - (cur_screen_row + 2))
+  if avail_above >= avail_below then
+    local clamped = math.max(2, avail_above - 2)
+    local row = math.max(1, cur_screen_row - clamped - 3)
+    return row, math.min(ph, clamped)
+  else
+    local clamped = math.max(2, avail_below - 2)
+    return math.min(max_bottom - clamped - 2, cur_screen_row + 2), math.min(ph, clamped)
+  end
+end
 
 local function title_to_text(title)
   if type(title) == "string" then
@@ -386,11 +555,45 @@ function M.lock_float_keys(buf, opts)
   end
 end
 
+--- Count currently visible non-helper floating windows (for stacked elevation styling).
+---@param exclude_wins table<integer, boolean>|nil
+---@return integer
+function M.float_depth(exclude_wins)
+  local n = 0
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(w) and not (exclude_wins and exclude_wins[w]) then
+      local cfg = vim.api.nvim_win_get_config(w)
+      if cfg and cfg.relative ~= "" and not cfg.hide and cfg.focusable ~= false then
+        local b = vim.api.nvim_win_get_buf(w)
+        if vim.b[b].inkstone_scrollbar ~= true then
+          n = n + 1
+        end
+      end
+    end
+  end
+  return n
+end
+
+--- Build a `winhighlight` string matching a floating window's elevation layer (1, 2, 3+).
+---@param layer integer|nil
+---@param title_hl string|nil
+---@return string
+function M.float_winhighlight(layer, title_hl)
+  local lv = math.max(1, tonumber(layer) or 1)
+  if lv == 1 then
+    return "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:" .. (title_hl or "FloatTitle")
+  elseif lv == 2 then
+    return "NormalFloat:InkstoneFloatLayer2,FloatBorder:InkstoneFloatBorder2,FloatTitle:" .. (title_hl or "InkstoneFloatTitle2")
+  end
+  return "NormalFloat:InkstoneFloatLayer3,FloatBorder:InkstoneFloatBorder3,FloatTitle:" .. (title_hl or "InkstoneFloatTitle3")
+end
+
 ---@param lines string[]
 ---@param opts table|nil
 ---@return integer buf, integer win
 function M.float_win(lines, opts)
   opts = opts or {}
+  local layer = opts.layer or (M.float_depth() + 1)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].modifiable = true
@@ -398,6 +601,9 @@ function M.float_win(lines, opts)
   vim.bo[buf].modifiable = false
   if opts.filetype then
     vim.bo[buf].filetype = opts.filetype
+  end
+  if opts.status_hints ~= nil then
+    vim.b[buf].inkstone_status_hints = opts.status_hints
   end
 
   local max_line = 0
@@ -427,19 +633,32 @@ function M.float_win(lines, opts)
 
   local enter = opts.enter ~= false
   local win = vim.api.nvim_open_win(buf, enter, win_opts)
-  vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[win].winhighlight = M.float_winhighlight(layer, opts.title_hl)
   vim.wo[win].wrap = opts.wrap == true
   vim.wo[win].cursorline = opts.cursorline == true
 
   if enter then
+    local modal_id = nil
+    if opts.focusable ~= false and opts.modal ~= false then
+      modal_id = M.push_modal({ wins = { win }, primary_win = win })
+      vim.api.nvim_create_autocmd("WinClosed", {
+        pattern = tostring(win),
+        once = true,
+        callback = function()
+          M.pop_modal(modal_id)
+        end,
+      })
+    end
     M.lock_float_keys(buf, { mode = "readonly" })
     if not opts.no_q_close then
       vim.keymap.set("n", "q", function()
+        M.pop_modal(modal_id)
         if vim.api.nvim_win_is_valid(win) then
           vim.api.nvim_win_close(win, true)
         end
       end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
       vim.keymap.set("n", "<Esc>", function()
+        M.pop_modal(modal_id)
         if vim.api.nvim_win_is_valid(win) then
           vim.api.nvim_win_close(win, true)
         end
@@ -722,28 +941,32 @@ local function install_ui_input()
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "wipe"
 
+    local layer = M.float_depth() + 1
+    local row = tonumber(opts.row) or (math.max(1, math.floor((vim.o.lines - want_height) / 2) - 1))
     local win = vim.api.nvim_open_win(buf, true, {
       relative = "editor",
       width = width,
       height = want_height,
-      row = math.max(1, math.floor((vim.o.lines - want_height) / 2) - 1),
+      row = row,
       col = math.max(0, math.floor((vim.o.columns - width) / 2)),
       style = "minimal",
       border = "rounded",
       title = " > " .. (prompt ~= "" and prompt or "Input") .. " ",
       title_pos = "left",
     })
-    vim.wo[win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+    vim.wo[win].winhighlight = M.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil)
     if want_wrap then
       vim.wo[win].wrap = true
-      vim.wo[win].linebreak = true
-      vim.wo[win].breakindent = true
+      vim.wo[win].linebreak = false
+      vim.wo[win].breakindent = false
     end
 
+    local modal_id = M.push_modal({ wins = { win }, primary_win = win, restore_insert = true })
     local finished = false
     local function finish(value)
       if finished then return end
       finished = true
+      M.pop_modal(modal_id)
       if vim.api.nvim_win_is_valid(win) then
         vim.api.nvim_win_close(win, true)
       end
@@ -762,6 +985,16 @@ local function install_ui_input()
     M.attach_readline(buf)
 
     local o = { buffer = buf, silent = true, nowait = true }
+    if want_wrap then
+      vim.keymap.set("i", "<C-n>", "<C-o>gj", o)
+      vim.keymap.set("i", "<C-p>", "<C-o>gk", o)
+      vim.keymap.set("i", "<Down>", "<C-o>gj", o)
+      vim.keymap.set("i", "<Up>", "<C-o>gk", o)
+      vim.keymap.set("n", "<C-n>", "gj", o)
+      vim.keymap.set("n", "<C-p>", "gk", o)
+      vim.keymap.set("n", "j", "gj", o)
+      vim.keymap.set("n", "k", "gk", o)
+    end
     vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set({ "i", "n" }, "<CR>", function()
@@ -776,15 +1009,11 @@ local function install_ui_input()
       finish(nil)
     end, o)
 
-    vim.api.nvim_create_autocmd("BufLeave", {
-      buffer = buf,
+    vim.api.nvim_create_autocmd("WinClosed", {
+      pattern = tostring(win),
       once = true,
       callback = function()
-        if not finished then
-          vim.schedule(function()
-            finish(nil)
-          end)
-        end
+        M.pop_modal(modal_id)
       end,
     })
 
@@ -857,9 +1086,10 @@ local function keymap_sections()
       },
     },
     {
-      title = "Fuzzy Picker  (:Picker <subcommand>)",
+      title = "Fuzzy Picker",
       rows = {
-        { "<C-p> / <leader>ff", "Find files" },
+        { "<C-S-p> / <leader>:", "Command palette" },
+        { "<C-p> / <leader>ff", "Find files (+abs/curdir)" },
         { "<leader>fg", "Live grep" },
         { "<leader>fb", "Buffers" },
         { "<leader>fr", "Recent files" },
@@ -915,7 +1145,7 @@ local function keymap_sections()
         { "<leader>am", "Switch model (Helium)" },
         { "<leader>at / ax", "Toggle auto / clear diag" },
         { "<leader>as", "ACP status, tokens, quota" },
-        { note = "  :AiAnalyze :AiReview :AiReviewDiff :AiContext :AiChat" },
+        { note = "  :AI [status|clear|cancel|restart|model|chat|context|review|diff]" },
         { note = "  :InkstoneFeedback :InkstoneNote :InkstoneDev :InkstoneReload" },
       },
     },
@@ -938,17 +1168,17 @@ local function keymap_sections()
         { "<Tab> / <S-Tab>", "Next/prev or snippet jump" },
         { "<C-f> / <C-b>", "Scroll hover / LSP float" },
         { "<C-o> / <C-i>", "Jump back / fwd (center)" },
-        { note = "  :LspInfo :LspRestart :Format :OR" },
+        { note = "  :Lsp [info|restart]" },
       },
     },
     {
-      title = "Org & Notes  (:Org*)",
+      title = "Org & Notes  (:Org)",
       rows = {
         { "<leader>na / nc", "Agenda / quick capture" },
         { "<leader>nj / n?", "Today journal / Org help" },
         { "<leader>ns / nw", "Git sync / AI weekly report" },
         { "<leader>ni / no", "Clock in / clock out" },
-        { note = "  md: <Tab> fold · <M-h/l/j/k> tree · gd link · nt/np/nd/n=/nU" },
+        { note = "  md: <M-z>/za fold · tbl <Tab> · <M-h/l/j/k> · gd · nt/np/nd/ni/no/nU" },
       },
     },
   }
@@ -1036,7 +1266,7 @@ function M._build_keymaps_help(max_width)
 
     lines[#lines + 1] = string.rep("─", total_w)
     push_hl(#lines - 1, 0, -1, "FloatBorder")
-    lines[#lines + 1] = "Press q or <Esc> to close."
+    lines[#lines + 1] = "Press <Tab> / c for Commands · q or <Esc> to close."
     push_hl(#lines - 1, 0, -1, "FloatFooter")
     return { lines = lines, highlights = hls, two_col = true, width = total_w }
   end
@@ -1064,24 +1294,236 @@ function M._build_keymaps_help(max_width)
     end
   end
   lines[#lines + 1] = ""
-  lines[#lines + 1] = "Press q or <Esc> to close."
+  lines[#lines + 1] = "Press <Tab> / c for Commands · q or <Esc> to close."
   push_hl(#lines - 1, 0, -1, "FloatFooter")
   return { lines = lines, highlights = hls, two_col = false, width = total_w }
 end
 
-function M.show_keymaps_help()
-  local built = M._build_keymaps_help(math.max(40, vim.o.columns - 6))
-  local buf = M.float_win(built.lines, {
-    title = "Keymaps Cheat Sheet",
+--- Build the Commands Cheat Sheet directly from statusline.get_command_hints() (SSOT).
+---@param max_width integer
+---@return table { lines, highlights, width }
+function M._build_commands_help(max_width)
+  local statusline = require("inkstone.plugins.statusline")
+  local meta = statusline.get_command_hints()
+  local total_w = math.min(104, math.max(40, max_width))
+  local lines = {}
+  local hls = {}
+
+  local function push_hl(row, col_s, col_e, group)
+    if col_e == -1 or col_e > col_s then
+      hls[#hls + 1] = { row = row, col_s = col_s, col_e = col_e, group = group }
+    end
+  end
+
+  local function highlight_default_tags(row_idx, text)
+    local pos = 1
+    while true do
+      local s, e = text:find("(默认)", pos, true)
+      if not s then
+        break
+      end
+      push_hl(row_idx, s - 1, e, "DiagnosticOk")
+      pos = e + 1
+    end
+  end
+
+  lines[1] = fit_help_width("Inkstone Neovim Commands  ((默认) = 无参默认行为 · <leader>xx = 配套快捷键)", total_w)
+  push_hl(0, 0, -1, "Title")
+  lines[2] = string.rep("─", total_w)
+  push_hl(1, 0, -1, "FloatBorder")
+
+  -- Group commands by category preserving registry order.
+  local cat_order = {}
+  local cat_map = {}
+  for _, name in ipairs(meta.order or {}) do
+    local spec = meta.commands[name]
+    if spec then
+      local cat = spec.category or "Other"
+      if not cat_map[cat] then
+        cat_map[cat] = {}
+        cat_order[#cat_order + 1] = cat
+      end
+      cat_map[cat][#cat_map[cat] + 1] = { name = name, spec = spec }
+    end
+  end
+
+  local cmd_w = math.min(30, math.max(20, math.floor(total_w * 0.31)))
+  local sub_w = math.min(28, math.max(18, math.floor(total_w * 0.28)))
+  local key_w = 11
+
+  for ci, cat in ipairs(cat_order) do
+    if ci > 1 then
+      lines[#lines + 1] = ""
+    end
+    local hdr = fit_help_width(cat, total_w)
+    lines[#lines + 1] = hdr
+    push_hl(#lines - 1, 0, -1, "Title")
+
+    for _, entry in ipairs(cat_map[cat]) do
+      local spec = entry.spec
+      local sig = spec.sig or (":" .. entry.name)
+      local desc = spec.desc or ""
+      local prefix = "  " .. pad_help_right(sig, cmd_w)
+      local cmd_line = fit_help_width(desc ~= "" and (prefix .. " " .. desc) or prefix, total_w)
+      local cmd_row = #lines
+      lines[#lines + 1] = cmd_line
+      push_hl(cmd_row, 0, math.min(#prefix, #cmd_line), "Special")
+      if desc ~= "" and #cmd_line > #prefix then
+        push_hl(cmd_row, #prefix, #cmd_line, "NormalFloat")
+      end
+
+      for _, sub in ipairs(spec.subcommands or {}) do
+        local label = sub.usage or tostring(sub[1] or "")
+        if sub.default == true then
+          label = (label == "(空)") and "(默认)" or (label .. " (默认)")
+        end
+        local s_desc = tostring(sub[2] or "")
+        local s_prefix = "    " .. pad_help_right(label, sub_w)
+        local key_txt = pad_help_right(sub.key or "", key_w)
+        local key_start = #s_prefix + 1
+        local sub_line = fit_help_width(s_prefix .. " " .. key_txt .. " " .. s_desc, total_w)
+        local sub_row = #lines
+        lines[#lines + 1] = sub_line
+        push_hl(sub_row, 0, math.min(#s_prefix, #sub_line), "Identifier")
+        if sub.key then
+          push_hl(sub_row, math.min(key_start, #sub_line), math.min(key_start + #sub.key, #sub_line), "Special")
+        end
+        highlight_default_tags(sub_row, sub_line)
+
+        if type(sub.sub) == "table" and #sub.sub > 0 then
+          local parts = {}
+          for _, l2 in ipairs(sub.sub) do
+            local l2_label = tostring(l2[1] or "")
+            if l2.default == true then
+              l2_label = (l2_label == "(空)") and "(默认)" or (l2_label .. "(默认)")
+            end
+            parts[#parts + 1] = l2_label .. " " .. tostring(l2[2] or "") .. (l2.key and (" " .. l2.key) or "")
+          end
+          local l2_prefix = "      ↳ "
+          local l2_line = fit_help_width(l2_prefix .. table.concat(parts, " · "), total_w)
+          local l2_row = #lines
+          lines[#lines + 1] = l2_line
+          push_hl(l2_row, 0, math.min(#l2_prefix, #l2_line), "FloatBorder")
+          if #l2_line > #l2_prefix then
+            push_hl(l2_row, #l2_prefix, #l2_line, "Comment")
+          end
+          for _, l2 in ipairs(sub.sub) do
+            if l2.key then
+              local ks, ke = l2_line:find(l2.key, 1, true)
+              if ks then
+                push_hl(l2_row, ks - 1, ke, "Special")
+              end
+            end
+          end
+          highlight_default_tags(l2_row, l2_line)
+        end
+      end
+    end
+  end
+
+  lines[#lines + 1] = string.rep("─", total_w)
+  push_hl(#lines - 1, 0, -1, "FloatBorder")
+  lines[#lines + 1] = "Press <Tab> / 1 for Keymaps · q or <Esc> to close."
+  push_hl(#lines - 1, 0, -1, "FloatFooter")
+  return { lines = lines, highlights = hls, width = total_w }
+end
+
+function M.show_keymaps_help(opts)
+  opts = opts or {}
+  local initial_tab = opts.tab == "commands" and "commands" or "keymaps"
+  local cur_tab = initial_tab
+
+  local function build_tab(tab)
+    local max_w = math.max(40, vim.o.columns - 6)
+    if tab == "commands" then
+      return M._build_commands_help(max_w)
+    end
+    return M._build_keymaps_help(max_w)
+  end
+
+  local first = build_tab(initial_tab)
+  local init_h = math.min(#first.lines, math.max(8, vim.o.lines - 4))
+  local buf, win = M.float_win(first.lines, {
+    title = initial_tab == "commands" and "Commands Cheat Sheet [1/<Tab>: Keymaps]" or "Keymaps Cheat Sheet [c/<Tab>: Commands]",
     filetype = "inkstone_help",
-    width = built.width,
-    height = math.min(#built.lines, math.max(8, vim.o.lines - 4)),
+    width = first.width,
+    height = init_h,
     cursorline = true,
   })
-  vim.api.nvim_buf_clear_namespace(buf, help_ns, 0, -1)
-  for _, h in ipairs(built.highlights) do
-    pcall(vim.api.nvim_buf_add_highlight, buf, help_ns, h.group, h.row, h.col_s, h.col_e)
+
+  local function apply_tab(tab)
+    if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    cur_tab = tab
+    local built = build_tab(tab)
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, built.lines)
+    vim.bo[buf].modifiable = false
+
+    vim.api.nvim_buf_clear_namespace(buf, help_ns, 0, -1)
+    for _, h in ipairs(built.highlights) do
+      pcall(vim.api.nvim_buf_add_highlight, buf, help_ns, h.group, h.row, h.col_s, h.col_e)
+    end
+
+    local width = built.width
+    local height = math.min(#built.lines, math.max(8, vim.o.lines - 4))
+    local title = tab == "commands"
+      and " Commands Cheat Sheet [1/<Tab>: Keymaps] "
+      or " Keymaps Cheat Sheet [c/<Tab>: Commands] "
+    pcall(vim.api.nvim_win_set_config, win, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
+      col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+      title = title,
+      title_pos = "center",
+    })
+    pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+
+    vim.b[buf].inkstone_status_hints = tab == "commands"
+      and {
+        label = "Commands",
+        hints = {
+          { "<Tab>/1", "快捷键" },
+          { "j/k", "滚动" },
+          { "<C-f>/<C-b>", "翻页" },
+          { "q", "关闭" },
+        },
+      }
+      or {
+        label = "Keymaps",
+        hints = {
+          { "<Tab>/c", "命令表" },
+          { "j/k", "滚动" },
+          { "<C-f>/<C-b>", "翻页" },
+          { "q", "关闭" },
+        },
+      }
+    M.update_scrollbar(win)
+    pcall(vim.cmd, "redrawstatus")
   end
+
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("n", "<Tab>", function()
+    apply_tab(cur_tab == "keymaps" and "commands" or "keymaps")
+  end, o)
+  vim.keymap.set("n", "1", function()
+    apply_tab("keymaps")
+  end, o)
+  vim.keymap.set("n", "2", function()
+    apply_tab("commands")
+  end, o)
+  vim.keymap.set("n", "c", function()
+    apply_tab("commands")
+  end, o)
+
+  apply_tab(initial_tab)
+end
+
+function M.show_commands_help()
+  M.show_keymaps_help({ tab = "commands" })
 end
 
 function M.setup()
@@ -1179,9 +1621,31 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_user_command("KeymapsHelp", function()
-    M.show_keymaps_help()
-  end, { desc = "Show keymap cheat sheet" })
+  local mgrp = vim.api.nvim_create_augroup("InkstoneModalGuard", { clear = true })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = mgrp,
+    callback = function()
+      prune_modals()
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = mgrp,
+    callback = function()
+      if modal_bouncing then
+        return
+      end
+      local top = M.top_modal()
+      if not top then
+        return
+      end
+      local cur = vim.api.nvim_get_current_win()
+      if top.wins[cur] then
+        top.primary_win = cur
+        return
+      end
+      vim.schedule(bounce_to_modal)
+    end,
+  })
 
   vim.keymap.set("n", "<leader>?", M.show_keymaps_help, { desc = "Show keymap cheat sheet" })
   vim.keymap.set("n", "<leader>？", M.show_keymaps_help, { desc = "Show keymap cheat sheet (fullwidth ?)" })

@@ -13,7 +13,10 @@ local stderr_tail = {}
 local next_id = 0
 local pending = {} -- id -> cb(err, result)
 local ready_queue = {} -- list of cb(err)
-local active_turns = {} -- session_id -> { on_chunk = fn, text = {}, done = bool }
+local active_turns = {} -- session_id -> { token = int, on_chunk = fn, text = {}, cancelled = bool }
+local next_turn_token = 0
+local cancelling_sessions = {} -- session_id -> bool
+local pending_prompts = {} -- session_id -> { { text = str, opts = tbl }, ... }
 local session_read_policy = {} -- session_id -> boolean (allow read/search tools only)
 local exit_watchers = {}
 local busy_watchers = {}
@@ -63,7 +66,7 @@ local function accumulate_usage(res)
 end
 
 function M.is_busy()
-  return state == "starting" or next(active_turns) ~= nil or next(pending) ~= nil
+  return state == "starting" or next(active_turns) ~= nil or next(pending) ~= nil or next(pending_prompts) ~= nil
 end
 
 local function notify_busy()
@@ -493,7 +496,17 @@ local function fail_all_pending(err_msg)
   for _, cb in ipairs(q) do
     pcall(cb, err)
   end
+  local pq = pending_prompts
+  pending_prompts = {}
+  cancelling_sessions = {}
   active_turns = {}
+  for _, list in pairs(pq) do
+    for _, item in ipairs(list) do
+      if item.opts and item.opts.on_done then
+        pcall(item.opts.on_done, err, "", nil)
+      end
+    end
+  end
   notify_busy()
 end
 
@@ -739,17 +752,22 @@ function M.load_session(session_id, cwd, opts)
       on_done(err, nil)
       return
     end
-    active_turns[session_id] = {
+    next_turn_token = next_turn_token + 1
+    local load_turn = {
+      token = next_turn_token,
       on_chunk = opts.on_chunk,
       text = {},
     }
+    active_turns[session_id] = load_turn
     notify_busy()
     M.request("session/load", {
       sessionId = session_id,
       cwd = cwd,
       mcpServers = {},
     }, function(lerr, res)
-      active_turns[session_id] = nil
+      if active_turns[session_id] == load_turn then
+        active_turns[session_id] = nil
+      end
       notify_busy()
       if lerr then
         on_done(lerr, nil)
@@ -936,13 +954,17 @@ function M.models()
   }
 end
 
-function M.prompt(session_id, text, opts)
+local function dispatch_prompt(session_id, text, opts)
   opts = opts or {}
+  next_turn_token = next_turn_token + 1
   local turn = {
+    token = next_turn_token,
     on_chunk = opts.on_chunk,
     text = {},
+    cancelled = false,
   }
   active_turns[session_id] = turn
+  cancelling_sessions[session_id] = nil
   notify_busy()
   return M.request("session/prompt", {
     sessionId = session_id,
@@ -950,23 +972,76 @@ function M.prompt(session_id, text, opts)
       { type = "text", text = text },
     },
   }, function(err, res)
-    active_turns[session_id] = nil
+    if active_turns[session_id] == turn then
+      active_turns[session_id] = nil
+    end
+    if active_turns[session_id] == nil then
+      cancelling_sessions[session_id] = nil
+    end
     if not err then
       accumulate_usage(res)
     end
-    notify_busy()
+    if turn.cancelled and not err and type(res) ~= "table" then
+      res = { stopReason = "cancelled" }
+    end
     local full_text = table.concat(turn.text, "")
     if opts.on_done then
       opts.on_done(err, full_text, res)
     end
+    local q = pending_prompts[session_id]
+    if not active_turns[session_id] and not cancelling_sessions[session_id] and q and #q > 0 then
+      local nxt = table.remove(q, 1)
+      if #q == 0 then
+        pending_prompts[session_id] = nil
+      end
+      dispatch_prompt(session_id, nxt.text, nxt.opts)
+      return
+    end
+    notify_busy()
   end)
 end
 
-function M.cancel(session_id)
+function M.prompt(session_id, text, opts)
+  opts = opts or {}
+  if active_turns[session_id] or cancelling_sessions[session_id] then
+    local q = pending_prompts[session_id] or {}
+    if opts.replace_queued == true then
+      for _, old in ipairs(q) do
+        if old.opts and old.opts.on_done then
+          pcall(old.opts.on_done, nil, "", { stopReason = "cancelled" })
+        end
+      end
+      q = {}
+    end
+    q[#q + 1] = { text = text, opts = opts }
+    pending_prompts[session_id] = q
+    notify_busy()
+    return nil
+  end
+  return dispatch_prompt(session_id, text, opts)
+end
+
+function M.cancel(session_id, opts)
   if not session_id then
     return
   end
+  opts = opts or {}
+  local cur = active_turns[session_id]
+  if cur then
+    cur.cancelled = true
+    cancelling_sessions[session_id] = true
+  end
+  if opts.clear_queue and pending_prompts[session_id] then
+    local q = pending_prompts[session_id]
+    pending_prompts[session_id] = nil
+    for _, item in ipairs(q) do
+      if item.opts and item.opts.on_done then
+        pcall(item.opts.on_done, nil, "", { stopReason = "cancelled" })
+      end
+    end
+  end
   M.notify("session/cancel", { sessionId = session_id })
+  notify_busy()
 end
 
 function M.on_exit(fn)
@@ -984,6 +1059,9 @@ function M.stop(opts)
   agent_capabilities = nil
   session_models = {}
   session_read_policy = {}
+  cancelling_sessions = {}
+  pending_prompts = {}
+  active_turns = {}
   reset_usage()
   if id and id > 0 then
     pcall(vim.fn.chanclose, id, "stdin")

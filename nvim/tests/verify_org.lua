@@ -34,15 +34,16 @@ vim.g.inkstone_acp_cmd = {
   tests_dir .. "/mock_acp.py",
 }
 
--- 1. Commands & Highlight groups
+-- 1. Consolidated :Org command & Highlight groups
+check(vim.fn.exists(":Org") == 2, "consolidated :Org command registered")
 for _, cmd in ipairs({
   ":OrgAgenda", ":OrgCapture", ":OrgJournal", ":OrgFind", ":OrgBacklinks",
   ":OrgTodo", ":OrgPriority", ":OrgDeadline", ":OrgSchedule", ":OrgArchive",
-  ":OrgTableFormat", ":OrgPromote", ":OrgDemote", ":OrgMoveUp", ":OrgMoveDown",
-  ":OrgFollowLink", ":OrgClockIn", ":OrgClockOut", ":OrgClockReport",
-  ":OrgAiReport", ":OrgAiBreakdown", ":OrgSync", ":OrgSyncInit", ":OrgSyncStatus",
+  ":OrgUnarchive", ":OrgHelp", ":OrgTableFormat", ":OrgPromote", ":OrgDemote",
+  ":OrgMoveUp", ":OrgMoveDown", ":OrgFollowLink", ":OrgClockIn", ":OrgClockOut",
+  ":OrgClockReport", ":OrgAiReport", ":OrgAiBreakdown", ":OrgSync", ":OrgSyncInit", ":OrgSyncStatus",
 }) do
-  check(vim.fn.exists(cmd) == 2, "command registered: " .. cmd)
+  check(vim.fn.exists(cmd) == 0, "redundant command removed: " .. cmd)
 end
 
 for _, hg in ipairs({
@@ -411,8 +412,7 @@ check(s2_done and s2_ok
 -- #4: <leader>fn mapped, <leader>nf unmapped, <leader>n? & <leader>n= available
 check(vim.fn.maparg("<Space>fn", "n") ~= "", "feedback #4: <leader>fn mapped")
 check(vim.fn.maparg("<Space>nf", "n") == "", "feedback #4: old <leader>nf removed")
-check(vim.fn.exists(":OrgUnarchive") == 2 and vim.fn.exists(":OrgHelp") == 2,
-  "feedback #2/#5: :OrgUnarchive and :OrgHelp registered")
+check(vim.fn.exists(":Org") == 2, "feedback #2/#5: consolidated :Org registered")
 
 -- #3: move_subtree keeps a blank separator line between swapped sibling subtrees
 local packed = {
@@ -465,7 +465,7 @@ check(cb_txt ~= nil and cb_txt:find("[/]进行", 1, true) ~= nil
   and cb_txt:find("▶", 1, true) == nil and cb_txt:find("◀", 1, true) == nil
   and cb_doing_hl == "InkstoneOrgHintDoing" and cb_todo_hl == "InkstoneOrgCancel",
   "feedback #2: checkbox hint uses highlight colors without arrows (doing=" .. tostring(cb_doing_hl) .. " todo=" .. tostring(cb_todo_hl) .. ")")
-check((org._line_hint(hbuf, 4, 0) or ""):find("<Space>n=", 1, true) ~= nil, "feedback #2: table hint mentions <Space>n=")
+check((org._line_hint(hbuf, 4, 0) or ""):find("<Tab>/<S-Tab>", 1, true) ~= nil, "feedback #27: table hint mentions <Tab>/<S-Tab>")
 check((org._line_hint(hbuf, 5, 6) or ""):find("gd", 1, true) ~= nil, "feedback #2: wiki-link hint mentions gd")
 check(org._line_hint(hbuf, 6, 0) == nil, "feedback #2: plain prose line stays silent")
 vim.api.nvim_buf_delete(hbuf, { force = true })
@@ -509,11 +509,74 @@ local arch_after = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n
 check(src_after:find("Beta Task", 1, true) ~= nil and arch_after == arch_before,
   "feedback #5: unarchive_last reverted both source buffer and archive.md")
 
--- :OrgHelp opens compact card
-vim.cmd("OrgHelp")
+-- :Org help opens compact card
+vim.cmd("Org help")
 local ohelp_ok = vim.bo[vim.api.nvim_get_current_buf()].filetype == "inkstone_help"
-check(ohelp_ok, "feedback #2: :OrgHelp opened reference card")
+check(ohelp_ok, "feedback #2: :Org help opened reference card")
 if ohelp_ok then vim.api.nvim_win_close(0, true) end
+
+-- 11. Batch 4 Org checks (#27, #28, #29, #33, #41, #42, #43, #49, #50, #53)
+local st_nl, st_ch = parser.set_state_on_line("- [ ] task", "DOING")
+check(st_ch and st_nl == "- [/] task", "org_parser.set_state_on_line switched checkbox to DOING (#50)")
+local ck_l1, ck_s1 = parser.add_clock_on_line("- [/] task", 120)
+local ck_l2, ck_s2 = parser.add_clock_on_line(ck_l1, 180)
+check(ck_s1 == 120 and ck_s2 == 300 and ck_l2:find("@clock(5m)", 1, true) ~= nil,
+  "org_parser.add_clock_on_line accumulated durations (" .. ck_l2 .. ") (#33/#50)")
+check(parser.smart_newline_template("- [ ] hello") == "- [ ] "
+  and parser.smart_newline_template("> quote") == "> "
+  and parser.smart_newline_template("| a | b |") == "|  |  |",
+  "org_parser.smart_newline_template generated contextual templates (#27)")
+local tbl_out, _, tbl_col, tbl_ch = parser.table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
+check(tbl_ch and select(2, tbl_out[3]:gsub("|", "")) == 4 and tbl_col > 0,
+  "org_parser.table_cell_step formatted and added column past last cell (#27)")
+local dcands = parser.date_candidates("to")
+check(vim.tbl_contains(dcands, "today") and vim.tbl_contains(dcands, "tomorrow"),
+  "org_parser.date_candidates returned date completions (#28)")
+local h_todo = vim.api.nvim_get_hl(0, { name = "InkstoneOrgHintTodo", link = false })
+check(h_todo.bg == nil and h_todo.bold == true,
+  "InkstoneOrgHintTodo uses bold foreground with no background pill (#41)")
+local gmaps = {}
+for _, m in ipairs(vim.api.nvim_get_keymap("n")) do gmaps[m.lhs] = true end
+check(not gmaps[" nU"] and not gmaps[" no"] and not gmaps[" ni"],
+  "buffer-only <leader>nU, <leader>ni, and <leader>no removed from global keymaps (#33)")
+
+-- Verify DOING task past @sched appears under Active directly after Overdue (#42, #43)
+local b4_path = notes_dir .. "/batch4.md"
+vim.fn.writefile({
+  "# Batch 4",
+  "## DOING Active overdue sched :work:",
+  "  @sched(" .. parser.today_str(-2) .. ")",
+}, b4_path)
+org.open_agenda({ mode = "active", scope = "all", filter = "" })
+local ab4 = table.concat(vim.api.nvim_buf_get_lines(org._agenda_buf(), 0, -1, false), "\n")
+local p_over = ab4:find("● Overdue", 1, true)
+local p_act = ab4:find("★ Active", 1, true)
+local p_tod = ab4:find("◆ Today", 1, true)
+check(p_over and p_act and p_tod and p_over < p_act and p_act < p_tod,
+  "Agenda orders Overdue -> Active -> Today (#43)")
+local tags_db = org.collect_all_tags(0)
+check(vim.tbl_contains(tags_db, "work"), "org.collect_all_tags indexed :work: tag (#29)")
+if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
+
+-- Verify clock_in() uses the actual cursor row (not line 1) and <60s clock_out reverts state
+local ck_path = notes_dir .. "/clock_row.md"
+vim.fn.writefile({
+  "- [ ] Line 1 untouched",
+  "",
+  "- [ ] Line 3 clock target",
+}, ck_path)
+vim.cmd("edit " .. vim.fn.fnameescape(ck_path))
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+local cact = org.clock_in()
+local ck_lines_mid = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+check(cact ~= nil and cact.lnum == 3
+  and ck_lines_mid[1] == "- [ ] Line 1 untouched"
+  and ck_lines_mid[3] == "- [/] Line 3 clock target",
+  "clock_in() clocked actual cursor row 3 and left row 1 untouched")
+org.clock_out(true)
+local ck_lines_after = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+check(ck_lines_after[3] == "- [ ] Line 3 clock target",
+  "clock_out() within 60s reverted row 3 back to TODO")
 
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")

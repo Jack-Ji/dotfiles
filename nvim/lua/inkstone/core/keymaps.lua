@@ -1,4 +1,5 @@
 local map = vim.keymap.set
+local M = {}
 
 -- Preserved Vim muscle memory.
 map("i", "jk", "<Esc>", { desc = "Exit insert mode" })
@@ -21,8 +22,149 @@ map("n", "<C-l>", "<C-w>l", { desc = "Focus right window" })
 
 map("n", "<A-Up>", "<cmd>resize +2<CR>", { desc = "Increase window height" })
 map("n", "<A-Down>", "<cmd>resize -2<CR>", { desc = "Decrease window height" })
-map("n", "<A-Left>", "<cmd>vertical resize -2<CR>", { desc = "Decrease window width" })
-map("n", "<A-Right>", "<cmd>vertical resize +2<CR>", { desc = "Increase window width" })
+-- Width resize: when a terminal split (e.g. :InkstoneDev agy TUI) is visible, every
+-- `vertical resize` sends SIGWINCH and forces a full TUI re-render. Coalesce rapid
+-- <A-Left>/<A-Right> presses behind a floating guide and apply ONE resize on idle.
+local prev_rs = _G._inkstone_resize_state
+if prev_rs then
+  if prev_rs.timer and not prev_rs.timer:is_closing() then
+    prev_rs.timer:stop()
+    prev_rs.timer:close()
+  end
+  if prev_rs.guide_win and vim.api.nvim_win_is_valid(prev_rs.guide_win) then
+    pcall(vim.api.nvim_win_close, prev_rs.guide_win, true)
+  end
+end
+local rs = { win = nil, base_w = 0, delta = 0, timer = nil, guide_buf = nil, guide_win = nil }
+_G._inkstone_resize_state = rs
+
+local function has_visible_terminal_win()
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local cfg = vim.api.nvim_win_get_config(w)
+    if cfg.relative == "" and vim.bo[vim.api.nvim_win_get_buf(w)].buftype == "terminal" then
+      return true
+    end
+  end
+  return false
+end
+
+local function close_guide()
+  if rs.guide_win and vim.api.nvim_win_is_valid(rs.guide_win) then
+    pcall(vim.api.nvim_win_close, rs.guide_win, true)
+  end
+  rs.guide_win = nil
+end
+
+function M.flush_resize()
+  if rs.timer then
+    rs.timer:stop()
+  end
+  close_guide()
+  local win, target, delta = rs.win, rs.base_w + rs.delta, rs.delta
+  rs.win, rs.base_w, rs.delta = nil, 0, 0
+  if win and delta ~= 0 and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_win_set_width, win, target)
+    pcall(vim.api.nvim_echo, { { "" } }, false, {})
+  end
+end
+
+local function draw_guide(win)
+  local pos = vim.api.nvim_win_get_position(win)
+  local h = vim.api.nvim_win_get_height(win)
+  local cols = vim.o.columns
+  local guide_col
+  if pos[2] + rs.base_w < cols then
+    guide_col = math.max(pos[2] + 1, math.min(cols - 2, pos[2] + rs.base_w + rs.delta))
+  else
+    guide_col = math.max(1, math.min(cols - 2, pos[2] - 1 - rs.delta))
+  end
+  if not (rs.guide_buf and vim.api.nvim_buf_is_valid(rs.guide_buf)) then
+    rs.guide_buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[rs.guide_buf].bufhidden = "hide"
+    vim.b[rs.guide_buf].inkstone_scrollbar = true
+  end
+  local bar = {}
+  for i = 1, h do
+    bar[i] = "┃"
+  end
+  vim.api.nvim_buf_set_lines(rs.guide_buf, 0, -1, false, bar)
+  local cfg = {
+    relative = "editor",
+    row = pos[1],
+    col = guide_col,
+    width = 1,
+    height = h,
+    style = "minimal",
+    border = "none",
+    focusable = false,
+    zindex = 200,
+  }
+  if rs.guide_win and vim.api.nvim_win_is_valid(rs.guide_win) then
+    pcall(vim.api.nvim_win_set_config, rs.guide_win, cfg)
+  else
+    cfg.noautocmd = true
+    rs.guide_win = vim.api.nvim_open_win(rs.guide_buf, false, cfg)
+    vim.wo[rs.guide_win].winhighlight = "NormalFloat:WarningMsg"
+  end
+end
+
+---@param step integer  negative shrinks, positive grows (columns)
+function M.resize_width(step)
+  local win = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_get_config(win).relative ~= "" then
+    return
+  end
+  if not has_visible_terminal_win() then
+    M.flush_resize()
+    vim.cmd("vertical resize " .. (step > 0 and ("+" .. step) or tostring(step)))
+    return
+  end
+  local pos = vim.api.nvim_win_get_position(win)
+  local cur_w = vim.api.nvim_win_get_width(win)
+  if pos[2] == 0 and pos[2] + cur_w >= vim.o.columns then
+    return
+  end
+  if rs.win ~= win then
+    M.flush_resize()
+    rs.win, rs.base_w, rs.delta = win, cur_w, 0
+  end
+  local min_w = math.max(10, vim.o.winminwidth)
+  local max_w = math.max(min_w, vim.o.columns - min_w - 1)
+  local target = math.max(min_w, math.min(max_w, rs.base_w + rs.delta + step))
+  rs.delta = target - rs.base_w
+  draw_guide(win)
+  pcall(vim.api.nvim_echo, {
+    { string.format("[Resize] 宽度 %d -> %d (%+d)", rs.base_w, target, rs.delta), "WarningMsg" },
+  }, false, {})
+  if not rs.timer or rs.timer:is_closing() then
+    rs.timer = vim.uv.new_timer()
+  end
+  rs.timer:stop()
+  rs.timer:start(tonumber(vim.g.inkstone_resize_debounce_ms) or 160, 0, vim.schedule_wrap(M.flush_resize))
+end
+
+local rgrp = vim.api.nvim_create_augroup("InkstoneResize", { clear = true })
+vim.api.nvim_create_autocmd({ "WinLeave", "TabLeave" }, {
+  group = rgrp,
+  callback = function()
+    if rs.win then
+      M.flush_resize()
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = rgrp,
+  callback = function()
+    close_guide()
+    if rs.timer and not rs.timer:is_closing() then
+      rs.timer:stop()
+      rs.timer:close()
+    end
+  end,
+})
+
+map("n", "<A-Left>", function() M.resize_width(-2) end, { desc = "Decrease window width" })
+map("n", "<A-Right>", function() M.resize_width(2) end, { desc = "Increase window width" })
 
 -- Buffers.
 map("n", "<leader>bn", "<cmd>bnext<CR>", { desc = "Next buffer" })
@@ -52,6 +194,37 @@ map("n", "<C-t>", "<C-t>zz", { desc = "Pop tag stack and center" })
 
 -- Swallow unmatched rapid <leader> (<Space>) chords so typos never fall through
 -- into destructive Normal/Insert commands (valid mappings still match natively).
+local VALID_LEADER_PREFIXES = {
+  a = true, b = true, c = true, d = true, f = true,
+  g = true, l = true, n = true, r = true, s = true, t = true,
+}
+
+local function is_leader_chord_mapped(chord)
+  if vim.fn.maparg(chord, "n") ~= "" then
+    return true
+  end
+  local leader = vim.g.mapleader or "\\"
+  local raw = chord:gsub("^<Space>", leader)
+  if raw ~= chord and vim.fn.maparg(raw, "n") ~= "" then
+    return true
+  end
+  return false
+end
+
+function M._classify_leader_chord(parts)
+  if type(parts) ~= "table" or #parts == 0 then
+    return "empty", ""
+  end
+  local chord = "<Space>" .. table.concat(parts, "")
+  if is_leader_chord_mapped(chord) then
+    return "mapped", chord
+  end
+  if #parts == 1 and (VALID_LEADER_PREFIXES[parts[1]] or parts[1] == "<Space>") then
+    return "prefix", chord
+  end
+  return "unmatched", chord
+end
+
 local function on_leader_unmatched()
   local function is_ignored_key(ch)
     if ch == "" or ch == "\27" or ch == "\3" then
@@ -90,7 +263,18 @@ local function on_leader_unmatched()
   end
 
   if #parts > 0 then
-    local chord = "<Space>" .. table.concat(parts, "")
+    local kind, chord = M._classify_leader_chord(parts)
+    if kind == "mapped" then
+      local keys = vim.api.nvim_replace_termcodes(chord, true, false, true)
+      vim.api.nvim_feedkeys(keys, "m", false)
+      return
+    end
+    if kind == "prefix" then
+      pcall(vim.api.nvim_echo, {
+        { "[Leader] 前缀超时: " .. chord .. "（请连续按键）", "Comment" },
+      }, false, {})
+      return
+    end
     pcall(function()
       require("inkstone.plugins.telemetry").record_unmatched_leader(chord)
     end)
@@ -101,3 +285,9 @@ local function on_leader_unmatched()
 end
 
 map("n", "<Space>", on_leader_unmatched, { silent = true, desc = "Leader safe guard (swallow unmatched chords)" })
+
+M._resize_state = function()
+  return rs
+end
+
+return M

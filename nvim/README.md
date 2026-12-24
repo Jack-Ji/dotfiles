@@ -51,42 +51,43 @@
 
 ## 常用键位与命令（Leader：`<Space>`）
 
-随时按 `<leader>?` 或执行 `:KeymapsHelp` 查看双列完整速查表。
+随时按 `<leader>?` 查看双列快捷键速查表，表内 `<Tab>` / `c` 切换到命令速查表（列出全部命令与子命令，`(默认)` 标出无参默认行为）。
+输入 `:` 命令时底部状态栏实时提示子命令，默认候选项排在首位并标注 `(默认)`。
 
 ### AI（ACP）与自我改进
 
 | 快捷键 / 命令 | 说明 |
 | --- | --- |
 | `<leader>aa`（n/v） | L1 分析当前文件或选区（强制重跑） |
-| `<leader>aA` / `:AiReview` | 深度代码审查（只读工具跨文件探索） |
-| `<leader>aD` / `:AiReviewDiff` | 审查当前未提交的 Git Diff |
+| `<leader>aA` / `:AI review` | 深度代码审查（只读工具跨文件探索） |
+| `<leader>aD` / `:AI diff` | 审查当前未提交的 Git Diff |
 | `<leader>af` | 预览并应用光标处的 AI 修复 |
 | `<leader>al` | 多文件四窗格建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
 | `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
 | `<leader>ac`（n/v） | 多会话持久对话（`S` 会话 · `N` 新建 · `F` 文件 · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
-| `<leader>am` / `:AiModel` | 切换模型（默认 `gemini-helium-high`） |
-| `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AiClear!` 全清） |
-| `<leader>as` / `:AiStatus` | 查看 ACP 状态、Token、配额与忽略指纹计数 |
-| `:InkstoneFeedback` | 反馈与自我诊断面板（以 `FEEDBACK.md` 为真相源，`g` 发 agy · `R` 同步） |
-| `:InkstoneNote [text]` | 随手记录一条体验痛点或改进想法（自动同步至 `FEEDBACK.md`） |
-| `:InkstoneDev [conv-id]` | 呼出右侧保活 `agy` 开发抽屉（`:InkstoneDevSessions` 选会话 · `:InkstoneDevNew` 新建） |
+| `<leader>am` / `:AI model` | 切换模型（默认 `gemini-helium-high`） |
+| `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
+| `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
+| `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`a/<Tab>` 切归档 · `x` 确认 `[?]` · `f` 退回意见 · `K` 详情 · `R` 同步） |
+| `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
+| `:InkstoneDev [sub\|id]` | 右侧保活 `agy` 抽屉（子命令 `new` / `sessions` / `send` 或会话 ID） |
 | `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
 
-### Org 与写作（`:Org*`，完整教程见 [ORG.md](ORG.md)）
+### Org 与写作（`:Org`，完整教程见 [ORG.md](ORG.md)）
 
 | 快捷键 / 命令 | 说明 |
 | --- | --- |
-| `<leader>na` / `:OrgAgenda` | 多色 Agenda 仪表盘（`A` 切已归档 · `X` 清筛选 · `t/p/d/a` · `f` 范围 · `/` 过滤） |
-| `<leader>nc` / `:OrgCapture` | 快速捕获待办（自动附带代码 `file:line`，`<C-t>` 切目标，`<C-p>` 切优先级） |
+| `<leader>na` / `:Org agenda` | 多色 Agenda 仪表盘（`I/O` 计时 · `u` 撤销 · `K` 详情 · `A` 已归档 · `/` 过滤含 `:tag`） |
+| `<leader>nc` / `:Org capture` | 快速捕获待办（纯插入模式，自动附带 `file:line`，`<C-t>` 切目标，`<C-p>` 切优先级） |
 | `<leader>nj` / `<leader>n?` | 打开今日工作日志 / 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
-| `<leader>fn` / `:OrgFind` | 模糊搜索全部笔记与标题（归入 `<leader>f*` 查找命名空间） |
-| `<leader>ns` / `:OrgSyncStatus` | 异步 Git 双向同步 / 查看同步状态（初始化用 `:OrgSyncInit [remote]`） |
-| `<leader>nw` / `:OrgAiReport` | AI 生成周报 / 日报（汇总完成任务、计时与 `git log`） |
-| `<leader>ni` / `<leader>no` | 开始 / 结束任务计时（`:OrgClockReport` 查看统计） |
-| `md`: `<Tab>` / `<S-Tab>` | 折叠当前节 / 循环全局大纲层级 |
+| `<leader>fn` | 搜索笔记与标题（`:tag` 按标签 · `<C-a>` 归档 · `<C-d>` 删除） |
+| `<leader>ns` / `:Org sync status` | 异步 Git 双向同步 / 查看同步状态（初始化用 `:Org sync init [remote]`） |
+| `<leader>nw` / `:Org report` | AI 生成周报 / 日报（`daily` / `weekly`，汇总任务、计时与 `git log`） |
+| `md`: `<M-z>` / `za` / `<S-Tab>` | 折叠当前节 / 循环全局大纲层级（保留 `<C-i>` 前进跳转） |
+| `md`: 表格 `<Tab>` / `<S-Tab>` | 自动格式化并前后切换单元格（末列自动新增列；`:tag` 按 `<Tab>` 补全） |
 | `md`: `<M-h/l/j/k>` | 子树升降级 / 同级上下移动（自动保持空行间隔） |
-| `md`: `<leader>nt/np/nd/nS/nA/nU` | 切状态 / 优先级 / 截止 / 计划日期 / 归档 / 撤销归档 |
-| `md`: `<leader>n=` / `n|` / `gd` / `nb` / `nB` | 表格对齐（`n=` 免 Shift） / 跳双链或源码 / 查反链 / AI 拆解 |
+| `md`: `<leader>nt/np/nd/nS/nA/nU` | 切状态 / 优先级 / 截止或计划（`<Tab>` 补全） / 归档 / 撤销归档 |
+| `md`: `<leader>ni/no` / `gd` / `nb` / `nB` | 开始或结束计时（仅 TODO 行） / 跳双链或源码 / 查反链 / AI 拆解 |
 
 ### 基础、窗口与面板
 
@@ -96,7 +97,8 @@
 | `<C-h/j/k/l>` / `<A-方向键>` | 切换分屏 / 调整分屏大小 |
 | `<leader>bn` / `bp` / `bd` | 下一个 / 上一个 / 删除 Buffer |
 | `<leader>q` / `gcc` / `gc` | 开关 Quickfix / 注释当前行或选区 |
-| `<C-p>` / `<leader>ff` | 查找文件（`Picker`） |
+| `<C-S-p>` / `<leader>:` | 命令搜索执行面板（Command Palette，聚合 Inkstone 子命令与全部 Ex 命令） |
+| `<C-p>` / `<leader>ff` | 查找文件（含当前文件目录；支持 `~/`、`/`、`C:/` 绝对路径动态浏览） |
 | `<leader>fg` / `fb` / `fr` | 全文搜索 / Buffer / 最近文件 |
 | `<leader>fd` / `fs` / `fS` | 诊断 / 当前文件符号 / 工作区符号 |
 | `<leader>fc` / `fk` / `fh` / `fp` | 命令 / 键位 / 帮助 / 恢复上次查找 |
