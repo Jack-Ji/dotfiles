@@ -83,11 +83,12 @@
 | `<leader>fn` | 搜索笔记与标题（`:tag` 按标签 · `<C-a>` 归档 · `<C-d>` 删除） |
 | `<leader>ns` / `:Org sync status` | 异步 Git 双向同步 / 查看同步状态（初始化用 `:Org sync init [remote]`） |
 | `<leader>nw` / `:Org report` | AI 生成周报 / 日报（`daily` / `weekly`，汇总任务、计时与 `git log`） |
-| `md`: `<M-z>` / `za` / `<S-Tab>` | 折叠当前节 / 循环全局大纲层级（保留 `<C-i>` 前进跳转） |
+| `md`: `za` / `zA` / `<Right>` / `<S-Tab>` | 折叠/展开当前节（展开定位首行） / 循环全局层级 |
 | `md`: 表格 `<Tab>` / `<S-Tab>` | 自动格式化并前后切换单元格（末列自动新增列；`:tag` 按 `<Tab>` 补全） |
 | `md`: `<M-h/l/j/k>` | 子树升降级 / 同级上下移动（自动保持空行间隔） |
-| `md`: `<leader>nt/np/nd/nS/nA/nU` | 切状态 / 优先级 / 截止或计划（`<Tab>` 补全） / 归档 / 撤销归档 |
-| `md`: `<leader>ni/no` / `gd` / `nb` / `nB` | 开始或结束计时（仅 TODO 行） / 跳双链或源码 / 查反链 / AI 拆解 |
+| `md`: `<leader>nt/np/nd/nS/nA/nU` | 切状态 / 优先级 / 截止或计划（实时校验） / 归档 / 撤销归档 |
+| `md`: `<leader>ni` · 全局 `<leader>no` | 开始计时（仅 TODO 行） / 停止计时（可选取消继续计时） |
+| `md`: `gd` / `<leader>nb` / `<leader>nB` | 跳双链或源码 / 查反链 / AI 拆解子任务 |
 
 ### 基础、窗口与面板
 
@@ -97,7 +98,7 @@
 | `<C-h/j/k/l>` / `<A-方向键>` | 切换分屏 / 调整分屏大小 |
 | `<leader>bn` / `bp` / `bd` | 下一个 / 上一个 / 删除 Buffer |
 | `<leader>q` / `gcc` / `gc` | 开关 Quickfix / 注释当前行或选区 |
-| `<C-S-p>` / `<leader>:` | 命令搜索执行面板（Command Palette，聚合 Inkstone 子命令与全部 Ex 命令） |
+| `<leader>:`（CSI-u: `<C-S-p>`） | 命令搜索执行面板（Command Palette，仅收录 Inkstone 自有命令） |
 | `<C-p>` / `<leader>ff` | 查找文件（含当前文件目录；支持 `~/`、`/`、`C:/` 绝对路径动态浏览） |
 | `<leader>fg` / `fb` / `fr` | 全文搜索 / Buffer / 最近文件 |
 | `<leader>fd` / `fs` / `fS` | 诊断 / 当前文件符号 / 工作区符号 |

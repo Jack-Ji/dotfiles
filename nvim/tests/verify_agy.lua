@@ -1320,8 +1320,11 @@ check(type(tstats) == "table" and tstats.hl ~= nil and tstats.limit >= 4000,
   "9g: _session_token_stats computed token usage and heatmap hl (#36)")
 local st_ui = chat.open_sessions_manager({ reopen_chat = false })
 local sbuf_txt = table.concat(vim.api.nvim_buf_get_lines(st_ui.buf, 0, -1, false), "\n")
-check(sbuf_txt:find("图谱:", 1, true) ~= nil and sbuf_txt:find("重构网络层", 1, true) ~= nil,
-  "9g: sessions manager renders token heatmap legend and renamed session (#35/#36)")
+check(sbuf_txt:find("图谱:", 1, true) ~= nil and sbuf_txt:find(">=90%", 1, true) ~= nil and sbuf_txt:find("重构网络层", 1, true) ~= nil,
+  "9g: sessions manager renders ASCII >=90% token heatmap legend and renamed session (#23/#35/#36)")
+local dprev = ctx.preview_dir_files(tmp_repo, 50)
+check(type(dprev) == "table" and #dprev.files >= 3 and dprev.total_tokens >= 0,
+  "9g: ai_context.preview_dir_files summarizes files and token estimate (#24)")
 vim.api.nvim_win_close(st_ui.win, true)
 local f_ui = chat.open_files_viewer({ reopen_chat = false })
 local fbuf_txt = table.concat(vim.api.nvim_buf_get_lines(f_ui.buf, 0, -1, false), "\n")

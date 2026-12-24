@@ -915,6 +915,39 @@ local function walk_dir_for_mention(dir_abs, limit)
   return out
 end
 
+--- Preview files and estimated total tokens that would be attached for `@dir:<path>` (#24 / #39).
+---@param dir_abs string
+---@param limit integer|nil
+---@return table { files = { rel, bytes, tokens }[], total_bytes = int, total_tokens = int, truncated = bool }
+function M.preview_dir_files(dir_abs, limit)
+  limit = limit or 50
+  local norm = platform.normalize(dir_abs or "")
+  local raw = walk_dir_for_mention(norm, limit + 1)
+  local truncated = #raw > limit
+  if truncated then
+    raw = { unpack(raw, 1, limit) }
+  end
+  local files = {}
+  local total_bytes = 0
+  for _, fpath in ipairs(raw) do
+    local st = vim.uv.fs_stat(fpath)
+    local sz = (st and st.size) or 0
+    total_bytes = total_bytes + sz
+    local rel = platform.relative_to(fpath, norm) or vim.fn.fnamemodify(fpath, ":t")
+    files[#files + 1] = {
+      rel = rel,
+      bytes = sz,
+      tokens = M.estimate_tokens(sz),
+    }
+  end
+  return {
+    files = files,
+    total_bytes = total_bytes,
+    total_tokens = M.estimate_tokens(total_bytes),
+    truncated = truncated,
+  }
+end
+
 --- Parse inline @mentions (@buffers, @diff, @staged, @refs, @diagnostics, @tree,
 --- @file:<path>, @dir:<path>, or @<path>). Ignores email-like tokens such as foo@bar.com.
 ---@param text string

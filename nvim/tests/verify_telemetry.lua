@@ -288,13 +288,13 @@ check(md_note_wf:find("- [-] `#1`", 1, true) ~= nil and md_note_wf:find("暂不�
 
 vim.api.nvim_win_set_cursor(pwin, { nrow_wf, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
-check(tel._state().notes[1].status == "open", "third 'x' on archived note restored it to open")
+check(tel._state().notes[1].status == "review", "third 'x' on archived note with resolution restored it to review (#78)")
 
 -- Switch back to active view and mark note done again before persistence test
 vim.api.nvim_feedkeys("a", "tx", false)
 local nrow_re, line_reopen = find_panel_row("光标跳转有点卡")
-check(nrow_re ~= nil and line_reopen and line_reopen:find("[ ] #1 ", 1, true) ~= nil,
-  "reopened note appears in active view with [ ]")
+check(nrow_re ~= nil and line_reopen and line_reopen:find("[?] #1 ", 1, true) ~= nil,
+  "reopened review note appears in active view with [?] (#78)")
 vim.api.nvim_win_set_cursor(pwin, { nrow_re, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
 check(tel._state().notes[1].status == "done", "re-marked note done before persistence test")
@@ -344,19 +344,21 @@ vim.fn.writefile(ext_lines, fb_path)
 vim.api.nvim_feedkeys("R", "tx", false)
 local after_r = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
 check(after_r:find("R键外部同步测试", 1, true) ~= nil, "feedback #45: pressing R synced external FEEDBACK.md edit")
--- Delete the synced temp note and archived note #1
+-- Delete the synced temp note and archived note #1 (double-D confirmation, #13 / #72)
 local r_row = find_panel_row("R键外部同步测试")
 if r_row then
   vim.api.nvim_win_set_cursor(pwin, { r_row, 0 })
-  vim.api.nvim_feedkeys("D", "tx", false)
+  vim.api.nvim_feedkeys("DD", "tx", false)
 end
 vim.api.nvim_feedkeys("a", "tx", false)
 local note_row = find_panel_row("已修改的体验笔记")
 if note_row then
   vim.api.nvim_win_set_cursor(pwin, { note_row, 0 })
   vim.api.nvim_feedkeys("D", "tx", false)
+  check(#tel._state().notes == 1, "single 'D' prompts confirmation without deleting (#13/#72)")
+  vim.api.nvim_feedkeys("D", "tx", false)
 end
-check(#tel._state().notes == 0, "pressing 'D' on note row deleted note")
+check(#tel._state().notes == 0, "second 'D' on same note row confirmed deletion (#13/#72)")
 vim.api.nvim_feedkeys("q", "tx", false)
 check(tel._panel_win() == nil and tel._preview_win() == nil, "pressing 'q' closed feedback panel and preview float")
 
@@ -463,22 +465,46 @@ if pw2 and target_r then
   vim.wait(100, function() return not tel._preview_pinned() end, 10)
   check(not tel._preview_pinned(), "cancelling follow-up input unpins preview")
 
-  -- Test spinner updates in-place without moving cursor (#69)
+  -- Test spinner updates purely via extmark without bumping changedtick or moving cursor (#15/#69)
   vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
   tel._set_analyzing_for_test(true)
-  local ls_now = vim.api.nvim_buf_get_lines(pb2, 0, -1, false)
   local spin_before = tel._spinner_line_idx()
   if spin_before == nil then
-    -- Insert a mock spinner line via refresh by opening panel briefly in analyzing state
     vim.api.nvim_feedkeys("R", "tx", false)
     vim.api.nvim_win_set_cursor(pw2, { target_r, 0 })
     spin_before = tel._spinner_line_idx()
   end
+  local tick_before = vim.b[pb2].changedtick
   tel._update_spinner_line()
+  local tick_after = vim.b[pb2].changedtick
   local cur_after = vim.api.nvim_win_get_cursor(pw2)[1]
   tel._set_analyzing_for_test(false)
-  check(spin_before ~= nil and cur_after == target_r,
-    "in-place spinner tick preserved cursor row during AI analysis (#69)")
+  check(spin_before ~= nil and cur_after == target_r and tick_after == tick_before,
+    "extmark-only spinner tick preserved cursor row and changedtick during AI analysis (#15/#69)")
+
+  -- Test E is blocked on [?] review items (#13/#71)
+  vim.api.nvim_feedkeys("R", "tx", false)
+  local rv_r = find_row_in(pb2, "非常长的体验笔记内容")
+  if rv_r then
+    vim.api.nvim_win_set_cursor(pw2, { rv_r, 0 })
+    local prev_win = vim.api.nvim_get_current_win()
+    vim.api.nvim_feedkeys("E", "tx", false)
+    check(vim.api.nvim_get_current_win() == prev_win, "pressing E on [?] review item is blocked (#13/#71)")
+    -- Archive review item, switch to archive view, press u -> must return to 'review' [?] (#78)
+    vim.api.nvim_feedkeys("x", "tx", false)
+    vim.api.nvim_feedkeys("a", "tx", false)
+    local ar_r = find_row_in(pb2, "非常长的体验笔记内容")
+    if ar_r then
+      vim.api.nvim_win_set_cursor(pw2, { ar_r, 0 })
+      vim.api.nvim_feedkeys("u", "tx", false)
+      local restored_item = nil
+      for _, n in ipairs(tel._state().notes) do
+        if n.id == nid_long then restored_item = n end
+      end
+      check(restored_item ~= nil and restored_item.status == "review",
+        "restoring archived [?] item via 'u' returns it to 'review' (#78)")
+    end
+  end
   vim.api.nvim_feedkeys("q", "tx", false)
 end
 

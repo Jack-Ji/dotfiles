@@ -169,6 +169,17 @@ function M.init_repo(org_dir, remote_url, cb)
   end)
 end
 
+function M._format_sync_error(err)
+  local s = tostring(err or "git sync failed")
+  if s:find("Permission denied (publickey", 1, true)
+    or s:find("Could not read from remote repository", 1, true)
+    or s:find("Host key verification failed", 1, true)
+  then
+    return s .. "（排查提示：请检查 ssh-add -l / ~/.ssh/config 公钥配置，或执行 :Org sync init <remote_url> 更新远端地址）"
+  end
+  return s
+end
+
 --- Perform async two-way Git sync: add -> commit -> pull --rebase --autostash -> push.
 ---@param org_dir string
 ---@param opts table|nil  { manual = boolean }
@@ -209,7 +220,7 @@ function M.sync(org_dir, opts, cb)
   local function do_push(branch, committed)
     run_git(org_dir, { "push", "-u", "origin", branch }, function(pres)
       if pres.code ~= 0 then
-        local err = vim.trim(pres.stderr or pres.stdout or "git push failed")
+        local err = M._format_sync_error(vim.trim(pres.stderr or pres.stdout or "git push failed"))
         set_status("error", err)
         done(false, "push failed: " .. err)
         return
@@ -224,7 +235,7 @@ function M.sync(org_dir, opts, cb)
   local function do_pull_then_push(branch, committed)
     run_git(org_dir, { "ls-remote", "--heads", "origin", branch }, function(lres)
       if lres.code ~= 0 then
-        local err = vim.trim(lres.stderr or "failed to contact remote")
+        local err = M._format_sync_error(vim.trim(lres.stderr or "failed to contact remote"))
         set_status("error", err)
         done(false, "remote check failed: " .. err)
         return
@@ -253,7 +264,7 @@ function M.sync(org_dir, opts, cb)
             set_status("conflict", msg)
             done(false, msg)
           else
-            local err = vim.trim(pull_res.stderr or pull_res.stdout or "git pull failed")
+            local err = M._format_sync_error(vim.trim(pull_res.stderr or pull_res.stdout or "git pull failed"))
             set_status("error", err)
             done(false, "pull failed: " .. err)
           end

@@ -88,7 +88,8 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
    - 切换到 `[x]` 时，注意上方标题 `[0/3]` 会自动刷新为 `[1/3]`！
 2. **标题状态与优先级**：光标移到 `## TODO [#A] ...`，按 `<leader>nt` 体验 `DOING/WAIT/DONE/CANCEL` 循环；按 `<leader>np` 循环 `[#A]` → `[#B]` → `[#C]` → 无。
 3. **日期设置**：按 `<leader>nd` 设置截止日期（试试输入 `today`、`tomorrow`、`+3d`、`+1w` 或空值清空）；`<leader>nS` 设置计划日期 `@sched(...)`。
-4. **大纲折叠**：Normal 模式下在任意标题上按 `<Tab>` 折叠/展开当前节；按 `<S-Tab>` 在 `全展开(99) → 全折叠(0) → 仅一级标题(1)` 之间循环（仅 Normal 模式生效，不影响 Insert 补全）。
+4. **大纲折叠**：Normal 模式按 `za` / `zA` 折叠或展开当前节（折叠行按 `<Right>` 展开并定位首行 col 0，`<Left>` 保持折叠）。
+   按 `<S-Tab>` 在 `99 → 0 → 1` 全局层级间循环（非表格行 `<Tab>` 保留 `<C-i>` 前进跳转）。
 5. **子树操纵**：把光标放在 `## TODO` 上，按 `<M-l>` 降级为 `###`、`<M-h>` 升回 `##`；按 `<M-j>` / `<M-k>` 将整棵子树（连同正文）与相邻同级标题整体互换。
 
 ### 实验 4：写代码时零打断 Capture
@@ -131,7 +132,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 1. **任务计时**：
    - 光标移到某任务行按 `<leader>ni` 开始计时，底部状态栏会高亮显示 `⏱ 0m <任务名>`。
-   - 完成后按 `<leader>no` 停止计时；执行 `:Org clock report` 查看今日与近 7 天耗时统计。
+   - 完成后在任意窗口按 `<leader>no` 停止计时（支持选择 `结束并标为 DONE` / `保持当前状态` / `取消并继续计时`）；执行 `:Org clock report` 查看今日与近 7 天耗时统计。
 2. **AI 任务拆解与周报**（依赖可用 ACP 后端，默认 `agy`）：
    - 光标停在某个目标标题上按 `<leader>nB`，AI 会生成 `- [ ]` 子任务并在 `vim.diff` 浮窗预览；按 `a` 或 `<CR>` 插入并自动刷新 `[x/y]` 计数（可 `u` 撤销）。
    - 按 `<leader>nw`（或 `:Org report daily`）自动汇总近期 `DONE/DOING` 任务、计时记录与当前仓库 `git log`，生成中文周报/日报；浮窗内按 `s` 存至 `~/notes/reports/`，`y` 复制到剪贴板。
@@ -213,7 +214,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | `<leader>ns` | `:Org sync` | 异步 Git 双向同步 |
 | `<leader>nw` | `:Org report [daily\|weekly]` | 生成 AI 周报 / 日报 |
 | `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
-| `<leader>no` | `:Org clock out` | 停止计时（`:Org clock report` 看统计） |
+| `<leader>no`（全局） | `:Org clock out` | 停止计时（可选取消继续计时；`:Org clock report` 看统计） |
 
 ### Markdown 文档内快捷键（buffer-local）
 
@@ -274,8 +275,8 @@ vim.g.inkstone_org_cursor_hint = true      -- 编辑时在底部显示光标行�
 
 ### 常见疑问
 
-- **打开 `.md` 时按 `<Tab>` 会不会影响补全或 Snippet？**
-  不会。折叠快捷键仅绑定在 **Normal 模式**，Insert 模式的 `<Tab>` 补全与 Snippet 跳转完全不受影响。
+- **打开 `.md` 时按 `<Tab>` 会不会影响跳转或补全？**
+  不会。非表格行 `<Tab>` 保留 `<C-i>` 前进跳转，折叠统一使用 `za`/`zA`/`<Right>`，Insert 模式下 `<Tab>` 用于表格切列与 `:tag` 标签补全。
 - **刚打开 `.md` 文档会不会全部折叠成一团？**
   不会。默认 `foldlevel = 99`（全部展开），只有主动按 `<Tab>` 或 `<S-Tab>` 才会折叠。
 - **为什么 `archive.md` 里的任务没有出现在 Agenda？**

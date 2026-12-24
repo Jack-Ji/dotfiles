@@ -523,22 +523,67 @@ local ck_l2, ck_s2 = parser.add_clock_on_line(ck_l1, 180)
 check(ck_s1 == 120 and ck_s2 == 300 and ck_l2:find("@clock(5m)", 1, true) ~= nil,
   "org_parser.add_clock_on_line accumulated durations (" .. ck_l2 .. ") (#33/#50)")
 check(parser.smart_newline_template("- [ ] hello") == "- [ ] "
+  and parser.smart_newline_template("## TODO parent") == "- [ ] "
   and parser.smart_newline_template("> quote") == "> "
-  and parser.smart_newline_template("| a | b |") == "|  |  |",
-  "org_parser.smart_newline_template generated contextual templates (#27)")
+  and parser.smart_newline_template("| a | b |") == "|  |  |"
+  and parser.is_table_sep_line("| --- | :---: |") == true
+  and parser.is_table_sep_line("| a | b |") == false,
+  "org_parser.smart_newline_template & is_table_sep_line work (#16/#27)")
 local tbl_out, _, tbl_col, tbl_ch = parser.table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
 check(tbl_ch and select(2, tbl_out[3]:gsub("|", "")) == 4 and tbl_col > 0,
   "org_parser.table_cell_step formatted and added column past last cell (#27)")
 local dcands = parser.date_candidates("to")
-check(vim.tbl_contains(dcands, "today") and vim.tbl_contains(dcands, "tomorrow"),
-  "org_parser.date_candidates returned date completions (#28)")
+check(vim.tbl_contains(dcands, "today") and vim.tbl_contains(dcands, "tomorrow")
+  and not vim.tbl_contains(parser.date_candidates(""), "+1m"),
+  "org_parser.date_candidates contains only supported date formats (#17/#28)")
+local dv_ok, _, dv_msg = org._validate_date_preview("today")
+local dv_bad = org._validate_date_preview("+1m")
+check(dv_ok == true and dv_msg:find("合法", 1, true) ~= nil and dv_bad == false,
+  "org._validate_date_preview validates legal and illegal dates in real time (#17)")
 local h_todo = vim.api.nvim_get_hl(0, { name = "InkstoneOrgHintTodo", link = false })
 check(h_todo.bg == nil and h_todo.bold == true,
   "InkstoneOrgHintTodo uses bold foreground with no background pill (#41)")
 local gmaps = {}
 for _, m in ipairs(vim.api.nvim_get_keymap("n")) do gmaps[m.lhs] = true end
-check(not gmaps[" nU"] and not gmaps[" no"] and not gmaps[" ni"],
-  "buffer-only <leader>nU, <leader>ni, and <leader>no removed from global keymaps (#33)")
+check(not gmaps[" nU"] and not gmaps[" ni"] and gmaps[" no"] == true,
+  "buffer-only <leader>nU/<leader>ni removed from global keymaps while <leader>no is global (#11/#33)")
+local ssh_hint = sync._format_sync_error("git@git.sr.ht: Permission denied (publickey).")
+check(ssh_hint:find("ssh-add -l", 1, true) ~= nil, "org_sync._format_sync_error attaches SSH hint (#26)")
+
+-- Verify unarchive_last refuses to restore a second time when archive.md no longer has the record (#10)
+vim.cmd("edit " .. vim.fn.fnameescape(notes_dir .. "/sample.md"))
+local src_u0 = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+org.archive_subtree()
+-- Remove archived line from archive.md to simulate already-reverted/deleted archive record
+vim.fn.writefile({ "# Archive", "" }, notes_dir .. "/archive.md")
+local un_ok = org.unarchive_last()
+check(un_ok == false, "unarchive_last refuses duplicate restore when archive.md entry is missing (#10)")
+vim.fn.writefile({ "# Archive", "" }, notes_dir .. "/archive.md")
+org.unarchive_last()
+
+-- Verify Agenda 'a' archives & refreshes immediately even when source file is open in a buffer (#9)
+local ag_src = notes_dir .. "/ag_refresh.md"
+vim.fn.writefile({ "# Ag Refresh", "## TODO Disappear Now", "detail" }, ag_src)
+vim.cmd("edit " .. vim.fn.fnameescape(ag_src))
+org.open_agenda({ mode = "active", scope = "all", filter = "Disappear Now" })
+local ag_b = org._agenda_buf()
+local ag_row = nil
+for i, l in ipairs(vim.api.nvim_buf_get_lines(ag_b, 0, -1, false)) do
+  if l:find("TODO", 1, true) and l:find("Disappear Now", 1, true) then ag_row = i; break end
+end
+check(ag_row ~= nil, "agenda displays Disappear Now before archiving (#9)")
+if ag_row then
+  vim.api.nvim_win_set_cursor(org._agenda_win(), { ag_row, 0 })
+  vim.api.nvim_feedkeys("a", "tx", false)
+  local ag_after_lines = vim.api.nvim_buf_get_lines(ag_b, 0, -1, false)
+  local still_has_task = false
+  for _, l in ipairs(ag_after_lines) do
+    if l:find("TODO", 1, true) and l:find("Disappear Now", 1, true) then still_has_task = true end
+  end
+  check(not still_has_task, "agenda 'a' refreshed and removed archived open-buffer task (#9)")
+end
+if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
 
 -- Verify DOING task past @sched appears under Active directly after Overdue (#42, #43)
 local b4_path = notes_dir .. "/batch4.md"

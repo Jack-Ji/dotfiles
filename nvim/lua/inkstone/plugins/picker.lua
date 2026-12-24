@@ -160,6 +160,26 @@ local function update_preview(s)
     return
   end
   s.last_preview_item = item
+  if type(s.spec.preview_fn) == "function" then
+    local lines, lnum, ft = s.spec.preview_fn(item)
+    lines = lines or { "(no preview)" }
+    vim.bo[s.preview_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, lines)
+    vim.bo[s.preview_buf].modifiable = false
+    local next_ft = ft or ""
+    if vim.bo[s.preview_buf].filetype ~= next_ft then
+      vim.bo[s.preview_buf].filetype = next_ft
+    end
+    vim.api.nvim_buf_clear_namespace(s.preview_buf, ns, 0, -1)
+    if lnum and lnum >= 1 and lnum <= #lines then
+      pcall(vim.api.nvim_win_set_cursor, s.preview_win, { lnum, 0 })
+    else
+      pcall(vim.api.nvim_win_set_cursor, s.preview_win, { 1, 0 })
+    end
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok then ui.update_scrollbar(s.preview_win) end
+    return
+  end
   local lines, lnum, ft = read_preview(item)
   vim.bo[s.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, lines)
@@ -448,14 +468,28 @@ function M.open(spec)
     and ui_l.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil)
     or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
   local show_preview = spec.preview ~= false and vim.o.columns >= 80
-  local total_w = math.min(math.floor(vim.o.columns * 0.88), 140)
-  local total_h = math.min(math.floor(vim.o.lines * 0.78), 38)
+  local total_w, total_h
+  if spec.compact then
+    local fmt = spec.format or default_format
+    local max_w = vim.fn.strdisplaywidth(spec.title or "Select") + 4
+    for _, it in ipairs(spec.items or {}) do
+      local dw = vim.fn.strdisplaywidth(fmt(it)) + 4
+      if dw > max_w then max_w = dw end
+    end
+    total_w = math.max(38, math.min(math.floor(vim.o.columns * 0.65), max_w + 8))
+    local list_h = math.max(2, math.min(math.max(2, #(spec.items or {})), math.floor(vim.o.lines * 0.45)))
+    total_h = list_h + 4
+    show_preview = false
+  else
+    total_w = math.min(math.floor(vim.o.columns * 0.88), 140)
+    total_h = math.min(math.floor(vim.o.lines * 0.78), 38)
+  end
   local start_col = math.floor((vim.o.columns - total_w) / 2)
-  local start_row = math.floor((vim.o.lines - total_h) / 2) - 1
+  local start_row = math.max(1, math.floor((vim.o.lines - total_h) / 2) - 1)
 
   local left_w = show_preview and math.floor(total_w * 0.48) or total_w
   local right_w = total_w - left_w - 2
-  local results_h = math.max(5, total_h - 4)
+  local results_h = spec.compact and math.max(2, total_h - 4) or math.max(5, total_h - 4)
 
   local prompt_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[prompt_buf].bufhidden = "wipe"
@@ -1275,11 +1309,43 @@ function M.directories(opts)
   table.sort(base_dirs, function(a, b) return a.display:lower() < b.display:lower() end)
 
   local dir_cache = {}
+  local pv_cache = {}
   local s = M.open({
     title = opts.title or "Directories (<CR>: 附加, <Tab>: 进入子目录)",
     prompt_title = opts.prompt_title or "Directory",
     items = base_dirs,
-    preview = false,
+    preview = true,
+    preview_fn = function(item)
+      if not item or not item.path then
+        return { "(no directory selected)" }, 1, nil
+      end
+      local pk = platform.path_key(item.path)
+      local info = pv_cache[pk]
+      if not info then
+        local ok_ctx, ai_ctx = pcall(require, "inkstone.plugins.ai_context")
+        if ok_ctx and type(ai_ctx.preview_dir_files) == "function" then
+          info = ai_ctx.preview_dir_files(item.path, 50)
+          pv_cache[pk] = info
+        end
+      end
+      if not info then
+        return { item.path, "(preview unavailable)" }, 1, nil
+      end
+      local lines = {
+        string.format("目录: %s", item.display or item.path),
+        string.format("待附加文件: %d 个%s · 预估 ~%d tokens",
+          #info.files, info.truncated and " (已达上限 50)" or "", info.total_tokens),
+        string.rep("─", 48),
+      }
+      if #info.files == 0 then
+        lines[#lines + 1] = "  (无匹配的文本文件)"
+      else
+        for _, f in ipairs(info.files) do
+          lines[#lines + 1] = string.format("  %-34s ~%d tok", f.rel, f.tokens)
+        end
+      end
+      return lines, 1, nil
+    end,
     start_insert = opts.start_insert ~= false,
     on_choice = opts.on_choice,
     on_cancel = opts.on_cancel,
@@ -1329,11 +1395,10 @@ function M.directories(opts)
   return s
 end
 
---- Build Sublime-style command palette items (Inkstone SSOT + all Ex commands).
+--- Build Sublime-style command palette items (Inkstone SSOT commands only, #19 / #32).
 ---@return table[]
 function M._build_command_palette_items()
   local items = {}
-  local seen = {}
 
   local ok_sl, statusline = pcall(require, "inkstone.plugins.statusline")
   if ok_sl and type(statusline.get_command_hints) == "function" then
@@ -1341,7 +1406,6 @@ function M._build_command_palette_items()
     for _, name in ipairs(meta.order or {}) do
       local spec = meta.commands[name]
       if spec then
-        seen[name] = true
         for _, sub in ipairs(spec.subcommands or {}) do
           local sname = tostring(sub[1] or "")
           if sname ~= "!" then
@@ -1378,43 +1442,6 @@ function M._build_command_palette_items()
         end
       end
     end
-  end
-
-  local user_cmds = vim.api.nvim_get_commands({})
-  local others = {}
-  local added = {}
-  for name, info in pairs(user_cmds) do
-    if not seen[name] then
-      added[name] = true
-      local desc = (info.definition or ""):gsub("\n", " ")
-      if #desc > 50 then
-        desc = desc:sub(1, 50) .. "..."
-      end
-      others[#others + 1] = {
-        cmd = name,
-        exec = name,
-        needs_arg = false,
-        display = desc ~= "" and string.format("[Cmd] %-24s %s", name, desc) or ("[Cmd] " .. name),
-      }
-    end
-  end
-  local ok_bc, builtins = pcall(vim.fn.getcompletion, "", "command")
-  if ok_bc and type(builtins) == "table" then
-    for _, name in ipairs(builtins) do
-      if not seen[name] and not added[name] and name:match("^[%a_][%w_]*$") then
-        added[name] = true
-        others[#others + 1] = {
-          cmd = name,
-          exec = name,
-          needs_arg = false,
-          display = "[Ex]  " .. name,
-        }
-      end
-    end
-  end
-  table.sort(others, function(a, b) return a.cmd < b.cmd end)
-  for _, o in ipairs(others) do
-    items[#items + 1] = o
   end
   return items
 end
@@ -1509,6 +1536,8 @@ function M.select(items, opts, on_choice)
     title = vim.trim((opts.prompt or "Select"):gsub(":%s*$", "")),
     items = wrapped,
     preview = false,
+    compact = opts.compact ~= false,
+    start_insert = opts.start_insert,
     on_choice = function(entry)
       chosen = true
       on_choice(entry.raw, entry.idx)

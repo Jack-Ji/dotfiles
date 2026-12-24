@@ -10,6 +10,70 @@ local sync_pending = false
 local modal_stack = {} -- list of { id = int, wins = { [win]=true }, primary_win = win, restore_insert = bool }
 local modal_next_id = 0
 local modal_bouncing = false
+local modal_bounce_pending = false
+local modal_backdrop = { buf = nil, win = nil }
+
+local function close_modal_backdrop()
+  if modal_backdrop.win and vim.api.nvim_win_is_valid(modal_backdrop.win) then
+    pcall(vim.api.nvim_win_close, modal_backdrop.win, true)
+  end
+  modal_backdrop.win = nil
+end
+
+local function ensure_modal_backdrop()
+  if #modal_stack == 0 then
+    close_modal_backdrop()
+    return
+  end
+  local width = math.max(1, vim.o.columns)
+  local height = math.max(1, vim.o.lines - 1)
+  if not (modal_backdrop.buf and vim.api.nvim_buf_is_valid(modal_backdrop.buf)) then
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "hide"
+    vim.bo[buf].buftype = "nofile"
+    vim.bo[buf].swapfile = false
+    vim.b[buf].inkstone_scrollbar = true
+    vim.b[buf].inkstone_modal_backdrop = true
+    local mopts = { buffer = buf, silent = true, nowait = true }
+    for _, key in ipairs({
+      "<LeftMouse>", "<RightMouse>", "<MiddleMouse>",
+      "<2-LeftMouse>", "<3-LeftMouse>", "<4-LeftMouse>",
+      "<LeftDrag>", "<LeftRelease>", "<RightDrag>", "<RightRelease>",
+      "<ScrollWheelUp>", "<ScrollWheelDown>", "<ScrollWheelLeft>", "<ScrollWheelRight>",
+    }) do
+      vim.keymap.set({ "n", "i", "v", "c", "t" }, key, "<Nop>", mopts)
+    end
+    modal_backdrop.buf = buf
+  end
+  local cfg = {
+    relative = "editor",
+    row = 0,
+    col = 0,
+    width = width,
+    height = height,
+    style = "minimal",
+    border = "none",
+    focusable = true,
+    zindex = 40,
+  }
+  if modal_backdrop.win and vim.api.nvim_win_is_valid(modal_backdrop.win) then
+    pcall(vim.api.nvim_win_set_config, modal_backdrop.win, cfg)
+  else
+    cfg.noautocmd = true
+    local ok, w = pcall(vim.api.nvim_open_win, modal_backdrop.buf, false, cfg)
+    if ok and w then
+      modal_backdrop.win = w
+      pcall(function()
+        vim.wo[w].winhighlight = "Normal:Normal,NormalFloat:Normal"
+        vim.wo[w].winblend = 78
+        vim.wo[w].cursorline = false
+        vim.wo[w].number = false
+        vim.wo[w].relativenumber = false
+        vim.wo[w].signcolumn = "no"
+      end)
+    end
+  end
+end
 
 local function prune_modals()
   for i = #modal_stack, 1, -1 do
@@ -31,6 +95,9 @@ local function prune_modals()
     elseif not entry.primary_win or not vim.api.nvim_win_is_valid(entry.primary_win) then
       entry.primary_win = fallback
     end
+  end
+  if #modal_stack == 0 then
+    close_modal_backdrop()
   end
 end
 
@@ -70,6 +137,7 @@ function M.push_modal(spec)
     primary_win = primary,
     restore_insert = spec.restore_insert == true,
   }
+  ensure_modal_backdrop()
   return id
 end
 
@@ -81,8 +149,11 @@ function M.pop_modal(id)
   for i = #modal_stack, 1, -1 do
     if modal_stack[i].id == id then
       table.remove(modal_stack, i)
-      return
+      break
     end
+  end
+  if #modal_stack == 0 then
+    close_modal_backdrop()
   end
 end
 
@@ -97,8 +168,16 @@ function M.is_modal_active()
   return M.top_modal() ~= nil
 end
 
+M._backdrop_win = function()
+  return (modal_backdrop.win and vim.api.nvim_win_is_valid(modal_backdrop.win)) and modal_backdrop.win or nil
+end
+
 local function bounce_to_modal()
+  modal_bounce_pending = false
   if modal_bouncing then
+    return
+  end
+  if vim.fn.getcmdwintype() ~= "" or vim.fn.mode(1):sub(1, 1) == "c" then
     return
   end
   local top = M.top_modal()
@@ -111,15 +190,18 @@ local function bounce_to_modal()
     return
   end
   if vim.api.nvim_win_is_valid(cur) then
-    local cfg = vim.api.nvim_win_get_config(cur)
-    if cfg and cfg.relative ~= "" and not in_lower_modal(cur) then
-      return
+    local buf = vim.api.nvim_win_get_buf(cur)
+    if vim.b[buf].inkstone_modal_backdrop ~= true then
+      local cfg = vim.api.nvim_win_get_config(cur)
+      if cfg and cfg.relative ~= "" and not in_lower_modal(cur) then
+        return
+      end
     end
   end
   if top.primary_win and vim.api.nvim_win_is_valid(top.primary_win) then
     modal_bouncing = true
     pcall(vim.api.nvim_set_current_win, top.primary_win)
-    if top.restore_insert and #vim.api.nvim_list_uis() > 0 then
+    if top.restore_insert and #vim.api.nvim_list_uis() > 0 and vim.fn.mode(1):sub(1, 1) ~= "i" then
       pcall(vim.cmd.startinsert, { bang = true })
     end
     modal_bouncing = false
@@ -565,7 +647,7 @@ function M.float_depth(exclude_wins)
       local cfg = vim.api.nvim_win_get_config(w)
       if cfg and cfg.relative ~= "" and not cfg.hide and cfg.focusable ~= false then
         local b = vim.api.nvim_win_get_buf(w)
-        if vim.b[b].inkstone_scrollbar ~= true then
+        if vim.b[b].inkstone_scrollbar ~= true and vim.b[b].inkstone_modal_backdrop ~= true then
           n = n + 1
         end
       end
@@ -625,6 +707,7 @@ function M.float_win(lines, opts)
     style = "minimal",
     border = opts.border or "rounded",
     focusable = opts.focusable ~= false,
+    zindex = opts.zindex or (50 + layer * 10),
   }
   if opts.title then
     win_opts.title = " " .. opts.title .. " "
@@ -943,6 +1026,7 @@ local function install_ui_input()
 
     local layer = M.float_depth() + 1
     local row = tonumber(opts.row) or (math.max(1, math.floor((vim.o.lines - want_height) / 2) - 1))
+    local zindex = tonumber(opts.zindex) or (50 + layer * 10)
     local win = vim.api.nvim_open_win(buf, true, {
       relative = "editor",
       width = width,
@@ -951,6 +1035,7 @@ local function install_ui_input()
       col = math.max(0, math.floor((vim.o.columns - width) / 2)),
       style = "minimal",
       border = "rounded",
+      zindex = zindex,
       title = " > " .. (prompt ~= "" and prompt or "Input") .. " ",
       title_pos = "left",
     })
@@ -985,6 +1070,15 @@ local function install_ui_input()
     M.attach_readline(buf)
 
     local o = { buffer = buf, silent = true, nowait = true }
+    for _, mkey in ipairs({ "<RightMouse>", "<MiddleMouse>", "<ScrollWheelUp>", "<ScrollWheelDown>" }) do
+      vim.keymap.set({ "i", "n" }, mkey, "<Nop>", o)
+    end
+    if type(opts.on_tab) == "function" then
+      vim.keymap.set({ "i", "n" }, "<Tab>", function()
+        local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+        pcall(opts.on_tab, buf, win, cur)
+      end, o)
+    end
     if want_wrap then
       vim.keymap.set("i", "<C-n>", "<C-o>gj", o)
       vim.keymap.set("i", "<C-p>", "<C-o>gk", o)
@@ -1013,7 +1107,15 @@ local function install_ui_input()
       pattern = tostring(win),
       once = true,
       callback = function()
-        M.pop_modal(modal_id)
+        if not finished then
+          finished = true
+          M.pop_modal(modal_id)
+          vim.schedule(function()
+            on_confirm(nil)
+          end)
+        else
+          M.pop_modal(modal_id)
+        end
       end,
     })
 
@@ -1088,7 +1190,7 @@ local function keymap_sections()
     {
       title = "Fuzzy Picker",
       rows = {
-        { "<C-S-p> / <leader>:", "Command palette" },
+        { "<leader>: (CSI-u <C-S-p>)", "Inkstone command palette" },
         { "<C-p> / <leader>ff", "Find files (+abs/curdir)" },
         { "<leader>fg", "Live grep" },
         { "<leader>fb", "Buffers" },
@@ -1576,7 +1678,12 @@ function M.setup()
 
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = group,
-    callback = sync_all_scrollbars,
+    callback = function()
+      if #modal_stack > 0 then
+        ensure_modal_backdrop()
+      end
+      sync_all_scrollbars()
+    end,
   })
 
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -1602,7 +1709,7 @@ function M.setup()
           local cfg = vim.api.nvim_win_get_config(win)
           if cfg and cfg.relative ~= "" and not cfg.hide then
             local buf = vim.api.nvim_win_get_buf(win)
-            if vim.b[buf].inkstone_scrollbar ~= true then
+            if vim.b[buf].inkstone_scrollbar ~= true and vim.b[buf].inkstone_modal_backdrop ~= true then
               if checked_sig[win] ~= float_sig(win) then
                 dirty = true
                 break
@@ -1643,7 +1750,10 @@ function M.setup()
         top.primary_win = cur
         return
       end
-      vim.schedule(bounce_to_modal)
+      if not modal_bounce_pending then
+        modal_bounce_pending = true
+        vim.schedule(bounce_to_modal)
+      end
     end,
   })
 

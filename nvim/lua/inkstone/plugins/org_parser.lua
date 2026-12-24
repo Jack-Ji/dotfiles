@@ -1115,7 +1115,17 @@ function M.is_table_line(line)
   return t:sub(1, 1) == "|" and t:find("|", 2, true) ~= nil
 end
 
---- Return contextual auto-prefix template for a new line created after `line` (`#27`).
+--- Return true when `line` looks like a Markdown table separator row (`| --- | :---: |`).
+---@param line string
+---@return boolean
+function M.is_table_sep_line(line)
+  if not M.is_table_line(line) then
+    return false
+  end
+  return is_sep_row(split_table_cells(line))
+end
+
+--- Return contextual auto-prefix template for a new line created after `line` (`#27`, `#16`).
 ---@param line string
 ---@return string|nil prefix
 function M.smart_newline_template(line)
@@ -1137,7 +1147,8 @@ function M.smart_newline_template(line)
   end
   local h = line:match("^(#+)%s+[A-Z]+%s+")
   if h then
-    return h .. " TODO "
+    -- `#16`: Under a task heading, create a concrete subtask checkbox instead of another heading.
+    return "- [ ] "
   end
   local bi, bb, br = line:match("^(%s*)([%-%*%+])%s+(.*)$")
   if bi then
@@ -1245,7 +1256,7 @@ function M.table_cell_step(lines, lnum, col0, dir)
   return working, lnum, target_col0, changed
 end
 
---- Return tab-completion date candidates (`#28`).
+--- Return supported date candidates matching `resolve_date_input()` (`#17` / `#28`).
 ---@param prefix string|nil
 ---@return string[]
 function M.date_candidates(prefix)
@@ -1262,14 +1273,6 @@ function M.date_candidates(prefix)
     "+7d",
     "+14d",
     "+1w",
-    "+1m",
-    "mon",
-    "tue",
-    "wed",
-    "thu",
-    "fri",
-    "sat",
-    "sun",
   }
   local p = vim.trim(tostring(prefix or "")):lower()
   if p == "" then

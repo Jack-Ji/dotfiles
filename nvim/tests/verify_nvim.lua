@@ -326,9 +326,9 @@ assert_ok(#otree == 4 and #otree[1].children == 0 and #otree[2].children == 0
 -- Cursor: thick Insert bar, smooth breathing fade color, and jump animation gating (#56)
 local cursor_mod = require("inkstone.plugins.cursor")
 local gc = vim.o.guicursor
-assert_ok(gc:find("n%-v%-c%-sm:block") ~= nil and gc:find("i%-ci%-ve:ver75") ~= nil
+assert_ok(gc:find("n%-v%-c%-sm:block") ~= nil and gc:find("i%-ci%-ve:ver35") ~= nil
   and gc:find("InkstoneCursorInsert", 1, true) ~= nil,
-  "guicursor uses thick ver75 Insert bar with InkstoneCursorInsert (" .. gc .. ")")
+  "guicursor uses clean ver35 Insert bar with InkstoneCursorInsert (" .. gc .. ")")
 local c_dim = cursor_mod._breathe_color("i", 0.0)
 local c_peak = cursor_mod._breathe_color("i", 0.5)
 assert_ok(c_dim == "#2d3348" and c_peak == "#ff6b3d",
@@ -340,10 +340,14 @@ assert_ok(cursor_mod._should_animate({ 2, 4 }, { 30, 4 }, "n", "") == true
   "cursor glide animates only large Normal/Visual jumps outside terminals")
 
 -- Multi-layer float elevation highlights (#54)
-for _, hg in ipairs({ "InkstoneFloatLayer2", "InkstoneFloatBorder2", "InkstoneFloatTitle2", "InkstoneFloatLayer3", "InkstoneFloatBorder3", "InkstoneFloatTitle3", "InkstoneCursorInsert", "InkstoneCursorGlowInsert", "InkstoneTokenLow", "InkstoneTokenMed", "InkstoneTokenHigh", "InkstoneTokenCrit" }) do
+for _, hg in ipairs({ "InkstoneFloatLayer2", "InkstoneFloatBorder2", "InkstoneFloatTitle2", "InkstoneFloatLayer3", "InkstoneFloatBorder3", "InkstoneFloatTitle3", "InkstoneCursorInsert", "InkstoneCursorGlowInsert", "InkstoneCursorGhost1", "InkstoneCursorGhost2", "InkstoneCursorGhost3", "InkstoneCursorGhost4", "InkstoneTokenLow", "InkstoneTokenMed", "InkstoneTokenHigh", "InkstoneTokenCrit", "InkstoneTokenCritFg" }) do
   local hv = vim.api.nvim_get_hl(0, { name = hg, link = false })
   assert_ok(type(hv) == "table" and (hv.bg ~= nil or hv.fg ~= nil), "highlight group exists: " .. hg)
 end
+assert_ok(cursor_mod._ghost_count() == 4 and cursor_mod.guicursor():find("blinkwait", 1, true) ~= nil,
+  "cursor uses 4-ghost Alucard trail and always includes native blink (#18/#25)")
+local gp = cursor_mod._compute_ghost_positions({ 2, 2 }, { 20, 40 }, 0.6)
+assert_ok(#gp == 4 and gp[1][1] >= gp[4][1], "cursor ghost positions trail progressively behind head (#25)")
 assert_ok(ui.float_winhighlight(2):find("InkstoneFloatLayer2", 1, true) ~= nil
   and ui.float_winhighlight(3):find("InkstoneFloatLayer3", 1, true) ~= nil,
   "ui.float_winhighlight returns distinct layer 2 and 3 highlight specs")
@@ -352,12 +356,19 @@ assert_ok(ui.float_winhighlight(2):find("InkstoneFloatLayer2", 1, true) ~= nil
 assert_ok(vim.fn.maparg("<C-S-p>", "n") ~= "" or vim.fn.maparg("<C-S-P>", "n") ~= "", "command palette mapped on <C-S-p>")
 assert_ok(vim.fn.maparg("<Space>:", "n") ~= "", "command palette mapped on <leader>:")
 local cp_items = picker._build_command_palette_items()
-local has_ai_cp, has_org_cp = false, false
+local has_ai_cp, has_org_cp, has_generic_ex = false, false, false
 for _, it in ipairs(cp_items) do
   if it.exec == "AI model" then has_ai_cp = true end
   if it.exec == "Org agenda" then has_org_cp = true end
+  if it.display:find("^%[Ex%]") or it.display:find("^%[Cmd%]") then has_generic_ex = true end
 end
-assert_ok(#cp_items > 10 and has_ai_cp and has_org_cp, "command palette includes Inkstone SSOT subcommands and Ex commands")
+assert_ok(#cp_items > 10 and has_ai_cp and has_org_cp and not has_generic_ex,
+  "command palette includes ONLY Inkstone SSOT commands (no generic Ex/Cmd noise, #19)")
+local sel_st = picker.select({ "确认", "取消" }, { prompt = "Compact?" }, function() end)
+local sel_active = picker._active()
+local sel_w = sel_active and sel_active.results_win and vim.api.nvim_win_is_valid(sel_active.results_win) and vim.api.nvim_win_get_width(sel_active.results_win) or 999
+assert_ok(sel_w < math.floor(vim.o.columns * 0.7), "picker.select opens compact sized dialog (#21, w=" .. sel_w .. ")")
+picker.close()
 local pq_tilde = picker._parse_path_query("~/foo/bar")
 local pq_abs = picker._parse_path_query("/tmp/abc")
 local pq_win = picker._parse_path_query("C:\\dev\\main")
@@ -540,13 +551,13 @@ assert_ok(lk3 == "unmatched", "leader guard classifies <Space>zz as unmatched (g
 -- Modal focus bounce & vim.ui.input surviving focus loss
 local base_win = vim.api.nvim_get_current_win()
 local mbuf, mwin = ui_mod.float_win({ "modal line" }, { title = "ModalTest" })
-assert_ok(ui_mod.is_modal_active(), "ui.float_win registers active modal")
+assert_ok(ui_mod.is_modal_active() and ui_mod._backdrop_win() ~= nil, "ui.float_win registers active modal and backdrop shield (#2)")
 vim.api.nvim_set_current_win(base_win)
 vim.wait(100, function() return vim.api.nvim_get_current_win() == mwin end, 10)
 assert_ok(vim.api.nvim_get_current_win() == mwin, "modal WinEnter guard bounces focus back to modal float")
 pcall(vim.api.nvim_win_close, mwin, true)
 vim.wait(50, function() return not ui_mod.is_modal_active() end, 10)
-assert_ok(not ui_mod.is_modal_active(), "closing modal window pops modal stack")
+assert_ok(not ui_mod.is_modal_active() and ui_mod._backdrop_win() == nil, "closing modal window pops modal stack and removes backdrop")
 
 local ui_input_result = "__pending__"
 vim.ui.input({ prompt = "StayOpenTest" }, function(val) ui_input_result = val end)

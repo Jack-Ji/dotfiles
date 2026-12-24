@@ -268,12 +268,31 @@ local function prio_hl_for(p)
   return "InkstoneOrgPrioC"
 end
 
+local function is_clocked_task(file_path, lnum, title)
+  local act = clock_state.active
+  if not act then
+    return false
+  end
+  if act.file and file_path and act.file ~= "" and file_path ~= "" then
+    if platform.path_key(act.file) == platform.path_key(file_path) and tonumber(act.lnum) == tonumber(lnum) then
+      return true
+    end
+  end
+  if title and act.title and title ~= "" and act.title == title and act.file == file_path then
+    return true
+  end
+  return false
+end
+
 local function apply_buf_highlights(bufnr, parsed, lines)
   if not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   vim.api.nvim_buf_clear_namespace(bufnr, org_ns, 0, -1)
   local today = org_parser.today_str(0)
+  local bname = vim.api.nvim_buf_get_name(bufnr)
+  local clock_dur = clock_state.active and math.max(0, os.time() - (tonumber(clock_state.active.started_at) or os.time())) or 0
+  local clock_min = math.floor(clock_dur / 60)
 
   local function hl(row0, s, e, group)
     if s and e and e > s then
@@ -332,6 +351,12 @@ local function apply_buf_highlights(bufnr, parsed, lines)
       if ks then hl(row0, ks - 1, ke, state_hl_for(h.state)) end
     end
     hl_meta(row0, line, h)
+    if is_clocked_task(bname, h.lnum, h.title) then
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, row0, 0, {
+        virt_text = { { string.format("  ⏱ 计时中 (%dm)", clock_min), "InkstoneOrgClock" } },
+        virt_text_pos = "eol",
+      })
+    end
   end
 
   for _, t in ipairs(parsed.tasks) do
@@ -342,17 +367,20 @@ local function apply_buf_highlights(bufnr, parsed, lines)
       local cs, ce = line:find(ctok, 1, true)
       if cs then hl(row0, cs - 1, ce, state_hl_for(t.state)) end
       hl_meta(row0, line, t)
-      local label, lhl
+      local vts = {}
       if t.state == "DOING" then
-        label, lhl = "  · 进行中", "InkstoneOrgDoing"
+        vts[#vts + 1] = { "  · 进行中", "InkstoneOrgDoing" }
       elseif t.state == "CANCEL" then
-        label, lhl = "  · 已取消", "InkstoneOrgCancel"
+        vts[#vts + 1] = { "  · 已取消", "InkstoneOrgCancel" }
       elseif t.state == "DONE" and not t.done then
-        label, lhl = "  · 已完成", "InkstoneOrgDone"
+        vts[#vts + 1] = { "  · 已完成", "InkstoneOrgDone" }
       end
-      if label then
+      if is_clocked_task(bname, t.lnum, t.title) then
+        vts[#vts + 1] = { string.format("  ⏱ 计时中 (%dm)", clock_min), "InkstoneOrgClock" }
+      end
+      if #vts > 0 then
         pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, row0, 0, {
-          virt_text = { { label, lhl } },
+          virt_text = vts,
           virt_text_pos = "eol",
         })
       end
@@ -407,9 +435,13 @@ end
 
 function M._foldexpr(lnum)
   local bufnr = vim.api.nvim_get_current_buf()
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  if type(lnum) ~= "number" or lnum < 1 or lnum > line_count then
+    return "0"
+  end
   local c = buf_cache[bufnr]
   local tick = vim.b[bufnr].changedtick
-  if not c or c.tick ~= tick or not c.fold_levels then
+  if not c or c.tick ~= tick or not c.fold_levels or #c.fold_levels ~= line_count then
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     c = c or {}
     c.tick = tick
@@ -577,11 +609,11 @@ function M._line_hint(bufnr, lnum, col0)
       local chunks = {
         { "[Org · ", "MoreMsg" },
         { STATE_ZH[h.state] or h.state, hint_state_hl_for(h.state) },
-        { "] <M-z>/za 折叠 · <Space>nt 状态 · np 优 · nd/nS 日期 · <M-h/l/j/k> 移子树 · nA 归档 · nB 拆解", "MoreMsg" },
+        { "] za/zA 折叠 · <Right> 展开 · <Space>nt 状态 · np 优 · nd/nS 日期 · <M-h/l/j/k> 移子树 · nA 归档 · nB 拆解", "MoreMsg" },
       }
       return fit_chunks_width(chunks, max_cols)
     end
-    local hint = "[Org · 标题] <M-z>/<S-Tab> 折叠 · <M-h/l/j/k> 升降/移子树 · <Space>nt 转TODO · nB 拆解"
+    local hint = "[Org · 标题] za/zA 折叠 · <Right> 展开 · <S-Tab> 全局层级 · <M-h/l/j/k> 移子树 · <Space>nt 转TODO"
     return fit_chunks_width({ { hint, "MoreMsg" } }, max_cols)
   end
 
@@ -666,12 +698,22 @@ function M.cycle_priority(bufnr)
   return true
 end
 
-local function date_input_with_tab(prompt, default_val, on_done)
-  local cands = org_parser.date_candidates("")
+function M._validate_date_preview(raw)
+  local resolved, err = org_parser.resolve_date_input(raw or "")
+  if err then
+    return false, err, "✗ 无效日期: " .. err
+  end
+  if resolved == "" then
+    return true, "", "✓ 将清空日期"
+  end
+  return true, resolved, "✓ 合法日期 -> " .. resolved
+end
+
+local function date_input_validated(prompt, default_val, on_done)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
-  local width = math.min(math.max(48, vim.fn.strdisplaywidth(prompt) + 18), math.max(36, vim.o.columns - 10))
+  local width = math.min(math.max(54, vim.fn.strdisplaywidth(prompt) + 18), math.max(38, vim.o.columns - 10))
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
   local layer = (ok_ui and ui.float_depth) and (ui.float_depth() + 1) or 1
   local win = vim.api.nvim_open_win(buf, true, {
@@ -682,8 +724,11 @@ local function date_input_with_tab(prompt, default_val, on_done)
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
     style = "minimal",
     border = "rounded",
-    title = " > " .. vim.trim(prompt:gsub(":%s*$", "")) .. " (<Tab>: 补全) ",
+    zindex = 50 + layer * 10,
+    title = " > " .. vim.trim(prompt:gsub(":%s*$", "")) .. " ",
     title_pos = "left",
+    footer = { { " 实时校验: YYYY-MM-DD / today / tomorrow / +Nd / +Nw / 空 ", "FloatFooter" } },
+    footer_pos = "left",
   })
   vim.wo[win].winhighlight = (ok_ui and ui.float_winhighlight)
     and ui.float_winhighlight(layer)
@@ -692,39 +737,61 @@ local function date_input_with_tab(prompt, default_val, on_done)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, { default_val })
     pcall(vim.api.nvim_win_set_cursor, win, { 1, #default_val })
   end
+  local modal_id = (ok_ui and ui.push_modal) and ui.push_modal({ wins = { win }, primary_win = win, restore_insert = true }) or nil
   if ok_ui then
     if type(ui.lock_float_keys) == "function" then ui.lock_float_keys(buf, { mode = "strict" }) end
     if type(ui.attach_readline) == "function" then ui.attach_readline(buf) end
   end
-  local idx = 0
-  local last_prefix = nil
+
+  local function update_validation_footer()
+    if not vim.api.nvim_win_is_valid(win) or not vim.api.nvim_buf_is_valid(buf) then
+      return false
+    end
+    local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    local valid, _, msg = M._validate_date_preview(cur)
+    pcall(vim.api.nvim_win_set_config, win, {
+      footer = { { " " .. msg .. " ", valid and "DiagnosticOk" or "DiagnosticError" } },
+      footer_pos = "left",
+    })
+    return valid
+  end
+
   local finished = false
   local function finish(val)
     if finished then return end
     finished = true
+    if ok_ui and ui.pop_modal and modal_id then ui.pop_modal(modal_id) end
     if vim.api.nvim_win_is_valid(win) then pcall(vim.api.nvim_win_close, win, true) end
     pcall(vim.cmd.stopinsert)
     vim.schedule(function() on_done(val) end)
   end
+
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    buffer = buf,
+    callback = update_validation_footer,
+  })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      if ok_ui and ui.pop_modal and modal_id then ui.pop_modal(modal_id) end
+    end,
+  })
+
   local o = { buffer = buf, silent = true, nowait = true }
-  vim.keymap.set({ "i", "n" }, "<Tab>", function()
-    local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
-    if cur ~= last_prefix then
-      cands = org_parser.date_candidates(cur)
-      idx = 0
-      last_prefix = cur
-    end
-    idx = (idx % #cands) + 1
-    local pick = cands[idx]
-    last_prefix = pick
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { pick })
-    pcall(vim.api.nvim_win_set_cursor, win, { 1, #pick })
-  end, o)
   vim.keymap.set({ "i", "n" }, "<CR>", function()
-    finish(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or "")
+    local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+    local valid, _, msg = M._validate_date_preview(cur)
+    if not valid then
+      update_validation_footer()
+      pcall(vim.api.nvim_echo, { { "[Org] " .. msg, "WarningMsg" } }, false, {})
+      return
+    end
+    finish(cur)
   end, o)
   vim.keymap.set({ "i", "n" }, "<Esc>", function() finish(nil) end, o)
   vim.keymap.set({ "i", "n" }, "<C-c>", function() finish(nil) end, o)
+  update_validation_footer()
   if #vim.api.nvim_list_uis() > 0 then
     vim.cmd.startinsert({ bang = true })
   end
@@ -754,7 +821,7 @@ local function apply_date(kind, raw_input)
   if #vim.api.nvim_list_uis() == 0 then
     vim.ui.input({ prompt = prompt, default = org_parser.today_str(0) }, commit)
   else
-    date_input_with_tab(prompt, org_parser.today_str(0), commit)
+    date_input_validated(prompt, org_parser.today_str(0), commit)
   end
 end
 
@@ -914,7 +981,9 @@ function M.unarchive_last()
     return false
   end
 
+  -- `#10`: ONLY restore source buffer when the archived block was actually found & removed from archive.md.
   local arch_lines = read_file_lines(rec.arch_path)
+  local removed = false
   if arch_lines then
     local rem_s, rem_e = nil, nil
     if arch_lines[rec.arch_start] == rec.first_line then
@@ -935,7 +1004,12 @@ function M.unarchive_last()
         table.remove(arch_lines, i)
       end
       write_file_lines(rec.arch_path, arch_lines)
+      removed = true
     end
+  end
+  if not removed then
+    vim.notify("[Org] 归档记录已不在 archive.md 中，已跳过重复回退。", vim.log.levels.WARN)
+    return false
   end
 
   if rec.src_path and rec.src_path ~= "" then
@@ -1408,8 +1482,9 @@ local function build_agenda_content()
         elseif t.sched then date_str = " @sched(" .. t.sched .. ")" end
         local tag_str = (#(t.tags or {}) > 0) and (" :" .. table.concat(t.tags, ":") .. ":") or ""
         local loc_str = string.format("%s:%d", it.rel, t.lnum)
-        local line = string.format("  %s %-6s%s %s%s%s  %s",
-          scope_badge, t.state, prio_str, t.title, date_str, tag_str, loc_str)
+        local clocked_s = is_clocked_task(it.file, t.lnum, t.title) and "  ⏱ 计时中" or ""
+        local line = string.format("  %s %-6s%s %s%s%s%s  %s",
+          scope_badge, t.state, prio_str, t.title, date_str, tag_str, clocked_s, loc_str)
         local ir = add_line(line)
         row_map[#lines] = it
 
@@ -1433,6 +1508,10 @@ local function build_agenda_content()
         if tag_str ~= "" then
           local ts, te = line:find(vim.trim(tag_str), 1, true)
           if ts then push_hl(ir, ts - 1, te, "InkstoneOrgTag") end
+        end
+        if clocked_s ~= "" then
+          local ks, ke = line:find("⏱ 计时中", 1, true)
+          if ks then push_hl(ir, ks - 1, ke, "InkstoneOrgClock") end
         end
         local ls, le = line:find(loc_str, #line - #loc_str, true)
         if ls then push_hl(ir, ls - 1, le, "Comment") end
@@ -1751,7 +1830,7 @@ function M.open_agenda(opts)
     if #vim.api.nvim_list_uis() == 0 then
       vim.ui.input({ prompt = "Deadline (today/+3d/YYYY-MM-DD, empty clears): ", default = entry.task.due or org_parser.today_str(0) }, commit_d)
     else
-      date_input_with_tab("Deadline (today/+3d/YYYY-MM-DD, empty clears): ", entry.task.due or org_parser.today_str(0), commit_d)
+      date_input_validated("Deadline (today/+3d/YYYY-MM-DD, empty clears): ", entry.task.due or org_parser.today_str(0), commit_d)
     end
   end, o)
   vim.keymap.set("n", "K", function()
@@ -1775,12 +1854,32 @@ function M.open_agenda(opts)
   end, o)
   vim.keymap.set("n", "a", function()
     if agenda_state.mode == "archived" then return end
-    mutate_agenda_item(function(lines, lnum, entry, loaded_b)
-      local s, e = org_parser.subtree_range(lines, lnum)
-      if not s then return false end
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    local entry = agenda_state.rows[row]
+    if not entry or not entry.task then return end
+    local function do_archive()
+      local lines, loaded_b = read_file_lines(entry.file)
+      if not lines or not lines[entry.task.lnum] then return end
+      local s, e = org_parser.subtree_range(lines, entry.task.lnum)
+      if not s then return end
       archive_block_from_file(entry.file, lines, s, e, loaded_b)
-      return loaded_b == nil
-    end, false)
+      if not loaded_b then
+        write_file_lines(entry.file, lines)
+      end
+      -- `#9`: ALWAYS refresh Agenda regardless of whether source file was open in a buffer!
+      refresh_agenda()
+    end
+    if #vim.api.nvim_list_uis() == 0 then
+      do_archive()
+    else
+      vim.ui.select({ "确认归档", "取消" }, {
+        prompt = string.format("归档任务 '%s'？", tostring(entry.task.title or "")),
+      }, function(pick)
+        if pick == "确认归档" then
+          do_archive()
+        end
+      end)
+    end
   end, o)
   vim.keymap.set("n", "A", function()
     agenda_state.mode = agenda_state.mode == "archived" and "active" or "archived"
@@ -1860,7 +1959,36 @@ function M.open_agenda(opts)
     refresh_agenda()
   end, o)
   vim.keymap.set("n", "/", function()
-    vim.ui.input({ prompt = "Agenda filter (keyword/tag): ", default = agenda_state.filter }, function(val)
+    local tag_idx = 0
+    local tag_prefix = nil
+    local tag_cands = {}
+    vim.ui.input({
+      prompt = "Agenda filter (keyword/:tag, <Tab> 补全标签): ",
+      default = agenda_state.filter,
+      on_tab = function(inp_buf, inp_win, cur)
+        local pref = cur:match(":([%w_%-]*)$")
+        if pref == nil then return end
+        if pref ~= tag_prefix then
+          tag_prefix = pref
+          tag_idx = 0
+          tag_cands = {}
+          local lp = pref:lower()
+          for _, tg in ipairs(M.collect_all_tags(0)) do
+            if lp == "" or tg:lower():sub(1, #lp) == lp then
+              tag_cands[#tag_cands + 1] = tg
+            end
+          end
+        end
+        if #tag_cands == 0 then return end
+        tag_idx = (tag_idx % #tag_cands) + 1
+        local pick = tag_cands[tag_idx]
+        tag_prefix = pick
+        local before = cur:sub(1, #cur - #pref - 1)
+        local next_line = before .. ":" .. pick
+        vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
+        pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #next_line })
+      end,
+    }, function(val)
       if val ~= nil then
         agenda_state.filter = vim.trim(val)
       end
@@ -2136,10 +2264,16 @@ function M.find_notes()
     vim.keymap.set({ "i", "n" }, "<C-a>", function()
       local choice = st.filtered[st.cursor]
       if choice and choice.path then
+        local target_path = choice.path
         picker.close()
-        if archive_note_file(choice.path) then
+        vim.ui.select({ "确认归档 " .. vim.fn.fnamemodify(target_path, ":t"), "取消" }, {
+          prompt = "归档笔记文件至 archive/？",
+        }, function(pick)
+          if pick and pick:sub(1, #"确认归档") == "确认归档" then
+            archive_note_file(target_path)
+          end
           vim.schedule(M.find_notes)
-        end
+        end)
       end
     end, po)
     vim.keymap.set({ "i", "n" }, "<C-d>", function()
@@ -2214,6 +2348,8 @@ local function start_clock_timer()
       clock_timer = stop_timer(clock_timer)
       return
     end
+    local lb = clock_state.active.file and find_loaded_buf(clock_state.active.file) or nil
+    if lb then refresh_buf_decorations(lb) end
     refresh_statusline()
   end))
 end
@@ -2257,53 +2393,66 @@ function M.clock_out(silent)
   local act = clock_state.active
   local now = os.time()
   local dur = math.max(1, now - (tonumber(act.started_at) or now))
-  local entry = {
-    file = act.file,
-    lnum = act.lnum,
-    title = act.title,
-    started_at = act.started_at,
-    ended_at = now,
-    duration_sec = dur,
-  }
-  clock_state.entries[#clock_state.entries + 1] = entry
-  clock_state.active = nil
-  clock_timer = stop_timer(clock_timer)
-  save_clock()
-  refresh_statusline()
 
-  -- `#50` / `#33`: If stopped within 60s and auto-switched to DOING, revert to prev_state.
-  -- Otherwise record cumulative @clock(...) duration on the task line.
-  local reverted = false
-  if act.file and act.lnum then
-    if dur < 60 and act.prev_state and act.prev_state ~= "DOING" then
-      reverted = update_task_line_in_file(act.file, act.lnum, function(line)
-        return org_parser.set_state_on_line(line, act.prev_state)
-      end)
-    else
-      update_task_line_in_file(act.file, act.lnum, function(line)
-        local nl = org_parser.add_clock_on_line(line, dur)
-        return nl, nl ~= line
-      end)
+  local function finalize(mark_done)
+    local entry = {
+      file = act.file,
+      lnum = act.lnum,
+      title = act.title,
+      started_at = act.started_at,
+      ended_at = now,
+      duration_sec = dur,
+    }
+    clock_state.entries[#clock_state.entries + 1] = entry
+    clock_state.active = nil
+    clock_timer = stop_timer(clock_timer)
+    save_clock()
+    refresh_statusline()
+
+    local reverted = false
+    if act.file and act.lnum then
+      if dur < 60 and act.prev_state and act.prev_state ~= "DOING" and not mark_done then
+        reverted = update_task_line_in_file(act.file, act.lnum, function(line)
+          return org_parser.set_state_on_line(line, act.prev_state)
+        end)
+      else
+        update_task_line_in_file(act.file, act.lnum, function(line)
+          local nl = org_parser.add_clock_on_line(line, dur)
+          if mark_done then
+            nl = org_parser.set_state_on_line(nl, "DONE")
+          end
+          return nl, nl ~= line
+        end)
+      end
+      local loaded_b = find_loaded_buf(act.file)
+      if loaded_b then refresh_buf_decorations(loaded_b) end
     end
+    if not silent then
+      local suffix = reverted and (" · 已回退状态为 " .. tostring(act.prev_state))
+        or (mark_done and " · 已标为 DONE" or "")
+      vim.notify(string.format("Clocked out: %s (%s)%s", entry.title, format_duration(dur), suffix), vim.log.levels.INFO)
+    end
+    refresh_agenda()
+    return entry
   end
 
-  if not silent then
-    local suffix = reverted and (" · 已回退状态为 " .. tostring(act.prev_state)) or ""
-    vim.notify(string.format("Clocked out: %s (%s)%s", entry.title, format_duration(dur), suffix), vim.log.levels.INFO)
-    if act.file and act.lnum and not reverted and #vim.api.nvim_list_uis() > 0 then
-      vim.ui.select({ "Mark task DONE", "Keep current state" }, {
-        prompt = string.format("Finished '%s' (%s)?", entry.title, format_duration(dur)),
-      }, function(choice)
-        if choice == "Mark task DONE" then
-          update_task_line_in_file(act.file, act.lnum, function(line)
-            return org_parser.set_state_on_line(line, "DONE")
-          end)
-          refresh_agenda()
-        end
-      end)
-    end
+  -- `#21` / `#74`: Ask BEFORE stopping clock so user can cancel and keep clocking!
+  if not silent and act.file and act.lnum and #vim.api.nvim_list_uis() > 0 then
+    local opts = dur >= 60
+      and { "结束计时并标记 DONE", "结束计时（保持当前状态）", "取消（继续计时，不修改状态）" }
+      or { "结束计时并回退原状态", "结束计时并标记 DONE", "取消（继续计时，不修改状态）" }
+    vim.ui.select(opts, {
+      prompt = string.format("停止计时 '%s' (%s)？", tostring(act.title or "task"), format_duration(dur)),
+    }, function(choice)
+      if not choice or choice:sub(1, #"取消") == "取消" then
+        vim.notify("[Org] 已取消退出计时，继续计时中。", vim.log.levels.INFO)
+        return
+      end
+      finalize(choice == "结束计时并标记 DONE")
+    end)
+    return nil
   end
-  return entry
+  return finalize(false)
 end
 
 --- Start clocking a specific task entry (used by Agenda `I` and `M.clock_in()`, `#50`).
@@ -2332,6 +2481,8 @@ function M.clock_in_entry(entry)
   }
   save_clock()
   start_clock_timer()
+  local lb = find_loaded_buf(entry.file)
+  if lb then refresh_buf_decorations(lb) end
   refresh_statusline()
   vim.notify("Clocked in: " .. clock_state.active.title .. " (DOING)", vim.log.levels.INFO)
   return clock_state.active
@@ -2644,18 +2795,19 @@ function M.show_help()
     "  <leader>nc   快速捕获待办 (纯插入，自动附带 file:line 溯源)",
     "  <leader>nj   打开今日工作日志 (journal/YYYY-MM-DD.md)",
     "  <leader>fn   搜索笔记与标题 (:tag 按标签 · <C-a> 归档 · <C-d> 删除)",
+    "  <leader>no   结束当前任务计时 (支持取消继续计时)",
     "  <leader>ns   异步 Git 双向同步 (:Org sync init/status)",
     "  <leader>nw   AI 生成周报 (:Org report daily|weekly)",
     "  <leader>n?   打开本速查卡片 (兼容中文 <leader>n？)",
     "",
     "Markdown 文档内快捷键:",
-    "  <M-z> / za / <S-Tab> 折叠当前节 / 循环全局大纲层级 (<C-i> 保留前进跳转)",
+    "  za / zA / <Right> / <S-Tab> 折叠/展开当前节 (展开定位首行) / 循环全局层级",
     "  表格内 <Tab>/<S-Tab> 自动格式化并切换单元格 (末列自动新增列)",
-    "  o / O / <CR>         按光标上下文自动续写任务/列表/表格/引用模板",
+    "  o / O / <CR>         按上下文自动续写子任务/列表/表格数据行/引用",
     "  <M-h/l/j/k>          子树升降级 / 上下移 (自动保持空行间隔)",
     "  <leader>nt / np      切换任务状态 / 优先级 (自动更新 [x/y])",
-    "  <leader>nd / nS      设置截止 @due / 计划 @sched 日期 (<Tab> 补全)",
-    "  <leader>ni / no      开始 / 结束任务计时 (仅限 TODO 行，自动记累计)",
+    "  <leader>nd / nS      设置截止 @due / 计划 @sched 日期 (实时校验)",
+    "  <leader>ni           开始当前 TODO 行计时 (状态栏与行尾高亮显示)",
     "  <leader>nA / nU      归档当前子树 / 撤销最近归档",
     "  gd / <leader>nb      跳转 [[双链]] 或 file:line / 查反链",
     "  <leader>nB           AI 拆解当前任务为子任务 (Diff 预览)",
@@ -2745,9 +2897,36 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_feedkeys(keys, "n", false)
     end
   end, o)
-  vim.keymap.set("n", "<M-z>", function()
-    if vim.fn.foldlevel(".") > 0 then
-      pcall(vim.cmd, "normal! za")
+  -- `#12`: Folding via za/zA/<Right> only (no <M-z>); opening always lands on fold header col 0.
+  vim.keymap.set("n", "<Right>", function()
+    local fc = vim.fn.foldclosed(".")
+    if fc ~= -1 then
+      pcall(vim.cmd, "normal! zo")
+      pcall(vim.api.nvim_win_set_cursor, 0, { fc, 0 })
+    else
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Right>", true, false, true), "n", false)
+    end
+  end, o)
+  vim.keymap.set("n", "<Left>", function()
+    local fc = vim.fn.foldclosed(".")
+    if fc ~= -1 then
+      pcall(vim.api.nvim_win_set_cursor, 0, { fc, 0 })
+    else
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Left>", true, false, true), "n", false)
+    end
+  end, o)
+  vim.keymap.set("n", "za", function()
+    local fc = vim.fn.foldclosed(".")
+    pcall(vim.cmd, "normal! za")
+    if fc ~= -1 then
+      pcall(vim.api.nvim_win_set_cursor, 0, { fc, 0 })
+    end
+  end, o)
+  vim.keymap.set("n", "zA", function()
+    local fc = vim.fn.foldclosed(".")
+    pcall(vim.cmd, "normal! zA")
+    if fc ~= -1 then
+      pcall(vim.api.nvim_win_set_cursor, 0, { fc, 0 })
     end
   end, o)
   vim.keymap.set("n", "<S-Tab>", function()
@@ -2798,14 +2977,19 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true), "n", false)
     end
   end, o)
-  -- `#27`: Contextual smart templates for o / O / Insert <CR>
+  -- `#27` / `#16`: Contextual smart templates for o / O / Insert <CR> (table header inserts into body!).
   vim.keymap.set("n", "o", function()
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
+    local nxt = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
     local tpl = org_parser.smart_newline_template(cur)
-    vim.api.nvim_buf_set_lines(bufnr, row, row, false, { tpl or "" })
+    local insert_at = row
+    if org_parser.is_table_line(cur) and org_parser.is_table_sep_line(nxt) then
+      insert_at = row + 1
+    end
+    vim.api.nvim_buf_set_lines(bufnr, insert_at, insert_at, false, { tpl or "" })
     local c = (tpl and org_parser.is_table_line(tpl)) and 2 or #(tpl or "")
-    pcall(vim.api.nvim_win_set_cursor, 0, { row + 1, c })
+    pcall(vim.api.nvim_win_set_cursor, 0, { insert_at + 1, c })
     vim.cmd.startinsert({ bang = not (tpl and org_parser.is_table_line(tpl)) })
   end, o)
   vim.keymap.set("n", "O", function()
@@ -2824,11 +3008,16 @@ local function attach_markdown_buffer(bufnr)
     end
     local pos = vim.api.nvim_win_get_cursor(0)
     local cur = vim.api.nvim_buf_get_lines(bufnr, pos[1] - 1, pos[1], false)[1] or ""
+    local nxt = vim.api.nvim_buf_get_lines(bufnr, pos[1], pos[1] + 1, false)[1] or ""
     local tpl = org_parser.smart_newline_template(cur)
     if tpl and tpl ~= "" and pos[2] >= #cur then
-      vim.api.nvim_buf_set_lines(bufnr, pos[1], pos[1], false, { tpl })
+      local insert_at = pos[1]
+      if org_parser.is_table_line(cur) and org_parser.is_table_sep_line(nxt) then
+        insert_at = pos[1] + 1
+      end
+      vim.api.nvim_buf_set_lines(bufnr, insert_at, insert_at, false, { tpl })
       local c = org_parser.is_table_line(tpl) and 2 or #tpl
-      pcall(vim.api.nvim_win_set_cursor, 0, { pos[1] + 1, c })
+      pcall(vim.api.nvim_win_set_cursor, 0, { insert_at + 1, c })
     else
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "n", false)
     end
@@ -2849,7 +3038,6 @@ local function attach_markdown_buffer(bufnr)
   vim.keymap.set("n", "<leader>nA", M.archive_subtree, o)
   vim.keymap.set("n", "<leader>nU", M.unarchive_last, o)
   vim.keymap.set("n", "<leader>ni", M.clock_in, o)
-  vim.keymap.set("n", "<leader>no", function() M.clock_out(false) end, o)
   vim.keymap.set("n", "<leader>nb", M.show_backlinks, o)
   vim.keymap.set("n", "<leader>nB", function() M.ai_breakdown() end, o)
 
@@ -2869,6 +3057,23 @@ function M.setup()
     pattern = "markdown",
     callback = function(ev)
       attach_markdown_buffer(ev.buf)
+    end,
+  })
+  -- `#12`: Re-apply foldexpr when switching/splitting into an already-loaded markdown buffer.
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = group,
+    callback = function(ev)
+      if vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].filetype == "markdown" and vim.bo[ev.buf].buftype == "" then
+        local win = vim.api.nvim_get_current_win()
+        if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == ev.buf then
+          if vim.wo[win].foldmethod ~= "expr" then
+            vim.wo[win].foldmethod = "expr"
+            vim.wo[win].foldexpr = "v:lua.require('inkstone.plugins.org')._foldexpr(v:lnum)"
+            vim.wo[win].foldenable = true
+            vim.wo[win].foldlevel = fold_overview_level
+          end
+        end
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave" }, {
@@ -2999,11 +3204,12 @@ function M.setup()
     desc = "Org workflow command (:Org [agenda|capture|journal|report|clock|sync|help])",
   })
 
-  -- Global keymaps (<leader>n* namespace — buffer-only actions live in attach_markdown_buffer, `#33`)
+  -- Global keymaps (<leader>n* namespace — buffer-only actions live in attach_markdown_buffer, `#33`, `#11`)
   local map = vim.keymap.set
   map("n", "<leader>na", function() M.open_agenda() end, { desc = "Org: agenda dashboard" })
   map("n", "<leader>nc", function() M.capture() end, { desc = "Org: quick capture" })
   map("n", "<leader>nj", function() M.open_journal(0) end, { desc = "Org: today's journal" })
+  map("n", "<leader>no", function() M.clock_out(false) end, { desc = "Org: clock out" })
   map("n", "<leader>fn", M.find_notes, { desc = "Find: Org notes & headings" })
   map("n", "<leader>n?", M.show_help, { desc = "Org: quick reference help" })
   map("n", "<leader>n？", M.show_help, { desc = "Org: quick reference help (fullwidth ?)" })

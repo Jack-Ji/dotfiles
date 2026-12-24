@@ -1,25 +1,28 @@
--- Cursor visibility: smooth breathing fade after 5s idle (extmark glow + HL + OSC 12)
--- + thick prominent Insert cursor + eased "glide" animation on large Normal/Visual jumps.
+-- Cursor visibility: smooth breathing fade after 5s idle (OSC 12 + native blink)
+-- + clean Insert cursor (no conflicting extmark overlay)
+-- + Alucard-inspired multi-ghost afterimage trail on large Normal/Visual jumps.
 -- Pure Lua, zero dependencies.
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstoneCursorAnim")
-local glow_ns = vim.api.nvim_create_namespace("InkstoneCursorGlow")
 
 local BREATHE_PERIOD_MS = 3200
 local BREATHE_TICK_MS = 80
 local DEFAULT_IDLE_MS = 5000
+local GHOST_COUNT = 4
+local GHOST_BLENDS = { 15, 38, 60, 78 }
+local GHOST_HLS = {
+  "InkstoneCursorGhost1",
+  "InkstoneCursorGhost2",
+  "InkstoneCursorGhost3",
+  "InkstoneCursorGhost4",
+}
 
 local BREATHE_DIM = { 0x2d, 0x33, 0x48 }
 local BREATHE_PEAKS = {
   normal = { 0x7e, 0x92, 0xb8 }, -- soft slate-blue so the character underneath stays crisp
   insert = { 0xff, 0x6b, 0x3d }, -- vivid coral-orange for prominent Insert cursor
   term   = { 0x4f, 0xd6, 0xbe }, -- bright teal
-}
-local GLOW_DIM = { 0x23, 0x27, 0x36 }
-local GLOW_PEAKS = {
-  normal = { 0x48, 0x54, 0x78 },
-  insert = { 0xc4, 0x4d, 0x2d },
 }
 
 local prev = _G._inkstone_cursor_anim
@@ -33,8 +36,12 @@ if prev then
   if prev.win and vim.api.nvim_win_is_valid(prev.win) then
     pcall(vim.api.nvim_win_close, prev.win, true)
   end
-  if prev.glow_buf and vim.api.nvim_buf_is_valid(prev.glow_buf) then
-    pcall(vim.api.nvim_buf_clear_namespace, prev.glow_buf, glow_ns, 0, -1)
+  if prev.ghosts then
+    for _, g in ipairs(prev.ghosts) do
+      if g.win and vim.api.nvim_win_is_valid(g.win) then
+        pcall(vim.api.nvim_win_close, g.win, true)
+      end
+    end
   end
   if prev.tty_fd then
     pcall(vim.uv.fs_close, prev.tty_fd)
@@ -44,9 +51,8 @@ local st = {
   timer = nil,
   breathe_timer = nil,
   buf = nil,
-  win = nil,
-  glow_buf = nil,
-  glow_id = nil,
+  ghosts = {}, -- list of { win = int }
+  history = {}, -- recent { row, col } samples along jump curve
   last = nil,
   frame = 0,
   from = nil,
@@ -59,7 +65,7 @@ local st = {
 }
 _G._inkstone_cursor_anim = st
 
-local BLINK_FALLBACK = "blinkwait1000-blinkoff1000-blinkon1400"
+local BLINK_SPEC = "blinkwait5000-blinkoff900-blinkon1400"
 
 local function idle_ms()
   return tonumber(vim.g.inkstone_cursor_breathe_idle_ms) or DEFAULT_IDLE_MS
@@ -140,72 +146,7 @@ function M._breathe_color(mode, phase)
   return lerp_hex(BREATHE_DIM, peak, w)
 end
 
-local function clear_glow()
-  if st.glow_buf and vim.api.nvim_buf_is_valid(st.glow_buf) then
-    pcall(vim.api.nvim_buf_clear_namespace, st.glow_buf, glow_ns, 0, -1)
-  end
-  st.glow_buf = nil
-  st.glow_id = nil
-end
-
-local function update_glow(bucket, wave)
-  if bucket == "term" or vim.fn.mode(1):sub(1, 1) == "c" then
-    clear_glow()
-    return
-  end
-  local win = vim.api.nvim_get_current_win()
-  if not vim.api.nvim_win_is_valid(win) then
-    clear_glow()
-    return
-  end
-  local buf = vim.api.nvim_win_get_buf(win)
-  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype == "terminal" then
-    clear_glow()
-    return
-  end
-  if st.glow_buf and st.glow_buf ~= buf then
-    clear_glow()
-  end
-  local pos = vim.api.nvim_win_get_cursor(win)
-  local row0 = math.max(0, pos[1] - 1)
-  local line = vim.api.nvim_buf_get_lines(buf, row0, row0 + 1, false)[1] or ""
-  local col = math.min(pos[2], #line)
-  local hl_name = bucket == "insert" and "InkstoneCursorGlowInsert" or "InkstoneCursorGlowNormal"
-  local gpeak = GLOW_PEAKS[bucket] or GLOW_PEAKS.normal
-  local gbg = lerp_hex(GLOW_DIM, gpeak, wave)
-  if bucket == "insert" then
-    pcall(vim.api.nvim_set_hl, 0, hl_name, { fg = "#ffffff", bg = gbg, bold = true })
-  else
-    pcall(vim.api.nvim_set_hl, 0, hl_name, { bg = gbg })
-  end
-  local end_col = nil
-  local opts = { hl_group = hl_name, priority = 200 }
-  if col < #line then
-    local ch_idx = vim.fn.charidx(line, col)
-    local next_byte = vim.fn.byteidx(line, ch_idx + 1)
-    if next_byte > col then
-      end_col = next_byte
-      opts.end_col = end_col
-    end
-  elseif bucket == "insert" then
-    -- At EOL in Insert mode, draw a bright block cell right at the cursor!
-    opts.virt_text = { { "▌", "InkstoneCursorInsert" } }
-    opts.virt_text_pos = "overlay"
-  else
-    clear_glow()
-    return
-  end
-  local ok, id = pcall(vim.api.nvim_buf_set_extmark, buf, glow_ns, row0, col, opts)
-  if ok then
-    if st.glow_id and st.glow_id ~= id then
-      pcall(vim.api.nvim_buf_del_extmark, buf, glow_ns, st.glow_id)
-    end
-    st.glow_buf = buf
-    st.glow_id = id
-  end
-end
-
-local function apply_cursor_color(bucket, hex, wave)
+local function apply_cursor_color(bucket, hex)
   if bucket == "insert" then
     pcall(vim.api.nvim_set_hl, 0, "InkstoneCursorInsert", { fg = "#1c1e26", bg = hex, bold = true })
   elseif bucket == "term" then
@@ -217,9 +158,6 @@ local function apply_cursor_color(bucket, hex, wave)
     st.last_osc = hex
     write_osc("\x1b]12;" .. hex .. "\x07")
   end
-  if #vim.api.nvim_list_uis() > 0 and not st.suspended then
-    update_glow(bucket, wave)
-  end
 end
 
 local function breathe_tick()
@@ -229,22 +167,20 @@ local function breathe_tick()
   local now = vim.uv.now()
   local mode = vim.api.nvim_get_mode().mode
   local bucket = mode_bucket(mode)
-  local wave, hex
+  local hex
   if now < st.active_until then
-    wave = 1.0
     hex = M._breathe_color(mode, 0.5)
   else
     local phase = ((now - st.active_until) % BREATHE_PERIOD_MS) / BREATHE_PERIOD_MS
-    wave = 0.5 * (1 + math.cos(2 * math.pi * phase)) -- starts at peak and breathes smoothly down & up
     hex = M._breathe_color(mode, 0.5 + phase)
   end
-  apply_cursor_color(bucket, hex, wave)
+  apply_cursor_color(bucket, hex)
 end
 
 local function bump_active()
   st.active_until = vim.uv.now() + idle_ms()
   local mode = vim.api.nvim_get_mode().mode
-  apply_cursor_color(mode_bucket(mode), M._breathe_color(mode, 0.5), 1.0)
+  apply_cursor_color(mode_bucket(mode), M._breathe_color(mode, 0.5))
 end
 
 local function start_breathe()
@@ -259,10 +195,11 @@ local function start_breathe()
 end
 
 function M.guicursor()
-  local tail = can_osc12() and "" or ("-" .. BLINK_FALLBACK)
+  -- Always include native slow blink so blinking stays consistent on MatchParen & all terminals (#18).
+  local tail = "-" .. BLINK_SPEC
   local parts = {
     "n-v-c-sm:block" .. tail .. "-Cursor",
-    "i-ci-ve:ver75" .. tail .. "-InkstoneCursorInsert",
+    "i-ci-ve:ver35" .. tail .. "-InkstoneCursorInsert",
     "r-cr-o:hor35" .. tail .. "-InkstoneCursorInsert",
   }
   if vim.fn.has("nvim-0.11") == 1 then
@@ -272,7 +209,9 @@ function M.guicursor()
 end
 
 local function enabled()
-  return vim.g.inkstone_cursor_anim ~= false and #vim.api.nvim_list_uis() > 0
+  return vim.g.inkstone_cursor_anim ~= false
+    and vim.g.inkstone_cursor_trail ~= false
+    and #vim.api.nvim_list_uis() > 0
 end
 
 local function ease_out_cubic(t)
@@ -281,9 +220,12 @@ local function ease_out_cubic(t)
 end
 
 local function hide()
-  if st.win and vim.api.nvim_win_is_valid(st.win) then
-    pcall(vim.api.nvim_win_set_config, st.win, { hide = true })
+  for _, g in ipairs(st.ghosts) do
+    if g.win and vim.api.nvim_win_is_valid(g.win) then
+      pcall(vim.api.nvim_win_set_config, g.win, { hide = true })
+    end
   end
+  st.history = {}
 end
 
 local function stop()
@@ -293,31 +235,54 @@ local function stop()
   hide()
 end
 
-local function ensure_float(row, col)
+local function ensure_ghost_buf()
   if not (st.buf and vim.api.nvim_buf_is_valid(st.buf)) then
     st.buf = vim.api.nvim_create_buf(false, true)
     vim.bo[st.buf].bufhidden = "hide"
     vim.b[st.buf].inkstone_scrollbar = true
     vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, { " " })
   end
+  return st.buf
+end
+
+local function ensure_ghost(idx, row, col)
+  local buf = ensure_ghost_buf()
+  local g = st.ghosts[idx]
   local cfg = {
     relative = "editor",
-    row = row,
-    col = col,
+    row = math.max(0, row),
+    col = math.max(0, col),
     width = 1,
     height = 1,
     style = "minimal",
     focusable = false,
-    zindex = 250,
+    zindex = 250 - idx,
     hide = false,
   }
-  if st.win and vim.api.nvim_win_is_valid(st.win) then
-    pcall(vim.api.nvim_win_set_config, st.win, cfg)
+  if g and g.win and vim.api.nvim_win_is_valid(g.win) then
+    pcall(vim.api.nvim_win_set_config, g.win, cfg)
   else
     cfg.noautocmd = true
-    st.win = vim.api.nvim_open_win(st.buf, false, cfg)
-    vim.wo[st.win].winhighlight = "Normal:InkstoneCursorTrail,NormalFloat:InkstoneCursorTrail"
-    vim.wo[st.win].winblend = 20
+    local ok, w = pcall(vim.api.nvim_open_win, buf, false, cfg)
+    if ok and w then
+      local hl = GHOST_HLS[idx] or GHOST_HLS[#GHOST_HLS]
+      pcall(function()
+        vim.wo[w].winhighlight = "Normal:" .. hl .. ",NormalFloat:" .. hl
+        vim.wo[w].winblend = GHOST_BLENDS[idx] or 60
+      end)
+      st.ghosts[idx] = { win = w }
+    end
+  end
+end
+
+local function render_ghosts()
+  for idx = 1, GHOST_COUNT do
+    local sample = st.history[idx]
+    if sample then
+      ensure_ghost(idx, sample[1], sample[2])
+    elseif st.ghosts[idx] and st.ghosts[idx].win and vim.api.nvim_win_is_valid(st.ghosts[idx].win) then
+      pcall(vim.api.nvim_win_set_config, st.ghosts[idx].win, { hide = true })
+    end
   end
 end
 
@@ -331,7 +296,7 @@ local function cursor_screen_pos()
   return { sp.row - 1, sp.col - 1 }
 end
 
-local FRAMES = 8
+local FRAMES = 10
 local FRAME_MS = 14
 
 local function step()
@@ -340,11 +305,15 @@ local function step()
   local e = ease_out_cubic(t)
   local row = math.floor(st.from[1] + (st.to[1] - st.from[1]) * e + 0.5)
   local col = math.floor(st.from[2] + (st.to[2] - st.from[2]) * e + 0.5)
+  table.insert(st.history, 1, { row, col })
+  while #st.history > GHOST_COUNT do
+    table.remove(st.history)
+  end
   if t >= 1 then
     stop()
     return
   end
-  ensure_float(row, col)
+  render_ghosts()
 end
 
 function M._should_animate(from, to, mode, buftype)
@@ -360,6 +329,19 @@ function M._should_animate(from, to, mode, buftype)
   end
   local dr, dc = math.abs(to[1] - from[1]), math.abs(to[2] - from[2])
   return dr >= 3 or dc >= 12
+end
+
+function M._compute_ghost_positions(from, to, t)
+  local positions = {}
+  for idx = 1, GHOST_COUNT do
+    local lt = math.max(0, math.min(1, t - (idx - 1) * 0.14))
+    local e = ease_out_cubic(lt)
+    positions[idx] = {
+      math.floor(from[1] + (to[1] - from[1]) * e + 0.5),
+      math.floor(from[2] + (to[2] - from[2]) * e + 0.5),
+    }
+  end
+  return positions
 end
 
 local function on_moved()
@@ -382,11 +364,12 @@ local function on_moved()
     return
   end
   st.from, st.to, st.frame = from, to, 0
+  st.history = { { from[1], from[2] } }
   if not st.timer or st.timer:is_closing() then
     st.timer = vim.uv.new_timer()
   end
   st.timer:stop()
-  ensure_float(from[1], from[2])
+  render_ghosts()
   st.timer:start(0, FRAME_MS, vim.schedule_wrap(function()
     if st.from then
       step()
@@ -396,7 +379,6 @@ end
 
 local function cleanup_handles()
   stop()
-  clear_glow()
   if st.breathe_timer and not st.breathe_timer:is_closing() then
     st.breathe_timer:stop()
     st.breathe_timer:close()
@@ -436,7 +418,6 @@ function M.setup()
     group = group,
     callback = function()
       stop()
-      clear_glow()
       st.last = nil
     end,
   })
@@ -444,7 +425,6 @@ function M.setup()
     group = group,
     callback = function()
       st.suspended = true
-      clear_glow()
       restore_osc()
     end,
   })
@@ -465,6 +445,7 @@ function M.setup()
 end
 
 M._ns = ns
+M._ghost_count = function() return GHOST_COUNT end
 M._state = function()
   return st
 end

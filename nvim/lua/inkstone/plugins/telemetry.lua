@@ -34,7 +34,9 @@ local panel = {
   preview_win = nil,
   preview_timer = nil,
   preview_row = nil,
+  preview_sig = nil,
   preview_pinned = false,
+  pending_delete = nil,
   spinner_line_idx = nil,
 } -- rows: row_idx (1-based) -> { kind = "insight"|"note", item = tbl }
 local last_md_sig = nil
@@ -58,7 +60,7 @@ local function start_analyze_spinner(refresh_cb)
   stop_analyze_spinner()
   analyze_spinner_idx = 1
   analyze_spinner_timer = vim.uv.new_timer()
-  analyze_spinner_timer:start(100, 100, vim.schedule_wrap(function()
+  analyze_spinner_timer:start(200, 200, vim.schedule_wrap(function()
     if not analyzing then
       stop_analyze_spinner()
       return
@@ -973,17 +975,51 @@ local function prio_rank(p)
 end
 
 local function sort_insights(list)
+  -- `#79`: Sort by most recently updated/handled order rather than ID.
   table.sort(list, function(a, b)
+    local ua = tonumber(a.updated_at) or tonumber(a.created_at) or 0
+    local ub = tonumber(b.updated_at) or tonumber(b.created_at) or 0
+    if ua ~= ub then
+      return ua > ub
+    end
     local ra, rb = prio_rank(a.priority), prio_rank(b.priority)
     if ra ~= rb then
       return ra < rb
     end
-    if (a.seen_count or 1) ~= (b.seen_count or 1) then
-      return (a.seen_count or 1) > (b.seen_count or 1)
-    end
-    return (a.id or 0) < (b.id or 0)
+    return (a.id or 0) > (b.id or 0)
   end)
   return list
+end
+
+local function sort_notes(list)
+  -- `#79`: Sort notes by most recently updated/handled order rather than ID.
+  table.sort(list, function(a, b)
+    local ua = tonumber(a.updated_at) or tonumber(a.ts) or 0
+    local ub = tonumber(b.updated_at) or tonumber(b.ts) or 0
+    if ua ~= ub then
+      return ua > ub
+    end
+    local ta = tonumber(a.ts) or 0
+    local tb = tonumber(b.ts) or 0
+    if ta ~= tb then
+      return ta > tb
+    end
+    return (a.id or 0) > (b.id or 0)
+  end)
+  return list
+end
+
+local function restore_target_status(item)
+  if not item then
+    return "open"
+  end
+  if item.prev_status == "review" then
+    return "review"
+  end
+  if (item.resolution or "") ~= "" and (item.followup or "") == "" then
+    return "review"
+  end
+  return "open"
 end
 
 local function format_time(ts)
@@ -1042,6 +1078,10 @@ function M.export_markdown(path_override)
     end
   end
 
+  sort_notes(review_notes)
+  sort_notes(open_notes)
+  sort_notes(resolved_notes)
+
   local lines = {
     "# Inkstone 体验反馈与改进清单",
     "",
@@ -1099,8 +1139,7 @@ function M.export_markdown(path_override)
       append_items(review_insights, "")
     end
     if #review_notes > 0 then
-      for i = #review_notes, 1, -1 do
-        local n = review_notes[i]
+      for _, n in ipairs(review_notes) do
         local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
         lines[#lines + 1] = string.format("- [?] `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
           n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
@@ -1129,8 +1168,7 @@ function M.export_markdown(path_override)
     lines[#lines + 1] = "_暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_"
     lines[#lines + 1] = ""
   else
-    for i = #open_notes, 1, -1 do
-      local n = open_notes[i]
+    for _, n in ipairs(open_notes) do
       local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
       lines[#lines + 1] = string.format("- [ ] `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
         n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
@@ -2089,6 +2127,7 @@ end
 local function build_panel_content()
   ensure_loaded()
   local c = get_config()
+
   local lines = {}
   local row_map = {}
   local hls = {}
@@ -2182,6 +2221,10 @@ local function build_panel_content()
     end
   end
 
+  sort_notes(review_notes)
+  sort_notes(open_notes)
+  sort_notes(archived_notes)
+
   local open_total = #open_bugs + #open_imps + #open_notes
   local archived_total = #archived_insights + #archived_notes
   local all_total = open_total + review_total + done_total + wontfix_total
@@ -2220,10 +2263,10 @@ local function build_panel_content()
   end
 
   if analyzing then
-    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
-    local sr = add_line(string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame))
+    -- `#15` / `#69`: Emit an empty placeholder line; spinner renders via extmark virt_text
+    -- so ticks NEVER mutate buffer lines or bump changedtick!
+    local sr = add_line("")
     panel.spinner_line_idx = sr
-    push_hl(sr, 0, -1, "WarningMsg")
   else
     panel.spinner_line_idx = nil
     if M.should_auto_analyze() then
@@ -2358,8 +2401,7 @@ local function build_panel_content()
           push_hl(fx_row, #"      处理说明:" + 1, -1, "NormalFloat")
         end
       end
-      for i = #review_notes, 1, -1 do
-        local n = review_notes[i]
+      for _, n in ipairs(review_notes) do
         local prefix = "  "
         local box = "[?]"
         local id_str = "#" .. tostring(n.id)
@@ -2401,8 +2443,7 @@ local function build_panel_content()
       local erow = add_line("  (none — press 'n' or run :InkstoneNote <text>)")
       push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
     else
-      for i = #open_notes, 1, -1 do
-        local n = open_notes[i]
+      for _, n in ipairs(open_notes) do
         local prefix = "  "
         local box = "[ ]"
         local id_str = "#" .. tostring(n.id)
@@ -2493,8 +2534,7 @@ local function build_panel_content()
         push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
       end
     end
-    for i = #archived_notes, 1, -1 do
-      local n = archived_notes[i]
+    for _, n in ipairs(archived_notes) do
       local mark = n.status == "done" and "✓" or "-"
       local prefix = "  "
       local box = "[" .. mark .. "]"
@@ -2597,6 +2637,7 @@ local function close_preview(force_unpin)
   end
   panel.preview_win = nil
   panel.preview_row = nil
+  panel.preview_sig = nil
 end
 
 local function panel_title()
@@ -2609,20 +2650,31 @@ local function panel_status_hints()
     local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
     label = "Feedback " .. frame .. " 分析中"
   end
-  return {
-    label = label,
-    hints = {
-      { "A", "分析" },
-      { "n", "笔记" },
-      { "E", "编辑" },
-      { "x", "状态/确认" },
-      { "f", "退回意见" },
-      { "a/<Tab>", panel.show_archived and "待处理" or "归档" },
+  local hints = panel.show_archived
+    and {
+      { "u", "回退" },
+      { "x", "状态" },
+      { "a/<Tab>", "待处理" },
       { "K", "详情" },
       { "D", "删除" },
       { "R", "同步" },
       { "q", "关闭" },
-    },
+    }
+    or {
+      { "A", "分析" },
+      { "n", "笔记" },
+      { "E", "编辑" },
+      { "x", "确认/状态" },
+      { "f", "退回意见" },
+      { "a/<Tab>", "归档" },
+      { "K", "详情" },
+      { "D", "删除" },
+      { "R", "同步" },
+      { "q", "关闭" },
+    }
+  return {
+    label = label,
+    hints = hints,
   }
 end
 
@@ -2635,12 +2687,17 @@ local function status_label_cn(st)
 end
 
 local function show_preview_for_cursor(force, popts)
+  -- `#14`: Always cancel any pending timer so stale callbacks never overwrite a pinned reference float.
+  stop_preview_timer()
   popts = popts or {}
+  if not force and panel.preview_pinned then
+    return
+  end
   if not panel.win or not vim.api.nvim_win_is_valid(panel.win) or not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
     close_preview()
     return
   end
-  if not force and not panel.preview_pinned and vim.api.nvim_get_current_win() ~= panel.win then
+  if not force and vim.api.nvim_get_current_win() ~= panel.win then
     return
   end
   local row = vim.api.nvim_win_get_cursor(panel.win)[1]
@@ -2653,9 +2710,14 @@ local function show_preview_for_cursor(force, popts)
   local win_w = vim.api.nvim_win_get_width(panel.win)
   local has_res = (entry.item.resolution or "") ~= ""
   local has_fu = (entry.item.followup or "") ~= ""
-  local overflows = vim.fn.strdisplaywidth(line_text) > math.max(10, win_w - 4)
+  local note_long = entry.kind == "note" and vim.fn.strdisplaywidth(tostring(entry.item.text or "")) > math.max(10, win_w - 28)
+  local overflows = vim.fn.strdisplaywidth(line_text) > math.max(10, win_w - 4) or note_long
   if not force and not has_res and not has_fu and not overflows then
     close_preview()
+    return
+  end
+  local sig = string.format("%d:%d:%s:%s:%s", row, win_w, tostring(entry.item.id or ""), tostring(popts.title or ""), tostring(popts.zindex or 120))
+  if not force and panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) and panel.preview_sig == sig then
     return
   end
 
@@ -2741,7 +2803,7 @@ local function show_preview_for_cursor(force, popts)
     style = "minimal",
     border = "rounded",
     focusable = false,
-    zindex = 120,
+    zindex = tonumber(popts.zindex) or 120,
     title = popts.title or " 完整内容 ",
     title_pos = "left",
   }
@@ -2759,27 +2821,24 @@ local function show_preview_for_cursor(force, popts)
   end
   pcall(vim.api.nvim_win_set_cursor, panel.preview_win, { 1, 0 })
   panel.preview_row = row
+  panel.preview_sig = sig
   if #vim.api.nvim_list_uis() > 0 then
     pcall(vim.cmd, "redraw")
   end
 end
 
 local function schedule_preview()
+  if panel.preview_pinned then
+    return
+  end
   stop_preview_timer()
   if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
     close_preview()
     return
   end
-  local row = vim.api.nvim_win_get_cursor(panel.win)[1]
-  if not panel.rows[row] and not panel.preview_pinned then
-    close_preview()
-    return
-  end
-  panel.preview_timer = vim.uv.new_timer()
-  panel.preview_timer:start(60, 0, vim.schedule_wrap(function()
-    stop_preview_timer()
-    show_preview_for_cursor(false)
-  end))
+  -- `#15` / `#67`: Evaluate synchronously so vertical cursor moves always trigger immediately
+  -- without racing against timers or redraws.
+  show_preview_for_cursor(false)
 end
 
 local spinner_ns = vim.api.nvim_create_namespace("InkstoneTelemetrySpinner")
@@ -2792,11 +2851,12 @@ update_analyze_spinner_line = function()
   if idx ~= nil and idx < vim.api.nvim_buf_line_count(panel.buf) then
     local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
     local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
-    vim.bo[panel.buf].modifiable = true
-    vim.api.nvim_buf_set_lines(panel.buf, idx, idx + 1, false, { text })
-    vim.bo[panel.buf].modifiable = false
+    -- Pure extmark update: does NOT touch buffer text or increment changedtick (#15 / #69).
     vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
-    pcall(vim.api.nvim_buf_add_highlight, panel.buf, spinner_ns, "WarningMsg", idx, 0, -1)
+    pcall(vim.api.nvim_buf_set_extmark, panel.buf, spinner_ns, idx, 0, {
+      virt_text = { { text, "WarningMsg" } },
+      virt_text_pos = "overlay",
+    })
   end
   pcall(vim.cmd, "redrawstatus")
 end
@@ -2812,6 +2872,15 @@ refresh_panel = function()
   vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)
   vim.bo[panel.buf].modifiable = false
   apply_panel_highlights(panel.buf, hls)
+  vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
+  if analyzing and panel.spinner_line_idx ~= nil then
+    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
+    pcall(vim.api.nvim_buf_set_extmark, panel.buf, spinner_ns, panel.spinner_line_idx, 0, {
+      virt_text = { { text, "WarningMsg" } },
+      virt_text_pos = "overlay",
+    })
+  end
   vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
   if panel.win and vim.api.nvim_win_is_valid(panel.win) then
     pcall(vim.api.nvim_win_set_config, panel.win, {
@@ -2847,11 +2916,13 @@ local function cycle_status(entry)
   end
   local was_review = item.status == "review"
   if item.status == "review" or item.status == "open" then
+    item.prev_status = item.status
     item.status = "done"
   elseif item.status == "done" then
     item.status = "wontfix"
   else
-    item.status = "open"
+    -- `#78`: Restore back to 'review' if item came from pending review.
+    item.status = restore_target_status(item)
   end
   item.updated_at = os.time()
   M.flush()
@@ -2930,6 +3001,7 @@ function M.open_panel()
     group = wgrp,
     buffer = buf,
     callback = function()
+      panel.pending_delete = nil
       if not panel.preview_pinned then
         close_preview()
       end
@@ -2938,24 +3010,30 @@ function M.open_panel()
   vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinScrolled" }, {
     group = wgrp,
     buffer = buf,
-    callback = schedule_preview,
+    callback = function()
+      panel.pending_delete = nil
+      schedule_preview()
+    end,
   })
 
   local function open_followup_input(input_opts, on_submit)
-    show_preview_for_cursor(true, {
-      title = " 原问题与处理记录参考 ",
-      max_height = math.max(5, math.floor(vim.o.lines * 0.42)),
-      anchor_top = true,
-    })
+    stop_preview_timer()
     panel.preview_pinned = true
     local inp_h = tonumber(input_opts.height) or 8
+    local max_ref_h = math.max(4, math.min(math.floor(vim.o.lines * 0.42), vim.o.lines - inp_h - 8))
+    show_preview_for_cursor(true, {
+      title = " 原问题与处理记录参考 ",
+      max_height = max_ref_h,
+      anchor_top = true,
+      zindex = 130,
+    })
     local inp_row = nil
     if panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win) then
       local p_pos = vim.api.nvim_win_get_position(panel.preview_win)
       local p_ht = vim.api.nvim_win_get_height(panel.preview_win)
       inp_row = math.min(math.max(2, vim.o.lines - inp_h - 3), p_pos[1] + p_ht + 2)
     end
-    local opts_copy = vim.tbl_extend("force", input_opts, { row = inp_row })
+    local opts_copy = vim.tbl_extend("force", input_opts, { row = inp_row, zindex = 140 })
     vim.ui.input(opts_copy, function(text)
       panel.preview_pinned = false
       if type(on_submit) == "function" then
@@ -2987,6 +3065,12 @@ function M.open_panel()
     local row = vim.api.nvim_win_get_cursor(panel.win)[1]
     local entry = panel.rows[row]
     if not entry then
+      return
+    end
+    if entry.item.status == "review" then
+      pcall(vim.api.nvim_echo, {
+        { "[Feedback] 待确认 [?] 条目不可编辑原文，请按 f 提出修改意见或按 x/<CR> 确认归档", "WarningMsg" },
+      }, false, {})
       return
     end
     if entry.item.status == "open" and (entry.item.followup or "") ~= "" then
@@ -3112,15 +3196,47 @@ function M.open_panel()
       { string.format("[Feedback] 已同步 FEEDBACK.md（待确认 %d · 待处理 %d · 已归档 %d）", rev, op, ar), "DiagnosticInfo" },
     }, false, {})
   end, o)
+  vim.keymap.set("n", "u", function()
+    if not panel.show_archived or not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
+      return
+    end
+    local row = vim.api.nvim_win_get_cursor(panel.win)[1]
+    local entry = panel.rows[row]
+    if not entry or not entry.item then
+      return
+    end
+    if vim.fn.filereadable(feedback_path()) == 1 then
+      M.sync_from_markdown({ normalize = false })
+    end
+    local target_list = entry.kind == "note" and state.notes or state.insights
+    local item = find_by_id(target_list, entry.item.id) or entry.item
+    local restore_st = restore_target_status(item)
+    item.status = restore_st
+    item.updated_at = os.time()
+    M.flush()
+    M.export_markdown()
+    refresh_panel()
+    safe_notify(string.format("Restored #%s to %s.", tostring(item.id), restore_st == "review" and "待确认 [?]" or "待处理 [ ]"), vim.log.levels.INFO)
+  end, o)
   vim.keymap.set("n", "D", function()
     if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
       return
     end
     local row = vim.api.nvim_win_get_cursor(panel.win)[1]
     local entry = panel.rows[row]
-    if entry then
-      delete_entry(entry)
+    if not entry or not entry.item then
+      return
     end
+    local pd = panel.pending_delete
+    if pd and pd.kind == entry.kind and pd.id == entry.item.id then
+      panel.pending_delete = nil
+      delete_entry(entry)
+      return
+    end
+    panel.pending_delete = { kind = entry.kind, id = entry.item.id }
+    pcall(vim.api.nvim_echo, {
+      { string.format("[Feedback] 确认永久删除 #%s？再按 D 确认，按其他键取消", tostring(entry.item.id)), "WarningMsg" },
+    }, false, {})
   end, o)
   schedule_preview()
 end

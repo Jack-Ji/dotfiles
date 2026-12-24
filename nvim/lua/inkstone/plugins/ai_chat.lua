@@ -1313,14 +1313,14 @@ local function render_sessions_manager(st)
   if st.filter and st.filter ~= "" then
     hdr = hdr .. string.format("  [搜索: %s · X 清除]", st.filter)
   end
-  local legend = "图谱: ■ <40% 低  ■ 40-69% 中  ■ 70-89% 高  ■ ≥90% 接近上限"
+  local legend = "图谱: ■ <40% 低   ■ 40-69% 中   ■ 70-89% 高   ■ >=90% 接近上限"
   local lines = { hdr, legend, string.rep("─", 86) }
   local hls = {}
   for _, spec in ipairs({
     { "■ <40% 低", "InkstoneTokenLow" },
     { "■ 40-69% 中", "InkstoneTokenMed" },
     { "■ 70-89% 高", "InkstoneTokenHigh" },
-    { "■ ≥90% 接近上限", "InkstoneTokenCrit" },
+    { "■ >=90% 接近上限", "InkstoneTokenCritFg" },
   }) do
     local s_p, e_p = legend:find(spec[1], 1, true)
     if s_p then
@@ -2115,21 +2115,41 @@ local function attach_dir_inline(saved_text)
   local root = root_for_ctx()
   close_win_pair(false, { skip_stopinsert = true })
   vim.schedule(function()
+    local reopened = false
+    local function reopen(text)
+      if reopened then return end
+      reopened = true
+      vim.schedule(function()
+        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = text })
+      end)
+    end
     require("inkstone.plugins.picker").directories({
       title = "Insert @dir (<CR>: 附加目录, <Tab>: 进入子目录)",
       cwd = root,
       start_insert = true,
       on_choice = function(choice)
         local next_text = saved_text or ""
-        local dir_path = choice and (choice.path and platform.relative_to(choice.path, root) or choice.display or choice.path) or nil
+        local dir_path = nil
+        if choice then
+          if choice.path and choice.path ~= "" then
+            local rel = platform.relative_to(choice.path, root)
+            if rel == "" or (platform.path_key(choice.path) == platform.path_key(root)) then
+              dir_path = "."
+            else
+              dir_path = rel or choice.path
+            end
+          else
+            dir_path = choice.display
+          end
+        end
         if dir_path and dir_path ~= "" then
           local prefix = (next_text ~= "" and not next_text:match("%s$")) and " " or ""
           next_text = next_text .. prefix .. "@dir:" .. dir_path .. " "
         end
-        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = next_text })
+        reopen(next_text)
       end,
       on_cancel = function()
-        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = saved_text or "" })
+        reopen(saved_text or "")
       end,
     })
   end)
