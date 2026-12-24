@@ -2132,7 +2132,7 @@ function M.send(question, opts)
             if (not is_cancelled) and (not perr) and vim.trim(reply_text) ~= "" and not is_open() then
               state.unread_reply = true
               state.unread_session_id = target_sess.id
-              pcall(vim.cmd, "redrawstatus")
+              notify_statusline()
             end
             if ensure_current_session() == target_sess then
               render_transcript(my_seq == turn_seq)
@@ -2302,7 +2302,7 @@ function M.open(opts)
   if state.unread_reply then
     state.unread_reply = false
     state.unread_session_id = nil
-    pcall(vim.cmd, "redrawstatus")
+    notify_statusline()
   end
 
   local total_w = math.min(106, math.max(56, vim.o.columns - 8))
@@ -2751,7 +2751,7 @@ function M.clear_unread_reply()
   if state.unread_reply then
     state.unread_reply = false
     state.unread_session_id = nil
-    pcall(vim.cmd, "redrawstatus")
+    notify_statusline()
   end
 end
 

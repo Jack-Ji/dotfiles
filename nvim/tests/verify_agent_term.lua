@@ -382,15 +382,29 @@ do
   vim.b[cur_b].inkstone_status_hints = prev_hints
   check(got_dev_notify
     and not sl_after._spinner_running()
+    and sl_after._blink_running()
     and stl_normal:find("InkstoneAiNotify", 1, true) ~= nil
-    and stl_normal:find("Dev新回复", 1, true) ~= nil
+    and stl_normal:find("! Dev新回复", 1, true) ~= nil
+    and stl_normal:find("★", 1, true) == nil
     and stl_ctx:find("InkstoneAiNotify", 1, true) ~= nil
-    and stl_ctx:find("Dev新回复", 1, true) ~= nil,
-    "hidden :InkstoneDev reply stops spinner and triggers InkstoneAiNotify Dev新回复 after idle (#102/#102 #F1)")
+    and stl_ctx:find("! Dev新回复", 1, true) ~= nil,
+    "hidden :InkstoneDev reply stops spinner, blinks, and triggers '! Dev新回复' after idle (#102/#102 #F1/#102 #F2)")
+
+  -- Combined Dev + Chat unread uses clean ASCII '! Dev / Chat新回复' with zero ambiguous glyphs (#102 #F2)
+  local prev_cu = chat_st and chat_st.unread_reply
+  if chat_st then chat_st.unread_reply = true end
+  local combined_stl = sl_after.render()
+  if chat_st then chat_st.unread_reply = prev_cu end
+  check(combined_stl:find("! Dev / Chat新回复", 1, true) ~= nil
+    and combined_stl:find("★", 1, true) == nil
+    and combined_stl:find("·", 1, true) == nil,
+    "combined Dev+Chat unread renders '! Dev / Chat新回复' without ambiguous glyphs (#102 #F2)")
+
   agent_term_after.open({ enter = false })
   check(not agent_term_after.has_unread_reply()
+    and not sl_after._blink_running()
     and sl_after.render():find("Dev新回复", 1, true) == nil,
-    "reopening :InkstoneDev clears unread notification pill (#102)")
+    "reopening :InkstoneDev clears unread notification pill and stops blink timer (#102/#102 #F2)")
   vim.g.inkstone_dev_notify_idle_ms = nil
 end
 

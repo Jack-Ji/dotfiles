@@ -183,6 +183,9 @@ _G._inkstone_stl_spinner_timer = nil
 
 local spinner_idx = 1
 local activity_timer = nil
+local timer_mode = nil -- "spinner" | "blink" | nil
+local notify_blink_on = true
+local blink_ticks = 0
 
 local function stop_activity_timer()
   if activity_timer and not activity_timer:is_closing() then
@@ -192,6 +195,9 @@ local function stop_activity_timer()
     end)
   end
   activity_timer = nil
+  timer_mode = nil
+  notify_blink_on = true
+  blink_ticks = 0
   _G._inkstone_stl_spinner_timer = nil
 end
 
@@ -206,19 +212,54 @@ local function query_ai_activity()
 end
 
 function M.notify_activity_change()
-  local dev_busy, chat_busy = query_ai_activity()
-  if dev_busy or chat_busy then
-    if not activity_timer or activity_timer:is_closing() then
+  local dev_busy, chat_busy, dev_unread, chat_unread = query_ai_activity()
+  local want_spinner = dev_busy or chat_busy
+  local want_blink = (not want_spinner) and ((dev_unread and not dev_busy) or (chat_unread and not chat_busy))
+  local blink_ms = math.max(40, tonumber(vim.g.inkstone_notify_blink_ms) or 600)
+
+  if want_spinner then
+    if timer_mode ~= "spinner" or not activity_timer or activity_timer:is_closing() then
+      stop_activity_timer()
+      timer_mode = "spinner"
+      notify_blink_on = true
+      blink_ticks = 0
       activity_timer = vim.uv.new_timer()
       _G._inkstone_stl_spinner_timer = activity_timer
+      local ticks_per_blink = math.max(1, math.floor(blink_ms / 120))
       activity_timer:start(120, 120, vim.schedule_wrap(function()
-        local db, cb = query_ai_activity()
+        local db, cb, du, cu = query_ai_activity()
         if not (db or cb) then
-          stop_activity_timer()
-          pcall(vim.cmd, "redrawstatus")
+          M.notify_activity_change()
           return
         end
         spinner_idx = (spinner_idx % #spinner_frames) + 1
+        if (du and not db) or (cu and not cb) then
+          blink_ticks = blink_ticks + 1
+          if blink_ticks >= ticks_per_blink then
+            blink_ticks = 0
+            notify_blink_on = not notify_blink_on
+          end
+        else
+          blink_ticks = 0
+          notify_blink_on = true
+        end
+        pcall(vim.cmd, "redrawstatus")
+      end))
+    end
+  elseif want_blink then
+    if timer_mode ~= "blink" or not activity_timer or activity_timer:is_closing() then
+      stop_activity_timer()
+      timer_mode = "blink"
+      notify_blink_on = true
+      activity_timer = vim.uv.new_timer()
+      _G._inkstone_stl_spinner_timer = activity_timer
+      activity_timer:start(blink_ms, blink_ms, vim.schedule_wrap(function()
+        local db, cb, du, cu = query_ai_activity()
+        if db or cb or not ((du and not db) or (cu and not cb)) then
+          M.notify_activity_change()
+          return
+        end
+        notify_blink_on = not notify_blink_on
         pcall(vim.cmd, "redrawstatus")
       end))
     end
@@ -242,12 +283,13 @@ local function ai_activity_pills()
   end
   local show_dev_u = dev_unread and not dev_busy
   local show_chat_u = chat_unread and not chat_busy
+  local notify_hl = notify_blink_on and "InkstoneAiNotify" or "InkstoneAiNotifyDim"
   if show_dev_u and show_chat_u then
-    pills[#pills + 1] = { text = "★ Dev·Chat新回复", hl = "InkstoneAiNotify" }
+    pills[#pills + 1] = { text = "! Dev / Chat新回复", hl = notify_hl }
   elseif show_dev_u then
-    pills[#pills + 1] = { text = "★ Dev新回复", hl = "InkstoneAiNotify" }
+    pills[#pills + 1] = { text = "! Dev新回复", hl = notify_hl }
   elseif show_chat_u then
-    pills[#pills + 1] = { text = "★ Chat新回复", hl = "InkstoneAiNotify" }
+    pills[#pills + 1] = { text = "! Chat新回复", hl = notify_hl }
   end
   return pills
 end
@@ -259,7 +301,11 @@ local function ai_activity_segment()
   end
   local parts = {}
   local total_w = 0
-  for _, p in ipairs(pills) do
+  for i, p in ipairs(pills) do
+    if i > 1 then
+      parts[#parts + 1] = "%#StatusLine# "
+      total_w = total_w + 1
+    end
     parts[#parts + 1] = "%#" .. p.hl .. "# " .. p.text .. " %#StatusLine#"
     total_w = total_w + vim.fn.strdisplaywidth(p.text) + 2
   end
@@ -819,7 +865,11 @@ function M.setup()
 end
 
 M._spinner_running = function()
-  return activity_timer ~= nil
+  return activity_timer ~= nil and timer_mode == "spinner"
+end
+
+M._blink_running = function()
+  return activity_timer ~= nil and timer_mode == "blink"
 end
 
 return M
