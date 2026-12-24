@@ -16,6 +16,10 @@ _G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
   anchor_col = 0,
   anchor_lnum = nil,
   last_topline = 1,
+  unread_reply = false,
+  hidden_sig = nil,
+  notify_timer = nil,
+  attach_gen = 0,
 }
 local term_state = _G._inkstone_agent_term_state
 if term_state.follow == nil then
@@ -25,6 +29,8 @@ term_state.in_term_mode = term_state.in_term_mode == true
 term_state.anchor_offset = tonumber(term_state.anchor_offset) or 0
 term_state.anchor_col = tonumber(term_state.anchor_col) or 0
 term_state.last_topline = tonumber(term_state.last_topline) or 1
+term_state.unread_reply = term_state.unread_reply == true
+term_state.attach_gen = tonumber(term_state.attach_gen) or 0
 local snap_pending = false
 local internal_snap = false
 
@@ -130,6 +136,63 @@ end
 
 local function is_buf_valid()
   return term_state.buf ~= nil and vim.api.nvim_buf_is_valid(term_state.buf)
+end
+
+local function buf_content_sig(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return ""
+  end
+  local total = vim.api.nvim_buf_line_count(buf)
+  local start = math.max(0, total - 80)
+  local lines = vim.api.nvim_buf_get_lines(buf, start, total, false)
+  local out = {}
+  for _, l in ipairs(lines) do
+    local t = vim.trim(l)
+    if t ~= "" then
+      out[#out + 1] = t
+    end
+  end
+  return table.concat(out, "\n")
+end
+
+local function stop_notify_timer()
+  local t = term_state.notify_timer
+  if t and not t:is_closing() then
+    pcall(function() t:stop(); t:close() end)
+  end
+  term_state.notify_timer = nil
+end
+
+local function clear_unread_reply()
+  stop_notify_timer()
+  term_state.hidden_sig = nil
+  if term_state.unread_reply then
+    term_state.unread_reply = false
+    pcall(vim.cmd, "redrawstatus")
+  end
+end
+
+local function schedule_hidden_reply_check(buf)
+  if is_win_open() or not is_job_alive() or buf ~= term_state.buf then
+    return
+  end
+  local t = term_state.notify_timer
+  if not t or t:is_closing() then
+    t = vim.uv.new_timer()
+    term_state.notify_timer = t
+  end
+  local delay_ms = math.max(20, tonumber(vim.g.inkstone_dev_notify_idle_ms) or 1200)
+  t:stop()
+  t:start(delay_ms, 0, vim.schedule_wrap(function()
+    if is_win_open() or not is_buf_valid() or buf ~= term_state.buf then
+      return
+    end
+    local sig = buf_content_sig(term_state.buf)
+    if sig ~= "" and sig ~= term_state.hidden_sig then
+      term_state.unread_reply = true
+      pcall(vim.cmd, "redrawstatus")
+    end
+  end))
 end
 
 local function snap_to_bottom()
@@ -318,22 +381,47 @@ local function setup_term_buf(buf)
     end,
   })
 
-  if vim.b[buf].inkstone_follow_attached ~= true then
-    vim.b[buf].inkstone_follow_attached = true
-    vim.api.nvim_buf_attach(buf, false, {
-      on_lines = function()
-        if buf ~= term_state.buf then
-          return true
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = fgrp,
+    buffer = buf,
+    callback = function()
+      clear_unread_reply()
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = fgrp,
+    callback = function(ev)
+      local closed = tonumber(ev.match)
+      if closed and term_state.win == closed then
+        if is_buf_valid() then
+          term_state.hidden_sig = buf_content_sig(term_state.buf)
         end
-        if snap_pending or not term_state.follow then
-          return
-        end
-        if can_auto_snap() then
-          schedule_snap_to_bottom()
-        end
-      end,
-    })
-  end
+        stop_notify_timer()
+        term_state.win = nil
+      end
+    end,
+  })
+
+  term_state.attach_gen = (tonumber(term_state.attach_gen) or 0) + 1
+  local gen = term_state.attach_gen
+  vim.b[buf].inkstone_follow_attached = true
+  vim.api.nvim_buf_attach(buf, false, {
+    on_lines = function()
+      if buf ~= term_state.buf or term_state.attach_gen ~= gen then
+        return true
+      end
+      if not is_win_open() and is_job_alive() then
+        schedule_hidden_reply_check(buf)
+        return
+      end
+      if snap_pending or not term_state.follow then
+        return
+      end
+      if can_auto_snap() then
+        schedule_snap_to_bottom()
+      end
+    end,
+  })
 end
 
 local function apply_win_opts(win)
@@ -367,6 +455,16 @@ local function start_term_in_buf(buf, cmd, cwd)
     on_exit = function(ev_id)
       if ev_id == term_state.job_id then
         term_state.job_id = nil
+        vim.schedule(function()
+          if not is_win_open() and is_buf_valid() and buf == term_state.buf then
+            local sig = buf_content_sig(term_state.buf)
+            if sig ~= "" and sig ~= term_state.hidden_sig then
+              stop_notify_timer()
+              term_state.unread_reply = true
+              pcall(vim.cmd, "redrawstatus")
+            end
+          end
+        end)
       end
     end,
   }
@@ -375,6 +473,10 @@ local function start_term_in_buf(buf, cmd, cwd)
 end
 
 function M.hide()
+  if is_buf_valid() then
+    term_state.hidden_sig = buf_content_sig(term_state.buf)
+  end
+  stop_notify_timer()
   if is_win_open() then
     pcall(vim.api.nvim_win_close, term_state.win, true)
   end
@@ -385,6 +487,7 @@ function M.stop(opts)
   opts = opts or {}
   local jid = term_state.job_id
   term_state.job_id = nil
+  clear_unread_reply()
   if term_state.snap_timer and not term_state.snap_timer:is_closing() then
     term_state.snap_timer:stop()
     term_state.snap_timer:close()
@@ -425,6 +528,7 @@ function M.open(opts)
     or not is_buf_valid()
 
   if not need_restart then
+    clear_unread_reply()
     if is_win_open() then
       if enter then
         vim.api.nvim_set_current_win(term_state.win)
@@ -443,6 +547,8 @@ function M.open(opts)
     end
     return term_state.buf, term_state.win
   end
+
+  clear_unread_reply()
 
   local raw_base = get_base_cmd()
   if vim.fn.executable(raw_base[1]) == 0 then
@@ -768,6 +874,14 @@ function M.setup()
   })
 end
 
+function M.has_unread_reply()
+  return term_state.unread_reply == true and not is_win_open()
+end
+
+function M.clear_unread_reply()
+  clear_unread_reply()
+end
+
 M._state = function()
   return {
     buf = is_buf_valid() and term_state.buf or nil,
@@ -776,6 +890,7 @@ M._state = function()
     conv_id = term_state.conv_id,
     cwd = term_state.cwd,
     follow = term_state.follow,
+    unread_reply = M.has_unread_reply(),
   }
 end
 M._build_launch_cmd = build_launch_cmd

@@ -2,53 +2,21 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 19:50:08
-- **累计会话**：59 次（上次 AI 分析：2026-12-24 19:15:04）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 6｜已修复 128｜暂不处理 0
+- **更新时间**：2026-12-24 20:15:00
+- **累计会话**：59 次（上次 AI 分析：2026-12-24 20:01:59）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 3｜已修复 133｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
 
-### [?] #20 [P2] `org` Agenda 过滤框不支持冒号前缀标签 Tab 补全
-- **依据**：Note #29 followup: 'agenda中/通过冒号输入tag时，tab键不能进行自动补全'
-- **原因分析**：org.lua 中 Agenda 的 '/' 过滤直接调用通用 vim.ui.input()，而 ui.lua 的 install_ui_input() 使用 lock_float_keys(buf, { mode = 'strict' }) 将 <Tab> 屏蔽为 <Nop>，未接入 M.collect_all_tags() 补全候选。
-- **建议方案**：为 Agenda '/' 过滤提供轻量自定义输入回调或给 vim.ui.input 增加可选 complete 回调函数，当输入以 ':' 开头并按 <Tab> 时基于 M.collect_all_tags() 循环/弹出补全（与 markdown Insert 标签补全共用同一数据源）。
-- **处理说明**：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
-- **追问记录**：
-  - [x] #F1 [2026-12-24 16:33:00] 增加补全提示列表供选择
-    - 处理 [2026-12-24 16:33:00]：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
-  - [x] #F2 [2026-12-24 17:25:17] 支持同时搜索多个tag，用空格分割
-    - 处理 [2026-12-24 17:45:00]：`org.lua` 新增 `matches_agenda_filter()` 支持空格分隔多标签与关键字 AND 过滤（含归档视图）及光标感知的多标签 `<Tab>` 补全（优先排除已选标签）；已在 `verify_org.lua` 补齐断言。
-  - [x] #F3 [2026-12-24 17:50:33] 空格间隔的多个tag为or关系，逗号间隔的为and关系
-    - 处理 [2026-12-24 17:55:00]：`org.lua` 更新 `matches_agenda_filter()`：空格分隔的 `:tag` 组为 OR，逗号（含全角 `，` 与两侧空格）或冒号分隔的标签为 AND，关键词保持 AND；`/` 提示与 `<Tab>` 补全同步支持逗号后继续补全。
-  - [?] #F4 [2026-12-24 19:11:41] 检测到输入冒号即可弹出自动补全候选列表
-    - 处理 [2026-12-24 19:16:00]：`ui.lua` `install_ui_input()` 新增 `opts.on_change`（`TextChangedI` + `CompleteDone` 同 tick 防重弹）并使 `<CR>` 仅在选中候选（`selected >= 0`）时确认补全；`org.lua` Agenda `/` 输入 `:` 即自动弹出标签候选列表。
-  - [?] #F5 [2026-12-24 19:21:14] 补充普通搜索和tag搜索的与或关系
-    - 处理 [2026-12-24 19:25:00]：`org.lua` `matches_agenda_filter()` 统一关键词与 `:tag` 的逻辑语义：空格分隔为 OR，逗号（含全角 `，` 与两侧空格）为 AND（如 `:work,deploy :personal,review`）；自动补全收敛到 `:` 触发以免打断逗号后的普通关键词输入。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 19:25:00
-
+- [?] `#103` [2026-12-24 20:05:11] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: dev会话可以通过c-p/c-n使用历史记录了，但chat会话仍然不行
+  - **处理说明**：`init.lua` 将 `ai_context`/`ai_store`/`ai_chat` 加入 `reloadable_modules`（热重载不再跳过 `ai_chat.lua`）；`ai_chat.lua` 将会话/草稿/窗口/未读状态持久化至 `_G._inkstone_ai_chat_state` 并在 `setup()` 中重绑已打开窗口键位；修复 `TextChanged`/`TextChangedI` 异步触发误清 `hist_idx` 的问题（改为 `changedtick == hist_applied_tick` 精确比对）；`user_input_history()` 汇总当前工作区历史供新空会话 `<C-p>` 回溯。
+- [?] `#102` [2026-12-24 19:53:51] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: 当dev/chat会话结束并产生了回复且相应窗口未打开时，在状态栏给出给出较为醒目的通知
+  - **处理说明**：`colors/inkstone.lua` 新增高对比琥珀色高亮组 `InkstoneAiNotify`；`ai_chat.lua` 在隐藏状态下收到非取消/非错误/非空回复时置位未读标记，打开窗口自动清除；`agent_term.lua` 用 `attach_gen` 支持热重载重挂 `on_lines`，基于内容签名对比 + 空闲防抖（默认 `1200ms`，退出时立即检测）在抽屉隐藏产生新输出时置位未读标记，重开或聚焦自动清除；`statusline.lua` 纯内存渲染 `★ Dev新回复` / `★ Chat新回复` / `★ Dev·Chat新回复`（同时覆盖常规编辑区与上下文面板）。
 - [?] `#101` [2026-12-24 19:50:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 当光标位于表格中且处于normal模式时，tab按键会移往下一个cell，哪怕位于最后一列
   - **处理说明**：`org_parser.table_cell_step()` 新增 `opts.extend_col`（默认 `true` 保留 Insert `<Tab>` 新增列）；`org.lua` Normal 模式 `<Tab>`/`<S-Tab>` 传 `{ extend_col = false }`，位于最后一列时自动跳过分隔行并换行至下一行首格（末行循环至表头首格），不新增列。
-- [?] `#100` [2026-12-24 19:38:56] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
-  - **处理说明**：`ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
-  - **历史** [2026-12-24 19:38:56] 提出: ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
-  - **历史** [2026-12-24 19:38:56] 修复: `ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
-- [?] `#99` [2026-12-24 19:34:47] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
-  - **处理说明**：`colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
-  - **历史** [2026-12-24 19:34:47] 提出: agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
-  - **历史** [2026-12-24 19:34:47] 修复: `colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
-- [?] `#98` [2026-12-24 19:32:10] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
-  - **处理说明**：`org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
-  - **历史** [2026-12-24 19:32:10] 提出: 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
-  - **历史** [2026-12-24 19:32:10] 修复: `org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
-- [?] `#95` [2026-12-24 18:44:37] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
-  - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
-  - **追问** [x] #F1 [2026-12-24 19:00:39] 本情况下，在详情的末尾不用再提示归档、提出意见的按键说明（不适用）；此外敲击esc可用于消除详情弹窗，而不是直接退出feedback面板（agenda同样使用该情况）
-    - **处理** [2026-12-24 19:16:00]：`telemetry.lua` 移除详情浮窗末尾不适用的归档/追问提示并在状态栏显示 `K/q/<Esc> 关详情`；`ui.attach_preview_scroll()` 支持传入 `close_preview_fn`，Feedback 与 Agenda 在详情浮窗打开时按 `<Esc>` 优先关闭详情浮窗而非退出面板。
-  - **追问** [x] #F2 [2026-12-24 19:18:12] q按键也同esc
-    - **处理** [2026-12-24 19:25:00]：`ui.attach_preview_scroll()` 将 `<Esc>` 与 `q` 统一包装为详情浮窗打开时优先关闭详情而不退出面板，Feedback 状态栏提示更新为 `K/q/<Esc> 关详情`。
-  - **追问** [?] #F3 [2026-12-24 19:37:06] K唤出详情浮窗和f追加建议时，详情内容自动滚动到最后面
-    - **处理** [2026-12-24 19:46:00]：`ui.lua` 新增 `M.scroll_to_bottom(win)`（复用 `compute_max_top()` 确保底部无空白），`telemetry.lua` `show_preview_for_cursor()` 在 `K` 详情与 `f`/`E` 参考浮窗打开时自动滚动到最后面。
+  - **追问** [?] #F1 [2026-12-24 19:56:44] 同理，normal模式下ret按键会移往下一行的首个cell
+    - **处理** [2026-12-24 20:15:00]：`org_parser.table_cell_step()` 新增 `opts.next_row` 分支跳过分隔行并定位至下一行首格（末行循环至表头首格、不增删行列）；`org.lua` 在 Markdown Normal 模式绑定 `<CR>`，表格行内触发 `next_row = true`，非表格行透传原生 `<CR>`（保留 `vim.v.count`）。
 
 ## 待处理 Bug
 
@@ -65,14 +33,32 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 ## 关键使用指标摘要
 
 - **启动耗时**：平均 `40ms` / 峰值 `54ms`（采样 20 次）
-- **AI 调用**：analyze=15 · review=0 · chat=6 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13743ms` / 峰值 `47461ms`）
+- **AI 调用**：analyze=15 · review=0 · chat=9 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13515ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=51 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng`×7、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`ui`×35、`core`×25、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
-- **高频功能使用**：`ai_chat`×35、`ai_list`×8
+- **模块错误分布**：`ui`×35、`core`×28、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
+- **高频功能使用**：`ai_chat`×38、`ai_list`×8
 
 ## 已处理 / 暂不处理归档
+
+### [x] #20 [P2] `org` Agenda 过滤框不支持冒号前缀标签 Tab 补全
+- **依据**：Note #29 followup: 'agenda中/通过冒号输入tag时，tab键不能进行自动补全'
+- **原因分析**：org.lua 中 Agenda 的 '/' 过滤直接调用通用 vim.ui.input()，而 ui.lua 的 install_ui_input() 使用 lock_float_keys(buf, { mode = 'strict' }) 将 <Tab> 屏蔽为 <Nop>，未接入 M.collect_all_tags() 补全候选。
+- **建议方案**：为 Agenda '/' 过滤提供轻量自定义输入回调或给 vim.ui.input 增加可选 complete 回调函数，当输入以 ':' 开头并按 <Tab> 时基于 M.collect_all_tags() 循环/弹出补全（与 markdown Insert 标签补全共用同一数据源）。
+- **处理说明**：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
+- **追问记录**：
+  - [x] #F1 [2026-12-24 16:33:00] 增加补全提示列表供选择
+    - 处理 [2026-12-24 16:33:00]：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
+  - [x] #F2 [2026-12-24 17:25:17] 支持同时搜索多个tag，用空格分割
+    - 处理 [2026-12-24 17:45:00]：`org.lua` 新增 `matches_agenda_filter()` 支持空格分隔多标签与关键字 AND 过滤（含归档视图）及光标感知的多标签 `<Tab>` 补全（优先排除已选标签）；已在 `verify_org.lua` 补齐断言。
+  - [x] #F3 [2026-12-24 17:50:33] 空格间隔的多个tag为or关系，逗号间隔的为and关系
+    - 处理 [2026-12-24 17:55:00]：`org.lua` 更新 `matches_agenda_filter()`：空格分隔的 `:tag` 组为 OR，逗号（含全角 `，` 与两侧空格）或冒号分隔的标签为 AND，关键词保持 AND；`/` 提示与 `<Tab>` 补全同步支持逗号后继续补全。
+  - [x] #F4 [2026-12-24 19:11:41] 检测到输入冒号即可弹出自动补全候选列表
+    - 处理 [2026-12-24 19:16:00]：`ui.lua` `install_ui_input()` 新增 `opts.on_change`（`TextChangedI` + `CompleteDone` 同 tick 防重弹）并使 `<CR>` 仅在选中候选（`selected >= 0`）时确认补全；`org.lua` Agenda `/` 输入 `:` 即自动弹出标签候选列表。
+  - [x] #F5 [2026-12-24 19:21:14] 补充普通搜索和tag搜索的与或关系
+    - 处理 [2026-12-24 19:25:00]：`org.lua` `matches_agenda_filter()` 统一关键词与 `:tag` 的逻辑语义：空格分隔为 OR，逗号（含全角 `，` 与两侧空格）为 AND（如 `:work,deploy :personal,review`）；自动补全收敛到 `:` 触发以免打断逗号后的普通关键词输入。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 20:02:43
 
 ### [x] #34 [P1] `lsp` lsp.lua 曾因调用已移除的 vim.lsp.with 导致模块加载失败
 - **依据**：recent_events 记录 3 条错误（ts=1798095059，对应 module_errors.lsp=3）：Inkstone failed to setup module 'inkstone.plugins.lsp': ~/.config/nvim/lua/inkstone/plugins/lsp.lua:294: attempt to call field 'with' (a nil value)
@@ -490,6 +476,26 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#95` [2026-12-24 18:44:37] (`done`, 更新于 2026-12-24 20:03:06, `ft=inkstone_help`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
+  - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
+  - **追问** [x] #F1 [2026-12-24 19:00:39] 本情况下，在详情的末尾不用再提示归档、提出意见的按键说明（不适用）；此外敲击esc可用于消除详情弹窗，而不是直接退出feedback面板（agenda同样使用该情况）
+    - **处理** [2026-12-24 19:16:00]：`telemetry.lua` 移除详情浮窗末尾不适用的归档/追问提示并在状态栏显示 `K/q/<Esc> 关详情`；`ui.attach_preview_scroll()` 支持传入 `close_preview_fn`，Feedback 与 Agenda 在详情浮窗打开时按 `<Esc>` 优先关闭详情浮窗而非退出面板。
+  - **追问** [x] #F2 [2026-12-24 19:18:12] q按键也同esc
+    - **处理** [2026-12-24 19:25:00]：`ui.attach_preview_scroll()` 将 `<Esc>` 与 `q` 统一包装为详情浮窗打开时优先关闭详情而不退出面板，Feedback 状态栏提示更新为 `K/q/<Esc> 关详情`。
+  - **追问** [x] #F3 [2026-12-24 19:37:06] K唤出详情浮窗和f追加建议时，详情内容自动滚动到最后面
+    - **处理** [2026-12-24 19:46:00]：`ui.lua` 新增 `M.scroll_to_bottom(win)`（复用 `compute_max_top()` 确保底部无空白），`telemetry.lua` `show_preview_for_cursor()` 在 `K` 详情与 `f`/`E` 参考浮窗打开时自动滚动到最后面。
+- [x] `#98` [2026-12-24 19:32:10] (`done`, 更新于 2026-12-24 20:01:04, `ft=inkstone_help`): 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
+  - **处理说明**：`org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
+  - **历史** [2026-12-24 19:32:10] 提出: 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
+  - **历史** [2026-12-24 19:32:10] 修复: `org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
+- [x] `#99` [2026-12-24 19:34:47] (`done`, 更新于 2026-12-24 20:00:08, `ft=inkstone_help`): agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
+  - **处理说明**：`colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
+  - **历史** [2026-12-24 19:34:47] 提出: agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
+  - **历史** [2026-12-24 19:34:47] 修复: `colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
+- [x] `#100` [2026-12-24 19:38:56] (`done`, 更新于 2026-12-24 19:58:52, `ft=inkstone_help`): ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
+  - **处理说明**：`ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
+  - **历史** [2026-12-24 19:38:56] 提出: ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
+  - **历史** [2026-12-24 19:38:56] 修复: `ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
 - [x] `#97` [2026-12-24 19:07:08] (`done`, 更新于 2026-12-24 19:41:14, `ft=inkstone_help`): org: 当处于插入模式，且光标位于表格中时，回车会自动追加新的表格行
   - **处理说明**：`org.lua` 放宽 Markdown Insert `<CR>` 对表格行的列位置限制（行内任意单元格位置回车均在下方追加新表格行并跳过分隔行），追加后自动对齐表格并定位至新行首个单元格。
   - **追问** [x] #F1 [2026-12-24 19:20:00] 实现有问题，经测试回车没有生成新的一行

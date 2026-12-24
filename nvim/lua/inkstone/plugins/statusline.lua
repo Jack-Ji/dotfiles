@@ -167,6 +167,29 @@ local function org_segment(bufnr)
   return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
 end
 
+local function ai_notify_text()
+  local at = package.loaded["inkstone.plugins.agent_term"]
+  local ac = package.loaded["inkstone.plugins.ai_chat"]
+  local dev_u = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply()
+  local chat_u = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply()
+  if dev_u and chat_u then
+    return "★ Dev·Chat新回复"
+  elseif dev_u then
+    return "★ Dev新回复"
+  elseif chat_u then
+    return "★ Chat新回复"
+  end
+  return nil
+end
+
+local function ai_notify_segment()
+  local text = ai_notify_text()
+  if not text then
+    return ""
+  end
+  return "%#InkstoneAiNotify# " .. text .. " %#StatusLine#"
+end
+
 local function ai_segment(bufnr)
   local ok, ai = pcall(require, "inkstone.plugins.ai")
   if not ok or type(ai.status_badge) ~= "function" then
@@ -366,7 +389,10 @@ local function render_context_statusline(info, spec, mode)
     list = spec.normal or spec.hints
   end
 
-  local avail = vim.o.columns - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - 14
+  local ntext = ai_notify_text()
+  local nseg = ntext and ("%#InkstoneAiNotify# " .. ntext .. " %#StatusLine#") or ""
+  local notify_w = ntext and (vim.fn.strdisplaywidth(ntext) + 2) or 0
+  local avail = vim.o.columns - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - notify_w - 14
   local used = 0
   local hint_parts = {}
   for _, h in ipairs(list or {}) do
@@ -385,6 +411,7 @@ local function render_context_statusline(info, spec, mode)
   local left = table.concat({
     "%#" .. info[2] .. "# " .. info[1] .. " ",
     "%#" .. label_hl .. "# " .. esc_stl(label) .. " %#StatusLine#",
+    nseg,
   })
   local right_hints = #hint_parts > 0
     and (" " .. table.concat(hint_parts, "%#InkstoneStatusMuted# · ") .. " ")
@@ -673,6 +700,7 @@ function M.render()
   local right = table.concat({
     diagnostics_segment(bufnr),
     org_segment(bufnr),
+    ai_notify_segment(),
     ai_segment(bufnr),
     lsp_segment(bufnr),
     "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",

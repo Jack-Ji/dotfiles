@@ -1247,7 +1247,10 @@ function M.table_cell_step(lines, lnum, col0, dir, opts)
 
   local working = vim.deepcopy(lines)
   local changed = false
-  if dir > 0 and target_cell > max_cells then
+  if opts.next_row == true then
+    target_lnum = step_data_row(lnum, dir >= 0 and 1 or -1)
+    target_cell = 1
+  elseif dir > 0 and target_cell > max_cells then
     if extend_col then
       -- Extend every row in the table with one new column.
       for r = s, e do

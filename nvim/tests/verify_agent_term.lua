@@ -278,8 +278,11 @@ do
   end
 end
 
--- 8. :InkstoneReload reloads modules safely, prunes stale/removed commands,
+-- 8. :InkstoneReload reloads modules safely (including ai_chat), prunes stale/removed commands,
 --    and keeps the live drawer job intact.
+local old_ai_chat_mod = require("inkstone.plugins.ai_chat")
+old_ai_chat_mod.new_session({ force = true, quiet = true })
+local chat_cnt_before_reload = old_ai_chat_mod.get_state().session_count
 vim.api.nvim_create_user_command("OrgStaleLegacyCmd", function() end, {})
 vim.api.nvim_create_user_command("CustomTrackedOldCmd", function() end, {})
 _G._inkstone_module_commands = _G._inkstone_module_commands or {}
@@ -289,6 +292,10 @@ check(vim.fn.exists(":OrgStaleLegacyCmd") == 2 and vim.fn.exists(":CustomTracked
   "seeded stale and tracked legacy commands before reload")
 
 vim.cmd("InkstoneReload")
+local new_ai_chat_mod = require("inkstone.plugins.ai_chat")
+check(new_ai_chat_mod ~= old_ai_chat_mod
+  and new_ai_chat_mod.get_state().session_count == chat_cnt_before_reload,
+  ":InkstoneReload reloaded ai_chat module while preserving live session state (#103)")
 check(vim.fn.maparg("<A-Left>", "n", false, true).callback ~= nil,
   ":InkstoneReload reloads core keymaps (<A-Left> uses coalesced Lua resize)")
 local agent_term_after = require("inkstone.plugins.agent_term")
@@ -302,6 +309,37 @@ for _, active_cmd in ipairs({
   ":AI", ":Org", ":Lsp", ":Session", ":Git",
 }) do
   check(vim.fn.exists(active_cmd) == 2, "active command preserved after reload: " .. active_cmd)
+end
+
+-- 8b. #102: Statusline notification when hidden :InkstoneDev finishes producing output (even AFTER :InkstoneReload!)
+do
+  local sl_after = require("inkstone.plugins.statusline")
+  vim.g.inkstone_dev_notify_idle_ms = 80
+  agent_term_after.hide()
+  vim.wait(160, function() return false end)
+  check(not agent_term_after.has_unread_reply(),
+    "hidden :InkstoneDev produces no false-positive notification while idle (#102)")
+  vim.fn.chansend(st_after_reload.job_id, "HIDDEN_DEV_REPLY_TOKEN\n")
+  local got_dev_notify = vim.wait(1500, function()
+    return agent_term_after.has_unread_reply()
+  end, 25)
+  local stl_normal = sl_after.render()
+  local cur_b = vim.api.nvim_get_current_buf()
+  local prev_hints = vim.b[cur_b].inkstone_status_hints
+  vim.b[cur_b].inkstone_status_hints = { label = "MockPanel", hints = { { "q", "关" } } }
+  local stl_ctx = sl_after.render()
+  vim.b[cur_b].inkstone_status_hints = prev_hints
+  check(got_dev_notify
+    and stl_normal:find("InkstoneAiNotify", 1, true) ~= nil
+    and stl_normal:find("Dev新回复", 1, true) ~= nil
+    and stl_ctx:find("InkstoneAiNotify", 1, true) ~= nil
+    and stl_ctx:find("Dev新回复", 1, true) ~= nil,
+    "hidden :InkstoneDev reply triggers InkstoneAiNotify Dev新回复 in normal & contextual statusline after reload (#102)")
+  agent_term_after.open({ enter = false })
+  check(not agent_term_after.has_unread_reply()
+    and sl_after.render():find("Dev新回复", 1, true) == nil,
+    "reopening :InkstoneDev clears unread notification pill (#102)")
+  vim.g.inkstone_dev_notify_idle_ms = nil
 end
 
 -- Clean shutdown so no child process holds stdio open; force stop must return quickly (#51)

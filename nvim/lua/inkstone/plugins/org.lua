@@ -3235,6 +3235,18 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_feedkeys(keys, "n", false)
     end
   end, o)
+  -- `#101` #F1: Normal <CR> on a table line jumps to cell 1 of next non-separator row.
+  vim.keymap.set("n", "<CR>", function()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
+    if org_parser.is_table_line(cur) then
+      step_table_cursor(1, { extend_col = false, next_row = true })
+    else
+      local cnt = vim.v.count > 0 and tostring(vim.v.count) or ""
+      local keys = vim.api.nvim_replace_termcodes(cnt .. "<CR>", true, false, true)
+      vim.api.nvim_feedkeys(keys, "n", false)
+    end
+  end, o)
   -- `#12`: Folding via za/zA/<Right> only (no <M-z>); opening always lands on fold header col 0.
   vim.keymap.set("n", "<Right>", function()
     local fc = vim.fn.foldclosed(".")

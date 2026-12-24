@@ -881,6 +881,48 @@ do
     string.format("real Insert <CR> mid-cell on header inserted below separator (r3=%s) (#97 #F1)", vim.inspect(tl2[3])))
 end
 
+-- #101 #F1: Normal-mode <CR> in Markdown table jumps to cell 1 of next non-separator row
+do
+  local ret_file = org_dir_t .. "/table_ret_test.md"
+  vim.fn.writefile({
+    "| Col1 | Col2 |",
+    "| --- | --- |",
+    "| a1 | a2 |",
+    "| b1 | b2 |",
+    "",
+    "plain line 1",
+    "plain line 2",
+  }, ret_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(ret_file))
+  local rb = vim.api.nvim_get_current_buf()
+  local tc_cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+  -- Header cell 2 -> skips separator -> row 3 cell 1
+  vim.api.nvim_win_set_cursor(0, { 1, 8 })
+  vim.api.nvim_feedkeys(tc_cr, "tx", false)
+  local p1 = vim.api.nvim_win_get_cursor(0)
+  check(p1[1] == 3 and p1[2] == 2,
+    string.format("Normal <CR> on header skips separator to row 3 cell 1 (got %d,%d) (#101 #F1)", p1[1], p1[2]))
+  -- Row 3 cell 2 -> row 4 cell 1 without mutating columns/rows
+  vim.api.nvim_win_set_cursor(0, { 3, 10 })
+  vim.api.nvim_feedkeys(tc_cr, "tx", false)
+  local p2 = vim.api.nvim_win_get_cursor(0)
+  local rlines = vim.api.nvim_buf_get_lines(rb, 0, -1, false)
+  local _, pipes = (rlines[1] or ""):gsub("|", "")
+  check(p2[1] == 4 and p2[2] == 2 and #rlines == 7 and pipes == 3,
+    string.format("Normal <CR> moves to next row cell 1 without adding rows/cols (got %d,%d len=%d pipes=%d) (#101 #F1)", p2[1], p2[2], #rlines, pipes))
+  -- Last row wraps back to header cell 1
+  vim.api.nvim_feedkeys(tc_cr, "tx", false)
+  local p3 = vim.api.nvim_win_get_cursor(0)
+  check(p3[1] == 1 and p3[2] == 2,
+    string.format("Normal <CR> on last row wraps to header cell 1 (got %d,%d) (#101 #F1)", p3[1], p3[2]))
+  -- Non-table line falls back to native <CR> (moves down to line 7 col 0)
+  vim.api.nvim_win_set_cursor(0, { 6, 4 })
+  vim.api.nvim_feedkeys(tc_cr, "tx", false)
+  local p4 = vim.api.nvim_win_get_cursor(0)
+  check(p4[1] == 7 and p4[2] == 0,
+    string.format("Normal <CR> outside table falls back to native <CR> (got %d,%d) (#101 #F1)", p4[1], p4[2]))
+end
+
 -- #20 #F4: vim.ui.input fires opts.on_change on TextChangedI (and skips same-tick after CompleteDone)
 do
   local seen = {}

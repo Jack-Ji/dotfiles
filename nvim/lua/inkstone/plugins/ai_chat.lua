@@ -11,27 +11,64 @@ local M = {}
 local MAX_PERSISTED_SESSIONS = 30
 local MAX_PERSISTED_HISTORY = 100
 
+-- Keep live chat sessions, drafts, open windows, and unread state across :InkstoneReload.
+_G._inkstone_ai_chat_state = _G._inkstone_ai_chat_state or {
+  sessions = {},
+  active_idx = 1,
+  next_session_id = 1,
+  loaded_cwd = nil,
+  loaded_cwd_key = nil,
+  transcript_buf = nil,
+  transcript_win = nil,
+  input_buf = nil,
+  input_win = nil,
+  origin_win = nil,
+  chat_modal_id = nil,
+  unread_reply = false,
+  unread_session_id = nil,
+}
+local state = _G._inkstone_ai_chat_state
+state.sessions = state.sessions or {}
+state.active_idx = tonumber(state.active_idx) or 1
+state.next_session_id = tonumber(state.next_session_id) or 1
+state.unread_reply = state.unread_reply == true
+
 local host = nil
-local sessions = {}
-local active_idx = 1
-local next_session_id = 1
-local loaded_cwd = nil
-local loaded_cwd_key = nil
-local transcript_buf = nil
-local transcript_win = nil
-local input_buf = nil
-local input_win = nil
-local origin_win = nil
+local sessions = state.sessions
+local active_idx = state.active_idx
+local next_session_id = state.next_session_id
+local loaded_cwd = state.loaded_cwd
+local loaded_cwd_key = state.loaded_cwd_key
+local transcript_buf = state.transcript_buf
+local transcript_win = state.transcript_win
+local input_buf = state.input_buf
+local input_win = state.input_win
+local origin_win = state.origin_win
 local last_width = 80
 local streaming = false
 local active_sid = nil
 local turn_seq = 0
+local cancel_seq = 0
 local in_flight_turns = 0
-local chat_modal_id = nil
+local chat_modal_id = state.chat_modal_id
 local chat_ns = vim.api.nvim_create_namespace("InkstoneAiChatBubbles")
 local is_closing = false
 local sessions_ui = nil
 local files_ui = nil
+
+local function sync_runtime_state()
+  state.sessions = sessions
+  state.active_idx = active_idx
+  state.next_session_id = next_session_id
+  state.loaded_cwd = loaded_cwd
+  state.loaded_cwd_key = loaded_cwd_key
+  state.transcript_buf = transcript_buf
+  state.transcript_win = transcript_win
+  state.input_buf = input_buf
+  state.input_win = input_win
+  state.origin_win = origin_win
+  state.chat_modal_id = chat_modal_id
+end
 
 local function telemetry_call(fn_name, ...)
   local ok, tel = pcall(require, "inkstone.plugins.telemetry")
@@ -113,6 +150,7 @@ end
 local function make_session(cwd, ctx, model_id)
   local id = next_session_id
   next_session_id = next_session_id + 1
+  state.next_session_id = next_session_id
   local default_m = model_id or (host and host.default_model and host.default_model()) or nil
   return {
     id = id,
@@ -242,6 +280,7 @@ local function hydrate_session(raw, fallback_cwd)
   local id = tonumber(raw.id) or next_session_id
   if id >= next_session_id then
     next_session_id = id + 1
+    state.next_session_id = next_session_id
   end
   return {
     id = id,
@@ -352,6 +391,7 @@ local function load_workspace_sessions(cwd, opts)
     sessions[1] = make_session(norm, nil)
     active_idx = 1
   end
+  sync_runtime_state()
 end
 
 local function build_local_recap(history)
@@ -402,6 +442,7 @@ local function ensure_current_session(cwd)
     active_idx = 1
   end
   active_idx = math.max(1, math.min(active_idx, #sessions))
+  sync_runtime_state()
   return sessions[active_idx]
 end
 
@@ -752,6 +793,7 @@ local function close_win_pair(restore_origin, opts)
   local cur_was_ours = (cur_win == tw or cur_win == iw or not vim.api.nvim_win_is_valid(cur_win))
   transcript_win = nil
   input_win = nil
+  sync_runtime_state()
   if ui_ok then
     if ui.pop_modal and mid then ui.pop_modal(mid) end
     if tw then ui.close_scrollbar(tw) end
@@ -923,6 +965,7 @@ function M.cancel()
     telemetry_call("record_ai_call", "cancel", 0, { cancelled = true })
   end
   if had_active then
+    cancel_seq = math.max(cancel_seq, turn_seq)
     in_flight_turns = 0
     streaming = false
     active_sid = nil
@@ -1023,6 +1066,7 @@ function M.new_session(opts)
   local nsess = make_session(cwd, cur.active_context)
   sessions[#sessions + 1] = nsess
   active_idx = #sessions
+  sync_runtime_state()
   save_workspace_sessions(loaded_cwd or cwd)
   sync_input_draft()
   render_transcript(false)
@@ -1060,6 +1104,7 @@ function M.switch_session(idx_or_id)
     M.cancel()
   end
   active_idx = target_idx
+  sync_runtime_state()
   save_workspace_sessions(loaded_cwd)
   sync_input_draft()
   render_transcript(true)
@@ -1090,6 +1135,7 @@ function M.fork_session(idx, cb)
   end
   sessions[#sessions + 1] = forked
   active_idx = #sessions
+  sync_runtime_state()
 
   local function finish_fork(err)
     save_workspace_sessions(loaded_cwd or cwd)
@@ -1186,6 +1232,7 @@ function M.import_remote_session(remote_item, cb)
         nsess.history = replay
         sessions[#sessions + 1] = nsess
         active_idx = #sessions
+        sync_runtime_state()
         acp.set_session_policy(remote_item.id, { allow_read_tools = true })
         save_workspace_sessions(loaded_cwd or cwd)
         if is_open() then
@@ -1222,6 +1269,7 @@ function M.delete_session(idx)
     end
     active_idx = math.max(1, math.min(active_idx, #sessions))
   end
+  sync_runtime_state()
   save_workspace_sessions(loaded_cwd or removed.cwd)
   if is_open() then
     sync_input_draft()
@@ -1955,6 +2003,17 @@ function M.send(question, opts)
     include_header = is_first_turn,
     diag_ns = host and host.diag_ns or nil,
   }, function(bundle)
+    if my_seq <= cancel_seq then
+      finish_turn()
+      record_chat_telemetry({ cancelled = true })
+      if target_sess.history[reply_idx] then
+        target_sess.history[reply_idx].text = "(已取消)"
+      end
+      if ensure_current_session() == target_sess then
+        render_transcript(false)
+      end
+      return
+    end
     if bundle and bundle.special_injected then
       record_special_context(target_sess, bundle.special_injected)
     end
@@ -2031,7 +2090,7 @@ function M.send(question, opts)
         on_done = function(perr, full_text, res)
           finish_turn()
           target_sess.updated_at = os.time()
-          local is_cancelled = type(res) == "table" and res.stopReason == "cancelled"
+          local is_cancelled = (my_seq <= cancel_seq) or (type(res) == "table" and res.stopReason == "cancelled")
           if is_cancelled then
             record_chat_telemetry({ cancelled = true })
           elseif perr then
@@ -2054,6 +2113,12 @@ function M.send(question, opts)
           end
           save_workspace_sessions(loaded_cwd or root)
           vim.schedule(function()
+            local reply_text = (target_sess.history[reply_idx] and target_sess.history[reply_idx].text) or ""
+            if (not is_cancelled) and (not perr) and vim.trim(reply_text) ~= "" and not is_open() then
+              state.unread_reply = true
+              state.unread_session_id = target_sess.id
+              pcall(vim.cmd, "redrawstatus")
+            end
             if ensure_current_session() == target_sess then
               render_transcript(my_seq == turn_seq)
             end
@@ -2218,6 +2283,13 @@ function M.open(opts)
 
   close_win_pair(false, { skip_stopinsert = opts.start_insert == true })
 
+  -- Clear any unread chat reply badge as soon as the user opens the chat panel (#102).
+  if state.unread_reply then
+    state.unread_reply = false
+    state.unread_session_id = nil
+    pcall(vim.cmd, "redrawstatus")
+  end
+
   local total_w = math.min(106, math.max(56, vim.o.columns - 8))
   local total_h = math.min(34, math.max(12, math.floor(vim.o.lines * 0.78)))
   local input_h = 1
@@ -2319,6 +2391,7 @@ function M.open(opts)
       restore_insert = false,
     })
   end
+  sync_runtime_state()
   ui.lock_float_keys(transcript_buf, { mode = "readonly" })
   if type(ui.attach_panel_scroll) == "function" then
     ui.attach_panel_scroll(transcript_buf)
@@ -2328,15 +2401,38 @@ function M.open(opts)
 
   local hist_idx = nil
   local hist_stash = ""
-  local applying_hist = false
+  local hist_applied_tick = nil
 
   local function user_input_history(cur_sess)
+    local ordered = {}
+    for _, s in ipairs(sessions) do
+      if s ~= cur_sess then
+        ordered[#ordered + 1] = s
+      end
+    end
+    table.sort(ordered, function(a, b)
+      return (tonumber(a.updated_at) or 0) < (tonumber(b.updated_at) or 0)
+    end)
+    if cur_sess then
+      ordered[#ordered + 1] = cur_sess
+    end
     local out = {}
-    for _, m in ipairs((cur_sess and cur_sess.history) or {}) do
-      if m.role == "user" and type(m.text) == "string" then
-        local txt = vim.trim((m.text:gsub("[\r\n]+", " ")))
-        if txt ~= "" and out[#out] ~= txt then
-          out[#out + 1] = txt
+    local idx_by_text = {}
+    for _, s in ipairs(ordered) do
+      for _, m in ipairs(s.history or {}) do
+        if m.role == "user" and type(m.text) == "string" then
+          local txt = vim.trim((m.text:gsub("[\r\n]+", " ")))
+          if txt ~= "" then
+            local prev = idx_by_text[txt]
+            if prev then
+              table.remove(out, prev)
+              for k, v in pairs(idx_by_text) do
+                if v > prev then idx_by_text[k] = v - 1 end
+              end
+            end
+            out[#out + 1] = txt
+            idx_by_text[txt] = #out
+          end
         end
       end
     end
@@ -2345,13 +2441,12 @@ function M.open(opts)
 
   local function apply_history_text(txt)
     if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then return end
-    applying_hist = true
     vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { txt })
+    hist_applied_tick = vim.b[input_buf].changedtick
     if input_win and vim.api.nvim_win_is_valid(input_win) then
-      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #txt })
+      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, txt == "" and 0 or #txt })
     end
     ensure_current_session().draft = txt
-    applying_hist = false
   end
 
   local function step_input_history(delta)
@@ -2388,6 +2483,7 @@ function M.open(opts)
     end
     hist_idx = nil
     hist_stash = ""
+    hist_applied_tick = nil
     ensure_current_session().draft = ""
     vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { "" })
     pcall(vim.api.nvim_win_set_cursor, input_win, { 1, 0 })
@@ -2563,10 +2659,12 @@ function M.open(opts)
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     buffer = input_buf,
     callback = function()
-      if not applying_hist then
-        hist_idx = nil
-        hist_stash = ""
+      if hist_applied_tick ~= nil and vim.b[input_buf].changedtick == hist_applied_tick then
+        return
       end
+      hist_idx = nil
+      hist_stash = ""
+      hist_applied_tick = nil
       save_draft()
     end,
   })
@@ -2616,6 +2714,26 @@ end
 
 function M.setup(bridge)
   host = bridge
+  -- Re-bind keymaps on already-open chat windows after :InkstoneReload.
+  if is_open() then
+    vim.schedule(function()
+      if is_open() then
+        M.open({ keep_context = true, start_insert = false })
+      end
+    end)
+  end
+end
+
+function M.has_unread_reply()
+  return state.unread_reply == true and not is_open()
+end
+
+function M.clear_unread_reply()
+  if state.unread_reply then
+    state.unread_reply = false
+    state.unread_session_id = nil
+    pcall(vim.cmd, "redrawstatus")
+  end
 end
 
 function M.flush()
@@ -2680,6 +2798,7 @@ M.get_state = function()
   return {
     open = is_open(),
     streaming = streaming,
+    unread_reply = M.has_unread_reply(),
     session_count = #sessions,
     active_idx = active_idx,
     active_session_id = sess.id,

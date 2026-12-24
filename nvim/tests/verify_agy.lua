@@ -1388,7 +1388,7 @@ local r2_ok = h_len >= 4 and (st_after.history[h_len].text or "") ~= ""
 check(both_done and r1_ok and r2_ok, "9h: rapid consecutive chat.send queued and delivered both replies (#1/#64)")
 chat.hide()
 
--- #100: AI Chat Bash-style <C-p>/<C-n> input history navigation + draft stash/restore
+-- #100/#103: AI Chat Bash-style <C-p>/<C-n> input history navigation + draft stash/restore
 do
   ai.ask()
   local ib = chat.get_input_buf()
@@ -1399,21 +1399,84 @@ do
     cn_map = vim.fn.maparg("<C-n>", "i", false, true)
   end)
   check(cp_map ~= nil and type(cp_map.callback) == "function" and cn_map ~= nil and type(cn_map.callback) == "function",
-    "10: AiChat input_buf maps <C-p>/<C-n> for Bash-style history (#100)")
+    "10: AiChat input_buf maps <C-p>/<C-n> for Bash-style history (#100/#103)")
   vim.api.nvim_buf_set_lines(ib, 0, -1, false, { "unsent draft" })
-  if cp_map and type(cp_map.callback) == "function" and cn_map and type(cn_map.callback) == "function" then
-    cp_map.callback()
-    local h1 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
-    cp_map.callback()
-    local h2 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
-    cn_map.callback()
-    local h3 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
-    cn_map.callback()
-    local h4 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
-    check(h1 == "rapid second message" and h2 == "rapid first message" and h3 == "rapid second message" and h4 == "unsent draft",
-      string.format("10: AiChat <C-p>/<C-n> navigated history and restored draft (%q/%q/%q/%q) (#100)", h1, h2, h3, h4))
+  vim.api.nvim_win_set_cursor(chat.get_input_win(), { 1, #"unsent draft" })
+  -- Exercise Insert-mode <C-p>/<C-n> callbacks + real TextChangedI events between steps (#103)
+  local function fire_changedi(buf)
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = buf })
+    vim.wait(20, function() return false end)
   end
+  cp_map.callback()
+  fire_changedi(ib)
+  local h1 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+  cp_map.callback()
+  fire_changedi(ib)
+  local h2 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+  cn_map.callback()
+  fire_changedi(ib)
+  local h3 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+  cn_map.callback()
+  fire_changedi(ib)
+  local h4 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+  check(h1 == "rapid second message" and h2 == "rapid first message" and h3 == "rapid second message" and h4 == "unsent draft",
+    string.format("10: AiChat Insert <C-p>/<C-n> survived TextChangedI and restored draft (%q/%q/%q/%q) (#103)", h1, h2, h3, h4))
+
+  -- Also verify real Normal-mode <C-p>/<C-n> keymaps via feedkeys (#103)
+  local tc = function(k) return vim.api.nvim_replace_termcodes(k, true, false, true) end
+  vim.api.nvim_set_current_win(chat.get_input_win())
+  vim.api.nvim_feedkeys(tc("<C-p>"), "tx", false)
+  vim.wait(20, function() return false end)
+  local n_h1 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+  vim.api.nvim_feedkeys(tc("<C-n>"), "tx", false)
+  vim.wait(20, function() return false end)
+  local n_h2 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+  check(n_h1 == "rapid second message" and n_h2 == "unsent draft",
+    string.format("10: AiChat Normal <C-p>/<C-n> feedkeys navigated history (%q/%q) (#103)", n_h1, n_h2))
+
+  -- Brand-new empty session can still recall workspace history with <C-p> (#103)
+  chat.new_session({ force = true, quiet = true })
+  local ib2 = chat.get_input_buf()
+  vim.api.nvim_set_current_win(chat.get_input_win())
+  vim.api.nvim_feedkeys(tc("<C-p>"), "tx", false)
+  vim.wait(20, function() return false end)
+  local cross_h = vim.api.nvim_buf_get_lines(ib2, 0, 1, false)[1]
+  check(cross_h == "rapid second message",
+    "10: AiChat new empty session recalled workspace history via <C-p> (got " .. tostring(cross_h) .. ") (#103)")
   chat.hide()
+end
+
+-- #102: Statusline prominent notification when AI Chat finishes reply while hidden
+do
+  local statusline = require("inkstone.plugins.statusline")
+  local n_hl = vim.api.nvim_get_hl(0, { name = "InkstoneAiNotify", link = false })
+  check(type(n_hl) == "table" and (n_hl.bg ~= nil or n_hl.ctermbg ~= nil),
+    "11: highlight group defined: InkstoneAiNotify (#102)")
+  chat.clear_unread_reply()
+  local before_n = chat.get_state().history_count
+  chat.send("notify while hidden test")
+  chat.hide()
+  local hidden_done = vim.wait(4000, function()
+    local st = chat.get_state()
+    return not st.streaming and st.history_count >= before_n + 2 and chat.has_unread_reply()
+  end, 40)
+  local stl = statusline.render()
+  check(hidden_done and chat.has_unread_reply()
+    and stl:find("InkstoneAiNotify", 1, true) ~= nil
+    and stl:find("Chat新回复", 1, true) ~= nil,
+    "11: statusline shows prominent InkstoneAiNotify Chat新回复 when reply completes while hidden (#102)")
+  chat.open({ focus = "input", keep_context = true, start_insert = false })
+  local stl_after = statusline.render()
+  check(not chat.has_unread_reply() and stl_after:find("Chat新回复", 1, true) == nil,
+    "11: opening AI Chat clears unread notification pill (#102)")
+  chat.hide()
+
+  -- Cancelled turn while hidden must NOT raise unread notification
+  chat.send("will cancel before reply")
+  chat.hide()
+  chat.cancel()
+  vim.wait(120, function() return false end)
+  check(not chat.has_unread_reply(), "11: cancelled AI Chat turn does not raise unread notification (#102)")
 end
 
 -- :AI! clear clears all findings AND dismissed fingerprints
