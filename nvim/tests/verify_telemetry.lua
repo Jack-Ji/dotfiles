@@ -457,13 +457,28 @@ if pw2 and target_r then
       "K detail preview float does not cover cursor screen row (#68/#92)")
     check(vim.w[pv].inkstone_scroll_hint == "<M-j>/<M-k>",
       "K detail preview float uses <M-j>/<M-k> scroll hint (#93/#94)")
+    local k_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(pv), 0, -1, false), "\n")
+    check(k_txt:find("按 x / <CR> 确认归档", 1, true) == nil,
+      "K detail preview float omits inapplicable archive/followup footer (#95 #F1)")
     local mj_map = vim.fn.maparg("<M-j>", "n", false, true)
     local mk_map = vim.fn.maparg("<M-k>", "n", false, true)
     check(mj_map ~= nil and mj_map.buffer == 1 and mk_map ~= nil and mk_map.buffer == 1,
       "Feedback panel binds <M-j>/<M-k> for scrolling detail float (#93)")
   end
 
-  -- Moving to a different row closes manual K preview (#95)
+  -- #95 #F1/#F2: <Esc> and q close detail float first without closing Feedback panel
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+  check(tel._preview_win() == nil and tel._panel_win() ~= nil and vim.api.nvim_win_is_valid(tel._panel_win()),
+    "<Esc> closes Feedback detail float without exiting panel (#95 #F1)")
+  vim.api.nvim_feedkeys("K", "tx", false)
+  check(tel._preview_win() ~= nil, "re-opened K preview before testing q (#95 #F2)")
+  vim.api.nvim_feedkeys("q", "tx", false)
+  check(tel._preview_win() == nil and tel._panel_win() ~= nil and vim.api.nvim_win_is_valid(tel._panel_win()),
+    "q closes Feedback detail float without exiting panel (#95 #F2)")
+
+  -- Re-open K and verify moving to a different row closes manual K preview (#95)
+  vim.api.nvim_feedkeys("K", "tx", false)
+  check(tel._preview_win() ~= nil, "re-opened K preview before row move (#95)")
   vim.api.nvim_win_set_cursor(pw2, { 1, 0 })
   vim.cmd("doautocmd CursorMoved")
   check(tel._preview_win() == nil, "moving cursor to another row closes K preview (#95)")

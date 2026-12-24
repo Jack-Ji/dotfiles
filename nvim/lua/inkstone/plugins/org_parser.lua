@@ -911,7 +911,8 @@ function M.format_table(lines, lnum)
   for i = s, e do
     block[#block + 1] = lines[i]
   end
-  return s, e, format_table_block(block, "")
+  local indent = (block[1]:match("^(%s*)") or "")
+  return s, e, format_table_block(block, indent)
 end
 
 --- Format all Markdown tables in lines using CJK-safe display widths, skipping fenced code blocks.

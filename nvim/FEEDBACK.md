@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 18:47:14
-- **累计会话**：59 次（上次 AI 分析：2026-12-24 18:41:40）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 5｜已修复 124｜暂不处理 0
+- **更新时间**：2026-12-24 19:21:14
+- **累计会话**：59 次（上次 AI 分析：2026-12-24 19:15:04）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 3｜已修复 127｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
@@ -19,21 +19,24 @@
     - 处理 [2026-12-24 16:33:00]：`ui.lua` `install_ui_input()` 增强 PUM 兼容（`<Tab>`/`<S-Tab>`/`<CR>`）；`org.lua` Agenda `/` 多标签匹配时弹出可选择补全列表。
   - [x] #F2 [2026-12-24 17:25:17] 支持同时搜索多个tag，用空格分割
     - 处理 [2026-12-24 17:45:00]：`org.lua` 新增 `matches_agenda_filter()` 支持空格分隔多标签与关键字 AND 过滤（含归档视图）及光标感知的多标签 `<Tab>` 补全（优先排除已选标签）；已在 `verify_org.lua` 补齐断言。
-  - [?] #F3 [2026-12-24 17:50:33] 空格间隔的多个tag为or关系，逗号间隔的为and关系
+  - [x] #F3 [2026-12-24 17:50:33] 空格间隔的多个tag为or关系，逗号间隔的为and关系
     - 处理 [2026-12-24 17:55:00]：`org.lua` 更新 `matches_agenda_filter()`：空格分隔的 `:tag` 组为 OR，逗号（含全角 `，` 与两侧空格）或冒号分隔的标签为 AND，关键词保持 AND；`/` 提示与 `<Tab>` 补全同步支持逗号后继续补全。
-- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 17:55:00
+  - [?] #F4 [2026-12-24 19:11:41] 检测到输入冒号即可弹出自动补全候选列表
+    - 处理 [2026-12-24 19:16:00]：`ui.lua` `install_ui_input()` 新增 `opts.on_change`（`TextChangedI` + `CompleteDone` 同 tick 防重弹）并使 `<CR>` 仅在选中候选（`selected >= 0`）时确认补全；`org.lua` Agenda `/` 输入 `:` 即自动弹出标签候选列表。
+  - [?] #F5 [2026-12-24 19:21:14] 补充普通搜索和tag搜索的与或关系
+    - 处理 [2026-12-24 19:25:00]：`org.lua` `matches_agenda_filter()` 统一关键词与 `:tag` 的逻辑语义：空格分隔为 OR，逗号（含全角 `，` 与两侧空格）为 AND（如 `:work,deploy :personal,review`）；自动补全收敛到 `:` 触发以免打断逗号后的普通关键词输入。
+- **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 19:25:00
 
-- [?] `#92` [2026-12-24 17:44:20] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
-  - **处理说明**：`ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
-  - **历史** [2026-12-24 17:44:20] 提出: org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
-  - **历史** [2026-12-24 17:44:20] 修复: `ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
-
+- [?] `#97` [2026-12-24 19:07:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 当处于插入模式，且光标位于表格中时，回车会自动追加新的表格行
+  - **处理说明**：`org.lua` 放宽 Markdown Insert `<CR>` 对表格行的列位置限制（行内任意单元格位置回车均在下方追加新表格行并跳过分隔行），追加后自动对齐表格并定位至新行首个单元格。
+  - **追问** [?] #F1 [2026-12-24 19:20:00] 实现有问题，经测试回车没有生成新的一行
+    - **处理** [2026-12-24 19:25:00]：根因是 `:InkstoneReload` 未对已打开的 Markdown buffer 重新绑定按键；`org.lua` `M.setup()` 现立即重绑所有已加载 Markdown buffer 并以 `attach_token` 在 `BufWinEnter` 兜底；`org_parser.format_table()` 保留缩进，Insert `<CR>` 改为单次原子更新并在 `verify_org.lua` 增加真实 Insert 模式（`i<CR>hello<Esc>`）回归测试。
 - [?] `#95` [2026-12-24 18:44:37] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
   - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
-- [?] `#94` [2026-12-24 18:41:14] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 填写follow意见时，历史信息浮窗标题有无用的c-f/c-b提示
-  - **处理说明**：`telemetry.lua` 与 `org.lua` 为详情/参考浮窗显式设置 `vim.w[win].inkstone_scroll_hint = "<M-j>/<M-k>"` 并移除标题中的硬编码滚动提示，彻底消除 `ui.update_scrollbar()` 自动追加的无用 `<C-f>/<C-b>` 提示。
-- [?] `#93` [2026-12-24 18:39:24] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback面板中条目的详情内容过多时，支持通过M-j/M-k滚动查看；agenda的任务详情同样如此；以上操作可以作为一个基本操作体验，保持整体方案的一致性
-  - **处理说明**：`ui.lua` 新增统一复用辅助 `M.attach_preview_scroll(buf, get_preview_win)` 并接入 `telemetry.lua` 与 `org.lua`，Feedback 与 Agenda 均支持 `<M-j>/<M-k>` 钳制滚动详情浮窗、右侧滚动条与状态栏动态提示；同步更新 `DESIGN.md` 规范约定。
+  - **追问** [x] #F1 [2026-12-24 19:00:39] 本情况下，在详情的末尾不用再提示归档、提出意见的按键说明（不适用）；此外敲击esc可用于消除详情弹窗，而不是直接退出feedback面板（agenda同样使用该情况）
+    - **处理** [2026-12-24 19:16:00]：`telemetry.lua` 移除详情浮窗末尾不适用的归档/追问提示并在状态栏显示 `K/q/<Esc> 关详情`；`ui.attach_preview_scroll()` 支持传入 `close_preview_fn`，Feedback 与 Agenda 在详情浮窗打开时按 `<Esc>` 优先关闭详情浮窗而非退出面板。
+  - **追问** [?] #F2 [2026-12-24 19:18:12] q按键也同esc
+    - **处理** [2026-12-24 19:25:00]：`ui.attach_preview_scroll()` 将 `<Esc>` 与 `q` 统一包装为详情浮窗打开时优先关闭详情而不退出面板，Feedback 状态栏提示更新为 `K/q/<Esc> 关详情`。
 
 ## 待处理 Bug
 
@@ -475,6 +478,18 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#92` [2026-12-24 17:44:20] (`done`, 更新于 2026-12-24 19:05:52, `ft=inkstone_help`): org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
+  - **处理说明**：`ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
+  - **历史** [2026-12-24 17:44:20] 提出: org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
+  - **历史** [2026-12-24 17:44:20] 修复: `ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
+- [x] `#93` [2026-12-24 18:39:24] (`done`, 更新于 2026-12-24 19:01:11, `ft=inkstone_help`): feedback面板中条目的详情内容过多时，支持通过M-j/M-k滚动查看；agenda的任务详情同样如此；以上操作可以作为一个基本操作体验，保持整体方案的一致性
+  - **处理说明**：`ui.lua` 新增统一复用辅助 `M.attach_preview_scroll(buf, get_preview_win)` 并接入 `telemetry.lua` 与 `org.lua`，Feedback 与 Agenda 均支持 `<M-j>/<M-k>` 钳制滚动详情浮窗、右侧滚动条与状态栏动态提示；同步更新 `DESIGN.md` 规范约定。
+  - **历史** [2026-12-24 18:39:24] 提出: feedback面板中条目的详情内容过多时，支持通过M-j/M-k滚动查看；agenda的任务详情同样如此；以上操作可以作为一个基本操作体验，保持整体方案的一致性
+  - **历史** [2026-12-24 18:39:24] 修复: `ui.lua` 新增统一复用辅助 `M.attach_preview_scroll(buf, get_preview_win)` 并接入 `telemetry.lua` 与 `org.lua`，Feedback 与 Agenda 均支持 `<M-j>/<M-k>` 钳制滚动详情浮窗、右侧滚动条与状态栏动态提示；同步更新 `DESIGN.md` 规范约定。
+- [x] `#94` [2026-12-24 18:41:14] (`done`, 更新于 2026-12-24 18:59:29, `ft=inkstone_help`): feedback: 填写follow意见时，历史信息浮窗标题有无用的c-f/c-b提示
+  - **处理说明**：`telemetry.lua` 与 `org.lua` 为详情/参考浮窗显式设置 `vim.w[win].inkstone_scroll_hint = "<M-j>/<M-k>"` 并移除标题中的硬编码滚动提示，彻底消除 `ui.update_scrollbar()` 自动追加的无用 `<C-f>/<C-b>` 提示。
+  - **历史** [2026-12-24 18:41:14] 提出: feedback: 填写follow意见时，历史信息浮窗标题有无用的c-f/c-b提示
+  - **历史** [2026-12-24 18:41:14] 修复: `telemetry.lua` 与 `org.lua` 为详情/参考浮窗显式设置 `vim.w[win].inkstone_scroll_hint = "<M-j>/<M-k>"` 并移除标题中的硬编码滚动提示，彻底消除 `ui.update_scrollbar()` 自动追加的无用 `<C-f>/<C-b>` 提示。
 - [x] `#89` [2026-12-24 17:16:29] (`done`, 更新于 2026-12-24 17:48:37, `ft=inkstone_help`): feedback/agenda/cheatsheat/dev-ai等面板中，通过ctrl-f向下翻页会导致下方出现大片空白
   - **处理说明**：`ui.lua` 新增 `M.page_scroll()` 与 `M.attach_panel_scroll()`（兼容非折行与折行/折叠窗口，精确钳制 `topline <= max_top`），统一接入 `ui.float_win()`、`agent_term.lua`、`ai_chat.lua`（记录区/会话列表/已注入文件）、`explorer.lua`、`outline.lua`、`git.lua`、`lsp.lua`、`completion.lua` 与 `telemetry.lua` 参考浮窗；已在 `verify_nvim.lua` 与 `verify_agent_term.lua` 补齐 EOF 翻页钳制测试。
   - **历史** [2026-12-24 17:16:29] 提出: feedback/agenda/cheatsheat/dev-ai等面板中，通过ctrl-f向下翻页会导致下方出现大片空白

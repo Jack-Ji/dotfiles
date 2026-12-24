@@ -692,7 +692,27 @@ check(restored_lines[3] and restored_lines[3]:find("Middle Task", 1, true) ~= ni
   and restored_lines[5] == "## Bottom Section",
   "Agenda archive 'u' restored subtree to exact original line with no extra blank line (#36/#83, got " .. vim.inspect(restored_lines) .. ")")
 
--- #20 (#F3): Space-separated tags are OR; comma/colon-separated tags are AND; keywords are AND
+-- #20 (#F3/#F5): Unified OR/AND for BOTH keywords and tags (space=OR, comma=AND, :prefix=tag)
+check(org._matches_agenda_filter("deploy fix", "deploy backend", {}) == true,
+  "space-separated keywords are OR (matches deploy) (#20 #F5)")
+check(org._matches_agenda_filter("deploy fix", "fix bug", {}) == true,
+  "space-separated keywords are OR (matches fix) (#20 #F5)")
+check(org._matches_agenda_filter("deploy fix", "other task", {}) == false,
+  "space-separated keywords reject unmatched text (#20 #F5)")
+check(org._matches_agenda_filter("deploy,fix", "deploy and fix", {}) == true,
+  "comma-separated keywords are AND (matches both) (#20 #F5)")
+check(org._matches_agenda_filter("deploy, fix", "deploy only", {}) == false,
+  "comma-separated keywords are AND (rejects missing term) (#20 #F5)")
+check(org._matches_agenda_filter(":work deploy", "deploy backend", { "personal" }) == true,
+  "space-separated tag OR keyword matches keyword alone (#20 #F5)")
+check(org._matches_agenda_filter(":work deploy", "other task", { "work" }) == true,
+  "space-separated tag OR keyword matches tag alone (#20 #F5)")
+check(org._matches_agenda_filter(":work,deploy", "deploy backend", { "work" }) == true,
+  "comma-separated tag AND keyword matches both (#20 #F5)")
+check(org._matches_agenda_filter(":work,deploy", "deploy backend", { "personal" }) == false,
+  "comma-separated tag AND keyword rejects missing tag (#20 #F5)")
+check(org._matches_agenda_filter("deploy,:work", "other task", { "work" }) == false,
+  "comma-separated keyword AND tag rejects missing keyword (#20 #F5)")
 check(org._matches_agenda_filter(":work :urgent", "task", { "work" }) == true,
   "space-separated multi-tag filter is OR (matches work only) (#20 #F3)")
 check(org._matches_agenda_filter(":work :urgent", "task", { "urgent" }) == true,
@@ -707,16 +727,14 @@ check(org._matches_agenda_filter(":work, :urgent", "task", { "work", "urgent" })
   "comma+space multi-tag filter is AND (#20 #F3)")
 check(org._matches_agenda_filter(":work，:urgent", "task", { "work", "urgent" }) == true,
   "fullwidth comma multi-tag filter is AND (#20 #F3)")
-check(org._matches_agenda_filter(":work,urgent", "task", { "work", "urgent" }) == true,
-  ":work,urgent multi-tag filter is AND (#20 #F3)")
-check(org._matches_agenda_filter(":work,:urgent :personal", "task", { "personal" }) == true,
-  "mixed (work AND urgent) OR personal matches personal (#20 #F3)")
-check(org._matches_agenda_filter(":work,:urgent :personal", "task", { "work" }) == false,
-  "mixed (work AND urgent) OR personal rejects work only (#20 #F3)")
-check(org._matches_agenda_filter(":work :urgent deploy", "deploy backend service", { "work" }) == true,
-  "OR tags + keyword AND filter matches (#20 #F3)")
-check(org._matches_agenda_filter(":work :urgent deploy", "other service", { "work" }) == false,
-  "OR tags + keyword AND filter rejects missing keyword (#20 #F3)")
+check(org._matches_agenda_filter(":work,urgent", "urgent task", { "work" }) == true,
+  ":work,urgent matches tag 'work' AND keyword 'urgent' (#20 #F5)")
+check(org._matches_agenda_filter(":work,urgent", "task", { "work", "urgent" }) == false,
+  ":work,urgent treats unprefixed 'urgent' strictly as keyword (#20 #F5)")
+check(org._matches_agenda_filter(":work,deploy :personal,review", "weekly review", { "personal" }) == true,
+  "(work AND deploy) OR (personal AND review) matches second group (#20 #F5)")
+check(org._matches_agenda_filter(":work,deploy :personal,review", "deploy only", { "personal" }) == false,
+  "(work AND deploy) OR (personal AND review) rejects cross-group match (#20 #F5)")
 check(org._matches_agenda_filter(":work:urgent", "item", { "work", "urgent" }) == true,
   "compact :work:urgent filter is AND (#20 #F3)")
 
@@ -781,10 +799,79 @@ if drow then
     check(mj_map ~= nil and mj_map.buffer == 1 and mk_map ~= nil and mk_map.buffer == 1,
       "Agenda binds <M-j>/<M-k> via ui.attach_preview_scroll (#93)")
   end
+  -- #95 #F1/#F2: <Esc> and q close Agenda detail float first without closing Agenda
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
+  check(org._agenda_preview_win() == nil and org._agenda_win() ~= nil and vim.api.nvim_win_is_valid(org._agenda_win()),
+    "<Esc> closes Agenda detail float without exiting Agenda (#95 #F1)")
+  vim.api.nvim_feedkeys("K", "tx", false)
+  check(org._agenda_preview_win() ~= nil, "re-opened Agenda detail float before q test (#95 #F2)")
+  vim.api.nvim_feedkeys("q", "tx", false)
+  check(org._agenda_preview_win() == nil and org._agenda_win() ~= nil and vim.api.nvim_win_is_valid(org._agenda_win()),
+    "q closes Agenda detail float without exiting Agenda (#95 #F2)")
+  vim.api.nvim_feedkeys("K", "tx", false)
+  check(org._agenda_preview_win() ~= nil, "re-opened Agenda detail float before K toggle")
   vim.api.nvim_feedkeys("K", "tx", false)
   check(org._agenda_preview_win() == nil, "pressing K again closes forced task detail float (#92)")
 end
 if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
+
+-- #97/#F1: Real Insert-mode <CR> mid-cell in Markdown table (normal + indented) and after reload
+do
+  local tbl_file = org_dir_t .. "/table_cr_test.md"
+  vim.fn.writefile({
+    "| Name | Note |",
+    "| --- | --- |",
+    "| foo | bar |",
+    "",
+    "  | A | B |",
+    "  | - | - |",
+    "  | 1 | 2 |",
+  }, tbl_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(tbl_file))
+  -- Simulate :InkstoneReload re-attaching an already-open markdown buffer
+  org.setup()
+  local tb = vim.api.nvim_get_current_buf()
+  -- Real Insert mode <CR> mid-cell on data row ("| foo | bar |" col 3) and type "hello"
+  vim.api.nvim_win_set_cursor(0, { 3, 3 })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("i<CR>hello<Esc>", true, false, true), "tx", false)
+  local tl = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check(#tl == 8 and tl[3]:find("foo", 1, true) ~= nil and tl[3]:find("bar", 1, true) ~= nil
+    and parser.is_table_line(tl[4]) and tl[4]:find("hello", 1, true) ~= nil,
+    string.format("real Insert <CR> mid-cell appended row and typed into cell 1 (lines=%d r4=%s) (#97 #F1)",
+      #tl, vim.inspect(tl[4])))
+  -- Real Insert mode <CR> mid-cell on indented table data row preserves indentation
+  vim.api.nvim_win_set_cursor(0, { 8, 5 })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("i<CR>x<Esc>", true, false, true), "tx", false)
+  local tl_ind = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check(#tl_ind == 9 and (tl_ind[9] or ""):sub(1, 2) == "  " and (tl_ind[9] or ""):find("x", 1, true) ~= nil,
+    string.format("real Insert <CR> preserves table indentation (r9=%s) (#97 #F1)", vim.inspect(tl_ind[9])))
+  -- Header row mid-cell Insert <CR> inserts below separator row
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("i<CR><Esc>", true, false, true), "tx", false)
+  local tl2 = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check(#tl2 == 10 and parser.is_table_sep_line(tl2[2]) and parser.is_table_line(tl2[3])
+    and tl2[3]:find("foo", 1, true) == nil,
+    string.format("real Insert <CR> mid-cell on header inserted below separator (r3=%s) (#97 #F1)", vim.inspect(tl2[3])))
+end
+
+-- #20 #F4: vim.ui.input fires opts.on_change on TextChangedI (and skips same-tick after CompleteDone)
+do
+  local seen = {}
+  vim.ui.input({
+    prompt = "AutoTag: ",
+    default = "",
+    on_change = function(_, _, cur) seen[#seen + 1] = cur end,
+  }, function() end)
+  local ib = vim.api.nvim_get_current_buf()
+  local iw = vim.api.nvim_get_current_win()
+  vim.api.nvim_buf_set_lines(ib, 0, 1, false, { ":" })
+  -- Call the registered TextChangedI autocmd callback directly in headless Normal mode? Simulate mode check via callback guard
+  local aus = vim.api.nvim_get_autocmds({ group = "InkstoneUiInputChange_" .. ib, event = "TextChangedI" })
+  local done_aus = vim.api.nvim_get_autocmds({ group = "InkstoneUiInputChange_" .. ib, event = "CompleteDone" })
+  check(#aus == 1 and #done_aus == 1, "vim.ui.input registered TextChangedI and CompleteDone for on_change (#20 #F4)")
+  pcall(vim.api.nvim_win_close, iw, true)
+  vim.wait(40, function() return false end)
+end
 
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")

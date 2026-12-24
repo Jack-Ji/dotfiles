@@ -955,10 +955,12 @@ function M.attach_panel_scroll(buf)
   vim.keymap.set("n", "<C-u>", function() M.page_scroll(0, -1, true, vim.v.count1) end, o)
 end
 
---- Attach unified Normal-mode <M-j>/<M-k> scrolling for an associated preview/detail float (`#93`).
+--- Attach unified Normal-mode <M-j>/<M-k> scrolling (and optional <Esc> dismiss-first)
+--- for an associated preview/detail float (`#93`, `#95` #F1).
 ---@param buf integer
 ---@param get_preview_win fun(): integer|nil
-function M.attach_preview_scroll(buf, get_preview_win)
+---@param close_preview_fn fun()|nil
+function M.attach_preview_scroll(buf, get_preview_win, close_preview_fn)
   if not buf or not vim.api.nvim_buf_is_valid(buf) or type(get_preview_win) ~= "function" then
     return
   end
@@ -970,6 +972,25 @@ function M.attach_preview_scroll(buf, get_preview_win)
         M.page_scroll(pwin, sk[2], true)
       end
     end, o)
+  end
+  if type(close_preview_fn) == "function" then
+    for _, key in ipairs({ "<Esc>", "q" }) do
+      local prev = vim.api.nvim_buf_call(buf, function()
+        return vim.fn.maparg(key, "n", false, true)
+      end)
+      local fallback = (type(prev) == "table" and prev.buffer == 1 and type(prev.callback) == "function")
+        and prev.callback or nil
+      vim.keymap.set("n", key, function()
+        local pwin = get_preview_win()
+        if pwin and vim.api.nvim_win_is_valid(pwin) then
+          pcall(close_preview_fn)
+          return
+        end
+        if fallback then
+          pcall(fallback)
+        end
+      end, o)
+    end
   end
 end
 
@@ -1351,12 +1372,40 @@ local function install_ui_input()
       vim.keymap.set("n", "j", "gj", o)
       vim.keymap.set("n", "k", "gk", o)
     end
+    if type(opts.on_change) == "function" then
+      local last_done_tick = -1
+      local ch_grp = vim.api.nvim_create_augroup("InkstoneUiInputChange_" .. buf, { clear = true })
+      vim.api.nvim_create_autocmd("CompleteDone", {
+        group = ch_grp,
+        buffer = buf,
+        callback = function()
+          if vim.api.nvim_buf_is_valid(buf) then
+            last_done_tick = vim.b[buf].changedtick or -1
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd("TextChangedI", {
+        group = ch_grp,
+        buffer = buf,
+        callback = function()
+          if finished or not vim.api.nvim_buf_is_valid(buf) then return end
+          if vim.fn.mode(1):sub(1, 1) ~= "i" then return end
+          local tick = vim.b[buf].changedtick or 0
+          if tick == last_done_tick then return end
+          local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+          pcall(opts.on_change, buf, win, cur)
+        end,
+      })
+    end
     vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set({ "i", "n" }, "<CR>", function()
       if vim.fn.pumvisible() == 1 then
-        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-y>", true, false, true), "n", false)
-        return
+        local ci = vim.fn.complete_info({ "selected" })
+        if type(ci) == "table" and (ci.selected or -1) >= 0 then
+          vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-y>", true, false, true), "n", false)
+          return
+        end
       end
       local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
       local text = want_wrap and vim.trim(table.concat(raw_lines, " ")) or (raw_lines[1] or "")

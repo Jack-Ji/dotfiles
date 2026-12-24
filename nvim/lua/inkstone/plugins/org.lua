@@ -33,6 +33,7 @@ local org_ai_session = { cwd = nil, sid = nil }
 local archive_undo_stack = {}
 local hint_timer = nil
 local hint_shown = false
+local attach_token = tostring(vim.uv.hrtime())
 
 local MAX_CLOCK_ENTRIES = 500
 local MAX_ARCHIVE_UNDO = 20
@@ -1243,64 +1244,71 @@ end
 -- ---------------------------------------------------------------------------
 -- Multi-Color Agenda Dashboard
 -- ---------------------------------------------------------------------------
---- Match Agenda filter tokens (`#20` #F3):
---- - Space-separated `:tag` tokens are ORed (`:work :urgent` => work OR urgent).
---- - Comma- or colon-separated tags inside a token are ANDed (`:work,:urgent`,
----   `:work, :urgent`, `:work,urgent`, `:work:urgent` => work AND urgent).
---- - Plain keywords are ANDed alongside any tag clauses.
+--- Match Agenda filter tokens (`#20` #F5 — unified OR/AND for keywords and tags):
+--- - Space-separated clauses are ORed (`a b`, `:work :urgent`, `:work deploy`).
+--- - Comma-separated terms inside a clause (`,` / `，`, optional spaces around comma)
+---   are ANDed (`a,b`, `:work,:urgent`, `:work,deploy`, `deploy,:work`).
+--- - Terms starting with `:` match tags strictly (`:t1:t2` also ANDed); plain terms match full text.
 local function matches_agenda_filter(filter_q, hay, tags)
   local fq = vim.trim(filter_q or ""):lower():gsub("，", ","):gsub("%s*,%s*", ",")
   if fq == "" then
     return true
   end
   local hay_l = (hay or ""):lower()
-  local tag_clauses = {}
-  local kw_terms = {}
-  for tok in fq:gmatch("%S+") do
-    if tok:sub(1, 1) == ":" then
-      local clause = {}
-      for want in tok:gmatch("[^,:]+") do
-        if want ~= "" then
-          clause[#clause + 1] = want
+  local has_any_clause = false
+
+  for clause_str in fq:gmatch("%S+") do
+    local terms = {}
+    for term in clause_str:gmatch("[^,]+") do
+      if term ~= "" then
+        if term:sub(1, 1) == ":" then
+          local tag_wants = {}
+          for w in term:gmatch("[^:]+") do
+            if w ~= "" then
+              tag_wants[#tag_wants + 1] = w
+            end
+          end
+          if #tag_wants > 0 then
+            terms[#terms + 1] = { kind = "tag", wants = tag_wants }
+          end
+        else
+          terms[#terms + 1] = { kind = "kw", word = term }
         end
       end
-      if #clause > 0 then
-        tag_clauses[#tag_clauses + 1] = clause
-      end
-    else
-      kw_terms[#kw_terms + 1] = tok
     end
-  end
-
-  for _, kw in ipairs(kw_terms) do
-    if not hay_l:find(kw, 1, true) then
-      return false
-    end
-  end
-
-  if #tag_clauses == 0 then
-    return true
-  end
-  for _, clause in ipairs(tag_clauses) do
-    local all_ok = true
-    for _, want in ipairs(clause) do
-      local found = false
-      for _, tg in ipairs(tags or {}) do
-        if tostring(tg):lower():find(want, 1, true) then
-          found = true
+    if #terms > 0 then
+      has_any_clause = true
+      local clause_ok = true
+      for _, tm in ipairs(terms) do
+        if tm.kind == "tag" then
+          for _, w in ipairs(tm.wants) do
+            local found = false
+            for _, tg in ipairs(tags or {}) do
+              if tostring(tg):lower():find(w, 1, true) then
+                found = true
+                break
+              end
+            end
+            if not found then
+              clause_ok = false
+              break
+            end
+          end
+        else
+          if not hay_l:find(tm.word, 1, true) then
+            clause_ok = false
+          end
+        end
+        if not clause_ok then
           break
         end
       end
-      if not found then
-        all_ok = false
-        break
+      if clause_ok then
+        return true
       end
     end
-    if all_ok then
-      return true
-    end
   end
-  return false
+  return not has_any_clause
 end
 
 local function collect_agenda_items(bufnr, scope, filter_q)
@@ -2055,7 +2063,7 @@ function M.open_agenda(opts)
   end, o)
   local ok_ui_ps, ui_ps = pcall(require, "inkstone.plugins.ui")
   if ok_ui_ps and type(ui_ps.attach_preview_scroll) == "function" then
-    ui_ps.attach_preview_scroll(buf, function() return agenda_state.preview_win end)
+    ui_ps.attach_preview_scroll(buf, function() return agenda_state.preview_win end, close_agenda_preview)
   end
   vim.keymap.set("n", "I", function()
     local row = vim.api.nvim_win_get_cursor(win)[1]
@@ -2238,56 +2246,55 @@ function M.open_agenda(opts)
     refresh_agenda()
   end, o)
   vim.keymap.set("n", "/", function()
-    local tag_idx = 0
-    local tag_prefix = nil
-    local tag_cands = {}
-    vim.ui.input({
-      prompt = "Agenda filter (:t1 :t2=OR, :t1,:t2=AND, <Tab> 补全): ",
-      default = agenda_state.filter,
-      on_tab = function(inp_buf, inp_win, cur)
-        local col = math.min(#cur, (inp_win and vim.api.nvim_win_is_valid(inp_win)) and vim.api.nvim_win_get_cursor(inp_win)[2] or #cur)
-        local left = cur:sub(1, col)
-        local right = cur:sub(col + 1)
-        local pref = left:match(":([%w_%-]*)$")
-        local delim = ":"
-        if pref == nil then
-          pref = left:match(":[%w_%-,:]*[,，]([%w_%-]*)$")
-          delim = ","
-        end
-        if pref == nil then return end
-        local before = left:sub(1, #left - #pref - #delim)
-        local used = {}
-        for t in before:gmatch("[:,，]([%w_%-]+)") do
-          used[t:lower()] = true
-        end
-        local matches = {}
-        local matches_unused = {}
-        local lp = pref:lower()
-        for _, tg in ipairs(M.collect_all_tags(0)) do
-          local tl = tg:lower()
-          if lp == "" or tl:sub(1, #lp) == lp then
-            matches[#matches + 1] = tg
-            if not used[tl] then
-              matches_unused[#matches_unused + 1] = tg
-            end
+    local function complete_agenda_tags(inp_buf, inp_win, cur, is_auto)
+      local col = math.min(#cur, (inp_win and vim.api.nvim_win_is_valid(inp_win)) and vim.api.nvim_win_get_cursor(inp_win)[2] or #cur)
+      local left = cur:sub(1, col)
+      local right = cur:sub(col + 1)
+      local pref = left:match(":([%w_%-]*)$")
+      local delim = ":"
+      if pref == nil then return end
+      local before = left:sub(1, #left - #pref - #delim)
+      local used = {}
+      for t in before:gmatch(":([%w_%-]+)") do
+        used[t:lower()] = true
+      end
+      local matches = {}
+      local matches_unused = {}
+      local lp = pref:lower()
+      for _, tg in ipairs(M.collect_all_tags(0)) do
+        local tl = tg:lower()
+        if lp == "" or tl:sub(1, #lp) == lp then
+          matches[#matches + 1] = tg
+          if not used[tl] then
+            matches_unused[#matches_unused + 1] = tg
           end
         end
-        local cands = #matches_unused > 0 and matches_unused or matches
-        if #cands == 0 then return end
-        if #cands == 1 then
-          local new_left = before .. delim .. cands[1]
-          local next_line = new_left .. right
-          vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
-          pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #new_left })
-          return
-        end
-        -- `#20`: Show selectable completion popup menu when multiple tags match.
-        local pitems = {}
-        for _, tg in ipairs(cands) do
-          pitems[#pitems + 1] = { word = tg, abbr = delim .. tg, kind = "[Tag]" }
-        end
-        local start_col = #left - #pref + 1
-        pcall(vim.fn.complete, start_col, pitems)
+      end
+      local cands = #matches_unused > 0 and matches_unused or matches
+      if #cands == 0 then return end
+      if not is_auto and #cands == 1 then
+        local new_left = before .. delim .. cands[1]
+        local next_line = new_left .. right
+        vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
+        pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #new_left })
+        return
+      end
+      -- `#20` (#F4): Show selectable completion popup menu (auto on `:`/`,`, or on <Tab>).
+      local pitems = {}
+      for _, tg in ipairs(cands) do
+        pitems[#pitems + 1] = { word = tg, abbr = delim .. tg, kind = "[Tag]" }
+      end
+      local start_col = #left - #pref + 1
+      pcall(vim.fn.complete, start_col, pitems)
+    end
+    vim.ui.input({
+      prompt = "Agenda filter (空格=OR · 逗号=AND · :标签自动补全): ",
+      default = agenda_state.filter,
+      on_tab = function(inp_buf, inp_win, cur)
+        complete_agenda_tags(inp_buf, inp_win, cur, false)
+      end,
+      on_change = function(inp_buf, inp_win, cur)
+        complete_agenda_tags(inp_buf, inp_win, cur, true)
       end,
     }, function(val)
       if val ~= nil then
@@ -3176,6 +3183,7 @@ local function attach_markdown_buffer(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "" then
     return
   end
+  vim.b[bufnr].inkstone_org_attach_token = attach_token
   -- Configure folding for markdown notes cleanly (open by default).
   local win = vim.api.nvim_get_current_win()
   if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
@@ -3372,21 +3380,39 @@ local function attach_markdown_buffer(bufnr)
   end, o)
   vim.keymap.set("i", "<CR>", function()
     if vim.fn.pumvisible() == 1 then
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-y>", true, false, true), "n", false)
-      return
+      local ci = vim.fn.complete_info({ "selected" })
+      if type(ci) == "table" and (ci.selected or -1) >= 0 then
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-y>", true, false, true), "n", false)
+        return
+      end
     end
     local pos = vim.api.nvim_win_get_cursor(0)
     local cur = vim.api.nvim_buf_get_lines(bufnr, pos[1] - 1, pos[1], false)[1] or ""
     local nxt = vim.api.nvim_buf_get_lines(bufnr, pos[1], pos[1] + 1, false)[1] or ""
+    local is_tbl = org_parser.is_table_line(cur)
     local tpl = org_parser.smart_newline_template(cur)
-    if tpl and tpl ~= "" and pos[2] >= #cur then
+    -- `#97`: Inside a table row, Insert <CR> from ANY column atomically appends a new aligned row below.
+    if tpl and tpl ~= "" and (is_tbl or pos[2] >= #cur) then
       local insert_at = pos[1]
-      if org_parser.is_table_line(cur) and org_parser.is_table_sep_line(nxt) then
+      if is_tbl and org_parser.is_table_sep_line(nxt) then
         insert_at = pos[1] + 1
       end
-      vim.api.nvim_buf_set_lines(bufnr, insert_at, insert_at, false, { tpl })
-      local c = org_parser.is_table_line(tpl) and 2 or #tpl
-      pcall(vim.api.nvim_win_set_cursor, 0, { insert_at + 1, c })
+      if is_tbl then
+        local indent = (cur:match("^(%s*)") or "")
+        local all_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+        table.insert(all_lines, insert_at + 1, indent .. tpl)
+        local ts, te, tfmt = org_parser.format_table(all_lines, insert_at + 1)
+        if ts and te and tfmt then
+          -- `all_lines` has 1 newly inserted row, so original buffer spans [ts-1, te-1) (half-open).
+          vim.api.nvim_buf_set_lines(bufnr, ts - 1, te - 1, false, tfmt)
+        else
+          vim.api.nvim_buf_set_lines(bufnr, insert_at, insert_at, false, { indent .. tpl })
+        end
+        pcall(vim.api.nvim_win_set_cursor, 0, { insert_at + 1, #indent + 2 })
+      else
+        vim.api.nvim_buf_set_lines(bufnr, insert_at, insert_at, false, { tpl })
+        pcall(vim.api.nvim_win_set_cursor, 0, { insert_at + 1, #tpl })
+      end
     else
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "n", false)
     end
@@ -3428,23 +3454,33 @@ function M.setup()
       attach_markdown_buffer(ev.buf)
     end,
   })
-  -- `#12`: Re-apply foldexpr when switching/splitting into an already-loaded markdown buffer.
+  -- `#12` / `#97`: Re-apply foldexpr and re-attach keymaps after :InkstoneReload or buffer switches.
   vim.api.nvim_create_autocmd("BufWinEnter", {
     group = group,
     callback = function(ev)
       if vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].filetype == "markdown" and vim.bo[ev.buf].buftype == "" then
-        local win = vim.api.nvim_get_current_win()
-        if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == ev.buf then
-          if vim.wo[win].foldmethod ~= "expr" then
-            vim.wo[win].foldmethod = "expr"
-            vim.wo[win].foldexpr = "v:lua.require('inkstone.plugins.org')._foldexpr(v:lnum)"
-            vim.wo[win].foldenable = true
-            vim.wo[win].foldlevel = fold_overview_level
+        if vim.b[ev.buf].inkstone_org_attach_token ~= attach_token then
+          attach_markdown_buffer(ev.buf)
+        else
+          local win = vim.api.nvim_get_current_win()
+          if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == ev.buf then
+            if vim.wo[win].foldmethod ~= "expr" then
+              vim.wo[win].foldmethod = "expr"
+              vim.wo[win].foldexpr = "v:lua.require('inkstone.plugins.org')._foldexpr(v:lnum)"
+              vim.wo[win].foldenable = true
+              vim.wo[win].foldlevel = fold_overview_level
+            end
           end
         end
       end
     end,
   })
+  -- Immediately re-attach already-loaded markdown buffers so :InkstoneReload updates live notes.
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].filetype == "markdown" and vim.bo[b].buftype == "" then
+      attach_markdown_buffer(b)
+    end
+  end
   vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave" }, {
     group = group,
     callback = function(ev)

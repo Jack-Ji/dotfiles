@@ -3280,6 +3280,7 @@ panel_status_hints = function()
   if preview_open then
     for i, h in ipairs(hints) do
       if h[1] == "K" then
+        hints[i] = { "K/q/<Esc>", "关详情" }
         table.insert(hints, i + 1, { "<M-j>/<M-k>", "滚详情" })
         break
       end
@@ -3391,9 +3392,6 @@ local function show_preview_for_cursor(force, popts)
     if has_res then
       add_p("处理说明: " .. it.resolution, "DiagnosticOk", #"处理说明:")
     end
-  end
-  if it.status == "review" and has_res then
-    add_p("（按 x / <CR> 确认归档 · 按 f 提出修改意见）", "InkstoneFeedbackMuted")
   end
 
   local max_w = math.min(math.max(40, win_w - 4), math.max(40, vim.o.columns - 10))
@@ -3643,7 +3641,7 @@ function M.open_panel()
   panel.buf = buf
   panel.win = win
   if type(ui.attach_preview_scroll) == "function" then
-    ui.attach_preview_scroll(buf, function() return panel.preview_win end)
+    ui.attach_preview_scroll(buf, function() return panel.preview_win end, close_preview)
   end
   apply_panel_highlights(buf, hls)
   start_panel_watcher()
