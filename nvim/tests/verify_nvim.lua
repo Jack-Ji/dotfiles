@@ -645,7 +645,7 @@ end
 -- Neovim 0.13 native options, LSP config, highlights, and TextPutPost autocmd
 assert_ok(vim.o.winborder == "rounded", "winborder == 'rounded' (got " .. tostring(vim.o.winborder) .. ")")
 assert_ok(vim.o.pumborder == "rounded", "pumborder == 'rounded' (got " .. tostring(vim.o.pumborder) .. ")")
-assert_ok(vim.o.scrolloffpad >= 1, "scrolloffpad >= 1 (got " .. tostring(vim.o.scrolloffpad) .. ")")
+assert_ok(vim.o.scrolloffpad == 0, "scrolloffpad == 0 so EOF/terminal/panels stay bottom-anchored (got " .. tostring(vim.o.scrolloffpad) .. ")")
 local co = vim.opt.completeopt:get()
 assert_ok(vim.tbl_contains(co, "fuzzy") and vim.tbl_contains(co, "popup"),
   "completeopt includes fuzzy and popup")

@@ -127,7 +127,7 @@ nvim/
 | LSP 补全 | 原生 `vim.lsp.completion.enable(..., { autotrigger = true, convert = ... })` + `completeopt`（`fuzzy`/`popup`），保留路径与 buffer 词回退 |
 | LSP 增强能力 | 按服务端支持自动启用 `inlay_hint`、`codelens`（含 `grx`）、`document_color`、`linked_editing_range` 与非 Markdown 文件的 `vim.lsp.foldexpr()` / `foldtext()` |
 | 诊断跳转 | `vim.diagnostic.jump({ count = dir })` + `vim.diagnostic.config({ jump = { on_jump = ... } })` |
-| 浮窗与菜单样式 | 全局 `winborder = "rounded"`、`pumborder = "rounded"`、`pummaxwidth = 60`、`scrolloffpad = 1` 与 `diffopt`（`linematch:40`、`indent-heuristic`、`inline:char`）；无框浮窗（遮罩/滚动条/光标残影）显式设置 `border = "none"` |
+| 浮窗与菜单样式 | 全局 `winborder = "rounded"`、`pumborder = "rounded"`、`pummaxwidth = 60` 与 `diffopt`（`linematch:40`、`indent-heuristic`、`inline:char`）；无框浮窗（遮罩/滚动条/光标残影）显式设置 `border = "none"` |
 | 操作高亮与事件 | `TextYankPost` + `TextPutPost` 调用 `vim.hl.hl_op()`；外部变更依赖 0.13 原生文件监听 `autoread`（精简为 `FocusGained`/`TermLeave`） |
 | 常用现代化 API | `vim.text.diff`、`vim.uri.to_fname`、`vim.api.nvim_win_resize`、`vim.api.nvim_ui_send`、`jobstart(..., { term = true })`、统一 `ui.add_hl()` extmark 高亮（替代 `nvim_buf_add_highlight`） |
 | 遥测错误采集 | `telemetry._extract_message_errors()` 同步兼容传统 `Error detected while processing` / `Error executing` 与 0.12/0.13 精简前缀 `Error in` / `Lua:` |
