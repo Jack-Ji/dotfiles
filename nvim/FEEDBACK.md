@@ -2,19 +2,10 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 20:52:00
-- **累计会话**：59 次（上次 AI 分析：2026-12-24 20:01:59）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 1｜已修复 135｜暂不处理 0
+- **更新时间**：2026-12-24 23:08:11
+- **累计会话**：60 次（上次 AI 分析：2026-12-24 23:08:11）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 138｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
-
-## 待确认验收
-
-- [?] `#102` [2026-12-24 19:53:51] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: 当dev/chat会话结束并产生了回复且相应窗口未打开时，在状态栏给出给出较为醒目的通知
-  - **处理说明**：`colors/inkstone.lua` 新增高对比琥珀色高亮组 `InkstoneAiNotify`；`ai_chat.lua` 在隐藏状态下收到非取消/非错误/非空回复时置位未读标记，打开窗口自动清除；`agent_term.lua` 用 `attach_gen` 支持热重载重挂 `on_lines`，基于内容签名对比 + 空闲防抖（默认 `1200ms`，退出时立即检测）在抽屉隐藏产生新输出时置位未读标记，重开或聚焦自动清除；`statusline.lua` 纯内存渲染 `! Dev新回复` / `! Chat新回复` / `! Dev / Chat新回复`（同时覆盖常规编辑区与上下文面板）。
-  - **追问** [x] #F1 [2026-12-24 20:37:53] 当chat和dev会话在运行时，应该在状态栏分别给出运行动画
-    - **处理** [2026-12-24 20:42:00]：`colors/inkstone.lua` 新增 `InkstoneDevBusy` 与 `InkstoneChatBusy` 高亮组；`statusline.lua` 维护纯内存 120ms 动画定时器（按相位错开分别为 `Dev` / `Chat` 渲染独立 spinner，常规编辑区与上下文面板同步展示，对应通道运行中时不与新回复角标重复，热重载及退出时自动清理定时器）；`ai_chat.lua` 导出 `is_busy()` 并在 `ai.lua` 避免重复显示 `ACP:working`；`agent_term.lua` 导出 `is_busy()`，后台/失焦输出与 `send_text` 自动点亮 `Dev` 动画，前台聚焦时仅对多行/突发输出触发以免单字符敲击闪烁，隐藏时保持动画直至空闲转为 `! Dev新回复`。
-  - **追问** [?] #F2 [2026-12-24 20:48:43] chat和dev都有新回复提示时，字体排版有点问题，第二个星号和后面的字好像挤到一起了；另外请添加闪烁效果以增加提醒的醒目性
-    - **处理** [2026-12-24 20:52:00]：`statusline.lua` 移除易发生东亚歧义宽重叠的 `★`/`·` 符号，统一改为纯 ASCII `!` 前缀与 ` / ` 分隔（`! Dev新回复` / `! Chat新回复` / `! Dev / Chat新回复`）并在相邻角标间插入空格；`colors/inkstone.lua` 新增 `InkstoneAiNotifyDim` 高亮组，`statusline.lua` 通过纯内存定时器在 `InkstoneAiNotify` / `InkstoneAiNotifyDim` 间以 `600ms`（可通过 `vim.g.inkstone_notify_blink_ms` 调整）轻柔闪烁，读取后立即停止。
 
 ## 待处理 Bug
 
@@ -31,14 +22,24 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 ## 关键使用指标摘要
 
 - **启动耗时**：平均 `40ms` / 峰值 `54ms`（采样 20 次）
-- **AI 调用**：analyze=15 · review=0 · chat=11 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13320ms` / 峰值 `47461ms`）
+- **AI 调用**：analyze=15 · review=0 · chat=14 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13006ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=51 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng`×7、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`ui`×35、`core`×30、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
-- **高频功能使用**：`ai_chat`×44、`ai_list`×8
+- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x7)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)、`<Space>:` (x2)、`<Space><Space>` (x2)、`<Space>ag` (x2)、`<Space>ao` (x2)、`<Space>f` (x2)
+- **模块错误分布**：`ui` (x35)、`core` (x30)、`ai` (x4)、`git` (x3)、`lsp` (x3)、`cursor` (x2)
+- **高频功能使用**：`ai_chat` (x52)、`ai_list` (x8)
 
 ## 已处理 / 暂不处理归档
+
+### [x] #45 [P1] `telemetry` E73 标签栈为空被误记为 core 错误并污染计数
+- **依据**：recent_events 最新事件(ts=1798115279)出现 module=core 的 "E73: Tag stack empty" 共 count=9 次；module_errors.core 累计达 30（高于自动诊断阈值 error_threshold=3）
+- **原因分析**：nvim/lua/inkstone/plugins/telemetry.lua:4000-4012 的 BENIGN_VIM_ERRMSG_CODES 仅过滤了 E20/E21/E31/E37/E42/E353/E384/E385/E444/E486，未包含 E73 (Tag stack empty)。用户在空标签栈下按 <C-t>（keymaps.lua:192 映射为 <C-t>zz）时，Neovim 会向 :messages 输出 E73，经 _extract_message_errors() / _is_benign_vim_errmsg() 后未被跳过，且 infer_module() 将其归类为 core 错误；同时 seen_msg_errors 仅驻留内存，跨会话重启会清零，导致不同会话中...
+- **建议方案**：1) 在 telemetry.lua 的 BENIGN_VIM_ERRMSG_CODES 中补充 E73 = true（Tag stack empty），并视情况一并评估标签栈边界类无害导航提示（如 E555/E556/E426/E433）；2) 在回归测试中增加 E73 经 _is_benign_vim_errmsg() 与 _extract_message_errors() 被正确过滤的断言。
+- **处理说明**：`telemetry.lua` 在 `BENIGN_VIM_ERRMSG_CODES` 中补充 `E73`/`E426`/`E433`/`E555`/`E556` 过滤无害标签栈与跳转提示；同时新增 `pending_review_count()` 与持久化 `FEEDBACK.md` 文件监听，配合 `colors/inkstone.lua` 与 `statusline.lua` 在存在 `[?]` 待确认项时以 `? 待确认:N` 高亮闪烁提醒直至全部确认；已在 `verify_telemetry.lua` 补齐断言。
+- **历史记录**：
+  - [2026-12-24 22:42:46] 提出: E73 标签栈为空被误记为 core 错误并污染计数
+  - [2026-12-24 22:42:46] 修复: `telemetry.lua` 在 `BENIGN_VIM_ERRMSG_CODES` 中补充 `E73`/`E426`/`E433`/`E555`/`E556` 过滤无害标签栈与跳转提示；同时新增 `pending_review_count()` 与持久化 `FEEDBACK.md` 文件监听，配合 `colors/inkstone.lua` 与 `statusline.lua` 在存在 `[?]` 待确认项时以 `? 待确认:N` 高亮闪烁提醒直至全部确认；已在 `verify_telemetry.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 23:07:42
 
 ### [x] #20 [P2] `org` Agenda 过滤框不支持冒号前缀标签 Tab 补全
 - **依据**：Note #29 followup: 'agenda中/通过冒号输入tag时，tab键不能进行自动补全'
@@ -474,6 +475,16 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#104` [2026-12-24 20:59:24] (`done`, 更新于 2026-12-24 22:41:05, `ft=inkstone_help`): ai: chat多会话面板列出多个会话时没有注意列对齐，如果会话名称过长可以省略多余字符（最多显示10个字符）
+  - **处理说明**：`ai_chat.lua` 新增 `fit_chars()`（清理控制空白、超 30 字符截断为前 27 字符 + 纯 ASCII `...`，避免东亚歧义宽 `…` 错位，同时放宽会话标题存储上限至 40 字符）与 `pad_display()` 按 `strdisplaywidth` 动态计算各列宽度对齐，`●` 后增加双空格防止歧义宽贴紧 `#id`，弹窗宽度按最长行动态自适应（`68..132` 列）、分隔线宽度同步匹配；`telemetry.lua` 将 `Unmatched <Space>:` 与 Markdown 摘要中的 `×` 统一改为纯 ASCII ` (xN)` 并分项高亮；在 `verify_agy.lua`、`verify_telemetry.lua` 补齐断言。
+  - **历史** [2026-12-24 20:59:24] 提出: ai: chat多会话面板列出多个会话时没有注意列对齐，如果会话名称过长可以省略多余字符（最多显示10个字符）
+  - **历史** [2026-12-24 20:59:24] 修复: `ai_chat.lua` 新增 `fit_chars()`（清理控制空白、超 20 字符截断为前 17 字符 + 纯 ASCII `...`，避免东亚歧义宽 `…` 错位，同时放宽会话标题存储上限至 40 字符）与 `pad_display()` 按 `strdisplaywidth` 动态计算各列宽度对齐，`●` 后增加双空格防止歧义宽贴紧 `#id`，弹窗最大宽度放宽至 116、分隔线宽度随窗体自适应；`telemetry.lua` 将 `Unmatched <Space>:` 与 Markdown 摘要中的 `×` 统一改为纯 ASCII ` (xN)` 并分项高亮；在 `verify_agy.lua`、`verify_telemetry.lua` 补齐断言。
+- [x] `#102` [2026-12-24 19:53:51] (`done`, 更新于 2026-12-24 20:59:10, `ft=inkstone_help`): ai: 当dev/chat会话结束并产生了回复且相应窗口未打开时，在状态栏给出给出较为醒目的通知
+  - **处理说明**：`colors/inkstone.lua` 新增高对比琥珀色高亮组 `InkstoneAiNotify`；`ai_chat.lua` 在隐藏状态下收到非取消/非错误/非空回复时置位未读标记，打开窗口自动清除；`agent_term.lua` 用 `attach_gen` 支持热重载重挂 `on_lines`，基于内容签名对比 + 空闲防抖（默认 `1200ms`，退出时立即检测）在抽屉隐藏产生新输出时置位未读标记，重开或聚焦自动清除；`statusline.lua` 纯内存渲染 `! Dev新回复` / `! Chat新回复` / `! Dev / Chat新回复`（同时覆盖常规编辑区与上下文面板）。
+  - **追问** [x] #F1 [2026-12-24 20:37:53] 当chat和dev会话在运行时，应该在状态栏分别给出运行动画
+    - **处理** [2026-12-24 20:42:00]：`colors/inkstone.lua` 新增 `InkstoneDevBusy` 与 `InkstoneChatBusy` 高亮组；`statusline.lua` 维护纯内存 120ms 动画定时器（按相位错开分别为 `Dev` / `Chat` 渲染独立 spinner，常规编辑区与上下文面板同步展示，对应通道运行中时不与新回复角标重复，热重载及退出时自动清理定时器）；`ai_chat.lua` 导出 `is_busy()` 并在 `ai.lua` 避免重复显示 `ACP:working`；`agent_term.lua` 导出 `is_busy()`，后台/失焦输出与 `send_text` 自动点亮 `Dev` 动画，前台聚焦时仅对多行/突发输出触发以免单字符敲击闪烁，隐藏时保持动画直至空闲转为 `! Dev新回复`。
+  - **追问** [x] #F2 [2026-12-24 20:48:43] chat和dev都有新回复提示时，字体排版有点问题，第二个星号和后面的字好像挤到一起了；另外请添加闪烁效果以增加提醒的醒目性
+    - **处理** [2026-12-24 20:52:00]：`statusline.lua` 移除易发生东亚歧义宽重叠的 `★`/`·` 符号，统一改为纯 ASCII `!` 前缀与 ` / ` 分隔（`! Dev新回复` / `! Chat新回复` / `! Dev / Chat新回复`）并在相邻角标间插入空格；`colors/inkstone.lua` 新增 `InkstoneAiNotifyDim` 高亮组，`statusline.lua` 通过纯内存定时器在 `InkstoneAiNotify` / `InkstoneAiNotifyDim` 间以 `600ms`（可通过 `vim.g.inkstone_notify_blink_ms` 调整）轻柔闪烁，读取后立即停止。
 - [x] `#101` [2026-12-24 19:50:08] (`done`, 更新于 2026-12-24 20:44:54, `ft=inkstone_help`): org: 当光标位于表格中且处于normal模式时，tab按键会移往下一个cell，哪怕位于最后一列
   - **处理说明**：`org_parser.table_cell_step()` 新增 `opts.extend_col`（默认 `true` 保留 Insert `<Tab>` 新增列）；`org.lua` Normal 模式 `<Tab>`/`<S-Tab>` 传 `{ extend_col = false }`，位于最后一列时自动跳过分隔行并换行至下一行首格（末行循环至表头首格），不新增列。
   - **追问** [x] #F1 [2026-12-24 19:56:44] 同理，normal模式下ret按键会移往下一行的首个cell

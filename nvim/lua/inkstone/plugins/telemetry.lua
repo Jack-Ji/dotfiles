@@ -57,8 +57,32 @@ local panel = {
   spinner_line_idx = nil,
 } -- rows: row_idx (1-based) -> { kind = "insight"|"note", item = tbl }
 local last_md_sig = nil
+-- Clean up any prior persistent FEEDBACK.md watcher handles across :InkstoneReload.
+if _G._inkstone_telemetry_fs_timer and not _G._inkstone_telemetry_fs_timer:is_closing() then
+  pcall(function()
+    _G._inkstone_telemetry_fs_timer:stop()
+    _G._inkstone_telemetry_fs_timer:close()
+  end)
+end
+if _G._inkstone_telemetry_fs_watcher and not _G._inkstone_telemetry_fs_watcher:is_closing() then
+  pcall(function()
+    _G._inkstone_telemetry_fs_watcher:stop()
+    _G._inkstone_telemetry_fs_watcher:close()
+  end)
+end
+_G._inkstone_telemetry_fs_timer = nil
+_G._inkstone_telemetry_fs_watcher = nil
+
 local panel_watcher = nil
 local panel_watch_timer = nil
+local panel_watcher_path = nil
+
+local function notify_statusline_review()
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
+  end
+end
 local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 local analyze_spinner_timer = nil
 local analyze_spinner_idx = 1
@@ -381,6 +405,7 @@ function M.load(opts)
     M.sync_from_markdown({ force = true, normalize = false })
   end
 
+  notify_statusline_review()
   return state
 end
 
@@ -1560,7 +1585,7 @@ function M.export_markdown(path_override)
   if #top_leaders > 0 then
     local parts = {}
     for _, e in ipairs(top_leaders) do
-      parts[#parts + 1] = string.format("`%s`×%d", e.key, e.val)
+      parts[#parts + 1] = string.format("`%s` (x%d)", e.key, e.val)
     end
     lines[#lines + 1] = "- **高频未匹配 `<Space>` 组合**：" .. table.concat(parts, "、")
   end
@@ -1569,7 +1594,7 @@ function M.export_markdown(path_override)
   if #top_errs > 0 then
     local parts = {}
     for _, e in ipairs(top_errs) do
-      parts[#parts + 1] = string.format("`%s`×%d", e.key, e.val)
+      parts[#parts + 1] = string.format("`%s` (x%d)", e.key, e.val)
     end
     lines[#lines + 1] = "- **模块错误分布**：" .. table.concat(parts, "、")
   end
@@ -1578,7 +1603,7 @@ function M.export_markdown(path_override)
   if #top_feats > 0 then
     local parts = {}
     for _, e in ipairs(top_feats) do
-      parts[#parts + 1] = string.format("`%s`×%d", e.key, e.val)
+      parts[#parts + 1] = string.format("`%s` (x%d)", e.key, e.val)
     end
     lines[#lines + 1] = "- **高频功能使用**：" .. table.concat(parts, "、")
   end
@@ -1637,6 +1662,7 @@ function M.export_markdown(path_override)
       end
     end
   end
+  notify_statusline_review()
   return ok, target
 end
 
@@ -2107,7 +2133,30 @@ function M.sync_from_markdown(opts)
   if parsed.had_bare_items and opts.normalize ~= false then
     M.export_markdown(path)
   end
+  notify_statusline_review()
   return true
+end
+
+function M.pending_review_count()
+  if not loaded or not state or not is_active_env() then
+    return 0
+  end
+  local count = 0
+  local covered = {}
+  for _, it in ipairs(state.insights or {}) do
+    if it.status == "review" then
+      count = count + 1
+      for _, nid in ipairs(normalize_note_ids(it.related_note_ids)) do
+        covered[nid] = true
+      end
+    end
+  end
+  for _, n in ipairs(state.notes or {}) do
+    if n.status == "review" and not covered[n.id] then
+      count = count + 1
+    end
+  end
+  return count
 end
 
 local function stop_panel_watcher()
@@ -2125,11 +2174,22 @@ local function stop_panel_watcher()
     end)
     panel_watcher = nil
   end
+  panel_watcher_path = nil
+  _G._inkstone_telemetry_fs_timer = nil
+  _G._inkstone_telemetry_fs_watcher = nil
 end
 
 local function start_panel_watcher()
-  stop_panel_watcher()
+  if not is_active_env() then
+    stop_panel_watcher()
+    return
+  end
   local path = feedback_path()
+  local norm_path = platform.path_key(path)
+  if panel_watcher and not panel_watcher:is_closing() and panel_watcher_path == norm_path then
+    return
+  end
+  stop_panel_watcher()
   local dir = vim.fn.fnamemodify(path, ":h")
   local base = vim.fn.fnamemodify(path, ":t")
   if vim.fn.isdirectory(dir) == 0 then
@@ -2154,19 +2214,20 @@ local function start_panel_watcher()
         end)
       end
       panel_watch_timer = vim.uv.new_timer()
-      panel_watch_timer:start(120, 0, vim.schedule_wrap(function()
+      _G._inkstone_telemetry_fs_timer = panel_watch_timer
+      panel_watch_timer:start(150, 0, vim.schedule_wrap(function()
         if panel_watch_timer then
           pcall(function()
             panel_watch_timer:stop()
             panel_watch_timer:close()
           end)
           panel_watch_timer = nil
+          _G._inkstone_telemetry_fs_timer = nil
         end
-        if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
-          stop_panel_watcher()
+        if leaving or not is_active_env() then
           return
         end
-        if M.sync_from_markdown() and refresh_panel then
+        if M.sync_from_markdown({ normalize = false }) and panel.win and vim.api.nvim_win_is_valid(panel.win) and refresh_panel then
           refresh_panel()
         end
       end))
@@ -2174,6 +2235,8 @@ local function start_panel_watcher()
   end)
   if ok then
     panel_watcher = w
+    panel_watcher_path = norm_path
+    _G._inkstone_telemetry_fs_watcher = w
   else
     pcall(function() w:close() end)
   end
@@ -3171,12 +3234,17 @@ local function build_panel_content()
   if #top_leaders > 0 then
     local parts = {}
     for _, e in ipairs(top_leaders) do
-      parts[#parts + 1] = e.key .. "×" .. e.val
+      parts[#parts + 1] = string.format("%s (x%d)", e.key, e.val)
     end
     local ml3 = "  Unmatched <Space>: " .. table.concat(parts, ", ")
     local mr3 = add_line(ml3)
-    hl_substr(mr3, ml3, "Unmatched <Space>:", "InkstoneFeedbackMenuDesc")
-    hl_substr(mr3, ml3, table.concat(parts, ", "), "WarningMsg")
+    local pos = hl_substr(mr3, ml3, "Unmatched <Space>:", "InkstoneFeedbackMenuDesc")
+    for _, e in ipairs(top_leaders) do
+      if e.key ~= "" then
+        pos = hl_substr(mr3, ml3, e.key, "WarningMsg", pos)
+      end
+      pos = hl_substr(mr3, ml3, string.format("(x%d)", e.val), "InkstoneFeedbackMuted", pos)
+    end
   end
 
   local recent_runtime = {}
@@ -3652,7 +3720,9 @@ function M.open_panel()
     group = wgrp,
     buffer = buf,
     callback = function()
-      stop_panel_watcher()
+      if not is_active_env() then
+        stop_panel_watcher()
+      end
       close_preview(true)
     end,
   })
@@ -3961,6 +4031,7 @@ function M.clear(reset_all)
   if refresh_panel then
     refresh_panel()
   end
+  notify_statusline_review()
 end
 
 local function install_notify_hook()
@@ -3999,11 +4070,16 @@ local BENIGN_VIM_ERRMSG_CODES = {
   E31 = true,  -- No such mapping
   E37 = true,  -- No write since last change
   E42 = true,  -- No Errors
+  E73 = true,  -- Tag stack empty
   E353 = true, -- Nothing in register
   E384 = true, -- Search hit TOP without match
   E385 = true, -- Search hit BOTTOM without match
+  E426 = true, -- Tag not found
+  E433 = true, -- No tags file
   E444 = true, -- Cannot close last window
   E486 = true, -- Pattern not found
+  E555 = true, -- At bottom of tag stack
+  E556 = true, -- At top of tag stack
 }
 
 function M._is_benign_vim_errmsg(msg)
@@ -4278,8 +4354,17 @@ function M.setup()
   M.load()
   install_notify_hook()
   start_msg_poll_timer()
+  start_panel_watcher()
+  notify_statusline_review()
 
   local group = vim.api.nvim_create_augroup("InkstoneTelemetry", { clear = true })
+  vim.api.nvim_create_autocmd("UIEnter", {
+    group = group,
+    callback = function()
+      start_panel_watcher()
+      notify_statusline_review()
+    end,
+  })
   vim.api.nvim_create_autocmd("VimEnter", {
     group = group,
     callback = function()
@@ -4287,6 +4372,8 @@ function M.setup()
         return
       end
       ensure_loaded()
+      start_panel_watcher()
+      notify_statusline_review()
       local ms = math.floor((vim.uv.hrtime() - load_start_hr) / 1e6 + 0.5)
       if ms >= 0 then
         cap_append(state.stats.startup_ms_samples, ms, MAX_STARTUP_SAMPLES)
@@ -4450,6 +4537,7 @@ M._reset_for_test = function()
   last_md_sig = nil
   events = {}
   state = empty_state()
+  notify_statusline_review()
   loaded = true
   dirty = false
 end

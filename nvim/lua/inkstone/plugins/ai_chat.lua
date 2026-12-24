@@ -156,6 +156,26 @@ local function fit_width(str, max_w)
   return vim.fn.strcharpart(str, 0, lo) .. "…"
 end
 
+local function fit_chars(str, max_chars)
+  str = tostring(str or ""):gsub("[\r\n\t]+", " ")
+  if vim.fn.strchars(str) <= max_chars then
+    return str
+  end
+  if max_chars <= 3 then
+    return vim.fn.strcharpart(str, 0, math.max(0, max_chars))
+  end
+  return vim.fn.strcharpart(str, 0, max_chars - 3) .. "..."
+end
+
+local function pad_display(str, target_w, right_align)
+  str = tostring(str or "")
+  local gap = math.max(0, target_w - vim.fn.strdisplaywidth(str))
+  if right_align then
+    return string.rep(" ", gap) .. str
+  end
+  return str .. string.rep(" ", gap)
+end
+
 local function make_session(cwd, ctx, model_id)
   local id = next_session_id
   next_session_id = next_session_id + 1
@@ -1136,7 +1156,7 @@ function M.fork_session(idx, cb)
   local forked = make_session(cwd, src.active_context, src.model_id)
   forked.model_custom = src.model_custom == true
   forked.rules_injected = src.rules_injected == true
-  forked.title = fit_width(src.title .. " (fork)", 28)
+  forked.title = fit_chars(src.title .. " (fork)", 40)
   forked.history = vim.deepcopy(src.history)
   forked.injected_special = vim.deepcopy(src.injected_special or {})
   for _, tag in ipairs(forked.injected_special) do
@@ -1241,7 +1261,7 @@ function M.import_remote_session(remote_item, cb)
         nsess.acp_sid = remote_item.id
         nsess.acp_attached = true
         nsess.rules_injected = true
-        nsess.title = fit_width(tostring(remote_item.title or remote_item.id), 28)
+        nsess.title = fit_chars(tostring(remote_item.title or remote_item.id), 40)
         nsess.history = replay
         sessions[#sessions + 1] = nsess
         active_idx = #sessions
@@ -1324,7 +1344,7 @@ function M.rename_session(session_id, new_title)
   end
   for _, s in ipairs(sessions) do
     if s.id == session_id then
-      s.title = fit_width(clean, 28)
+      s.title = fit_chars(clean, 40)
       s.custom_title = true
       s.updated_at = os.time()
       if loaded_cwd then
@@ -1374,8 +1394,8 @@ local function render_sessions_manager(st)
   if st.filter and st.filter ~= "" then
     hdr = hdr .. string.format("  [搜索: %s · X 清除]", st.filter)
   end
-  local legend = "图谱: ■ <40% 低   ■ 40-69% 中   ■ 70-89% 高   ■ >=90% 接近上限"
-  local lines = { hdr, legend, string.rep("─", 86) }
+  local legend = "token使用量: ■ <40% 低   ■ 40-69% 中   ■ 70-89% 高   ■ >=90% 接近上限"
+  local lines = { hdr, legend, "" }
   local hls = {}
   for _, spec in ipairs({
     { "■ <40% 低", "InkstoneTokenLow" },
@@ -1392,29 +1412,61 @@ local function render_sessions_manager(st)
   if #indices == 0 then
     lines[#lines + 1] = "  (无匹配会话 — 按 X 清除搜索)"
   else
+    local rows = {}
+    local w = { id = 3, title = 10, model = 10, tok = 10, turns = 3, time = 5, tag = 5 }
     for pos, real_idx in ipairs(indices) do
       local s = sessions[real_idx]
-      local active_mark = (real_idx == active_idx) and "●" or " "
-      local cur_mark = (pos == st.cursor) and "▸" or " "
       local turns = math.floor(#s.history / 2)
       local acp_tag = (s.acp_sid and s.acp_attached) and "live" or (s.acp_sid and "saved" or "new")
-      local mlabel = session_model_label(s)
-      local title = fit_width(s.title, 22)
       local tstats = M._session_token_stats(s)
-      local tok_str = string.format("~%s(%d%%)", format_tok(tstats.tokens), tstats.pct)
-      local row_txt = string.format(
-        "%s %s #%-2d  %-22s  [%-9s]  %-10s  %2dt  %s  [%s]",
-        cur_mark, active_mark, s.id, title, mlabel, tok_str, turns, s.created_at or "", acp_tag
-      )
+      local r = {
+        cur = (pos == st.cursor) and "▸" or " ",
+        active = (real_idx == active_idx) and "●" or " ",
+        id = "#" .. tostring(s.id),
+        title = fit_chars(s.title, 30),
+        model = "[" .. tostring(session_model_label(s)) .. "]",
+        tok = string.format("~%s(%d%%)", format_tok(tstats.tokens), tstats.pct),
+        turns = tostring(turns) .. "t",
+        time = s.created_at or "",
+        tag = "[" .. acp_tag .. "]",
+        hl = tstats.hl,
+      }
+      for _, k in ipairs({ "id", "title", "model", "tok", "turns", "time", "tag" }) do
+        w[k] = math.max(w[k], vim.fn.strdisplaywidth(r[k]))
+      end
+      rows[#rows + 1] = r
+    end
+    for _, r in ipairs(rows) do
+      local row_txt = table.concat({
+        r.cur .. " " .. r.active .. "  " .. pad_display(r.id, w.id),
+        pad_display(r.title, w.title),
+        pad_display(r.model, w.model),
+        pad_display(r.tok, w.tok),
+        pad_display(r.turns, w.turns, true),
+        pad_display(r.time, w.time),
+        r.tag,
+      }, "  ")
       local r0 = #lines
       lines[#lines + 1] = row_txt
-      hls[#hls + 1] = { r0, 0, #row_txt, tstats.hl }
+      hls[#hls + 1] = { r0, 0, #row_txt, r.hl }
     end
   end
   if st.pending_delete_id then
     lines[#lines + 1] = ""
     lines[#lines + 1] = string.format("⚠ 再按 d 确认删除会话 #%d，按其他键取消", st.pending_delete_id)
   end
+
+  local max_line_w = 0
+  for i, l in ipairs(lines) do
+    if i ~= 3 then
+      max_line_w = math.max(max_line_w, vim.fn.strdisplaywidth(l))
+    end
+  end
+  local max_allowed = math.max(40, math.min(132, vim.o.columns - 8))
+  local min_allowed = math.min(max_allowed, 68)
+  local target_w = math.max(min_allowed, math.min(max_allowed, max_line_w + 2))
+  local rule_w = math.max(20, target_w - 2)
+  lines[3] = string.rep("─", rule_w)
 
   vim.bo[st.buf].modifiable = true
   vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
@@ -1426,6 +1478,16 @@ local function render_sessions_manager(st)
   end
 
   if st.win and vim.api.nvim_win_is_valid(st.win) then
+    if vim.api.nvim_win_get_width(st.win) ~= target_w then
+      local cur_h = vim.api.nvim_win_get_height(st.win)
+      pcall(vim.api.nvim_win_set_config, st.win, {
+        relative = "editor",
+        width = target_w,
+        height = cur_h,
+        row = math.max(0, math.floor((vim.o.lines - cur_h) / 2) - 1),
+        col = math.max(0, math.floor((vim.o.columns - target_w) / 2)),
+      })
+    end
     pcall(vim.api.nvim_win_set_cursor, st.win, { 3 + st.cursor, 0 })
     local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
     if ui_ok then
@@ -1448,7 +1510,7 @@ function M.open_sessions_manager(opts)
   vim.bo[buf].filetype = "inkstone_ai_sessions"
   vim.bo[buf].modifiable = false
 
-  local width = math.min(100, math.max(76, vim.o.columns - 8))
+  local width = math.min(132, math.max(40, math.min(76, vim.o.columns - 8)))
   local height = math.min(22, math.max(10, #sessions + 7))
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
@@ -1961,7 +2023,7 @@ function M.send(question, opts)
 
   if is_first_turn and not sess.custom_title then
     local clean_title = vim.trim(question:gsub("[\r\n]+", " "))
-    sess.title = fit_width(clean_title, 28)
+    sess.title = fit_chars(clean_title, 40)
   end
 
   -- Only record code/file tags in the conversation turn itself; non-file special

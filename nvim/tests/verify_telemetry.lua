@@ -595,6 +595,26 @@ check(#ext_013 == 1 and ext_013[1].module == "picker"
   and ext_013[1].msg:find("inkstone/plugins/picker.lua:99", 1, true) ~= nil,
   "extracted Neovim 0.13 concise 'Error in'/'Lua:' error and skipped benign E486")
 
+-- Verify benign tag-stack navigation errors (E73/E426/E433/E555/E556) are filtered (#45)
+local benign_tag_msgs = {
+  "E73: Tag stack empty",
+  "E426: tag not found: foo",
+  "E433: No tags file",
+  "E555: At bottom of tag stack",
+  "E556: At top of tag stack",
+}
+for _, bm in ipairs(benign_tag_msgs) do
+  check(tel._is_benign_vim_errmsg(bm) == true, "benign tag-stack error filtered: " .. bm .. " (#45)")
+end
+local tag_batch = table.concat({
+  "E73: Tag stack empty",
+  "Error detected while processing function <SNR>1_foo:",
+  "E555: At bottom of tag stack",
+  "E426: tag not found: bar",
+}, "\n")
+local tag_extracted = tel._extract_message_errors(tag_batch)
+check(#tag_extracted == 0, "tag-stack errors excluded from _extract_message_errors (got " .. #tag_extracted .. ") (#45)")
+
 -- Verify WARN notify goes to friction, not module_errors, and ERROR goes to module_errors (#28)
 local st_before = tel._state()
 local err_before = st_before.meta.new_errors_since
@@ -793,6 +813,103 @@ end
 vim.api.nvim_feedkeys("q", "tx", false)
 vim.g.inkstone_telemetry_auto_analyze = saved_auto3
 vim.g.inkstone_telemetry_auto_analyze = saved_auto2
+
+-- Unmatched <Space> metrics line avoids EAW=A '×' and separates entries cleanly
+tel.record_unmatched_leader("<Space>zk")
+tel.record_unmatched_leader("<Space>ng")
+tel.open_panel()
+local pb_u = tel._panel_buf()
+local um_line = nil
+for _, l in ipairs(vim.api.nvim_buf_get_lines(pb_u, 0, -1, false)) do
+  if l:find("^  Unmatched <Space>: ") then
+    um_line = l
+    break
+  end
+end
+check(um_line ~= nil
+  and um_line:find("<Space>zk (x", 1, true) ~= nil
+  and um_line:find("<Space>ng (x", 1, true) ~= nil
+  and um_line:find(", ", 1, true) ~= nil
+  and um_line:find("×", 1, true) == nil,
+  "feedback panel Unmatched <Space> line uses ASCII (xN) without '×' overlap (got " .. tostring(um_line) .. ")")
+vim.api.nvim_feedkeys("q", "tx", false)
+
+-- Statusline blinking reminder for pending review ([?]) items until all confirmed
+do
+  local statusline = require("inkstone.plugins.statusline")
+  local r_hl = vim.api.nvim_get_hl(0, { name = "InkstoneFeedbackReviewNotify", link = false })
+  local rd_hl = vim.api.nvim_get_hl(0, { name = "InkstoneFeedbackReviewNotifyDim", link = false })
+  check(type(r_hl) == "table" and next(r_hl) ~= nil, "highlight group defined: InkstoneFeedbackReviewNotify")
+  check(type(rd_hl) == "table" and next(rd_hl) ~= nil, "highlight group defined: InkstoneFeedbackReviewNotifyDim")
+
+  local saved_blink_ms = vim.g.inkstone_notify_blink_ms
+  vim.g.inkstone_notify_blink_ms = 60
+  tel._reset_for_test()
+  vim.fn.writefile({ "# Inkstone 体验反馈与改进清单", "" }, tel._feedback_path())
+  check(tel.pending_review_count() == 0 and not statusline._blink_running(),
+    "review blink idle when no pending [?] items")
+
+  local rn1 = tel.add_note("待确认测试一")
+  local rn2 = tel.add_note("待确认测试二")
+  tel.mark_review("note", rn1.id, "fix 1")
+  tel.mark_review("note", rn2.id, "fix 2")
+  local stl_r1 = statusline.render()
+  check(tel.pending_review_count() == 2
+    and statusline._blink_running()
+    and stl_r1:find("? 待确认:2", 1, true) ~= nil
+    and stl_r1:find("InkstoneFeedbackReviewNotify", 1, true) ~= nil,
+    "statusline shows '? 待确认:2' with blink timer running (got " .. stl_r1 .. ")")
+
+  local blinked_dim = vim.wait(400, function()
+    return statusline.render():find("InkstoneFeedbackReviewNotifyDim", 1, true) ~= nil
+  end, 20)
+  check(blinked_dim, "review notification blinks to InkstoneFeedbackReviewNotifyDim")
+
+  tel.open_panel()
+  local pb_r = tel._panel_buf()
+  local pw_r = tel._panel_win()
+  local stl_ctx = statusline.render()
+  check(stl_ctx:find("? 待确认:2", 1, true) ~= nil,
+    "contextual statusline inside Feedback panel also shows '? 待确认:2'")
+
+  local row1 = find_row_in(pb_r, "待确认测试一")
+  if row1 then
+    vim.api.nvim_win_set_cursor(pw_r, { row1, 0 })
+    vim.api.nvim_feedkeys("x", "tx", false)
+  end
+  check(tel.pending_review_count() == 1
+    and statusline._blink_running()
+    and statusline.render():find("? 待确认:1", 1, true) ~= nil,
+    "confirming first [?] keeps blinking with '? 待确认:1'")
+
+  local row2 = find_row_in(pb_r, "待确认测试二")
+  if row2 then
+    vim.api.nvim_win_set_cursor(pw_r, { row2, 0 })
+    vim.api.nvim_feedkeys("x", "tx", false)
+  end
+  vim.api.nvim_feedkeys("q", "tx", false)
+  check(tel.pending_review_count() == 0
+    and statusline.render():find("待确认", 1, true) == nil
+    and not statusline._blink_running(),
+    "confirming last [?] clears reminder and stops blink timer")
+
+  -- External FEEDBACK.md edit with [?] lights up reminder on sync
+  local ext_md = {
+    "# Inkstone 体验反馈与改进清单",
+    "",
+    "## 待确认验收",
+    "",
+    "- [?] `#99` [2026-12-24 22:00:00] (`ft=lua`, `model=default`, `lsp=none`): 外部写入的待确认项",
+    "  - **处理说明**：已修复待验收",
+    "",
+  }
+  vim.fn.writefile(ext_md, tel._feedback_path())
+  tel.sync_from_markdown({ force = true })
+  check(tel.pending_review_count() == 1 and statusline._blink_running(),
+    "external FEEDBACK.md [?] entry activates blinking reminder after sync")
+
+  vim.g.inkstone_notify_blink_ms = saved_blink_ms
+end
 
 -- 9. Full clear (:InkstoneFeedback! clear)
 vim.cmd("InkstoneFeedback! clear")

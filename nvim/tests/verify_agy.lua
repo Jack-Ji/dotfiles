@@ -1320,12 +1320,72 @@ check(type(tstats) == "table" and tstats.hl ~= nil and tstats.limit >= 4000,
   "9g: _session_token_stats computed token usage and heatmap hl (#36)")
 local st_ui = chat.open_sessions_manager({ reopen_chat = false })
 local sbuf_txt = table.concat(vim.api.nvim_buf_get_lines(st_ui.buf, 0, -1, false), "\n")
-check(sbuf_txt:find("图谱:", 1, true) ~= nil and sbuf_txt:find(">=90%", 1, true) ~= nil and sbuf_txt:find("重构网络层", 1, true) ~= nil,
+check(sbuf_txt:find("token使用量:", 1, true) ~= nil and sbuf_txt:find(">=90%", 1, true) ~= nil and sbuf_txt:find("重构网络层", 1, true) ~= nil,
   "9g: sessions manager renders ASCII >=90% token heatmap legend and renamed session (#23/#35/#36)")
 local dprev = ctx.preview_dir_files(tmp_repo, 50)
 check(type(dprev) == "table" and #dprev.files >= 3 and dprev.total_tokens >= 0,
   "9g: ai_context.preview_dir_files summarizes files and token estimate (#24)")
 vim.api.nvim_win_close(st_ui.win, true)
+
+-- Sessions manager: adaptive width, titles truncated to 30 chars (ASCII ...), columns aligned by display width
+do
+  local saved_cols = vim.o.columns
+  vim.o.columns = 160
+  local short_ui = chat.open_sessions_manager({ reopen_chat = false })
+  local short_w = vim.api.nvim_win_get_width(short_ui.win)
+  local short_max = 0
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(short_ui.buf, 0, -1, false)) do
+    if i ~= 3 then
+      short_max = math.max(short_max, vim.fn.strdisplaywidth(l))
+    end
+  end
+  check(short_w < 100 and short_w <= math.max(68, short_max + 4),
+    "9g: sessions manager stays compact on wide terminal for short titles (w=" .. short_w .. " max=" .. short_max .. ")")
+  vim.api.nvim_win_close(short_ui.win, true)
+
+  local mid_s = chat.new_session({ force = true, quiet = true })
+  chat.rename_session(mid_s.id, "这是一个超过二十个字符的超长会话名称测试一二")
+  local long_s = chat.new_session({ force = true, quiet = true })
+  chat.rename_session(long_s.id, "这是一个超过三十个字符的超长会话名称测试一二三四五六七八九十甲乙")
+  local al_ui = chat.open_sessions_manager({ reopen_chat = false })
+  local al_w = vim.api.nvim_win_get_width(al_ui.win)
+  local al_lines = vim.api.nvim_buf_get_lines(al_ui.buf, 0, -1, false)
+  local al_txt = table.concat(al_lines, "\n")
+  local al_max = 0
+  for i, l in ipairs(al_lines) do
+    if i ~= 3 then
+      al_max = math.max(al_max, vim.fn.strdisplaywidth(l))
+    end
+  end
+  check(al_w > short_w and al_w >= al_max and al_w <= 132,
+    "9g: sessions manager expands width for long titles (short=" .. short_w .. " long=" .. al_w .. " max=" .. al_max .. ")")
+  check(al_txt:find("这是一个超过二十个字符的超长会话名称测试一二", 1, true) ~= nil,
+    "9g: sessions manager keeps 22-char CJK title untruncated (<= 30 chars)")
+  check(al_txt:find("这是一个超过三十个字符的超长会话名称测试一二三四五六七...", 1, true) ~= nil
+    and al_txt:find("…", 1, true) == nil
+    and al_txt:find("一二三四五六七八", 1, true) == nil,
+    "9g: sessions manager truncates long titles to 30 chars with ASCII ...")
+  local function dcol(row, pat)
+    local s = row:find(pat)
+    return s and vim.fn.strdisplaywidth(row:sub(1, s - 1)) or nil
+  end
+  local cols_id, cols_model, cols_tok, cols_tag = {}, {}, {}, {}
+  local row_count = 0
+  for _, row in ipairs(al_lines) do
+    if row:find("#%d+") and (row:find("%[live%]$") or row:find("%[saved%]$") or row:find("%[new%]$")) then
+      row_count = row_count + 1
+      cols_id[dcol(row, "#%d+") or -1] = true
+      cols_model[dcol(row, "%[[^%]]+%]") or -1] = true
+      cols_tok[dcol(row, "~[%d%.k]+%(") or -1] = true
+      cols_tag[dcol(row, "%[[%a]+%]$") or -1] = true
+    end
+  end
+  local function single(t) local n = 0; for k in pairs(t) do if k < 0 then return false end n = n + 1 end return n == 1 end
+  check(row_count >= 3 and single(cols_id) and single(cols_model) and single(cols_tok) and single(cols_tag),
+    "9g: sessions manager columns aligned by display width across CJK/ASCII titles (rows=" .. row_count .. ")")
+  vim.api.nvim_win_close(al_ui.win, true)
+  vim.o.columns = saved_cols
+end
 local f_ui = chat.open_files_viewer({ reopen_chat = false })
 local fbuf_txt = table.concat(vim.api.nvim_buf_get_lines(f_ui.buf, 0, -1, false), "\n")
 check(fbuf_txt:find("tokens", 1, true) ~= nil and fbuf_txt:find("个文件", 1, true) ~= nil,
