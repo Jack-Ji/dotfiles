@@ -2260,6 +2260,7 @@ function M.open(opts)
     },
     insert = {
       { "<CR>", "发送" },
+      { "<C-p>/<C-n>", "历史" },
       { "<C-x>", "@file" },
       { "<C-d>", "@dir" },
       { "<M-j>/<M-k>", "滚历史" },
@@ -2325,6 +2326,58 @@ function M.open(opts)
   ui.lock_float_keys(input_buf, { mode = "strict" })
   ui.attach_readline(input_buf)
 
+  local hist_idx = nil
+  local hist_stash = ""
+  local applying_hist = false
+
+  local function user_input_history(cur_sess)
+    local out = {}
+    for _, m in ipairs((cur_sess and cur_sess.history) or {}) do
+      if m.role == "user" and type(m.text) == "string" then
+        local txt = vim.trim((m.text:gsub("[\r\n]+", " ")))
+        if txt ~= "" and out[#out] ~= txt then
+          out[#out + 1] = txt
+        end
+      end
+    end
+    return out
+  end
+
+  local function apply_history_text(txt)
+    if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then return end
+    applying_hist = true
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { txt })
+    if input_win and vim.api.nvim_win_is_valid(input_win) then
+      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #txt })
+    end
+    ensure_current_session().draft = txt
+    applying_hist = false
+  end
+
+  local function step_input_history(delta)
+    if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then return end
+    local hist = user_input_history(ensure_current_session())
+    if delta < 0 then
+      if #hist == 0 then return end
+      if hist_idx == nil then
+        hist_stash = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+        hist_idx = #hist
+      else
+        hist_idx = math.max(1, hist_idx - 1)
+      end
+      apply_history_text(hist[hist_idx])
+    else
+      if hist_idx == nil then return end
+      if hist_idx < #hist then
+        hist_idx = hist_idx + 1
+        apply_history_text(hist[hist_idx])
+      else
+        hist_idx = nil
+        apply_history_text(hist_stash)
+      end
+    end
+  end
+
   local function submit_input()
     if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then
       return
@@ -2333,6 +2386,8 @@ function M.open(opts)
     if vim.trim(text) == "" then
       return
     end
+    hist_idx = nil
+    hist_stash = ""
     ensure_current_session().draft = ""
     vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { "" })
     pcall(vim.api.nvim_win_set_cursor, input_win, { 1, 0 })
@@ -2448,6 +2503,8 @@ function M.open(opts)
 
   local io_opts = { buffer = input_buf, silent = true, nowait = true }
   vim.keymap.set({ "i", "n" }, "<CR>", submit_input, io_opts)
+  vim.keymap.set({ "i", "n" }, "<C-p>", function() step_input_history(-1) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<C-n>", function() step_input_history(1) end, io_opts)
   vim.keymap.set("i", "<Esc>", "<C-\\><C-n>", io_opts)
   vim.keymap.set("i", "<C-c>", function()
     if streaming then
@@ -2506,6 +2563,10 @@ function M.open(opts)
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     buffer = input_buf,
     callback = function()
+      if not applying_hist then
+        hist_idx = nil
+        hist_stash = ""
+      end
       save_draft()
     end,
   })

@@ -185,8 +185,10 @@ check(tel._show_archived() == false
   and active_after_bug:find("模拟补全弹窗异常", 1, true) == nil
   and active_after_bug:find("Archived: 1 items hidden", 1, true) ~= nil,
   "default panel hides archived bug and shows toggle hint")
-vim.api.nvim_feedkeys("a", "tx", false)
-check(tel._show_archived() == true, "pressing 'a' switches panel to archived view")
+local map_a = vim.fn.maparg("a", "n", false, true)
+check(map_a == nil or map_a.buffer == 0 or map_a.callback == nil, "feedback panel removed redundant 'a' toggle (#98)")
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+check(tel._show_archived() == true, "pressing <Tab> switches panel to archived view (#98)")
 local hls_done = collect_panel_hls(pbuf)
 check(hls_done["InkstoneFeedbackArchiveTitle"] == true, "archived view applied InkstoneFeedbackArchiveTitle")
 -- Toggle back to active view with <Tab>
@@ -276,7 +278,7 @@ check(imp_after and imp_after.evidence:find("note=0", 1, true) ~= nil,
   "re-analyze skipped done note in diagnostic prompt (evidence=" .. tostring(imp_after and imp_after.evidence) .. ")")
 
 -- Switch to archived view to cycle done -> wontfix -> open -> done
-vim.api.nvim_feedkeys("a", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local nrow_done = find_panel_row("光标跳转有点卡")
 vim.api.nvim_win_set_cursor(pwin, { nrow_done, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
@@ -292,7 +294,7 @@ vim.api.nvim_feedkeys("x", "tx", false)
 check(tel._state().notes[1].status == "review", "third 'x' on archived note with resolution restored it to review (#78)")
 
 -- Switch back to active view and mark note done again before persistence test
-vim.api.nvim_feedkeys("a", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local nrow_re, line_reopen = find_panel_row("光标跳转有点卡")
 check(nrow_re ~= nil and line_reopen and line_reopen:find("[?] #1 ", 1, true) ~= nil,
   "reopened review note appears in active view with [?] (#78)")
@@ -351,7 +353,7 @@ if r_row then
   vim.api.nvim_win_set_cursor(pwin, { r_row, 0 })
   vim.api.nvim_feedkeys("D2", "tx", false)
 end
-vim.api.nvim_feedkeys("a", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local note_row = find_panel_row("已修改的体验笔记")
 if note_row then
   vim.api.nvim_win_set_cursor(pwin, { note_row, 0 })
@@ -536,7 +538,7 @@ if pw2 and target_r then
     check(vim.api.nvim_get_current_win() == prev_win, "pressing E on [?] review item is blocked (#13/#71)")
     -- Archive review item, switch to archive view, press u -> must return to 'review' [?] (#78)
     vim.api.nvim_feedkeys("x", "tx", false)
-    vim.api.nvim_feedkeys("a", "tx", false)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
     local ar_r = find_row_in(pb2, "非常长的体验笔记内容")
     if ar_r then
       vim.api.nvim_win_set_cursor(pw2, { ar_r, 0 })
@@ -779,6 +781,12 @@ if nh_row then
   pcall(require("inkstone.plugins.ui")._sweep_orphaned_scrollbars)
   local ref_alive = ref_w ~= nil and vim.api.nvim_win_is_valid(ref_w)
   check(ref_alive, "followup reference float survives sweep_orphaned_scrollbars (#42/#66)")
+  if ref_alive then
+    local ref_lc = vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(ref_w))
+    local ref_bot = 0
+    vim.api.nvim_win_call(ref_w, function() ref_bot = vim.fn.line("w$") end)
+    check(ref_bot == ref_lc, string.format("follow-up reference float auto-scrolls to bottom (w$=%d lc=%d) (#95 #F3)", ref_bot, ref_lc))
+  end
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
   vim.wait(40, function() return false end)
 end

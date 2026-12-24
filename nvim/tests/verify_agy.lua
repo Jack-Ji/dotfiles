@@ -1388,6 +1388,34 @@ local r2_ok = h_len >= 4 and (st_after.history[h_len].text or "") ~= ""
 check(both_done and r1_ok and r2_ok, "9h: rapid consecutive chat.send queued and delivered both replies (#1/#64)")
 chat.hide()
 
+-- #100: AI Chat Bash-style <C-p>/<C-n> input history navigation + draft stash/restore
+do
+  ai.ask()
+  local ib = chat.get_input_buf()
+  local cp_map = nil
+  local cn_map = nil
+  vim.api.nvim_buf_call(ib, function()
+    cp_map = vim.fn.maparg("<C-p>", "i", false, true)
+    cn_map = vim.fn.maparg("<C-n>", "i", false, true)
+  end)
+  check(cp_map ~= nil and type(cp_map.callback) == "function" and cn_map ~= nil and type(cn_map.callback) == "function",
+    "10: AiChat input_buf maps <C-p>/<C-n> for Bash-style history (#100)")
+  vim.api.nvim_buf_set_lines(ib, 0, -1, false, { "unsent draft" })
+  if cp_map and type(cp_map.callback) == "function" and cn_map and type(cn_map.callback) == "function" then
+    cp_map.callback()
+    local h1 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    cp_map.callback()
+    local h2 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    cn_map.callback()
+    local h3 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    cn_map.callback()
+    local h4 = vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    check(h1 == "rapid second message" and h2 == "rapid first message" and h3 == "rapid second message" and h4 == "unsent draft",
+      string.format("10: AiChat <C-p>/<C-n> navigated history and restored draft (%q/%q/%q/%q) (#100)", h1, h2, h3, h4))
+  end
+  chat.hide()
+end
+
 -- :AI! clear clears all findings AND dismissed fingerprints
 vim.cmd("AI! clear")
 check(#ai._review_findings() == 0 and astore.dismissed_count(tmp_repo) == 0,

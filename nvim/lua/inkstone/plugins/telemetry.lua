@@ -3041,12 +3041,12 @@ local function build_panel_content()
     add_line("")
 
     if archived_total > 0 then
-      local hint_row = add_line(string.format("  (Archived: %d items hidden — press 'a' or <Tab> to view)", archived_total))
+      local hint_row = add_line(string.format("  (Archived: %d items hidden — press <Tab> to view)", archived_total))
       push_hl(hint_row, 0, -1, "InkstoneFeedbackMuted")
       add_line("")
     end
   else
-    local ah_row = add_line(string.format("✓ Archived (done / wontfix) (%d)  —  press 'a' or <Tab> to return", archived_total))
+    local ah_row = add_line(string.format("✓ Archived (done / wontfix) (%d)  —  press <Tab> to return", archived_total))
     push_hl(ah_row, 0, -1, "InkstoneFeedbackArchiveTitle")
     if archived_total == 0 then
       local erow = add_line("  (no archived items)")
@@ -3259,7 +3259,7 @@ panel_status_hints = function()
     and {
       { "u", "回退" },
       { "x", "状态" },
-      { "a/<Tab>", "待处理" },
+      { "<Tab>", "待处理" },
       { "K", "详情" },
       { "D", "删除" },
       { "R", "同步" },
@@ -3271,7 +3271,7 @@ panel_status_hints = function()
       { "E", "编辑" },
       { "x", "确认/状态" },
       { "f", "退回意见" },
-      { "a/<Tab>", "归档" },
+      { "<Tab>", "归档" },
       { "K", "详情" },
       { "D", "删除" },
       { "R", "同步" },
@@ -3453,12 +3453,13 @@ local function show_preview_for_cursor(force, popts)
     vim.wo[panel.preview_win].breakindent = false
   end
   vim.w[panel.preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
-  pcall(vim.api.nvim_win_set_cursor, panel.preview_win, { 1, 0 })
+  if ok_ui and type(ui.scroll_to_bottom) == "function" then
+    ui.scroll_to_bottom(panel.preview_win)
+  else
+    pcall(vim.api.nvim_win_set_cursor, panel.preview_win, { math.max(1, #p_lines), 0 })
+  end
   panel.preview_row = row
   panel.preview_sig = sig
-  if ok_ui and type(ui.update_scrollbar) == "function" then
-    ui.update_scrollbar(panel.preview_win)
-  end
   if panel.buf and vim.api.nvim_buf_is_valid(panel.buf) then
     vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
     pcall(vim.cmd, "redrawstatus")
@@ -3856,7 +3857,6 @@ function M.open_panel()
       pcall(vim.api.nvim_win_set_cursor, panel.win, { 1, 0 })
     end
   end
-  vim.keymap.set("n", "a", toggle_archived, o)
   vim.keymap.set("n", "<Tab>", toggle_archived, o)
   vim.keymap.set("n", "K", function()
     local cur_row = (panel.win and vim.api.nvim_win_is_valid(panel.win)) and vim.api.nvim_win_get_cursor(panel.win)[1] or nil

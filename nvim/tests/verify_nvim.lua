@@ -794,6 +794,45 @@ do
   vim.wait(40, function() return false end)
 end
 
+-- #99: Modal float search isolation prevents search highlights bleeding onto background windows
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  local bg_buf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_lines(bg_buf, 0, -1, false, { "alpha needle_search_test omega" })
+  vim.api.nvim_set_current_buf(bg_buf)
+  local bg_win = vim.api.nvim_get_current_win()
+  vim.cmd("nohlsearch")
+  local orig_hl = vim.wo[bg_win].winhighlight or ""
+  local mb, mw = ui_mod.float_win({ "modal line", "needle_search_test here" }, { width = 40, height = 6, title = "SearchIso" })
+  assert_ok((vim.wo[bg_win].winhighlight or ""):find("Search:InkstoneNoSearch", 1, true) ~= nil,
+    "modal float suppresses Search/CurSearch/IncSearch on background editing window (#99)")
+  vim.fn.setreg("/", "needle_search_test")
+  pcall(vim.cmd, "set hlsearch")
+  pcall(vim.api.nvim_win_close, mw, true)
+  vim.wait(40, function() return false end)
+  assert_ok((vim.wo[bg_win].winhighlight or "") == orig_hl and vim.v.hlsearch == 0,
+    string.format("closing modal restores background winhighlight and hlsearch=0 (hl=%s hls=%d) (#99)",
+      tostring(vim.wo[bg_win].winhighlight), vim.v.hlsearch))
+end
+
+-- #95 #F3: ui.scroll_to_bottom anchors float to last line without trailing blank rows
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  local blines = {}
+  for i = 1, 24 do blines[i] = "detail line " .. i end
+  local bb, bw = ui_mod.float_win(blines, { width = 36, height = 6, title = "BotScroll" })
+  ui_mod.scroll_to_bottom(bw)
+  local b_top, b_cur, b_end = 0, 0, 0
+  vim.api.nvim_win_call(bw, function()
+    b_top = vim.fn.line("w0")
+    b_cur = vim.fn.line(".")
+    b_end = vim.fn.line("w$")
+  end)
+  assert_ok(b_top == 19 and b_cur == 24 and b_end == 24,
+    string.format("ui.scroll_to_bottom anchors to EOF (top=%d cur=%d w$=%d) (#95 #F3)", b_top, b_cur, b_end))
+  pcall(vim.api.nvim_win_close, bw, true)
+end
+
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")
 

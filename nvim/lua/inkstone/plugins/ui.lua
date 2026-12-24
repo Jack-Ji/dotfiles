@@ -50,6 +50,79 @@ local modal_next_id = 0
 local modal_bouncing = false
 local modal_bounce_pending = false
 local modal_backdrop = { buf = nil, win = nil }
+local search_isolation = {
+  active = false,
+  saved_reg = nil,
+  saved_regtype = nil,
+  saved_hlsearch = 0,
+  saved_winhl = {},
+}
+
+local function is_modal_win(win)
+  if modal_backdrop.win == win then
+    return true
+  end
+  for _, entry in ipairs(modal_stack) do
+    if entry.wins and entry.wins[win] then
+      return true
+    end
+  end
+  return false
+end
+
+--- Suppress Search/CurSearch/IncSearch on background windows while a modal float
+--- is open, and restore the original `/` register & hlsearch state on close (`#99`).
+local function begin_search_isolation()
+  if not search_isolation.active then
+    pcall(vim.api.nvim_set_hl, 0, "InkstoneNoSearch", {})
+    search_isolation.saved_reg = vim.fn.getreg("/")
+    search_isolation.saved_regtype = vim.fn.getregtype("/")
+    search_isolation.saved_hlsearch = vim.v.hlsearch
+    search_isolation.saved_winhl = {}
+    search_isolation.active = true
+  end
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(w) and not is_modal_win(w) then
+      local b = vim.api.nvim_win_get_buf(w)
+      if not is_helper_buf(b) and search_isolation.saved_winhl[w] == nil then
+        local orig = vim.wo[w].winhighlight or ""
+        search_isolation.saved_winhl[w] = orig
+        local suppress = "Search:InkstoneNoSearch,CurSearch:InkstoneNoSearch,IncSearch:InkstoneNoSearch"
+        local next_hl = orig ~= "" and (orig .. "," .. suppress) or suppress
+        pcall(function() vim.wo[w].winhighlight = next_hl end)
+      end
+    end
+  end
+end
+
+local function end_search_isolation()
+  if not search_isolation.active then
+    return
+  end
+  for w, orig in pairs(search_isolation.saved_winhl) do
+    if vim.api.nvim_win_is_valid(w) then
+      pcall(function() vim.wo[w].winhighlight = orig end)
+    end
+  end
+  local reg = search_isolation.saved_reg
+  local regtype = search_isolation.saved_regtype
+  local hls = search_isolation.saved_hlsearch
+  search_isolation.active = false
+  search_isolation.saved_winhl = {}
+  search_isolation.saved_reg = nil
+  search_isolation.saved_regtype = nil
+  search_isolation.saved_hlsearch = 0
+  local function restore_search()
+    if reg ~= nil then
+      pcall(vim.fn.setreg, "/", reg, regtype or "v")
+    end
+    if (hls or 0) == 0 then
+      pcall(vim.cmd, "nohlsearch")
+    end
+  end
+  restore_search()
+  vim.schedule(restore_search)
+end
 
 local function close_modal_backdrop()
   if modal_backdrop.win and vim.api.nvim_win_is_valid(modal_backdrop.win) then
@@ -137,6 +210,7 @@ local function prune_modals()
   end
   if #modal_stack == 0 then
     close_modal_backdrop()
+    end_search_isolation()
   end
 end
 
@@ -177,6 +251,7 @@ function M.push_modal(spec)
     restore_insert = spec.restore_insert == true,
   }
   ensure_modal_backdrop()
+  begin_search_isolation()
   return id
 end
 
@@ -193,6 +268,7 @@ function M.pop_modal(id)
   end
   if #modal_stack == 0 then
     close_modal_backdrop()
+    end_search_isolation()
   end
 end
 
@@ -936,6 +1012,32 @@ function M.page_scroll(win, dir, half, count)
         end
       end
     end
+  end)
+  if ok then
+    M.update_scrollbar(win)
+  end
+end
+
+--- Scroll a float/panel window cleanly to its last line with zero blank tail (`#95` #F3).
+---@param win integer|nil
+function M.scroll_to_bottom(win)
+  if not win or win == 0 then
+    win = vim.api.nvim_get_current_win()
+  end
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  local ok = pcall(vim.api.nvim_win_call, win, function()
+    local buf = vim.api.nvim_win_get_buf(win)
+    local line_count = math.max(1, vim.api.nvim_buf_line_count(buf))
+    local win_h = math.max(1, vim.api.nvim_win_get_height(win))
+    local max_top = compute_max_top(win, buf, line_count, win_h)
+    local view = vim.fn.winsaveview()
+    view.topline = max_top
+    view.lnum = line_count
+    view.col = 0
+    view.skipcol = 0
+    vim.fn.winrestview(view)
   end)
   if ok then
     M.update_scrollbar(win)

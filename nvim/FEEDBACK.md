@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 19:21:14
+- **更新时间**：2026-12-24 19:41:14
 - **累计会话**：59 次（上次 AI 分析：2026-12-24 19:15:04）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 3｜已修复 127｜暂不处理 0
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 5｜已修复 128｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
@@ -27,16 +27,20 @@
     - 处理 [2026-12-24 19:25:00]：`org.lua` `matches_agenda_filter()` 统一关键词与 `:tag` 的逻辑语义：空格分隔为 OR，逗号（含全角 `，` 与两侧空格）为 AND（如 `:work,deploy :personal,review`）；自动补全收敛到 `:` 触发以免打断逗号后的普通关键词输入。
 - **状态**：`review` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 19:25:00
 
-- [?] `#97` [2026-12-24 19:07:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 当处于插入模式，且光标位于表格中时，回车会自动追加新的表格行
-  - **处理说明**：`org.lua` 放宽 Markdown Insert `<CR>` 对表格行的列位置限制（行内任意单元格位置回车均在下方追加新表格行并跳过分隔行），追加后自动对齐表格并定位至新行首个单元格。
-  - **追问** [?] #F1 [2026-12-24 19:20:00] 实现有问题，经测试回车没有生成新的一行
-    - **处理** [2026-12-24 19:25:00]：根因是 `:InkstoneReload` 未对已打开的 Markdown buffer 重新绑定按键；`org.lua` `M.setup()` 现立即重绑所有已加载 Markdown buffer 并以 `attach_token` 在 `BufWinEnter` 兜底；`org_parser.format_table()` 保留缩进，Insert `<CR>` 改为单次原子更新并在 `verify_org.lua` 增加真实 Insert 模式（`i<CR>hello<Esc>`）回归测试。
+- [?] `#100` [2026-12-24 19:38:56] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: dev/chat会话中支持c-p/c-n使用输入历史，类似bash
+  - **处理说明**：`ai_chat.lua` 为 `input_buf` 增加 `<C-p>/<C-n>` 历史回溯（基于当前会话 `sess.history` 用户消息，自动暂存/恢复未发送草稿，编辑/发送后重置）；`agent_term.lua` 在 Terminal 模式绑定 `<C-p>/<C-n>` 发送 `<Up>/<Down>` 给 PTY 驱动 agy 历史并更新状态栏提示。
+- [?] `#99` [2026-12-24 19:34:47] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): agenda/feedback中搜索产生的字符高亮不要波及到编辑缓冲区
+  - **处理说明**：`colors/inkstone.lua` 新增透明 `InkstoneNoSearch` 高亮组；`ui.lua` 在 `push_modal()` 期间屏蔽背景窗口 `Search`/`CurSearch`/`IncSearch`，并在 `pop_modal()`/`prune_modals()` 退出最后一层 modal 时立即及延迟恢复原 `/` 寄存器与 `v:hlsearch` 状态。
+- [?] `#98` [2026-12-24 19:32:10] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): 统一agenda/feedback面板的切换按钮为tab（与cheatsheat相同）
+  - **处理说明**：`org.lua` Agenda 将切换视图按键由 `A` 统一为 `<Tab>`（同步更新 `agenda_status_hints()` 与 `ORG.md`）；`telemetry.lua` Feedback 移除冗余 `a` 键仅保留 `<Tab>`（同步更新状态栏与提示文案）。
 - [?] `#95` [2026-12-24 18:44:37] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
   - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
   - **追问** [x] #F1 [2026-12-24 19:00:39] 本情况下，在详情的末尾不用再提示归档、提出意见的按键说明（不适用）；此外敲击esc可用于消除详情弹窗，而不是直接退出feedback面板（agenda同样使用该情况）
     - **处理** [2026-12-24 19:16:00]：`telemetry.lua` 移除详情浮窗末尾不适用的归档/追问提示并在状态栏显示 `K/q/<Esc> 关详情`；`ui.attach_preview_scroll()` 支持传入 `close_preview_fn`，Feedback 与 Agenda 在详情浮窗打开时按 `<Esc>` 优先关闭详情浮窗而非退出面板。
-  - **追问** [?] #F2 [2026-12-24 19:18:12] q按键也同esc
+  - **追问** [x] #F2 [2026-12-24 19:18:12] q按键也同esc
     - **处理** [2026-12-24 19:25:00]：`ui.attach_preview_scroll()` 将 `<Esc>` 与 `q` 统一包装为详情浮窗打开时优先关闭详情而不退出面板，Feedback 状态栏提示更新为 `K/q/<Esc> 关详情`。
+  - **追问** [?] #F3 [2026-12-24 19:37:06] K唤出详情浮窗和f追加建议时，详情内容自动滚动到最后面
+    - **处理** [2026-12-24 19:46:00]：`ui.lua` 新增 `M.scroll_to_bottom(win)`（复用 `compute_max_top()` 确保底部无空白），`telemetry.lua` `show_preview_for_cursor()` 在 `K` 详情与 `f`/`E` 参考浮窗打开时自动滚动到最后面。
 
 ## 待处理 Bug
 
@@ -57,7 +61,7 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=51 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng`×7、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`ui`×35、`core`×21、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
+- **模块错误分布**：`ui`×35、`core`×24、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
 - **高频功能使用**：`ai_chat`×35、`ai_list`×8
 
 ## 已处理 / 暂不处理归档
@@ -478,6 +482,10 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#97` [2026-12-24 19:07:08] (`done`, 更新于 2026-12-24 19:41:14, `ft=inkstone_help`): org: 当处于插入模式，且光标位于表格中时，回车会自动追加新的表格行
+  - **处理说明**：`org.lua` 放宽 Markdown Insert `<CR>` 对表格行的列位置限制（行内任意单元格位置回车均在下方追加新表格行并跳过分隔行），追加后自动对齐表格并定位至新行首个单元格。
+  - **追问** [x] #F1 [2026-12-24 19:20:00] 实现有问题，经测试回车没有生成新的一行
+    - **处理** [2026-12-24 19:25:00]：根因是 `:InkstoneReload` 未对已打开的 Markdown buffer 重新绑定按键；`org.lua` `M.setup()` 现立即重绑所有已加载 Markdown buffer 并以 `attach_token` 在 `BufWinEnter` 兜底；`org_parser.format_table()` 保留缩进，Insert `<CR>` 改为单次原子更新并在 `verify_org.lua` 增加真实 Insert 模式（`i<CR>hello<Esc>`）回归测试。
 - [x] `#92` [2026-12-24 17:44:20] (`done`, 更新于 2026-12-24 19:05:52, `ft=inkstone_help`): org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整
   - **处理说明**：`ui.lua` `place_preview_avoiding_cursor()` 优先使用 `vim.fn.screenpos()` 并紧贴光标行上下方定位（移除先落到底部面板外的逻辑）；`org.lua` `show_agenda_preview()` 补充读取完整任务正文/子树/子任务、父标题及 `@clock`/`@done`/`@archived`/`@src` 等元数据，支持 `<M-j>/<M-k>` 滚动与右侧滚动条。
   - **历史** [2026-12-24 17:44:20] 提出: org: 在agenda中用K查看任务详情时，详情浮窗有时不会挨着光标所在位置，并且内容也不够完整

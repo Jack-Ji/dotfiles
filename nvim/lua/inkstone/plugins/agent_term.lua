@@ -236,6 +236,13 @@ local function setup_term_buf(buf)
     vim.cmd("stopinsert")
     M.hide()
   end, o)
+  -- `#100`: Bash-style <C-p>/<C-n> prompt history navigation in live agy CLI TUI.
+  vim.keymap.set("t", "<C-p>", function()
+    if is_job_alive() then pcall(vim.fn.chansend, term_state.job_id, "\x1b[A") end
+  end, o)
+  vim.keymap.set("t", "<C-n>", function()
+    if is_job_alive() then pcall(vim.fn.chansend, term_state.job_id, "\x1b[B") end
+  end, o)
   vim.keymap.set("n", "q", M.hide, o)
   vim.keymap.set("n", "<M-q>", M.hide, o)
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
@@ -675,6 +682,7 @@ function M.statusline_hints(mode)
   local hints
   if is_term then
     hints = {
+      { "<C-p>/<C-n>", "历史" },
       { "<C-h>", "回代码" },
       { "<M-q>", "隐藏" },
       { "<C-\\><C-n>", "滚屏" },

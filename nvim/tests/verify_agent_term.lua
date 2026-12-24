@@ -236,6 +236,21 @@ if code_win then
   check(d_bot == tot_d and d_top <= max_d_top + 1,
     string.format(":InkstoneDev <C-f> clamps topline without blank tail (top=%d max=%d bot=%d tot=%d) (#89)",
       d_top, max_d_top, d_bot, tot_d))
+
+  -- #100: Terminal-mode <C-p>/<C-n> prompt history mappings and statusline hints
+  local cp_t, cn_t
+  vim.api.nvim_buf_call(b2, function()
+    cp_t = vim.fn.maparg("<C-p>", "t", false, true)
+    cn_t = vim.fn.maparg("<C-n>", "t", false, true)
+  end)
+  check(cp_t ~= nil and type(cp_t.callback) == "function" and cn_t ~= nil and type(cn_t.callback) == "function",
+    ":InkstoneDev maps Terminal-mode <C-p>/<C-n> for Bash-style history (#100)")
+  local th = agent_term.statusline_hints("t")
+  local has_hist_hint = false
+  for _, h in ipairs(th.hints or {}) do
+    if h[1] == "<C-p>/<C-n>" then has_hist_hint = true end
+  end
+  check(has_hist_hint, ":InkstoneDev terminal statusline hints advertise <C-p>/<C-n> (#100)")
 end
 
 -- 7b. Coalesced <A-Left>/<A-Right> width resize while terminal drawer is visible

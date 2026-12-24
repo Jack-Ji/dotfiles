@@ -1614,6 +1614,39 @@ local function apply_agenda_hls(buf, hls)
   end
 end
 
+local function agenda_status_hints()
+  local is_arch = agenda_state.mode == "archived"
+  return {
+    label = is_arch and "Org Archive" or "Org Agenda",
+    hints = is_arch
+      and {
+        { "<CR>", "跳" },
+        { "u", "恢复" },
+        { "D", "删除" },
+        { "<Tab>", "待办" },
+        { "K", "详情" },
+        { "/", "过滤" },
+        { "X", "清筛" },
+        { "q", "关" },
+      }
+      or {
+        { "<CR>", "跳" },
+        { "t", "状态" },
+        { "p", "优" },
+        { "d", "截止" },
+        { "I/O", "计时" },
+        { "u", "撤销" },
+        { "a", "归档" },
+        { "<Tab>", "已归档" },
+        { "K", "详情" },
+        { "/", "过滤" },
+        { "X", "清筛" },
+        { "s", "同步" },
+        { "q", "关" },
+      },
+  }
+end
+
 local function refresh_agenda()
   if not agenda_state.buf or not vim.api.nvim_buf_is_valid(agenda_state.buf) then
     return
@@ -1626,12 +1659,14 @@ local function refresh_agenda()
   vim.api.nvim_buf_set_lines(agenda_state.buf, 0, -1, false, lines)
   vim.bo[agenda_state.buf].modifiable = false
   apply_agenda_hls(agenda_state.buf, hls)
+  vim.b[agenda_state.buf].inkstone_status_hints = agenda_status_hints()
   if agenda_state.win and vim.api.nvim_win_is_valid(agenda_state.win) then
     pcall(vim.api.nvim_win_set_config, agenda_state.win, { title = agenda_title_text(), title_pos = "center" })
     pcall(vim.api.nvim_win_set_cursor, agenda_state.win, { math.min(cur, #lines), 0 })
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     if ok_ui then ui.update_scrollbar(agenda_state.win) end
   end
+  pcall(vim.cmd, "redrawstatus")
 end
 
 local function stop_agenda_preview_timer()
@@ -1972,24 +2007,7 @@ function M.open_agenda(opts)
     width = math.min(math.max(82, vim.o.columns - 8), 124),
     height = math.min(math.max(16, #lines + 2), math.floor(vim.o.lines * 0.82)),
     cursorline = true,
-    status_hints = {
-      label = "Org Agenda",
-      hints = {
-        { "<CR>", "跳" },
-        { "t", "状态" },
-        { "p", "优" },
-        { "d", "截止" },
-        { "I/O", "计时" },
-        { "u", "撤销/恢复" },
-        { "a", "归档" },
-        { "A", "已归档" },
-        { "K", "详情" },
-        { "/", "过滤" },
-        { "X", "清筛" },
-        { "s", "同步" },
-        { "q", "关" },
-      },
-    },
+    status_hints = agenda_status_hints(),
   })
   agenda_state.buf = buf
   agenda_state.win = win
@@ -2109,7 +2127,7 @@ function M.open_agenda(opts)
       end)
     end
   end, o)
-  vim.keymap.set("n", "A", function()
+  vim.keymap.set("n", "<Tab>", function()
     agenda_state.mode = agenda_state.mode == "archived" and "active" or "archived"
     refresh_agenda()
   end, o)

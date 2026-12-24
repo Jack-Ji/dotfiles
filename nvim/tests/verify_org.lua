@@ -486,11 +486,11 @@ check(atitle2:find("Filter: 修复返回值", 1, true) ~= nil,
 vim.api.nvim_feedkeys("X", "tx", false)
 check(org._agenda_filter() == "", "feedback #6: Agenda 'X' clears active filter")
 
--- #8: Agenda 'A' switches to Archived view & displays archived Alpha Task with @src(...)
-vim.api.nvim_feedkeys("A", "tx", false)
+-- #8 / #98: Agenda <Tab> switches to Archived view & displays archived Alpha Task with @src(...)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local arch_view_txt = table.concat(vim.api.nvim_buf_get_lines(abuf2, 0, -1, false), "\n")
 check(org._agenda_mode() == "archived" and arch_view_txt:find("Alpha Task", 1, true) ~= nil,
-  "feedback #8: Agenda 'A' toggled to archived view and displayed Alpha Task")
+  "feedback #8/#98: Agenda <Tab> toggled to archived view and displayed Alpha Task")
 vim.api.nvim_feedkeys("q", "tx", false)
 
 -- #5: archive_subtree -> unarchive_last reverts BOTH archive.md and source buffer
@@ -676,7 +676,7 @@ check(midx ~= nil and mrec == top_rec, "_find_undo_archive_match detects undoing
 org.open_agenda()
 local aw = org._agenda_win()
 local ab = org._agenda_buf()
-vim.api.nvim_feedkeys("A", "tx", false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local r_row = nil
 for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
   if l:find("Middle Task", 1, true) then r_row = i; break end
