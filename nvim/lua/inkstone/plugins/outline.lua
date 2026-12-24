@@ -302,6 +302,10 @@ function M.open(opts)
     vim.bo[state.buf].swapfile = false
     vim.bo[state.buf].buflisted = false
     setup_keymaps(state.buf)
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.attach_panel_scroll) == "function" then
+      ui.attach_panel_scroll(state.buf)
+    end
   end
 
   vim.cmd("botright vertical " .. state.width .. "split")

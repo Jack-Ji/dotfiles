@@ -809,6 +809,7 @@ function M.float_win(lines, opts)
       })
     end
     M.lock_float_keys(buf, { mode = "readonly" })
+    M.attach_panel_scroll(buf)
     if not opts.no_q_close then
       vim.keymap.set("n", "q", function()
         M.pop_modal(modal_id)
@@ -827,6 +828,132 @@ function M.float_win(lines, opts)
 
   M.update_scrollbar(win)
   return buf, win
+end
+
+--- Compute the largest valid topline that keeps the bottom of the buffer anchored
+--- at the bottom edge of the window (no trailing blank lines past EOF).
+local function compute_max_top(win, buf, line_count, win_h)
+  if line_count <= 0 or win_h <= 0 then
+    return 1
+  end
+  local wrap = vim.wo[win].wrap
+  local fold = vim.wo[win].foldenable
+  if not wrap and not fold then
+    return math.max(1, line_count - win_h + 1)
+  end
+  if type(vim.api.nvim_win_text_height) ~= "function" then
+    return math.max(1, line_count - win_h + 1)
+  end
+  local ok_all, all_res = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = line_count - 1 })
+  if not ok_all or type(all_res) ~= "table" then
+    return math.max(1, line_count - win_h + 1)
+  end
+  if (all_res.all or 0) <= win_h then
+    return 1
+  end
+  local lo, hi = 1, line_count
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    local ok_m, res_m = pcall(vim.api.nvim_win_text_height, win, { start_row = mid - 1, end_row = line_count - 1 })
+    if ok_m and type(res_m) == "table" and (res_m.all or 0) >= win_h then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return math.max(1, lo)
+end
+
+--- Scroll a panel/float window by page or half-page while clamping topline so
+--- blank lines never appear below EOF (`#89`).
+---@param win integer|nil  0 or nil for current window
+---@param dir integer      >0 down, <0 up
+---@param half boolean|nil true for half-page (<C-d>/<C-u>), false/nil for full-page (<C-f>/<C-b>)
+---@param count integer|nil
+function M.page_scroll(win, dir, half, count)
+  if not win or win == 0 then
+    win = vim.api.nvim_get_current_win()
+  end
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  local mult = math.max(1, tonumber(count) or 1)
+  local ok = pcall(vim.api.nvim_win_call, win, function()
+    local buf = vim.api.nvim_win_get_buf(win)
+    local line_count = math.max(1, vim.api.nvim_buf_line_count(buf))
+    local win_h = math.max(1, vim.api.nvim_win_get_height(win))
+    local view = vim.fn.winsaveview()
+    local cur_top = view.topline or 1
+    local cur_lnum = view.lnum or 1
+    local max_top = compute_max_top(win, buf, line_count, win_h)
+    local step = (half and math.max(1, math.floor(win_h / 2)) or math.max(1, win_h - 2)) * mult
+    local wrap = vim.wo[win].wrap
+    local fold = vim.wo[win].foldenable
+
+    if not wrap and not fold then
+      local new_top, new_lnum
+      if dir > 0 then
+        if cur_top >= max_top then
+          new_top = max_top
+          new_lnum = half and math.min(line_count, cur_lnum + step) or line_count
+        else
+          new_top = math.min(max_top, cur_top + step)
+          new_lnum = math.min(line_count, math.max(new_top, cur_lnum + (new_top - cur_top)))
+        end
+      else
+        if cur_top <= 1 then
+          new_top = 1
+          new_lnum = half and math.max(1, cur_lnum - step) or 1
+        else
+          new_top = math.max(1, cur_top - step)
+          new_lnum = math.max(1, math.min(new_top + win_h - 1, cur_lnum - (cur_top - new_top)))
+        end
+      end
+      view.topline = new_top
+      view.lnum = new_lnum
+      view.skipcol = 0
+      vim.fn.winrestview(view)
+    else
+      if dir > 0 and cur_top >= max_top then
+        view.topline = max_top
+        view.skipcol = 0
+        view.lnum = half and math.min(line_count, cur_lnum + step) or line_count
+        vim.fn.winrestview(view)
+      elseif dir < 0 and cur_top <= 1 then
+        view.topline = 1
+        view.skipcol = 0
+        view.lnum = half and math.max(1, cur_lnum - step) or 1
+        vim.fn.winrestview(view)
+      else
+        local key = dir > 0 and (half and "<C-d>" or "<C-f>") or (half and "<C-u>" or "<C-b>")
+        local tc = vim.api.nvim_replace_termcodes(key, true, false, true)
+        vim.cmd("normal! " .. tostring(mult) .. tc)
+        local v = vim.fn.winsaveview()
+        if (v.topline or 1) > max_top then
+          v.topline = max_top
+          v.skipcol = 0
+          v.lnum = math.min(line_count, math.max(max_top, v.lnum or line_count))
+          vim.fn.winrestview(v)
+        end
+      end
+    end
+  end)
+  if ok then
+    M.update_scrollbar(win)
+  end
+end
+
+--- Attach clamped Normal-mode paging keys (<C-f>/<C-b>/<C-d>/<C-u>) to a panel buffer.
+---@param buf integer
+function M.attach_panel_scroll(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local o = { buffer = buf, silent = true, nowait = true }
+  vim.keymap.set("n", "<C-f>", function() M.page_scroll(0, 1, false, vim.v.count1) end, o)
+  vim.keymap.set("n", "<C-b>", function() M.page_scroll(0, -1, false, vim.v.count1) end, o)
+  vim.keymap.set("n", "<C-d>", function() M.page_scroll(0, 1, true, vim.v.count1) end, o)
+  vim.keymap.set("n", "<C-u>", function() M.page_scroll(0, -1, true, vim.v.count1) end, o)
 end
 
 local readline_kill_ring = ""
@@ -879,27 +1006,31 @@ function M.attach_readline(buf, opts)
   vim.keymap.set("i", "jk", "jk", { buffer = buf, nowait = true, silent = true })
 
   local function read_state()
-    local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
     local cur = vim.api.nvim_win_get_cursor(0)
+    local row = math.max(1, cur[1])
+    local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1] or ""
     local bcol = cur[2]
     local total = vim.fn.strchars(line)
-    local min_char = rl_byte_to_char(line, math.min(min_col, #line))
+    local eff_min = (row == 1) and min_col or 0
+    local min_char = rl_byte_to_char(line, math.min(eff_min, #line))
     local ccol = math.max(min_char, math.min(total, rl_byte_to_char(line, bcol)))
-    return line, ccol, total, min_char
+    return line, ccol, total, min_char, row
   end
 
   local on_change = opts.on_change
 
-  local function apply_state(old_line, new_line, new_char)
+  local function apply_state(old_line, new_line, new_char, row)
+    row = math.max(1, row or 1)
     local total = vim.fn.strchars(new_line)
-    local min_char = rl_byte_to_char(new_line, math.min(min_col, #new_line))
+    local eff_min = (row == 1) and min_col or 0
+    local min_char = rl_byte_to_char(new_line, math.min(eff_min, #new_line))
     local clamped = math.max(min_char, math.min(total, new_char))
     local changed = new_line ~= old_line
     if changed then
-      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { new_line })
+      vim.api.nvim_buf_set_lines(buf, row - 1, row, false, { new_line })
     end
     local new_byte = rl_char_to_byte(new_line, clamped)
-    pcall(vim.api.nvim_win_set_cursor, 0, { 1, new_byte })
+    pcall(vim.api.nvim_win_set_cursor, 0, { row, new_byte })
     if changed and type(on_change) == "function" then
       pcall(on_change, new_line)
     end
@@ -955,53 +1086,66 @@ function M.attach_readline(buf, opts)
   end
 
   local function move_bol()
-    local line, _, _, min_char = read_state()
-    apply_state(line, line, min_char)
+    local line, _, _, min_char, row = read_state()
+    apply_state(line, line, min_char, row)
   end
   local function move_eol()
-    local line, _, total = read_state()
-    apply_state(line, line, total)
+    local line, _, total, _, row = read_state()
+    apply_state(line, line, total, row)
   end
   local function move_left()
-    local line, ccol, _, min_char = read_state()
-    apply_state(line, line, math.max(min_char, ccol - 1))
+    local line, ccol, _, min_char, row = read_state()
+    if ccol > min_char then
+      apply_state(line, line, ccol - 1, row)
+    elseif row > 1 then
+      local prev = vim.api.nvim_buf_get_lines(buf, row - 2, row - 1, false)[1] or ""
+      apply_state(prev, prev, vim.fn.strchars(prev), row - 1)
+    end
   end
   local function move_right()
-    local line, ccol, total = read_state()
-    apply_state(line, line, math.min(total, ccol + 1))
+    local line, ccol, total, _, row = read_state()
+    if ccol < total then
+      apply_state(line, line, ccol + 1, row)
+    else
+      local lcount = vim.api.nvim_buf_line_count(buf)
+      if row < lcount then
+        local nxt = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+        apply_state(nxt, nxt, 0, row + 1)
+      end
+    end
   end
   local function move_prev_word()
-    local line, ccol, _, min_char = read_state()
-    apply_state(line, line, prev_word_pos(line, ccol, min_char, false))
+    local line, ccol, _, min_char, row = read_state()
+    apply_state(line, line, prev_word_pos(line, ccol, min_char, false), row)
   end
   local function move_next_word()
-    local line, ccol, total = read_state()
-    apply_state(line, line, next_word_pos(line, ccol, total))
+    local line, ccol, total, _, row = read_state()
+    apply_state(line, line, next_word_pos(line, ccol, total), row)
   end
   local function delete_prev_char()
-    local line, ccol, total, min_char = read_state()
+    local line, ccol, total, min_char, row = read_state()
     if ccol <= min_char then
       return
     end
     local new_line = slice(line, 0, ccol - 1) .. slice(line, ccol, total - ccol)
-    apply_state(line, new_line, ccol - 1)
+    apply_state(line, new_line, ccol - 1, row)
   end
   local function delete_next_char()
-    local line, ccol, total = read_state()
+    local line, ccol, total, _, row = read_state()
     if ccol >= total then
       return
     end
     local new_line = slice(line, 0, ccol) .. slice(line, ccol + 1, total - ccol - 1)
-    apply_state(line, new_line, ccol)
+    apply_state(line, new_line, ccol, row)
   end
   local function kill_range(from_c, to_c, move_to)
-    local line, _, total = read_state()
+    local line, _, total, _, row = read_state()
     if to_c <= from_c then
       return
     end
     readline_kill_ring = slice(line, from_c, to_c - from_c)
     local new_line = slice(line, 0, from_c) .. slice(line, to_c, total - to_c)
-    apply_state(line, new_line, move_to)
+    apply_state(line, new_line, move_to, row)
   end
   local function kill_unix_word()
     local line, ccol, _, min_char = read_state()
@@ -1030,12 +1174,12 @@ function M.attach_readline(buf, opts)
     if readline_kill_ring == "" then
       return
     end
-    local line, ccol, total = read_state()
+    local line, ccol, total, _, row = read_state()
     local new_line = slice(line, 0, ccol) .. readline_kill_ring .. slice(line, ccol, total - ccol)
-    apply_state(line, new_line, ccol + vim.fn.strchars(readline_kill_ring))
+    apply_state(line, new_line, ccol + vim.fn.strchars(readline_kill_ring), row)
   end
   local function transpose()
-    local line, ccol, total, min_char = read_state()
+    local line, ccol, total, min_char, row = read_state()
     if total - min_char < 2 or ccol <= min_char then
       return
     end
@@ -1049,7 +1193,7 @@ function M.attach_readline(buf, opts)
     local a = char_at(line, pos - 1)
     local b = char_at(line, pos)
     local new_line = slice(line, 0, pos - 1) .. b .. a .. slice(line, pos + 1, total - pos - 1)
-    apply_state(line, new_line, math.min(total, pos + 1))
+    apply_state(line, new_line, math.min(total, pos + 1), row)
   end
   local function clear_line()
     local _, _, total, min_char = read_state()
@@ -1168,12 +1312,13 @@ local function install_ui_input()
       end, o)
     end
     if type(opts.on_scroll_ref) == "function" then
-      for _, key in ipairs({ "<M-j>", "<A-j>", "<C-f>" }) do
+      -- `#90`: Never bind <C-f>/<C-b> here so Readline horizontal cursor movement stays intact.
+      for _, key in ipairs({ "<M-j>", "<A-j>", "<PageDown>" }) do
         vim.keymap.set({ "i", "n" }, key, function()
           pcall(opts.on_scroll_ref, 1)
         end, o)
       end
-      for _, key in ipairs({ "<M-k>", "<A-k>", "<C-b>" }) do
+      for _, key in ipairs({ "<M-k>", "<A-k>", "<PageUp>" }) do
         vim.keymap.set({ "i", "n" }, key, function()
           pcall(opts.on_scroll_ref, -1)
         end, o)

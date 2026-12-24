@@ -692,6 +692,28 @@ check(restored_lines[3] and restored_lines[3]:find("Middle Task", 1, true) ~= ni
   and restored_lines[5] == "## Bottom Section",
   "Agenda archive 'u' restored subtree to exact original line with no extra blank line (#36/#83, got " .. vim.inspect(restored_lines) .. ")")
 
+-- #20: Space-separated multi-tag AND filtering in Agenda (+ mixed keyword & tag)
+check(org._matches_agenda_filter(":work :urgent", "deploy backend work urgent", { "work", "urgent" }) == true,
+  "multi-tag filter matches when all tags present (#20)")
+check(org._matches_agenda_filter(":work :urgent", "deploy backend work urgent", { "work" }) == false,
+  "multi-tag filter rejects when one tag missing (#20)")
+check(org._matches_agenda_filter(":work deploy", "deploy backend service", { "work" }) == true,
+  "mixed tag + keyword filter matches (#20)")
+check(org._matches_agenda_filter(":work:urgent", "item", { "work", "urgent" }) == true,
+  "compact :work:urgent filter matches (#20)")
+
+local mt_file = org_dir_t .. "/multi_tag_agenda.md"
+vim.fn.writefile({
+  "# Multi Tag",
+  "## TODO Both Tags :work:urgent:",
+  "## TODO Only Work :work:",
+}, mt_file)
+org.open_agenda({ mode = "active", scope = "all", filter = ":work :urgent" })
+local mt_txt = table.concat(vim.api.nvim_buf_get_lines(org._agenda_buf(), 0, -1, false), "\n")
+check(mt_txt:find("Both Tags", 1, true) ~= nil and mt_txt:find("Only Work", 1, true) == nil,
+  "Agenda filters by multiple space-separated tags ':work :urgent' (#20)")
+if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
+
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")
 

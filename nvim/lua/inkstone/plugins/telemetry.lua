@@ -1191,6 +1191,178 @@ local function append_history(item, role, text, ts)
   }
 end
 
+local function followup_status_cn(st)
+  if st == "review" then return "待确认"
+  elseif st == "done" then return "已处理"
+  end
+  return "待处理"
+end
+
+local function followup_status_mark(st)
+  if st == "review" then return "?"
+  elseif st == "done" then return "x"
+  end
+  return " "
+end
+
+--- Ensure `item.followups` holds independent structured follow-up records (`#91`)
+--- and migrate any legacy `" ; "` concatenated `item.followup` string.
+local function normalize_followups(item)
+  if not item then
+    return {}
+  end
+  local now = os.time()
+  if type(item.followups) == "table" and #item.followups > 0 then
+    local out = {}
+    local max_id = 0
+    for idx, fu in ipairs(item.followups) do
+      if type(fu) == "table" and vim.trim(tostring(fu.text or "")) ~= "" then
+        local fid = tonumber(fu.id) or idx
+        if fid > max_id then max_id = fid end
+        local st = fu.status
+        if st ~= "open" and st ~= "review" and st ~= "done" then
+          st = (fu.resolution and vim.trim(fu.resolution) ~= "") and "done" or "open"
+        end
+        out[#out + 1] = {
+          id = fid,
+          ts = tonumber(fu.ts) or tonumber(item.updated_at) or now,
+          text = vim.trim(tostring(fu.text)),
+          status = st,
+          resolution = vim.trim(tostring(fu.resolution or "")),
+          resolved_at = tonumber(fu.resolved_at) or nil,
+        }
+      end
+    end
+    item.followups = out
+  elseif type(item.followup) == "string" and vim.trim(item.followup) ~= "" then
+    local parts = vim.split(item.followup, " ; ", { plain = true, trimempty = true })
+    local out = {}
+    for idx, part in ipairs(parts) do
+      local txt = vim.trim(part)
+      if txt ~= "" then
+        local st = "done"
+        if idx == #parts then
+          if item.status == "open" then
+            st = "open"
+          elseif item.status == "review" then
+            st = "review"
+          end
+        end
+        out[#out + 1] = {
+          id = idx,
+          ts = tonumber(item.updated_at) or tonumber(item.ts) or now,
+          text = txt,
+          status = st,
+          resolution = "",
+          resolved_at = nil,
+        }
+      end
+    end
+    item.followups = out
+  else
+    item.followups = {}
+  end
+
+  -- Keep legacy scalar `item.followup` synced to ONLY the active open/review entry (never concatenated).
+  local active_txt = ""
+  for i = #item.followups, 1, -1 do
+    if item.followups[i].status == "open" then
+      active_txt = item.followups[i].text
+      break
+    end
+  end
+  if active_txt == "" then
+    for i = #item.followups, 1, -1 do
+      if item.followups[i].status == "review" then
+        active_txt = item.followups[i].text
+        break
+      end
+    end
+  end
+  item.followup = active_txt
+  return item.followups
+end
+
+local function active_followup(item, want_status)
+  local list = normalize_followups(item)
+  if want_status then
+    for i = #list, 1, -1 do
+      if list[i].status == want_status then
+        return list[i], i
+      end
+    end
+    return nil, nil
+  end
+  for i = #list, 1, -1 do
+    if list[i].status == "open" then
+      return list[i], i
+    end
+  end
+  for i = #list, 1, -1 do
+    if list[i].status == "review" then
+      return list[i], i
+    end
+  end
+  return nil, nil
+end
+
+local function rebuild_history_from_item(item, kind)
+  if not item then
+    return
+  end
+  local fus = normalize_followups(item)
+  if (type(item.history) == "table" and #item.history > 0) then
+    return
+  end
+  if #fus == 0 and (item.resolution or "") == "" then
+    return
+  end
+  local base_ts = tonumber(item.ts or item.created_at or item.updated_at) or os.time()
+  append_history(item, "open", kind == "note" and item.text or item.title, base_ts)
+  if (item.resolution or "") ~= "" then
+    append_history(item, "fix", item.resolution, tonumber(item.updated_at) or base_ts)
+  end
+  for _, fu in ipairs(fus) do
+    append_history(item, "followup", fu.text, fu.ts or base_ts)
+    if (fu.resolution or "") ~= "" then
+      append_history(item, "fix", fu.resolution, fu.resolved_at or fu.ts or base_ts)
+    end
+  end
+end
+
+local function append_insight_followups(lines_out, it)
+  local fus = normalize_followups(it)
+  if #fus == 0 then
+    return false
+  end
+  lines_out[#lines_out + 1] = "- **追问记录**："
+  for _, fu in ipairs(fus) do
+    lines_out[#lines_out + 1] = string.format("  - [%s] #F%d [%s] %s",
+      followup_status_mark(fu.status), fu.id, format_time(fu.ts), fu.text)
+    if (fu.resolution or "") ~= "" then
+      lines_out[#lines_out + 1] = string.format("    - 处理 [%s]：%s",
+        format_time(fu.resolved_at or fu.ts), fu.resolution)
+    end
+  end
+  return true
+end
+
+local function append_note_followups(lines_out, n)
+  local fus = normalize_followups(n)
+  if #fus == 0 then
+    return false
+  end
+  for _, fu in ipairs(fus) do
+    lines_out[#lines_out + 1] = string.format("  - **追问** [%s] #F%d [%s] %s",
+      followup_status_mark(fu.status), fu.id, format_time(fu.ts), fu.text)
+    if (fu.resolution or "") ~= "" then
+      lines_out[#lines_out + 1] = string.format("    - **处理** [%s]：%s",
+        format_time(fu.resolved_at or fu.ts), fu.resolution)
+    end
+  end
+  return true
+end
+
 function M.export_markdown(path_override)
   ensure_loaded()
   local target = (type(path_override) == "string" and path_override ~= "") and path_override or feedback_path()
@@ -1293,16 +1465,14 @@ function M.export_markdown(path_override)
       if it.resolution and it.resolution ~= "" then
         lines[#lines + 1] = "- **处理说明**：" .. it.resolution
       end
-      if it.followup and it.followup ~= "" then
-        lines[#lines + 1] = "- **补充意见**：" .. it.followup
-      end
+      local wrote_fu = append_insight_followups(lines, it)
       if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
         local rstr = format_note_ids(it.related_note_ids)
         if rstr ~= "" then
           lines[#lines + 1] = "- **关联笔记**：" .. rstr
         end
       end
-      if type(it.history) == "table" and #it.history > 0 then
+      if not wrote_fu and type(it.history) == "table" and #it.history > 0 then
         lines[#lines + 1] = "- **历史记录**："
         for _, h in ipairs(it.history) do
           lines[#lines + 1] = string.format("  - [%s] %s: %s",
@@ -1329,10 +1499,8 @@ function M.export_markdown(path_override)
         if n.resolution and n.resolution ~= "" then
           lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
         end
-        if n.followup and n.followup ~= "" then
-          lines[#lines + 1] = "  - **补充意见**：" .. n.followup
-        end
-        if type(n.history) == "table" and #n.history > 0 then
+        local wrote_fu = append_note_followups(lines, n)
+        if not wrote_fu and type(n.history) == "table" and #n.history > 0 then
           for _, h in ipairs(n.history) do
             lines[#lines + 1] = string.format("  - **历史** [%s] %s: %s",
               format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
@@ -1364,9 +1532,7 @@ function M.export_markdown(path_override)
       if n.resolution and n.resolution ~= "" then
         lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
       end
-      if n.followup and n.followup ~= "" then
-        lines[#lines + 1] = "  - **补充意见**：" .. n.followup
-      end
+      append_note_followups(lines, n)
     end
     lines[#lines + 1] = ""
   end
@@ -1435,10 +1601,8 @@ function M.export_markdown(path_override)
         if n.resolution and n.resolution ~= "" then
           lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
         end
-        if n.followup and n.followup ~= "" then
-          lines[#lines + 1] = "  - **补充意见**：" .. n.followup
-        end
-        if type(n.history) == "table" and #n.history > 0 then
+        local wrote_fu = append_note_followups(lines, n)
+        if not wrote_fu and type(n.history) == "table" and #n.history > 0 then
           for _, h in ipairs(n.history) do
             lines[#lines + 1] = string.format("  - **历史** [%s] %s: %s",
               format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
@@ -1528,15 +1692,52 @@ local function parse_markdown_lines(lines)
   local section = nil
   local cur_insight = nil
   local last_note = nil
+  local last_followup = nil
   local max_insight_id = 0
   local max_note_id = 0
   local had_bare_items = false
 
   local function flush_insight()
     if cur_insight then
+      normalize_followups(cur_insight)
+      rebuild_history_from_item(cur_insight, "insight")
       insights[#insights + 1] = cur_insight
       cur_insight = nil
+      last_followup = nil
     end
+  end
+
+  local function parse_note_followup_line(target_note, line)
+    if not target_note then return false end
+    local fmark, fid_s, fts_s, ftxt = line:match("^%s+%-%s+%*%*追问%*%*%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
+    if fmark and fid_s then
+      target_note.followups = target_note.followups or {}
+      local fu = {
+        id = tonumber(fid_s) or (#target_note.followups + 1),
+        ts = parse_time_str(fts_s),
+        text = vim.trim(ftxt or ""),
+        status = mark_to_status(fmark, "open"),
+        resolution = "",
+        resolved_at = nil,
+      }
+      target_note.followups[#target_note.followups + 1] = fu
+      last_followup = fu
+      return true
+    end
+    if last_followup then
+      local rts_s, rtxt = line:match("^%s+%-%s+%*%*处理%*%*%s+%[([^%]]+)%]：%s*(.*)$")
+      if rts_s and rtxt then
+        last_followup.resolution = vim.trim(rtxt)
+        last_followup.resolved_at = parse_time_str(rts_s)
+        return true
+      end
+      local rtxt2 = line:match("^%s+%-%s+%*%*处理%*%*：%s*(.*)$")
+      if rtxt2 then
+        last_followup.resolution = vim.trim(rtxt2)
+        return true
+      end
+    end
+    return false
   end
 
   local function parse_note_meta(meta_str, note_obj)
@@ -1684,16 +1885,42 @@ local function parse_markdown_lines(lines)
           notes[#notes + 1] = note_obj
           last_note = note_obj
         end
+      elseif last_note and parse_note_followup_line(last_note, line) then
+        -- parsed structured independent follow-up on review note
       elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
+        last_followup = nil
         last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
+        last_followup = nil
         last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
       elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
         local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
         append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), htxt or "", parse_time_str(hts))
       elseif cur_insight then
+        local ifmark, ifid_s, ifts_s, iftxt = line:match("^%s+%-%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
+        local irts_s, irtxt = line:match("^%s+%-%s+处理%s+%[([^%]]+)%]：%s*(.*)$")
+        local irtxt2 = (not irts_s) and line:match("^%s+%-%s+处理：%s*(.*)$") or nil
         local hts, hlbl, htxt = line:match("^%s+%-%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
-        if hts and htxt then
+        if ifmark and ifid_s then
+          cur_insight.followups = cur_insight.followups or {}
+          local fu = {
+            id = tonumber(ifid_s) or (#cur_insight.followups + 1),
+            ts = parse_time_str(ifts_s),
+            text = vim.trim(iftxt or ""),
+            status = mark_to_status(ifmark, "open"),
+            resolution = "",
+            resolved_at = nil,
+          }
+          cur_insight.followups[#cur_insight.followups + 1] = fu
+          last_followup = fu
+        elseif last_followup and irts_s and irtxt then
+          last_followup.resolution = vim.trim(irtxt)
+          last_followup.resolved_at = parse_time_str(irts_s)
+        elseif last_followup and irtxt2 then
+          last_followup.resolution = vim.trim(irtxt2)
+        elseif line:match("^%-%s+%*%*追问记录%*%*：") then
+          -- Follow-up timeline header; structured entries follow on indented lines.
+        elseif hts and htxt then
           append_history(cur_insight, history_role_from_label(vim.trim(hlbl or "")), htxt, parse_time_str(hts))
         elseif line:match("^%-%s+%*%*历史记录%*%*：") then
           -- Timeline header; entries follow on indented lines.
@@ -1749,9 +1976,13 @@ local function parse_markdown_lines(lines)
         end
       end
     elseif section == "open_notes" or section == "archived_notes" then
-      if last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
+      if last_note and parse_note_followup_line(last_note, line) then
+        -- parsed structured independent follow-up on open/archived note
+      elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
+        last_followup = nil
         last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
+        last_followup = nil
         last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
       elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
         local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
@@ -1813,6 +2044,10 @@ local function parse_markdown_lines(lines)
     end
   end
   flush_insight()
+  for _, n in ipairs(notes) do
+    normalize_followups(n)
+    rebuild_history_from_item(n, "note")
+  end
 
   return {
     insights = insights,
@@ -1967,12 +2202,14 @@ local function build_diagnostic_prompt()
       title = it.title,
       status = it.status,
       related_note_ids = normalize_note_ids(it.related_note_ids),
+      followups = normalize_followups(it),
     }
   end
 
   local open_notes = {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
+      normalize_followups(n)
       open_notes[#open_notes + 1] = n
     end
   end
@@ -2249,13 +2486,22 @@ function M.mark_review(kind, id, resolution)
     if item.id == id then
       local now = os.time()
       item.status = "review"
+      normalize_followups(item)
       if type(resolution) == "string" and vim.trim(resolution) ~= "" then
         local clean_res = vim.trim(resolution)
         if type(item.history) ~= "table" or #item.history == 0 then
           append_history(item, "open", kind == "note" and item.text or item.title, item.ts or item.created_at or now)
         end
-        item.resolution = clean_res
+        local open_fu = active_followup(item, "open")
+        if open_fu then
+          open_fu.status = "review"
+          open_fu.resolution = clean_res
+          open_fu.resolved_at = now
+        else
+          item.resolution = clean_res
+        end
         append_history(item, "fix", clean_res, now)
+        normalize_followups(item)
       end
       item.updated_at = now
       item._file_order = 0
@@ -2273,7 +2519,7 @@ function M.mark_review(kind, id, resolution)
   return false
 end
 
---- Reopen an item with a follow-up comment from the user (`#55`).
+--- Reopen an item with an independent follow-up entry from the user (`#55` / `#91`).
 ---@param kind "insight"|"note"
 ---@param id integer
 ---@param comment string
@@ -2294,18 +2540,31 @@ function M.add_followup(kind, id, comment)
         return false
       end
       local now = os.time()
-      item.status = "open"
+      local fus = normalize_followups(item)
       if type(item.history) ~= "table" or #item.history == 0 then
         append_history(item, "open", kind == "note" and item.text or item.title, item.ts or item.created_at or now)
         if (item.resolution or "") ~= "" then
           append_history(item, "fix", item.resolution, item.updated_at or now)
         end
       end
-      if item.followup and item.followup ~= "" then
-        item.followup = item.followup .. " ; " .. clean
-      else
-        item.followup = clean
+      -- Close any prior review follow-up before appending the new independent entry.
+      local max_fid = 0
+      for _, fu in ipairs(fus) do
+        if (fu.id or 0) > max_fid then max_fid = fu.id end
+        if fu.status == "review" then
+          fu.status = "done"
+        end
       end
+      fus[#fus + 1] = {
+        id = max_fid + 1,
+        ts = now,
+        text = clean,
+        status = "open",
+        resolution = "",
+        resolved_at = nil,
+      }
+      item.status = "open"
+      item.followup = clean
       append_history(item, "followup", clean, now)
       item.updated_at = now
       M.flush()
@@ -2319,7 +2578,7 @@ function M.add_followup(kind, id, comment)
   return false
 end
 
---- Edit the follow-up comment on an item (`#58`).
+--- Edit ONLY the active open follow-up entry on an item (`#58` / `#91`).
 ---@param kind "insight"|"note"
 ---@param id integer
 ---@param new_comment string
@@ -2337,6 +2596,21 @@ function M.edit_followup(kind, id, new_comment)
   for _, item in ipairs(list) do
     if item.id == id then
       local now = os.time()
+      local fus = normalize_followups(item)
+      local target_fu = active_followup(item, "open") or fus[#fus]
+      if target_fu then
+        target_fu.text = clean
+        target_fu.ts = now
+      else
+        fus[#fus + 1] = {
+          id = 1,
+          ts = now,
+          text = clean,
+          status = item.status == "review" and "review" or "open",
+          resolution = "",
+          resolved_at = nil,
+        }
+      end
       item.followup = clean
       if type(item.history) == "table" and #item.history > 0 and item.history[#item.history].role == "followup" then
         item.history[#item.history].text = clean
@@ -2548,6 +2822,34 @@ local function build_panel_content()
     return "DiagnosticInfo"
   end
 
+  local function render_followup_rows(item, entry_kind, is_archived)
+    local fus = normalize_followups(item)
+    for _, fu in ipairs(fus) do
+      local fmark = fu.status == "done" and "✓" or (fu.status == "review" and "?" or " ")
+      local fprefix = string.format("      追问 [%s] #F%d:", fmark, fu.id)
+      local frow = add_line(fprefix .. " " .. fu.text)
+      row_map[#lines] = { kind = entry_kind, item = item }
+      if is_archived or fu.status == "done" then
+        push_hl(frow, 0, -1, "InkstoneFeedbackMuted")
+      else
+        local fhl = fu.status == "review" and "DiagnosticInfo" or "WarningMsg"
+        push_hl(frow, 0, #fprefix, fhl)
+        push_hl(frow, #fprefix + 1, -1, "NormalFloat")
+      end
+      if (fu.resolution or "") ~= "" then
+        local rprefix = string.format("        处理 #F%d:", fu.id)
+        local rrow = add_line(rprefix .. " " .. fu.resolution)
+        row_map[#lines] = { kind = entry_kind, item = item }
+        if is_archived or fu.status == "done" then
+          push_hl(rrow, 0, -1, "InkstoneFeedbackMuted")
+        else
+          push_hl(rrow, 0, #rprefix, "DiagnosticOk")
+          push_hl(rrow, #rprefix + 1, -1, "NormalFloat")
+        end
+      end
+    end
+  end
+
   local function render_group(header, header_hl, list, is_archived)
     local hrow = add_line(header .. string.format(" (%d)", #list))
     push_hl(hrow, 0, -1, header_hl)
@@ -2627,12 +2929,7 @@ local function build_panel_content()
             push_hl(fx_row, #fx_label + 1, -1, "NormalFloat")
           end
         end
-        if it.followup and it.followup ~= "" then
-          local fu_row = add_line("      补充意见: " .. it.followup)
-          row_map[#lines] = { kind = "insight", item = it }
-          push_hl(fu_row, 0, #"      补充意见:", "WarningMsg")
-          push_hl(fu_row, #"      补充意见:" + 1, -1, "NormalFloat")
-        end
+        render_followup_rows(it, "insight", is_archived)
       end
     end
     add_line("")
@@ -2674,6 +2971,7 @@ local function build_panel_content()
             push_hl(rn_row, #"      关联笔记:" + 1, -1, "InkstoneFeedbackNoteTitle")
           end
         end
+        render_followup_rows(it, "insight", false)
       end
       for _, n in ipairs(review_notes) do
         local prefix = "  "
@@ -2698,12 +2996,7 @@ local function build_panel_content()
           push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
           push_hl(fx_row, #"      处理说明:" + 1, -1, "NormalFloat")
         end
-        if n.followup and n.followup ~= "" then
-          local fu_row = add_line("      补充意见: " .. n.followup)
-          row_map[#lines] = { kind = "note", item = n }
-          push_hl(fu_row, 0, #"      补充意见:", "WarningMsg")
-          push_hl(fu_row, #"      补充意见:" + 1, -1, "NormalFloat")
-        end
+        render_followup_rows(n, "note", false)
       end
       add_line("")
     end
@@ -2714,7 +3007,7 @@ local function build_panel_content()
     local nrow_h = add_line(string.format("✎ Open Notes (%d)", #open_notes))
     push_hl(nrow_h, 0, -1, "InkstoneFeedbackNoteTitle")
     if #open_notes == 0 then
-      local erow = add_line("  (none — press 'n' or run :InkstoneNote <text>)")
+      local erow = add_line("  (none — press '<C-n>' or run :InkstoneNote <text>)")
       push_hl(erow, 0, -1, "InkstoneFeedbackMuted")
     else
       for _, n in ipairs(open_notes) do
@@ -2742,12 +3035,7 @@ local function build_panel_content()
           push_hl(rs_row, 0, #"      上次处理:", "InkstoneFeedbackMuted")
           push_hl(rs_row, #"      上次处理:" + 1, -1, "Comment")
         end
-        if n.followup and n.followup ~= "" then
-          local fu_row = add_line("      补充意见: " .. n.followup)
-          row_map[#lines] = { kind = "note", item = n }
-          push_hl(fu_row, 0, #"      补充意见:", "WarningMsg")
-          push_hl(fu_row, #"      补充意见:" + 1, -1, "NormalFloat")
-        end
+        render_followup_rows(n, "note", false)
       end
     end
     add_line("")
@@ -2807,6 +3095,7 @@ local function build_panel_content()
         row_map[#lines] = { kind = "insight", item = it }
         push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
       end
+      render_followup_rows(it, "insight", true)
     end
     for _, n in ipairs(archived_notes) do
       local mark = n.status == "done" and "✓" or "-"
@@ -2831,6 +3120,7 @@ local function build_panel_content()
         row_map[#lines] = { kind = "note", item = n }
         push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
       end
+      render_followup_rows(n, "note", true)
     end
     add_line("")
   end
@@ -3013,7 +3303,8 @@ local function show_preview_for_cursor(force, popts)
   local line_text = vim.api.nvim_buf_get_lines(panel.buf, row - 1, row, false)[1] or ""
   local win_w = vim.api.nvim_win_get_width(panel.win)
   local has_res = (entry.item.resolution or "") ~= ""
-  local has_fu = (entry.item.followup or "") ~= ""
+  local fus = normalize_followups(entry.item)
+  local has_fu = #fus > 0 or (entry.item.followup or "") ~= ""
   local note_long = entry.kind == "note" and vim.fn.strdisplaywidth(tostring(entry.item.text or "")) > math.max(10, win_w - 28)
   local overflows = vim.fn.strdisplaywidth(line_text) > math.max(10, win_w - 4) or note_long
   if not force and not has_res and not has_fu and not overflows then
@@ -3055,7 +3346,21 @@ local function show_preview_for_cursor(force, popts)
       add_p("建议: " .. it.suggestion, "DiagnosticOk", #"建议:")
     end
   end
-  if type(it.history) == "table" and #it.history > 0 then
+  if #fus > 0 then
+    add_p("── 完整处理记录 ──", "InkstoneFeedbackHeader")
+    if has_res then
+      add_p("初始处理: " .. it.resolution, "DiagnosticOk", #"初始处理:")
+    end
+    for _, fu in ipairs(fus) do
+      local fhl = fu.status == "done" and "InkstoneFeedbackMuted" or (fu.status == "review" and "DiagnosticInfo" or "WarningMsg")
+      local fprefix = string.format("[%s] 追问 #F%d (%s):", format_time(fu.ts), fu.id, followup_status_cn(fu.status))
+      add_p(fprefix .. " " .. fu.text, fhl, #fprefix)
+      if (fu.resolution or "") ~= "" then
+        local rprefix = string.format("  ↳ 处理 #F%d [%s]:", fu.id, format_time(fu.resolved_at or fu.ts))
+        add_p(rprefix .. " " .. fu.resolution, fu.status == "done" and "InkstoneFeedbackMuted" or "DiagnosticOk", #rprefix)
+      end
+    end
+  elseif type(it.history) == "table" and #it.history > 0 then
     add_p("── 完整处理记录 ──", "InkstoneFeedbackHeader")
     for _, h in ipairs(it.history) do
       local lbl = HISTORY_ROLE_LABELS[h.role] or "提出"
@@ -3066,11 +3371,6 @@ local function show_preview_for_cursor(force, popts)
   else
     if has_res then
       add_p("处理说明: " .. it.resolution, "DiagnosticOk", #"处理说明:")
-    end
-    if has_fu then
-      for _, part in ipairs(vim.split(it.followup, " ; ", { plain = true, trimempty = true })) do
-        add_p("补充意见: " .. part, "WarningMsg", #"补充意见:")
-      end
     end
   end
   if it.status == "review" and has_res then
@@ -3238,6 +3538,15 @@ local function cycle_status(entry)
     item.status = restore_target_status(item)
   end
   item.updated_at = os.time()
+  if item.status == "done" or item.status == "wontfix" then
+    local fus = normalize_followups(item)
+    for _, fu in ipairs(fus) do
+      if fu.status == "open" or fu.status == "review" then
+        fu.status = "done"
+      end
+    end
+    item.followup = ""
+  end
   if entry.kind == "insight" and (item.status == "done" or item.status == "wontfix") then
     sync_related_notes_for_insight(item)
   end
@@ -3356,6 +3665,7 @@ function M.open_panel()
       status_hints = {
         label = "Follow-up",
         insert = {
+          { "<C-b>/<C-f>", "移动" },
           { "<M-j>/<M-k>", "滚参考" },
           { "<CR>", "提交" },
           { "<Esc>", "取消" },
@@ -3370,13 +3680,17 @@ function M.open_panel()
         if not (panel.preview_win and vim.api.nvim_win_is_valid(panel.preview_win)) then
           return
         end
-        vim.api.nvim_win_call(panel.preview_win, function()
-          local k = dir > 0 and "<C-d>" or "<C-u>"
-          vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(k, true, false, true))
-        end)
         local ok_ui2, ui2 = pcall(require, "inkstone.plugins.ui")
-        if ok_ui2 then
-          ui2.update_scrollbar(panel.preview_win)
+        if ok_ui2 and type(ui2.page_scroll) == "function" then
+          ui2.page_scroll(panel.preview_win, dir, true)
+        else
+          vim.api.nvim_win_call(panel.preview_win, function()
+            local k = dir > 0 and "<C-d>" or "<C-u>"
+            vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(k, true, false, true))
+          end)
+          if ok_ui2 then
+            ui2.update_scrollbar(panel.preview_win)
+          end
         end
       end,
     })
@@ -3420,11 +3734,12 @@ function M.open_panel()
       }, false, {})
       return
     end
-    if entry.item.status == "open" and (entry.item.followup or "") ~= "" then
+    local open_fu = (entry.item.status == "open") and active_followup(entry.item, "open") or nil
+    if open_fu then
       local eid, ekind = entry.item.id, entry.kind
       open_followup_input({
-        prompt = "Edit follow-up #" .. tostring(eid) .. ": ",
-        default = entry.item.followup,
+        prompt = string.format("Edit follow-up #%s (#F%d): ", tostring(eid), open_fu.id),
+        default = open_fu.text,
         width = 84,
         height = 8,
         wrap = true,
@@ -3491,8 +3806,9 @@ function M.open_panel()
       return
     end
     local eid, ekind = entry.item.id, entry.kind
+    local next_fid = #normalize_followups(entry.item) + 1
     open_followup_input({
-      prompt = "Follow-up feedback for #" .. tostring(eid) .. ": ",
+      prompt = string.format("Follow-up #F%d for #%s: ", next_fid, tostring(eid)),
       width = 84,
       height = 8,
       wrap = true,

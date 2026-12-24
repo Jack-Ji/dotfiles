@@ -367,6 +367,10 @@ function M.status_panel()
       vim.bo[buf].bufhidden = "wipe"
       vim.bo[buf].swapfile = false
       vim.bo[buf].buflisted = false
+      local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+      if ok_ui and type(ui.attach_panel_scroll) == "function" then
+        ui.attach_panel_scroll(buf)
+      end
 
       vim.cmd("botright 14split")
       local win = vim.api.nvim_get_current_win()

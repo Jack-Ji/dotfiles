@@ -221,6 +221,21 @@ if code_win then
   vim.wait(100, function() return false end)
   check(vim.api.nvim_win_get_cursor(w2)[1] == up_row,
     "Normal mode kept cursor still after moving upward (cur=" .. tostring(vim.api.nvim_win_get_cursor(w2)[1]) .. " want=" .. tostring(up_row) .. ")")
+
+  -- #89: Normal-mode <C-f> paging inside :InkstoneDev clamps topline so no trailing blank lines appear
+  local ui_mod = require("inkstone.plugins.ui")
+  local tot_d = vim.api.nvim_buf_line_count(b2)
+  local win_hd = vim.api.nvim_win_get_height(w2)
+  vim.api.nvim_set_current_win(w2)
+  for _ = 1, 10 do
+    ui_mod.page_scroll(w2, 1, false, 1)
+  end
+  local d_top, d_bot = 0, 0
+  vim.api.nvim_win_call(w2, function() d_top = vim.fn.line("w0"); d_bot = vim.fn.line("w$") end)
+  local max_d_top = math.max(1, tot_d - win_hd + 1)
+  check(d_bot == tot_d and d_top <= max_d_top + 1,
+    string.format(":InkstoneDev <C-f> clamps topline without blank tail (top=%d max=%d bot=%d tot=%d) (#89)",
+      d_top, max_d_top, d_bot, tot_d))
 end
 
 -- 7b. Coalesced <A-Left>/<A-Right> width resize while terminal drawer is visible

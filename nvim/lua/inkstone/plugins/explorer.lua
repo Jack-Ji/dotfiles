@@ -465,6 +465,10 @@ function M.open(root, opts)
     vim.bo[sidebar_state.buf].swapfile = false
     vim.bo[sidebar_state.buf].buflisted = false
     setup_keymaps(sidebar_state.buf, sidebar_state)
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.attach_panel_scroll) == "function" then
+      ui.attach_panel_scroll(sidebar_state.buf)
+    end
   end
 
   vim.cmd("topleft vertical " .. sidebar_state.width .. "split")
@@ -555,6 +559,10 @@ function M.open_dir_in_win(dir, target_win, raw_buf)
   vim.bo[buf].swapfile = false
   vim.bo[buf].buflisted = false
   setup_keymaps(buf, view)
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  if ok_ui and type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(buf)
+  end
 
   vim.api.nvim_create_autocmd("BufWipeout", {
     buffer = buf,

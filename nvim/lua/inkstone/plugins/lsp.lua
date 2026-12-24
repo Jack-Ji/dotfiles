@@ -185,13 +185,17 @@ local function scroll_lsp_float(direction)
             local line_count = vim.api.nvim_win_text_height and vim.api.nvim_win_text_height(win, {}).all
               or vim.api.nvim_buf_line_count(buf)
             if line_count > h then
-              vim.api.nvim_win_call(win, function()
-                local key = direction > 0 and "<C-d>" or "<C-u>"
-                vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
-              end)
               local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-              if ui_ok then
-                ui.update_scrollbar(win)
+              if ui_ok and type(ui.page_scroll) == "function" then
+                ui.page_scroll(win, direction, true)
+              else
+                vim.api.nvim_win_call(win, function()
+                  local key = direction > 0 and "<C-d>" or "<C-u>"
+                  vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
+                end)
+                if ui_ok then
+                  ui.update_scrollbar(win)
+                end
               end
             end
             -- Consume <C-f>/<C-b> whenever a preview float is open so the editing buffer never scrolls.

@@ -238,6 +238,10 @@ local function setup_term_buf(buf)
   end, o)
   vim.keymap.set("n", "q", M.hide, o)
   vim.keymap.set("n", "<M-q>", M.hide, o)
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  if ok_ui and type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(buf)
+  end
 
   local fgrp = vim.api.nvim_create_augroup("InkstoneAgentTermFollow", { clear = true })
   vim.api.nvim_create_autocmd("TermEnter", {

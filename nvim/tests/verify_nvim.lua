@@ -675,6 +675,106 @@ end
 local put_aus = vim.api.nvim_get_autocmds({ group = "InkstoneCore", event = "TextPutPost" })
 assert_ok(#put_aus > 0, "TextPutPost hl_op autocmd registered under InkstoneCore")
 
+-- #89: ui.page_scroll clamps topline at bottom so no trailing blank lines appear
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  local lines30 = {}
+  for i = 1, 30 do lines30[i] = string.format("panel line %02d", i) end
+  local pb, pw = ui_mod.float_win(lines30, { width = 40, height = 10, title = "ScrollTest" })
+  vim.wo[pw].wrap = false
+  vim.api.nvim_win_set_cursor(pw, { 1, 0 })
+  for _ = 1, 8 do
+    ui_mod.page_scroll(pw, 1, false, 1)
+  end
+  local top_end, cur_end = 0, 0
+  vim.api.nvim_win_call(pw, function()
+    top_end = vim.fn.line("w0")
+    cur_end = vim.fn.line(".")
+  end)
+  assert_ok(top_end == 21 and cur_end == 30,
+    string.format("ui.page_scroll clamps non-wrapped float at EOF (top=%d cur=%d want 21/30) (#89)", top_end, cur_end))
+  for _ = 1, 8 do
+    ui_mod.page_scroll(pw, -1, false, 1)
+  end
+  local top_start, cur_start = 0, 0
+  vim.api.nvim_win_call(pw, function()
+    top_start = vim.fn.line("w0")
+    cur_start = vim.fn.line(".")
+  end)
+  assert_ok(top_start == 1 and cur_start == 1,
+    string.format("ui.page_scroll returns cleanly to top (top=%d cur=%d) (#89)", top_start, cur_start))
+  pcall(vim.api.nvim_win_close, pw, true)
+
+  -- Short buffer (5 lines in height 10): topline stays 1
+  local sb5, sw5 = ui_mod.float_win({ "a", "b", "c", "d", "e" }, { width = 30, height = 10, title = "ShortScroll" })
+  ui_mod.page_scroll(sw5, 1, false, 1)
+  local st5, sc5 = 0, 0
+  vim.api.nvim_win_call(sw5, function() st5 = vim.fn.line("w0"); sc5 = vim.fn.line(".") end)
+  assert_ok(st5 == 1 and sc5 == 5,
+    string.format("ui.page_scroll keeps short float topline==1 (top=%d cur=%d) (#89)", st5, sc5))
+  pcall(vim.api.nvim_win_close, sw5, true)
+
+  -- Wrapped buffer: repeated page_scroll keeps last line visible without trailing blanks
+  local wlines = {}
+  for i = 1, 16 do wlines[i] = string.format("%02d ", i) .. string.rep("中", 20) end
+  local wb, ww = ui_mod.float_win(wlines, { width = 22, height = 8, wrap = true, title = "WrapScroll" })
+  for _ = 1, 10 do
+    ui_mod.page_scroll(ww, 1, false, 1)
+  end
+  local w_bot, w_top = 0, 0
+  vim.api.nvim_win_call(ww, function() w_top = vim.fn.line("w0"); w_bot = vim.fn.line("w$") end)
+  local tail_ok = false
+  vim.api.nvim_win_call(ww, function()
+    local th = vim.api.nvim_win_text_height(ww, { start_row = w_top - 1, end_row = #wlines - 1 })
+    tail_ok = th.all >= 8
+  end)
+  assert_ok(w_bot == #wlines and tail_ok,
+    string.format("ui.page_scroll clamps wrapped float without blank tail (top=%d bot=%d) (#89)", w_top, w_bot))
+  pcall(vim.api.nvim_win_close, ww, true)
+end
+
+-- #90: vim.ui.input with on_scroll_ref keeps Readline <C-b>/<C-f> cursor movement intact
+do
+  local ref_scrolls = {}
+  local got_val = nil
+  vim.ui.input({
+    prompt = "RL Test: ",
+    default = "a你b好c",
+    width = 40,
+    height = 3,
+    wrap = true,
+    on_scroll_ref = function(dir) ref_scrolls[#ref_scrolls + 1] = dir end,
+  }, function(val)
+    got_val = val
+  end)
+  local ibuf = vim.api.nvim_get_current_buf()
+  local iwin = vim.api.nvim_get_current_win()
+  -- Normal-mode set_cursor clamps col to start of last char ('c', byte 8 = #"a你b好").
+  vim.api.nvim_win_set_cursor(iwin, { 1, #"a你b好" })
+  -- Invoke the buffer-local insert <C-b>/<C-f> and <M-j>/<M-k> mappings directly in headless mode
+  local cb_map = vim.fn.maparg("<C-b>", "i", false, true)
+  local cf_map = vim.fn.maparg("<C-f>", "i", false, true)
+  local mj_map = vim.fn.maparg("<M-j>", "i", false, true)
+  local mk_map = vim.fn.maparg("<M-k>", "i", false, true)
+  assert_ok(type(cb_map.callback) == "function" and type(cf_map.callback) == "function",
+    "vim.ui.input keeps Readline <C-b>/<C-f> mappings when on_scroll_ref is set (#90)")
+  cb_map.callback()
+  local c1 = vim.api.nvim_win_get_cursor(iwin)[2]
+  cb_map.callback()
+  local c2 = vim.api.nvim_win_get_cursor(iwin)[2]
+  cf_map.callback()
+  local c3 = vim.api.nvim_win_get_cursor(iwin)[2]
+  assert_ok(c1 == #"a你b" and c2 == #"a你" and c3 == #"a你b" and #ref_scrolls == 0,
+    string.format("<C-b>/<C-f> moved over CJK chars without scrolling ref (c1=%d c2=%d c3=%d scrolls=%d) (#90)",
+      c1, c2, c3, #ref_scrolls))
+  if type(mj_map.callback) == "function" then mj_map.callback() end
+  if type(mk_map.callback) == "function" then mk_map.callback() end
+  assert_ok(#ref_scrolls == 2 and ref_scrolls[1] == 1 and ref_scrolls[2] == -1,
+    "<M-j>/<M-k> still trigger on_scroll_ref (#90)")
+  pcall(vim.api.nvim_win_close, iwin, true)
+  vim.wait(40, function() return false end)
+end
+
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")
 

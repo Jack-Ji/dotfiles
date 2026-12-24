@@ -239,11 +239,12 @@ check(tel.add_followup("note", 1, "还希望保留上次光标位置"), "add_fol
 check(tel.add_followup("note", 1, "非待确认不可再追加") == false, "add_followup rejected non-review item (#59)")
 local md_fu = table.concat(vim.fn.readfile(fb_path), "\n")
 check(tel._state().notes[1].status == "open"
-  and md_fu:find("补充意见**：还希望保留上次光标位置", 1, true) ~= nil,
-  "add_followup wrote 补充意见 to FEEDBACK.md and reopened status to open")
-check(tel.edit_followup("note", 1, "已修改的补充意见"), "edit_followup updated followup text (#58)")
-check(table.concat(vim.fn.readfile(fb_path), "\n"):find("补充意见**：已修改的补充意见", 1, true) ~= nil,
-  "edit_followup persisted updated 补充意见 to FEEDBACK.md (#58)")
+  and md_fu:find("**追问** [ ] #F1", 1, true) ~= nil
+  and md_fu:find("还希望保留上次光标位置", 1, true) ~= nil,
+  "add_followup wrote independent **追问** entry to FEEDBACK.md and reopened status to open (#91)")
+check(tel.edit_followup("note", 1, "已修改的补充意见"), "edit_followup updated active followup text (#58/#91)")
+check(table.concat(vim.fn.readfile(fb_path), "\n"):find("已修改的补充意见", 1, true) ~= nil,
+  "edit_followup persisted updated followup to FEEDBACK.md (#58/#91)")
 -- Re-mark review before testing confirm -> done
 check(tel.mark_review("note", 1, "已优化跳转防抖并验证通过"), "re-marked note #1 review")
 rv_row = find_panel_row("光标跳转有点卡")
@@ -664,21 +665,63 @@ local pos_a = arch_md:find("同分钟归档A", 1, true)
 check(pos_b ~= nil and pos_a ~= nil and pos_b < pos_a,
   "newest archived note appears FIRST in FEEDBACK.md after round-trip (#39/#86)")
 
--- Multi-round history timeline across mark_review -> add_followup -> mark_review (#42/#66/#87)
+-- Multi-round independent follow-ups across mark_review -> add_followup -> mark_review -> add_followup (#42/#66/#87/#91)
 local nh = tel.add_note("多轮历史测试笔记")
 tel.mark_review("note", nh.id, "第一轮修复")
-tel.add_followup("note", nh.id, "还有一点问题")
-tel.mark_review("note", nh.id, "第二轮彻底修复")
+tel.add_followup("note", nh.id, "意见一：补充列表")
+tel.mark_review("note", nh.id, "修复一：已加列表")
+tel.add_followup("note", nh.id, "意见二：支持多选")
+tel.edit_followup("note", nh.id, "意见二：支持空格多选")
 tel.export_markdown()
+local nh_md = table.concat(vim.fn.readfile(fb_path), "\n")
+check(nh_md:find("意见一：补充列表 ; 意见二", 1, true) == nil,
+  "followups are NOT concatenated with ' ; ' in FEEDBACK.md (#91)")
 tel.sync_from_markdown({ force = true })
 local nh_rt = nil
 for _, n in ipairs(tel._state().notes) do
   if n.id == nh.id then nh_rt = n end
 end
+check(nh_rt ~= nil
+  and type(nh_rt.followups) == "table" and #nh_rt.followups == 2
+  and nh_rt.followups[1].text == "意见一：补充列表"
+  and nh_rt.followups[1].resolution == "修复一：已加列表"
+  and nh_rt.followups[1].status == "done"
+  and nh_rt.followups[2].text == "意见二：支持空格多选"
+  and nh_rt.followups[2].status == "open"
+  and nh_rt.followups[2].resolution == ""
+  and nh_rt.followup == "意见二：支持空格多选",
+  "independent followups preserve per-entry status, resolution, and edit isolation across round-trip (#91)")
 check(nh_rt ~= nil and type(nh_rt.history) == "table" and #nh_rt.history >= 4,
   "multi-round history timeline preserved across FEEDBACK.md round-trip (#42/#87, len=" .. tostring(nh_rt and nh_rt.history and #nh_rt.history) .. ")")
 
+-- Legacy ' ; ' followup migration on markdown parse (#91)
+local legacy_md = {
+  "# Inkstone 体验反馈与改进清单",
+  "",
+  "## 待处理 Bug",
+  "",
+  "### [ ] #77 [P2] `org` 旧格式追问迁移测试",
+  "- **补充意见**：老意见A ; 老意见B",
+  "- **状态**：`open` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 17:00:00",
+  "",
+}
+local legacy_path = tmp_dir .. "/legacy_fb.md"
+vim.fn.writefile(legacy_md, legacy_path)
+local orig_fb = vim.g.inkstone_feedback_path
+vim.g.inkstone_feedback_path = legacy_path
+tel.sync_from_markdown({ force = true, normalize = false })
+local leg_it = tel._state().insights[1]
+check(leg_it ~= nil and type(leg_it.followups) == "table" and #leg_it.followups == 2
+  and leg_it.followups[1].text == "老意见A" and leg_it.followups[1].status == "done"
+  and leg_it.followups[2].text == "老意见B" and leg_it.followups[2].status == "open",
+  "legacy ' ; ' followup string migrated to independent followup entries (#91)")
+vim.g.inkstone_feedback_path = orig_fb
+tel.sync_from_markdown({ force = true, normalize = false })
+tel.export_markdown()
+tel.sync_from_markdown({ force = true })
+
 -- Feedback panel uses <C-n> (not n) for new note & reference float survives sweep_orphaned_scrollbars (#42/#88)
+tel.mark_review("note", nh.id, "修复二：已支持空格多选")
 tel.open_panel()
 local pb_n = tel._panel_buf()
 local pw_n = tel._panel_win()

@@ -1241,6 +1241,38 @@ end
 -- ---------------------------------------------------------------------------
 -- Multi-Color Agenda Dashboard
 -- ---------------------------------------------------------------------------
+--- Match space-separated AND tokens in Agenda filter: `:tag` tokens (and
+--- compact `:tag1:tag2` forms) match against task/heading tags, plain tokens
+--- match against full searchable text (`#20`).
+local function matches_agenda_filter(filter_q, hay, tags)
+  local fq = vim.trim(filter_q or ""):lower()
+  if fq == "" then
+    return true
+  end
+  local hay_l = (hay or ""):lower()
+  for tok in fq:gmatch("%S+") do
+    if tok:sub(1, 1) == ":" then
+      for want in tok:gmatch("[^:]+") do
+        local found = false
+        for _, tg in ipairs(tags or {}) do
+          if tostring(tg):lower():find(want, 1, true) then
+            found = true
+            break
+          end
+        end
+        if not found then
+          return false
+        end
+      end
+    else
+      if not hay_l:find(tok, 1, true) then
+        return false
+      end
+    end
+  end
+  return true
+end
+
 local function collect_agenda_items(bufnr, scope, filter_q)
   local files = collect_source_files(bufnr)
   local today = org_parser.today_str(0)
@@ -1266,19 +1298,7 @@ local function collect_agenda_items(bufnr, scope, filter_q)
               f.rel, t.state or "", t.priority or "", t.title or "",
               table.concat(t.tags or {}, " "), t.due or "", t.sched or "",
             }, " "):lower()
-            local match_ok = true
-            if fq:sub(1, 1) == ":" and #fq > 1 then
-              local want_tag = fq:sub(2):gsub(":$", "")
-              match_ok = false
-              for _, tg in ipairs(t.tags or {}) do
-                if tg:lower():find(want_tag, 1, true) then
-                  match_ok = true
-                  break
-                end
-              end
-            elseif fq ~= "" then
-              match_ok = hay:find(fq, 1, true) ~= nil
-            end
+            local match_ok = matches_agenda_filter(fq, hay, t.tags)
             if match_ok then
               local entry = {
                 task = t,
@@ -1361,8 +1381,10 @@ local function collect_archived_items(bufnr, scope, filter_q)
         local arch_date = raw:match("@archived%((%d%d%d%d%-%d%d%-%d%d)%)")
         local src = raw:match("@src%(([^%)]+)%)")
         if arch_date or h.level >= 2 then
-          local hay = table.concat({ af.rel, h.state or "", h.title or "", src or "", arch_date or "" }, " "):lower()
-          if fq == "" or hay:find(fq, 1, true) then
+          local hay = table.concat({
+            af.rel, h.state or "", h.title or "", table.concat(h.tags or {}, " "), src or "", arch_date or "",
+          }, " "):lower()
+          if matches_agenda_filter(fq, hay, h.tags) then
             local s, e = org_parser.subtree_range(lines, h.lnum)
             items[#items + 1] = {
               is_archived = true,
@@ -2043,32 +2065,46 @@ function M.open_agenda(opts)
     local tag_prefix = nil
     local tag_cands = {}
     vim.ui.input({
-      prompt = "Agenda filter (keyword/:tag, <Tab> 补全标签): ",
+      prompt = "Agenda filter (keyword / :tag1 :tag2, <Tab> 补全): ",
       default = agenda_state.filter,
       on_tab = function(inp_buf, inp_win, cur)
-        local pref = cur:match(":([%w_%-]*)$")
+        local col = math.min(#cur, (inp_win and vim.api.nvim_win_is_valid(inp_win)) and vim.api.nvim_win_get_cursor(inp_win)[2] or #cur)
+        local left = cur:sub(1, col)
+        local right = cur:sub(col + 1)
+        local pref = left:match(":([%w_%-]*)$")
         if pref == nil then return end
+        local before = left:sub(1, #left - #pref - 1)
+        local used = {}
+        for t in before:gmatch(":([%w_%-]+)") do
+          used[t:lower()] = true
+        end
         local matches = {}
+        local matches_unused = {}
         local lp = pref:lower()
         for _, tg in ipairs(M.collect_all_tags(0)) do
-          if lp == "" or tg:lower():sub(1, #lp) == lp then
+          local tl = tg:lower()
+          if lp == "" or tl:sub(1, #lp) == lp then
             matches[#matches + 1] = tg
+            if not used[tl] then
+              matches_unused[#matches_unused + 1] = tg
+            end
           end
         end
-        if #matches == 0 then return end
-        if #matches == 1 then
-          local before = cur:sub(1, #cur - #pref - 1)
-          local next_line = before .. ":" .. matches[1]
+        local cands = #matches_unused > 0 and matches_unused or matches
+        if #cands == 0 then return end
+        if #cands == 1 then
+          local new_left = before .. ":" .. cands[1]
+          local next_line = new_left .. right
           vim.api.nvim_buf_set_lines(inp_buf, 0, -1, false, { next_line })
-          pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #next_line })
+          pcall(vim.api.nvim_win_set_cursor, inp_win, { 1, #new_left })
           return
         end
         -- `#20`: Show selectable completion popup menu when multiple tags match.
         local pitems = {}
-        for _, tg in ipairs(matches) do
+        for _, tg in ipairs(cands) do
           pitems[#pitems + 1] = { word = tg, abbr = ":" .. tg, kind = "[Tag]" }
         end
-        local start_col = #cur - #pref + 1
+        local start_col = #left - #pref + 1
         pcall(vim.fn.complete, start_col, pitems)
       end,
     }, function(val)
@@ -3385,6 +3421,7 @@ M._buf_cache = function(b) return buf_cache[resolve_bufnr(b)] end
 M._collect_source_files = collect_source_files
 M._agenda_mode = function() return agenda_state.mode end
 M._agenda_filter = function() return agenda_state.filter end
+M._matches_agenda_filter = matches_agenda_filter
 M._agenda_preview_win = function() return (agenda_state.preview_win and vim.api.nvim_win_is_valid(agenda_state.preview_win)) and agenda_state.preview_win or nil end
 M._agenda_undo_count = function() return #agenda_state.undo_stack end
 M._archive_undo_count = function() return #archive_undo_stack end

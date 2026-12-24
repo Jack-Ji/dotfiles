@@ -1434,6 +1434,9 @@ function M.open_sessions_manager(opts)
       clear_confirm()
     end,
   })
+  if type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(buf)
+  end
 
   local function finish(do_reopen)
     local cb = close_sessions_manager()
@@ -1754,6 +1757,9 @@ function M.open_files_viewer(opts)
     st.modal_id = ui.push_modal({ wins = { win }, primary_win = win })
   end
   ui.lock_float_keys(buf, { mode = "strict" })
+  if type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(buf)
+  end
 
   local function finish(do_reopen)
     local cb = close_files_viewer()
@@ -2313,6 +2319,9 @@ function M.open(opts)
     })
   end
   ui.lock_float_keys(transcript_buf, { mode = "readonly" })
+  if type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(transcript_buf)
+  end
   ui.lock_float_keys(input_buf, { mode = "strict" })
   ui.attach_readline(input_buf)
 
