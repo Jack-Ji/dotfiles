@@ -191,7 +191,8 @@ local function update_preview(s)
   vim.api.nvim_buf_clear_namespace(s.preview_buf, ns, 0, -1)
 
   if lnum and lnum >= 1 and lnum <= #lines then
-    vim.api.nvim_buf_add_highlight(s.preview_buf, ns, "CursorLine", lnum - 1, 0, -1)
+    local ui = require("inkstone.plugins.ui")
+    ui.add_hl(s.preview_buf, ns, "CursorLine", lnum - 1, 0, -1)
     pcall(vim.api.nvim_win_set_cursor, s.preview_win, { lnum, 0 })
     vim.api.nvim_win_call(s.preview_win, function()
       vim.cmd("normal! zz")
@@ -235,11 +236,12 @@ local function render_results(s)
   vim.api.nvim_buf_clear_namespace(s.results_buf, ns, 0, -1)
 
   if #s.filtered > 0 then
+    local ui = require("inkstone.plugins.ui")
     s.cursor = math.max(1, math.min(s.cursor, max_render))
     local col_off = s.multi and 2 or 0
     for i = 1, max_render do
       if s.multi and selected_rows[i] then
-        pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstoneGitAdd", i - 1, 0, #"●")
+        ui.add_hl(s.results_buf, ns, "InkstoneGitAdd", i - 1, 0, #"●")
         col_off = #"● "
       elseif s.multi then
         col_off = 2
@@ -247,11 +249,11 @@ local function render_results(s)
       local pos = s.match_pos[i]
       if pos then
         for _, col in ipairs(pos) do
-          pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstonePickerMatch", i - 1, col + col_off, col + col_off + 1)
+          ui.add_hl(s.results_buf, ns, "InkstonePickerMatch", i - 1, col + col_off, col + col_off + 1)
         end
       end
     end
-    pcall(vim.api.nvim_buf_add_highlight, s.results_buf, ns, "InkstonePickerCursor", s.cursor - 1, 0, -1)
+    ui.add_hl(s.results_buf, ns, "InkstonePickerCursor", s.cursor - 1, 0, -1)
     if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
       pcall(vim.api.nvim_win_set_cursor, s.results_win, { s.cursor, 0 })
     end
@@ -1213,7 +1215,7 @@ local function flatten_symbols(symbols, bufnr, out, prefix)
   for _, sym in ipairs(symbols or {}) do
     local range = sym.selectionRange or sym.range or (sym.location and sym.location.range)
     local uri = sym.location and sym.location.uri
-    local path = uri and vim.uri_to_fname(uri) or vim.api.nvim_buf_get_name(bufnr)
+    local path = uri and vim.uri.to_fname(uri) or vim.api.nvim_buf_get_name(bufnr)
     local kind = vim.lsp.protocol.SymbolKind[sym.kind] or "Sym"
     local name = (prefix ~= "" and (prefix .. ".") or "") .. (sym.name or "?")
     local lnum = range and (range.start.line + 1) or 1
@@ -1562,7 +1564,7 @@ function M.locations(title, locations)
   for _, loc in ipairs(locations) do
     local uri = loc.targetUri or loc.uri
     local range = loc.targetSelectionRange or loc.targetRange or loc.range
-    local path = uri and vim.uri_to_fname(uri) or ""
+    local path = uri and vim.uri.to_fname(uri) or ""
     local rel = path ~= "" and vim.fn.fnamemodify(path, ":.") or ""
     local lnum = range and (range.start.line + 1) or 1
     local col = range and (range.start.character + 1) or 1

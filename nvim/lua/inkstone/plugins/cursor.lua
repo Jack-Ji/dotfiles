@@ -43,9 +43,6 @@ if prev then
       end
     end
   end
-  if prev.tty_fd then
-    pcall(vim.uv.fs_close, prev.tty_fd)
-  end
 end
 local st = {
   timer = nil,
@@ -58,8 +55,6 @@ local st = {
   from = nil,
   to = nil,
   active_until = 0,
-  tty_fd = nil,
-  tty_tried = false,
   last_osc = nil,
   suspended = false,
 }
@@ -91,24 +86,8 @@ local function write_osc(seq)
   if vim.env.TMUX then
     seq = "\x1bPtmux;\x1b" .. seq .. "\x1b\\"
   end
-  if type(vim.api.nvim_ui_send) == "function" then
-    local ok = pcall(vim.api.nvim_ui_send, seq)
-    if ok then
-      return true
-    end
-  end
-  if not st.tty_tried then
-    st.tty_tried = true
-    local ok, fd = pcall(vim.uv.fs_open, "/dev/tty", "w", 0)
-    if ok and fd then
-      st.tty_fd = fd
-    end
-  end
-  if st.tty_fd then
-    local ok = pcall(vim.uv.fs_write, st.tty_fd, seq)
-    return ok
-  end
-  return false
+  local ok = pcall(vim.api.nvim_ui_send, seq)
+  return ok
 end
 
 local function restore_osc()
@@ -197,15 +176,12 @@ end
 function M.guicursor()
   -- Always include native slow blink so blinking stays consistent on MatchParen & all terminals (#18).
   local tail = "-" .. BLINK_SPEC
-  local parts = {
+  return table.concat({
     "n-v-c-sm:block" .. tail .. "-Cursor",
     "i-ci-ve:ver35" .. tail .. "-InkstoneCursorInsert",
     "r-cr-o:hor35" .. tail .. "-InkstoneCursorInsert",
-  }
-  if vim.fn.has("nvim-0.11") == 1 then
-    parts[#parts + 1] = "t:block" .. tail .. "-TermCursor"
-  end
-  return table.concat(parts, ",")
+    "t:block" .. tail .. "-TermCursor",
+  }, ",")
 end
 
 local function enabled()
@@ -255,6 +231,7 @@ local function ensure_ghost(idx, row, col)
     width = 1,
     height = 1,
     style = "minimal",
+    border = "none",
     focusable = false,
     zindex = 250 - idx,
     hide = false,

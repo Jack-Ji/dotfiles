@@ -22,12 +22,23 @@ SUITES=(
   verify_agent_term.lua
 )
 
+if [[ -n "${NVIM_BIN:-}" ]]; then
+  :
+elif command -v nvim >/dev/null 2>&1; then
+  NVIM_BIN="nvim"
+elif command -v vim >/dev/null 2>&1 && vim --version 2>/dev/null | head -n 1 | grep -qi "^NVIM "; then
+  NVIM_BIN="vim"
+else
+  echo "Error: Neovim binary not found (set NVIM_BIN or add nvim to PATH)." >&2
+  exit 1
+fi
+
 failed=0
 for suite in "${SUITES[@]}"; do
   echo "=== Running ${suite} ==="
   export MOCK_ACP_STORE="${TMP_XDG}/${suite}.mock_acp_store.json"
   rm -f "${MOCK_ACP_STORE}"
-  if nvim --headless -u "${NVIM_DIR}/init.lua" -c "luafile ${TESTS_DIR}/${suite}"; then
+  if "${NVIM_BIN}" --headless -u "${NVIM_DIR}/init.lua" -c "luafile ${TESTS_DIR}/${suite}"; then
     echo "=== PASS: ${suite} ==="
   else
     echo "=== FAIL: ${suite} ===" >&2

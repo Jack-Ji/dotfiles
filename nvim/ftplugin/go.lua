@@ -29,10 +29,6 @@ vim.keymap.set("n", "<leader>r", function()
   vim.bo[runner_buf].bufhidden = "wipe"
 
   local cmd = { "go", "run", file }
-  if vim.fn.has("nvim-0.11") == 1 then
-    vim.fn.jobstart(cmd, { cwd = dir, term = true })
-  else
-    vim.fn.termopen(cmd, { cwd = dir })
-  end
+  vim.fn.jobstart(cmd, { cwd = dir, term = true })
   vim.cmd("wincmd p")
 end, { buffer = 0, desc = "Go: run current file" })

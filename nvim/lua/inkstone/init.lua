@@ -1,4 +1,4 @@
--- Unified entrypoint for the Inkstone pure-Lua Neovim toolset (0.10+ / 0.11+ ready).
+-- Unified entrypoint for the Inkstone pure-Lua Neovim toolset (Neovim 0.13+).
 local M = {}
 
 -- Persist per-module registered command names across :InkstoneReload.
@@ -193,6 +193,13 @@ function M._reload_impl(target)
 
   register_reload_command()
   pcall(vim.cmd.colorscheme, "inkstone")
+
+  -- Opt-in experimental Neovim 0.12+/0.13 UI2 message/cmdline layer.
+  if vim.g.inkstone_ui2 == true then
+    pcall(function()
+      require("vim._core.ui2").enable({})
+    end)
+  end
   pcall(vim.cmd, "redrawstatus")
 
   -- Count commands that were actually dropped (present before reload, absent after).
@@ -228,9 +235,9 @@ end
 function M.setup(opts)
   opts = opts or {}
 
-  if vim.fn.has("nvim-0.10") == 0 then
+  if vim.fn.has("nvim-0.13") == 0 then
     vim.api.nvim_echo({
-      { "Inkstone requires Neovim >= 0.10.0. Detected older version.", "WarningMsg" },
+      { "Inkstone requires Neovim >= 0.13.0. Detected older version.", "WarningMsg" },
     }, true, {})
   end
 
@@ -248,6 +255,13 @@ function M.setup(opts)
   end
 
   pcall(vim.cmd.colorscheme, "inkstone")
+
+  -- Opt-in experimental Neovim 0.12+/0.13 UI2 message/cmdline layer.
+  if vim.g.inkstone_ui2 == true then
+    pcall(function()
+      require("vim._core.ui2").enable({})
+    end)
+  end
 
   local plugin_opts = opts.plugins or {}
   for _, short_name in ipairs(plugin_modules) do

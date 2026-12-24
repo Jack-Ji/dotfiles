@@ -1147,7 +1147,7 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
   local new_lines = normalize_suggestion_lines(new_text)
   local new_joined = #new_lines > 0 and (table.concat(new_lines, "\n") .. "\n") or ""
 
-  local ok, unified = pcall(vim.diff, old_text, new_joined, {
+  local ok, unified = pcall(vim.text.diff, old_text, new_joined, {
     result_type = "unified",
     ctxlen = 2,
   })
@@ -1779,7 +1779,7 @@ local function build_preview_data(src_lines, f, rel_label)
     local new_lines = normalize_suggestion_lines(f.suggestion)
     local old_joined = #old_slice > 0 and (table.concat(old_slice, "\n") .. "\n") or ""
     local new_joined = #new_lines > 0 and (table.concat(new_lines, "\n") .. "\n") or ""
-    local ok, hunks = pcall(vim.diff, old_joined, new_joined, { result_type = "indices" })
+    local ok, hunks = pcall(vim.text.diff, old_joined, new_joined, { result_type = "indices" })
     local first_diff_row = nil
 
     if ok and type(hunks) == "table" and #hunks > 0 then
@@ -1990,17 +1990,18 @@ local function render_popup_detail(p, rec)
   local title_start = badge_end + 1
   local title_end = title_start + #f.title
   local range_start = #header - #range_text
-  vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, sev_hl, 0, 0, badge_end)
-  vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, "Title", 0, title_start, title_end)
-  vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, "LineNr", 0, range_start, #header)
-  vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, "LineNr", 1, 0, -1)
+  local ui_hl = require("inkstone.plugins.ui")
+  ui_hl.add_hl(p.detail_buf, popup_ns, sev_hl, 0, 0, badge_end)
+  ui_hl.add_hl(p.detail_buf, popup_ns, "Title", 0, title_start, title_end)
+  ui_hl.add_hl(p.detail_buf, popup_ns, "LineNr", 0, range_start, #header)
+  ui_hl.add_hl(p.detail_buf, popup_ns, "LineNr", 1, 0, -1)
   if status_row then
-    vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, "InkstoneGitAdd", status_row, 0, -1)
+    ui_hl.add_hl(p.detail_buf, popup_ns, "InkstoneGitAdd", status_row, 0, -1)
   end
   if confirm_row then
-    vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, "WarningMsg", confirm_row, 0, -1)
+    ui_hl.add_hl(p.detail_buf, popup_ns, "WarningMsg", confirm_row, 0, -1)
   end
-  vim.api.nvim_buf_add_highlight(p.detail_buf, popup_ns, "FloatFooter", footer_row, 0, -1)
+  ui_hl.add_hl(p.detail_buf, popup_ns, "FloatFooter", footer_row, 0, -1)
 
   if p.detail_win and vim.api.nvim_win_is_valid(p.detail_win) then
     pcall(vim.api.nvim_win_set_cursor, p.detail_win, { 1, 0 })
@@ -2092,6 +2093,7 @@ end
 
 local function highlight_literal_tokens(buf, row, text, tokens)
   local lower = text:lower()
+  local ui_hl = require("inkstone.plugins.ui")
   for _, tok in ipairs(tokens) do
     local pos = 1
     while true do
@@ -2099,7 +2101,7 @@ local function highlight_literal_tokens(buf, row, text, tokens)
       if not s then
         break
       end
-      pcall(vim.api.nvim_buf_add_highlight, buf, popup_ns, "InkstonePickerMatch", row, s - 1, e)
+      ui_hl.add_hl(buf, popup_ns, "InkstonePickerMatch", row, s - 1, e)
       pos = e + 1
     end
   end
@@ -2123,21 +2125,22 @@ local function render_popup_list(p)
   vim.api.nvim_buf_clear_namespace(p.list_buf, popup_ns, 0, -1)
 
   if #p.filtered > 0 then
+    local ui_hl = require("inkstone.plugins.ui")
     p.cursor = math.max(1, math.min(p.cursor, #p.filtered))
     for i, rec in ipairs(p.filtered) do
       if rec.finding.accepted then
         local hl = (i == p.cursor) and "InkstoneAiAcceptedCursor" or "InkstoneAiAccepted"
-        pcall(vim.api.nvim_buf_add_highlight, p.list_buf, popup_ns, hl, i - 1, 0, -1)
+        ui_hl.add_hl(p.list_buf, popup_ns, hl, i - 1, 0, -1)
       else
         if #p.tokens > 0 and not p.fuzzy_mode then
           highlight_literal_tokens(p.list_buf, i - 1, rec.list_line, p.tokens)
         elseif p.match_pos[i] then
           for _, col in ipairs(p.match_pos[i]) do
-            pcall(vim.api.nvim_buf_add_highlight, p.list_buf, popup_ns, "InkstonePickerMatch", i - 1, col, col + 1)
+            ui_hl.add_hl(p.list_buf, popup_ns, "InkstonePickerMatch", i - 1, col, col + 1)
           end
         end
         if i == p.cursor then
-          pcall(vim.api.nvim_buf_add_highlight, p.list_buf, popup_ns, "InkstonePickerCursor", i - 1, 0, -1)
+          ui_hl.add_hl(p.list_buf, popup_ns, "InkstonePickerCursor", i - 1, 0, -1)
         end
       end
     end

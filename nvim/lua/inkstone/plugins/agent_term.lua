@@ -334,7 +334,7 @@ local function apply_win_opts(win)
   vim.wo[win].signcolumn = "no"
   vim.wo[win].foldcolumn = "0"
   vim.wo[win].winfixwidth = true
-  pcall(vim.api.nvim_win_set_width, win, drawer_width())
+  pcall(vim.api.nvim_win_resize, win, drawer_width(), -1, { anchor = "right" })
 end
 
 local function open_right_split(buf, enter)
@@ -359,14 +359,8 @@ local function start_term_in_buf(buf, cmd, cwd)
       end
     end,
   }
-  local id
-  if vim.fn.has("nvim-0.11") == 1 then
-    job_opts.term = true
-    id = vim.fn.jobstart(cmd, job_opts)
-  else
-    id = vim.fn.termopen(cmd, job_opts)
-  end
-  return id
+  job_opts.term = true
+  return vim.fn.jobstart(cmd, job_opts)
 end
 
 function M.hide()

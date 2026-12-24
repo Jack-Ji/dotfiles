@@ -535,6 +535,20 @@ check(extracted[2] and extracted[2].module == "org"
   and extracted[2].msg:find("inkstone/plugins/org.lua:120", 1, true) ~= nil,
   "second message error grouped autocmd header and inferred module=org")
 
+local sample_013_msgs = table.concat({
+  "Error in command line:",
+  "Lua: /home/u/dev/nvim/lua/inkstone/plugins/picker.lua:99: attempt to index nil",
+  "stack traceback:",
+  "\t/home/u/dev/nvim/lua/inkstone/plugins/picker.lua:99: in function 'open'",
+  "",
+  "Error in command line:",
+  "E486: Pattern not found: nope",
+}, "\n")
+local ext_013 = tel._extract_message_errors(sample_013_msgs)
+check(#ext_013 == 1 and ext_013[1].module == "picker"
+  and ext_013[1].msg:find("inkstone/plugins/picker.lua:99", 1, true) ~= nil,
+  "extracted Neovim 0.13 concise 'Error in'/'Lua:' error and skipped benign E486")
+
 -- Verify WARN notify goes to friction, not module_errors, and ERROR goes to module_errors (#28)
 local st_before = tel._state()
 local err_before = st_before.meta.new_errors_since

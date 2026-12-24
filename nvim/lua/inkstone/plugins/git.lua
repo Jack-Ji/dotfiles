@@ -1,4 +1,4 @@
--- Real-time inline git gutter (vim.diff), hunk actions, blame float, and :Git panel.
+-- Real-time inline git gutter (vim.text.diff), hunk actions, blame float, and :Git panel.
 local platform = require("inkstone.core.platform")
 local M = {}
 
@@ -21,7 +21,7 @@ local function buf_text(bufnr)
 end
 
 local function compute_hunks(old_text, new_text)
-  local ok, raw = pcall(vim.diff, normalize_eol(old_text), normalize_eol(new_text), { result_type = "indices" })
+  local ok, raw = pcall(vim.text.diff, normalize_eol(old_text), normalize_eol(new_text), { result_type = "indices" })
   if not ok or type(raw) ~= "table" then
     return {}, { added = 0, changed = 0, removed = 0 }
   end

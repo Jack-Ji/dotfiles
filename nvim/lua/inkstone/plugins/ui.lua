@@ -2,6 +2,33 @@
 -- styled vim.ui.input/select, and keymap cheat sheet.
 local M = {}
 
+--- Highlight a line range using extmarks (replaces deprecated nvim_buf_add_highlight).
+---@param buf integer
+---@param ns integer
+---@param group string
+---@param row integer 0-indexed line number
+---@param col_s integer|nil 0-indexed start byte column
+---@param col_e integer|nil 0-indexed exclusive end byte column (-1 or nil highlights to EOL)
+function M.add_hl(buf, ns, group, row, col_s, col_e)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
+  if not line then
+    return
+  end
+  local sc = math.max(0, math.min(col_s or 0, #line))
+  local to_eol = (col_e == nil or col_e < 0)
+  local ec = to_eol and #line or math.max(sc, math.min(col_e, #line))
+  pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, sc, {
+    end_row = row,
+    end_col = ec,
+    hl_group = group,
+    hl_eol = to_eol,
+    strict = false,
+  })
+end
+
 local sbar_ns = vim.api.nvim_create_namespace("InkstoneFloatScrollbar")
 local scrollbars = {} -- parent_win -> { win = sbar_win, buf = sbar_buf }
 local checked_sig = {} -- parent_win -> layout signature string
@@ -545,7 +572,7 @@ function M.update_scrollbar(win)
   for i = 1, sbar_height do
     local is_thumb = (i - 1) >= thumb_start and (i - 1) < (thumb_start + thumb_h)
     local hl = is_thumb and "InkstoneFloatThumb" or "InkstoneFloatSbar"
-    vim.api.nvim_buf_add_highlight(sbuf, sbar_ns, hl, i - 1, 0, -1)
+    M.add_hl(sbuf, sbar_ns, hl, i - 1, 0, -1)
   end
 
   local win_opts = {
@@ -1573,7 +1600,7 @@ function M.show_keymaps_help(opts)
 
     vim.api.nvim_buf_clear_namespace(buf, help_ns, 0, -1)
     for _, h in ipairs(built.highlights) do
-      pcall(vim.api.nvim_buf_add_highlight, buf, help_ns, h.group, h.row, h.col_s, h.col_e)
+      M.add_hl(buf, help_ns, h.group, h.row, h.col_s, h.col_e)
     end
 
     local width = built.width

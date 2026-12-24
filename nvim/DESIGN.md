@@ -1,6 +1,6 @@
 # Inkstone Neovim 工具集技术设计文档
 
-本文档记录 **Inkstone**（本仓库 `nvim/` 下整套纯内置、零外部插件下载的现代 Neovim 工具集）的架构决策、命名空间规范、跨平台工程设计、Neovim 0.10/0.11 兼容策略及已踩坑点，作为后续持续改进与重构的核心依据。
+本文档记录 **Inkstone**（本仓库 `nvim/` 下整套纯内置、零外部插件下载的现代 Neovim 工具集）的架构决策、命名空间规范、跨平台工程设计、Neovim 0.13 原生能力架构及已踩坑点，作为后续持续改进与重构的核心依据。
 
 ---
 
@@ -38,6 +38,7 @@
 ### 全局配置项（`vim.g.inkstone_*`）
 
 - `vim.g.inkstone_transparent`（`boolean`）：透明背景开关（需在加载主题前设置）。
+- `vim.g.inkstone_ui2`（`boolean`）：是否启用 Neovim 0.12+/0.13 实验性 `vim._core.ui2` 消息与命令行浮层，默认 `false`。
 - `vim.g.inkstone_acp_cmd`（`string[] | string`）：ACP 启动命令，默认 `{ "agy", "acp", "--stdio" }`。
 - `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
 - `vim.g.inkstone_ai_debounce_ms`（`number`）：编辑停顿防抖延迟（毫秒），默认 `3000`。
@@ -116,20 +117,22 @@ nvim/
 
 ---
 
-## 4. Neovim 0.10 / 0.11 API 兼容矩阵
+## 4. Neovim 0.13 原生能力架构
 
-基线目标为 **Neovim 0.10.4**，同时前向兼容 **0.11+**：
+基线目标为 **Neovim 0.13.0+**，全面移除旧版 0.10/0.11/0.12 兼容层并直接采用原生现代 API：
 
-| 能力 | 0.10.x 现状 | 兼容实现策略 |
-| --- | --- | --- |
-| LSP 启动 | 无 `vim.lsp.config` / `enable` | 声明式 `M.servers` 表 + `FileType` autocmd 调用 `vim.lsp.start()` |
-| LSP 补全 | 无 `vim.lsp.completion` | 自研 `completion.lua`：`buf_request("textDocument/completion")` + `vim.fn.complete()` |
-| 诊断跳转 | 无 `vim.diagnostic.jump` | 优先 `vim.diagnostic.jump`，否则回退 `goto_prev` / `goto_next` |
-| Yank 高亮 | 无 `vim.hl` | `(vim.hl or vim.highlight).on_yank(...)` |
-| 终端运行 | `termopen`（0.11 弃用） | `has("nvim-0.11") == 1` 用 `jobstart(..., { term = true })`，否则 `termopen` |
-| Inlay Hints | `vim.lsp.inlay_hint` 已可用 | 通过 `pcall(vim.lsp.inlay_hint.enable, ...)` 守护 |
-| Snippet | `vim.snippet` 已内置 | `CompleteDone` 中 `pcall(vim.snippet.expand, ...)` |
-| 注释 | `gc` / `gcc` 已内置 | 直接复用原生，不额外实现 |
+| 能力 | Neovim 0.13 原生实现 |
+| --- | --- |
+| LSP 生命周期 | `vim.lsp.config()` + `vim.lsp.enable()`（`root_dir` 回调兜底单文件附加，`exit_timeout = 1000`），配合 `client:supports_method` / `client:request_sync` / `client:exec_cmd` / `client:stop` |
+| LSP 补全 | 原生 `vim.lsp.completion.enable(..., { autotrigger = true, convert = ... })` + `completeopt`（`fuzzy`/`popup`），保留路径与 buffer 词回退 |
+| LSP 增强能力 | 按服务端支持自动启用 `inlay_hint`、`codelens`（含 `grx`）、`document_color`、`linked_editing_range` 与非 Markdown 文件的 `vim.lsp.foldexpr()` / `foldtext()` |
+| 诊断跳转 | `vim.diagnostic.jump({ count = dir })` + `vim.diagnostic.config({ jump = { on_jump = ... } })` |
+| 浮窗与菜单样式 | 全局 `winborder = "rounded"`、`pumborder = "rounded"`、`pummaxwidth = 60`、`scrolloffpad = 1` 与 `diffopt`（`linematch:40`、`indent-heuristic`、`inline:char`）；无框浮窗（遮罩/滚动条/光标残影）显式设置 `border = "none"` |
+| 操作高亮与事件 | `TextYankPost` + `TextPutPost` 调用 `vim.hl.hl_op()`；外部变更依赖 0.13 原生文件监听 `autoread`（精简为 `FocusGained`/`TermLeave`） |
+| 常用现代化 API | `vim.text.diff`、`vim.uri.to_fname`、`vim.api.nvim_win_resize`、`vim.api.nvim_ui_send`、`jobstart(..., { term = true })`、统一 `ui.add_hl()` extmark 高亮（替代 `nvim_buf_add_highlight`） |
+| 遥测错误采集 | `telemetry._extract_message_errors()` 同步兼容传统 `Error detected while processing` / `Error executing` 与 0.12/0.13 精简前缀 `Error in` / `Lua:` |
+| 消息界面（可选） | `vim.g.inkstone_ui2 = true` 时按需启用实验性 `vim._core.ui2` |
+| 主题高亮组 | 补齐 `PmenuBorder`、`ComplMatchIns`、`DiffTextAdd`、`SnippetTabstopActive`、`LspReferenceTarget`、`Dimmed`、`OkMsg`、`StderrMsg`、`StdoutMsg`、`CursorLineSign`、`CursorLineFold` |
 
 ---
 

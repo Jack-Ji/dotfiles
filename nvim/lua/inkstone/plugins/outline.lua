@@ -135,17 +135,18 @@ local function render()
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
   vim.bo[state.buf].modifiable = false
 
+  local ui = require("inkstone.plugins.ui")
   vim.api.nvim_buf_clear_namespace(state.buf, ns, 0, -1)
-  vim.api.nvim_buf_add_highlight(state.buf, ns, "Title", 0, 0, -1)
+  ui.add_hl(state.buf, ns, "Title", 0, 0, -1)
   for _, h in ipairs(highlights) do
-    vim.api.nvim_buf_add_highlight(state.buf, ns, h[2], h[1], h[3], h[4])
+    ui.add_hl(state.buf, ns, h[2], h[1], h[3], h[4])
   end
 
   if state.src_win and vim.api.nvim_win_is_valid(state.src_win) and #state.rows > 0 then
     local src_lnum = vim.api.nvim_win_get_cursor(state.src_win)[1]
     local cur_row = find_current_row(src_lnum)
     if cur_row then
-      vim.api.nvim_buf_add_highlight(state.buf, ns, "InkstoneOutlineCurrent", cur_row, 0, -1)
+      ui.add_hl(state.buf, ns, "InkstoneOutlineCurrent", cur_row, 0, -1)
     end
   end
 end

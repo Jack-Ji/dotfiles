@@ -224,7 +224,7 @@ assert_ok(attached, "clangd attached to temp test.c (clients=" .. table.concat(c
 
 -- Stop LSP gracefully before continuing
 for _, c in ipairs(vim.lsp.get_clients()) do
-  c.stop()
+  c:stop()
 end
 vim.wait(300, function() return #vim.lsp.get_clients() == 0 end, 20)
 
@@ -614,6 +614,22 @@ do
   pcall(vim.api.nvim_win_close, swin, true)
   pcall(vim.api.nvim_buf_delete, sbuf, { force = true })
 end
+
+-- Neovim 0.13 native options, LSP config, highlights, and TextPutPost autocmd
+assert_ok(vim.o.winborder == "rounded", "winborder == 'rounded' (got " .. tostring(vim.o.winborder) .. ")")
+assert_ok(vim.o.pumborder == "rounded", "pumborder == 'rounded' (got " .. tostring(vim.o.pumborder) .. ")")
+assert_ok(vim.o.scrolloffpad >= 1, "scrolloffpad >= 1 (got " .. tostring(vim.o.scrolloffpad) .. ")")
+local co = vim.opt.completeopt:get()
+assert_ok(vim.tbl_contains(co, "fuzzy") and vim.tbl_contains(co, "popup"),
+  "completeopt includes fuzzy and popup")
+assert_ok(vim.lsp.config.clangd ~= nil, "vim.lsp.config.clangd registered natively")
+for _, hg in ipairs({ "PmenuBorder", "LspReferenceTarget", "DiffTextAdd", "SnippetTabstopActive", "Dimmed" }) do
+  local info = vim.api.nvim_get_hl(0, { name = hg, link = false })
+  assert_ok(type(info) == "table" and (info.fg ~= nil or info.bg ~= nil or info.ctermfg ~= nil or info.ctermbg ~= nil),
+    "0.13 highlight group defined: " .. hg)
+end
+local put_aus = vim.api.nvim_get_autocmds({ group = "InkstoneCore", event = "TextPutPost" })
+assert_ok(#put_aus > 0, "TextPutPost hl_op autocmd registered under InkstoneCore")
 
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")

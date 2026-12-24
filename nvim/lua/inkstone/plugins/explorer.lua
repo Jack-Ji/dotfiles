@@ -170,10 +170,11 @@ local function render_view(view)
   vim.api.nvim_buf_set_lines(view.buf, 0, -1, false, lines)
   vim.bo[view.buf].modifiable = false
 
+  local ui = require("inkstone.plugins.ui")
   vim.api.nvim_buf_clear_namespace(view.buf, ns, 0, -1)
-  vim.api.nvim_buf_add_highlight(view.buf, ns, "Title", 0, 0, -1)
+  ui.add_hl(view.buf, ns, "Title", 0, 0, -1)
   for _, h in ipairs(highlights) do
-    vim.api.nvim_buf_add_highlight(view.buf, ns, h[2], h[1], h[3], h[4])
+    ui.add_hl(view.buf, ns, h[2], h[1], h[3], h[4])
   end
 end
 

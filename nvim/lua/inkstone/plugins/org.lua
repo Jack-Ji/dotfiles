@@ -294,9 +294,10 @@ local function apply_buf_highlights(bufnr, parsed, lines)
   local clock_dur = clock_state.active and math.max(0, os.time() - (tonumber(clock_state.active.started_at) or os.time())) or 0
   local clock_min = math.floor(clock_dur / 60)
 
+  local ui = require("inkstone.plugins.ui")
   local function hl(row0, s, e, group)
     if s and e and e > s then
-      pcall(vim.api.nvim_buf_add_highlight, bufnr, org_ns, group, row0, s, e)
+      ui.add_hl(bufnr, org_ns, group, row0, s, e)
     end
   end
 
@@ -1531,9 +1532,10 @@ local function build_agenda_content()
 end
 
 local function apply_agenda_hls(buf, hls)
+  local ui = require("inkstone.plugins.ui")
   vim.api.nvim_buf_clear_namespace(buf, agenda_ns, 0, -1)
   for _, h in ipairs(hls or {}) do
-    pcall(vim.api.nvim_buf_add_highlight, buf, agenda_ns, h[4], h[1], h[2], h[3])
+    ui.add_hl(buf, agenda_ns, h[4], h[1], h[2], h[3])
   end
 end
 
@@ -2821,11 +2823,12 @@ function M.show_help()
       height = math.min(#lines + 1, math.max(12, vim.o.lines - 6)),
     })
     local ns = agenda_ns
+    local ui = require("inkstone.plugins.ui")
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    vim.api.nvim_buf_add_highlight(buf, ns, "Title", 0, 0, -1)
-    vim.api.nvim_buf_add_highlight(buf, ns, "FloatBorder", 1, 0, -1)
+    ui.add_hl(buf, ns, "Title", 0, 0, -1)
+    ui.add_hl(buf, ns, "FloatBorder", 1, 0, -1)
     for _, row0 in ipairs({ 2, 8, 19 }) do
-      vim.api.nvim_buf_add_highlight(buf, ns, "InkstoneOrgDoing", row0, 0, -1)
+      ui.add_hl(buf, ns, "InkstoneOrgDoing", row0, 0, -1)
     end
   end
 end

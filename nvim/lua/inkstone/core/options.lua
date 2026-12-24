@@ -24,13 +24,16 @@ opt.laststatus = 3
 opt.showmode = false
 opt.wrap = false
 opt.scrolloff = 6
+opt.scrolloffpad = 1
 opt.sidescrolloff = 8
+opt.winborder = "rounded"
 opt.fillchars = {
   eob = " ",
   diff = "╱",
   foldopen = "▾",
   foldclose = "▸",
 }
+opt.diffopt:append({ "linematch:40", "indent-heuristic", "inline:char" })
 
 -- Search & command preview
 opt.incsearch = true
@@ -61,8 +64,10 @@ opt.confirm = true
 opt.autoread = true
 
 -- Completion menu
-opt.completeopt = { "menu", "menuone", "noselect" }
+opt.completeopt = { "menu", "menuone", "noselect", "fuzzy", "popup" }
 opt.pumheight = 12
+opt.pummaxwidth = 60
+opt.pumborder = "rounded"
 
 -- Interaction
 opt.mouse = "a"

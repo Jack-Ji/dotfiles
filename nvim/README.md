@@ -1,7 +1,7 @@
 # Inkstone Neovim 工具集
 
 **Inkstone** 是一套基于 Neovim 原生 Lua 与 `vim.lsp` 构建的**零二次下载、跨平台**个人开发工具集。
-兼容 Neovim 0.10+ / 0.11+，支持 Linux / macOS / Windows。
+兼容 Neovim 0.13+，支持 Linux / macOS / Windows。
 
 - 所有自研模块统一收拢于 `inkstone` 命名空间（`nvim/lua/inkstone/`）。
 - 完整架构决策、技术要点与踩坑记录请参阅 **[DESIGN.md](DESIGN.md)**。

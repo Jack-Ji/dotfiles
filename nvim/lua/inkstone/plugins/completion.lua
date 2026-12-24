@@ -1,12 +1,9 @@
--- Fast async native-PUM completion (LSP + path + buffer words) for Neovim 0.10+.
--- Includes debounced doc preview float, additionalTextEdits (auto-imports), and vim.snippet expansion.
+-- Native vim.lsp.completion integration with path and buffer-word fallbacks (Neovim 0.13+).
+-- Preserves kind labels, Insert key ergonomics (<Tab>/<S-Tab>/<CR>/<C-Space>/<C-f>/<C-b>), and doc float scrolling.
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local req_id = 0
-local doc_req_id = 0
 local trigger_timer = nil
-local doc_timer = nil
 local doc_win = nil
 local doc_buf = nil
 local last_done_buf = nil
@@ -41,7 +38,6 @@ local kind_labels = {
 }
 
 local function cancel_trigger()
-  req_id = req_id + 1
   if trigger_timer then
     trigger_timer:stop()
     trigger_timer:close()
@@ -65,12 +61,6 @@ local function close_win_safe(win)
 end
 
 local function close_doc()
-  doc_req_id = doc_req_id + 1
-  if doc_timer then
-    doc_timer:stop()
-    doc_timer:close()
-    doc_timer = nil
-  end
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   local w = doc_win
   doc_win = nil
@@ -92,88 +82,6 @@ local function close_doc()
       end
     end
   end
-end
-
-local function show_doc(doc_text, expected_req_id)
-  if expected_req_id and expected_req_id ~= doc_req_id then
-    return
-  end
-  if vim.fn.pumvisible() == 0 or vim.fn.mode():sub(1, 1) ~= "i" then
-    close_doc()
-    return
-  end
-  if not doc_text or doc_text == "" or #vim.api.nvim_list_uis() == 0 then
-    close_doc()
-    return
-  end
-  local lines = vim.split(doc_text, "\n", { plain = true })
-  if #lines == 0 then
-    return
-  end
-  local max_w = 0
-  for _, l in ipairs(lines) do
-    max_w = math.max(max_w, vim.fn.strdisplaywidth(l))
-  end
-  local width = math.min(math.max(24, max_w + 2), 64)
-  local height = math.min(#lines, 16, math.max(1, vim.o.lines - 4))
-
-  if not doc_buf or not vim.api.nvim_buf_is_valid(doc_buf) then
-    doc_buf = vim.api.nvim_create_buf(false, true)
-    vim.bo[doc_buf].bufhidden = "wipe"
-    vim.bo[doc_buf].filetype = "markdown"
-    vim.b[doc_buf].inkstone_completion_doc = true
-  end
-  vim.bo[doc_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(doc_buf, 0, -1, false, lines)
-  vim.bo[doc_buf].modifiable = false
-
-  local ok_pos, pum = pcall(vim.fn.pum_getpos)
-  if ok_pos and type(pum) == "table" and pum.col and pum.width then
-    local row_offset = math.max(0, math.min(pum.row or 1, math.max(0, vim.o.lines - height - 2)))
-    local col_offset = (pum.col or 0) + (pum.width or 20) + 1
-    if col_offset + width + 2 >= vim.o.columns then
-      col_offset = math.max(0, (pum.col or 0) - width - 3)
-    end
-    local win_opts = {
-      relative = "editor",
-      row = row_offset,
-      col = col_offset,
-      width = width,
-      height = height,
-      style = "minimal",
-      border = "rounded",
-      focusable = false,
-    }
-    if doc_win and vim.api.nvim_win_is_valid(doc_win) then
-      pcall(vim.api.nvim_win_set_config, doc_win, win_opts)
-    else
-      win_opts.noautocmd = true
-      doc_win = vim.api.nvim_open_win(doc_buf, false, win_opts)
-      vim.wo[doc_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder"
-      vim.wo[doc_win].wrap = true
-    end
-    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-    if ui_ok then
-      ui.update_scrollbar(doc_win)
-    end
-  end
-end
-
-local function extract_doc(item)
-  if not item then
-    return ""
-  end
-  local parts = {}
-  if item.detail and item.detail ~= "" then
-    parts[#parts + 1] = "```" .. (vim.bo.filetype or "") .. "\n" .. item.detail .. "\n```"
-  end
-  local doc = item.documentation
-  if type(doc) == "string" and doc ~= "" then
-    parts[#parts + 1] = doc
-  elseif type(doc) == "table" and doc.value and doc.value ~= "" then
-    parts[#parts + 1] = doc.value
-  end
-  return table.concat(parts, "\n\n")
 end
 
 local function word_prefix()
@@ -246,44 +154,24 @@ local function collect_path_items()
   return start_col, items
 end
 
-local function format_lsp_item(item, client_id)
-  local word = item.insertText or item.label
-  -- Strip snippet placeholders from display word when building PUM entry; CompleteDone expands real snippet.
-  if item.insertTextFormat == 2 then
-    word = word:gsub("%${%d+:([^}]*)}", "%1"):gsub("%${%d+}", ""):gsub("%$%d+", "")
+local function enable_lsp_completion(client, bufnr)
+  if not client or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
   end
-  local detail = (item.detail or ""):gsub("\n", " ")
-  if #detail > 28 then
-    detail = detail:sub(1, 25) .. "..."
+  if not client:supports_method("textDocument/completion") then
+    return
   end
-  return {
-    word = word,
-    abbr = item.label,
-    kind = kind_labels[item.kind] or "[LSP]",
-    menu = detail,
-    icase = 1,
-    dup = 1,
-    user_data = vim.fn.json_encode({
-      lsp_item = item,
-      client_id = client_id,
-    }),
-  }
+  pcall(vim.lsp.completion.enable, true, client.id, bufnr, {
+    autotrigger = true,
+    convert = function(item)
+      return {
+        kind = kind_labels[item.kind] or "",
+      }
+    end,
+  })
 end
 
-local function lsp_trigger_chars(bufnr)
-  local chars = {}
-  for _, c in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
-    local cap = c.server_capabilities and c.server_capabilities.completionProvider
-    if cap and cap.triggerCharacters then
-      for _, ch in ipairs(cap.triggerCharacters) do
-        chars[ch] = true
-      end
-    end
-  end
-  return chars
-end
-
---- Trigger async completion (LSP first, with path & buffer-word fallbacks).
+--- Trigger completion (path first, then native vim.lsp.completion, then buffer-word fallback).
 function M.trigger(manual)
   if not manual then
     if vim.fn.pumvisible() == 1 or vim.fn.mode(1) ~= "i" then
@@ -308,70 +196,22 @@ function M.trigger(manual)
 
   local start_col, prefix = word_prefix()
   local clients = vim.lsp.get_clients({ bufnr = bufnr, method = "textDocument/completion" })
-
-  if #clients == 0 then
+  if #clients > 0 then
     if manual or #prefix >= 2 then
-      local b_items = collect_buffer_words(prefix, bufnr)
-      if not manual and #b_items == 1 and b_items[1].word == prefix then
-        return
-      end
-      if #b_items > 0 then
-        pcall(vim.fn.complete, start_col, b_items)
-      end
+      pcall(vim.lsp.completion.get)
     end
     return
   end
 
-  if not manual and #prefix < 2 then
-    local col = vim.api.nvim_win_get_cursor(0)[2]
-    local line = vim.api.nvim_get_current_line()
-    local prev_ch = col > 0 and line:sub(col, col) or ""
-    if not lsp_trigger_chars(bufnr)[prev_ch] then
+  if manual or #prefix >= 2 then
+    local b_items = collect_buffer_words(prefix, bufnr)
+    if not manual and #b_items == 1 and b_items[1].word == prefix then
       return
+    end
+    if #b_items > 0 then
+      pcall(vim.fn.complete, start_col, b_items)
     end
   end
-
-  req_id = req_id + 1
-  local my_id = req_id
-  local params = vim.lsp.util.make_position_params(0, clients[1].offset_encoding or "utf-16")
-  vim.lsp.buf_request(bufnr, "textDocument/completion", params, function(err, result, ctx)
-    if my_id ~= req_id or not vim.api.nvim_buf_is_valid(bufnr) then
-      return
-    end
-    if not manual and (vim.fn.pumvisible() == 1 or vim.fn.mode(1) ~= "i") then
-      return
-    elseif manual and vim.fn.mode():sub(1, 1) ~= "i" then
-      return
-    end
-    if err or not result then
-      local fallback = collect_buffer_words(prefix, bufnr)
-      if not manual and #fallback == 1 and fallback[1].word == prefix then
-        return
-      end
-      if #fallback > 0 then
-        pcall(vim.fn.complete, start_col, fallback)
-      end
-      return
-    end
-    local raw_items = result.items or result
-    local items = {}
-    for _, it in ipairs(raw_items) do
-      items[#items + 1] = format_lsp_item(it, ctx.client_id)
-      if #items >= 80 then
-        break
-      end
-    end
-    if #items == 0 then
-      items = collect_buffer_words(prefix, bufnr)
-    end
-    if not manual and #items == 1 and items[1].word == prefix then
-      return
-    end
-    if #items > 0 then
-      local col_now = word_prefix()
-      pcall(vim.fn.complete, col_now, items)
-    end
-  end)
 end
 
 --- Exposed helpers for testing completion internals directly.
@@ -413,87 +253,68 @@ M._open_doc_for_test = function(doc_text)
   return doc_win
 end
 
-local function on_complete_changed()
-  cancel_trigger()
-  close_doc()
-  local info = vim.v.event and vim.v.event.completed_item
-  if not info or not info.user_data or info.user_data == "" then
-    return
+local function scroll_float_win(win, direction)
+  local h = vim.api.nvim_win_get_height(win)
+  local total = vim.api.nvim_win_text_height and vim.api.nvim_win_text_height(win, {}).all
+    or vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win))
+  if total > h then
+    vim.api.nvim_win_call(win, function()
+      local key = direction > 0 and "<C-d>" or "<C-u>"
+      vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
+    end)
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok then
+      ui.update_scrollbar(win)
+    end
   end
-  local ok, data = pcall(vim.fn.json_decode, info.user_data)
-  if not ok or type(data) ~= "table" or not data.lsp_item then
-    return
-  end
-  local my_doc_id = doc_req_id
-  doc_timer = vim.uv.new_timer()
-  doc_timer:start(120, 0, vim.schedule_wrap(function()
-    if doc_timer then
-      doc_timer:stop()
-      doc_timer:close()
-      doc_timer = nil
-    end
-    if my_doc_id ~= doc_req_id or vim.fn.pumvisible() == 0 then
-      return
-    end
-    local item = data.lsp_item
-    local doc = extract_doc(item)
-    if doc ~= "" then
-      show_doc(doc, my_doc_id)
-      return
-    end
-    local client = vim.lsp.get_client_by_id(data.client_id)
-    if client and client.supports_method("completionItem/resolve") then
-      client.request("completionItem/resolve", item, function(err, resolved)
-        if not err and resolved and my_doc_id == doc_req_id then
-          vim.schedule(function()
-            if my_doc_id == doc_req_id and vim.fn.pumvisible() == 1 then
-              show_doc(extract_doc(resolved), my_doc_id)
-            end
-          end)
-        end
-      end, 0)
-    end
-  end))
 end
 
-local function on_complete_done()
-  cancel_trigger()
-  close_doc()
-  local info = vim.v.completed_item
-  if info and info.user_data and info.user_data ~= "" then
-    local ok, data = pcall(vim.fn.json_decode, info.user_data)
-    if ok and type(data) == "table" and data.lsp_item then
-      local item = data.lsp_item
-      local client = vim.lsp.get_client_by_id(data.client_id)
-      local enc = (client and client.offset_encoding) or "utf-16"
-
-      if item.additionalTextEdits and #item.additionalTextEdits > 0 then
-        pcall(vim.lsp.util.apply_text_edits, item.additionalTextEdits, 0, enc)
-      end
-
-      if item.insertTextFormat == 2 and vim.snippet and vim.snippet.expand then
-        local snippet_text = item.insertText or (item.textEdit and item.textEdit.newText)
-        if snippet_text and snippet_text ~= "" then
-          local word_inserted = info.word or ""
-          if #word_inserted > 0 then
-            local pos = vim.api.nvim_win_get_cursor(0)
-            local row, col = pos[1] - 1, pos[2]
-            local s_col = math.max(0, col - #word_inserted)
-            pcall(vim.api.nvim_buf_set_text, 0, row, s_col, row, col, { "" })
-            pcall(vim.api.nvim_win_set_cursor, 0, { row + 1, s_col })
+local function scroll_doc(direction)
+  if doc_win and vim.api.nvim_win_is_valid(doc_win) then
+    scroll_float_win(doc_win, direction)
+    -- Consume <C-f>/<C-b> whenever doc float is visible so buffer cursor never shifts.
+    return true
+  end
+  if vim.fn.pumvisible() == 1 then
+    -- Scroll native vim.lsp.completion popup preview float if present.
+    local cur_win = vim.api.nvim_get_current_win()
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if win ~= cur_win and vim.api.nvim_win_is_valid(win) then
+        local cfg = vim.api.nvim_win_get_config(win)
+        if cfg.relative ~= "" and not cfg.hide then
+          local buf = vim.api.nvim_win_get_buf(win)
+          if vim.b[buf].inkstone_scrollbar ~= true then
+            local ft = vim.bo[buf].filetype
+            if vim.bo[buf].buftype == "nofile" or ft == "markdown" or ft == "" then
+              scroll_float_win(win, direction)
+              return true
+            end
           end
-          pcall(vim.snippet.expand, snippet_text)
         end
       end
     end
+    return true
   end
-  local bufnr = vim.api.nvim_get_current_buf()
-  last_done_buf = bufnr
-  last_done_tick = vim.b[bufnr].changedtick
+  return false
 end
 
 function M.setup()
   local group = vim.api.nvim_create_augroup("InkstoneCompletion", { clear = true })
+
+  vim.api.nvim_create_autocmd("LspAttach", {
+    group = group,
+    callback = function(ev)
+      local client = ev.data and vim.lsp.get_client_by_id(ev.data.client_id)
+      enable_lsp_completion(client, ev.buf)
+    end,
+  })
+
+  -- Enable for any already-attached LSP clients on startup/reload.
+  for _, client in ipairs(vim.lsp.get_clients()) do
+    for bufnr in pairs(client.attached_buffers or {}) do
+      enable_lsp_completion(client, bufnr)
+    end
+  end
 
   vim.api.nvim_create_autocmd("TextChangedI", {
     group = group,
@@ -523,11 +344,6 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_autocmd("CompleteChanged", {
-    group = group,
-    callback = on_complete_changed,
-  })
-
   vim.api.nvim_create_autocmd("CompleteDonePre", {
     group = group,
     callback = function()
@@ -538,7 +354,13 @@ function M.setup()
 
   vim.api.nvim_create_autocmd("CompleteDone", {
     group = group,
-    callback = on_complete_done,
+    callback = function()
+      cancel_trigger()
+      close_doc()
+      local bufnr = vim.api.nvim_get_current_buf()
+      last_done_buf = bufnr
+      last_done_tick = vim.b[bufnr].changedtick
+    end,
   })
 
   vim.api.nvim_create_autocmd("InsertLeave", {
@@ -553,9 +375,7 @@ function M.setup()
 
   vim.api.nvim_create_autocmd({ "BufLeave", "CursorMoved" }, {
     group = group,
-    callback = function()
-      close_doc()
-    end,
+    callback = close_doc,
   })
 
   vim.api.nvim_create_autocmd("CursorMovedI", {
@@ -609,30 +429,6 @@ function M.setup()
     end
     return "<End>"
   end, { expr = true, silent = true, desc = "Dismiss completion menu" })
-
-  local function scroll_doc(direction)
-    if doc_win and vim.api.nvim_win_is_valid(doc_win) then
-      local h = vim.api.nvim_win_get_height(doc_win)
-      local total = vim.api.nvim_win_text_height and vim.api.nvim_win_text_height(doc_win, {}).all
-        or vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(doc_win))
-      if total > h then
-        vim.api.nvim_win_call(doc_win, function()
-          local key = direction > 0 and "<C-d>" or "<C-u>"
-          vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
-        end)
-        local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-        if ui_ok then
-          ui.update_scrollbar(doc_win)
-        end
-      end
-      -- Consume <C-f>/<C-b> whenever doc float is visible so buffer cursor never shifts.
-      return true
-    end
-    if vim.fn.pumvisible() == 1 then
-      return true
-    end
-    return false
-  end
 
   vim.keymap.set("i", "<C-f>", function()
     if not scroll_doc(1) then

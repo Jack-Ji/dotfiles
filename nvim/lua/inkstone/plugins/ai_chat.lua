@@ -1359,8 +1359,9 @@ local function render_sessions_manager(st)
   vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
   vim.bo[st.buf].modifiable = false
   vim.api.nvim_buf_clear_namespace(st.buf, sess_ns, 0, -1)
+  local ui_hl = require("inkstone.plugins.ui")
   for _, h in ipairs(hls) do
-    pcall(vim.api.nvim_buf_add_highlight, st.buf, sess_ns, h[4], h[1], h[2], h[3])
+    ui_hl.add_hl(st.buf, sess_ns, h[4], h[1], h[2], h[3])
   end
 
   if st.win and vim.api.nvim_win_is_valid(st.win) then

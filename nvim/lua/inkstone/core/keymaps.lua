@@ -63,7 +63,7 @@ function M.flush_resize()
   local win, target, delta = rs.win, rs.base_w + rs.delta, rs.delta
   rs.win, rs.base_w, rs.delta = nil, 0, 0
   if win and delta ~= 0 and vim.api.nvim_win_is_valid(win) then
-    pcall(vim.api.nvim_win_set_width, win, target)
+    pcall(vim.api.nvim_win_resize, win, target, -1)
     pcall(vim.api.nvim_echo, { { "" } }, false, {})
   end
 end

@@ -1073,7 +1073,7 @@ local function uri_to_abs(uri)
   if type(uri) ~= "string" or uri == "" then
     return nil
   end
-  local ok, fname = pcall(vim.uri_to_fname, uri)
+  local ok, fname = pcall(vim.uri.to_fname, uri)
   if ok and type(fname) == "string" and fname ~= "" then
     return platform.normalize(fname)
   end

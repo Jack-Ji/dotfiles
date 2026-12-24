@@ -1,14 +1,11 @@
 local group = vim.api.nvim_create_augroup("InkstoneCore", { clear = true })
 
--- Highlight on yank (0.11+ vim.hl / 0.10 vim.highlight compatible).
-vim.api.nvim_create_autocmd("TextYankPost", {
+-- Highlight on yank and put (Neovim 0.13 vim.hl.hl_op).
+vim.api.nvim_create_autocmd({ "TextYankPost", "TextPutPost" }, {
   group = group,
-  desc = "Briefly highlight yanked text",
+  desc = "Briefly highlight yanked or pasted text",
   callback = function()
-    local hl = vim.hl or vim.highlight
-    if hl and hl.on_yank then
-      hl.on_yank({ timeout = 150 })
-    end
+    vim.hl.hl_op({ timeout = 150 })
   end,
 })
 
@@ -40,8 +37,8 @@ vim.api.nvim_create_autocmd("VimResized", {
   end,
 })
 
--- Reload files changed externally (e.g. edited by embedded agy dev session).
-vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter", "TermLeave", "CursorHold" }, {
+-- Reload files changed externally (Neovim 0.13 autoread uses native fs watchers).
+vim.api.nvim_create_autocmd({ "FocusGained", "TermLeave" }, {
   group = group,
   desc = "Auto-reload externally modified buffers",
   callback = function()
@@ -67,7 +64,7 @@ vim.api.nvim_create_autocmd("FileType", {
   desc = "Close utility buffers with q",
   callback = function(ev)
     vim.bo[ev.buf].buflisted = false
-    vim.keymap.set("n", "q", "<cmd>close<CR>", { buffer = ev.buf, silent = true, desc = "Close window" })
+    vim.keymap.set("n", "q", "<cmd>close<CR>", { buf = ev.buf, silent = true, desc = "Close window" })
   end,
 })
 

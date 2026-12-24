@@ -1994,9 +1994,10 @@ local function apply_panel_highlights(buf, hls)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
+  local ui = require("inkstone.plugins.ui")
   vim.api.nvim_buf_clear_namespace(buf, panel_ns, 0, -1)
   for _, h in ipairs(hls or {}) do
-    pcall(vim.api.nvim_buf_add_highlight, buf, panel_ns, h[4], h[1], h[2], h[3])
+    ui.add_hl(buf, panel_ns, h[4], h[1], h[2], h[3])
   end
 end
 
@@ -2864,8 +2865,9 @@ local function show_preview_for_cursor(force, popts)
   vim.api.nvim_buf_set_lines(panel.preview_buf, 0, -1, false, p_lines)
   vim.bo[panel.preview_buf].modifiable = false
   vim.api.nvim_buf_clear_namespace(panel.preview_buf, panel_ns, 0, -1)
+  local ui_hl = require("inkstone.plugins.ui")
   for _, h in ipairs(p_hls) do
-    pcall(vim.api.nvim_buf_add_highlight, panel.preview_buf, panel_ns, h[4], h[1], h[2], h[3])
+    ui_hl.add_hl(panel.preview_buf, panel_ns, h[4], h[1], h[2], h[3])
   end
 
   local cfg = {
@@ -3394,10 +3396,10 @@ function M._is_benign_vim_errmsg(msg)
 end
 
 local function is_error_start_line(line)
-  if line:match("^Error executing ") then
+  if line:match("^Error executing ") or line:match("^Lua: ") then
     return true
   end
-  if line:match("^Error detected while processing ") then
+  if line:match("^Error detected while processing ") or line:match("^Error in ") then
     return true
   end
   if line:match("^E%d+:") then
@@ -3465,13 +3467,20 @@ function M._extract_message_errors(raw_text)
       local skip = false
       if #headers == 1 and M._is_benign_vim_errmsg(headers[1]) then
         skip = true
-      elseif #headers == 2 and headers[1]:match("^Error detected while processing ")
+      elseif #headers == 2 and (headers[1]:match("^Error detected while processing ") or headers[1]:match("^Error in "))
         and M._is_benign_vim_errmsg(headers[2])
       then
         skip = true
-      elseif direct_code and BENIGN_VIM_ERRMSG_CODES[direct_code] and not headline:find("Error executing ", 1, true) then
+      elseif direct_code and BENIGN_VIM_ERRMSG_CODES[direct_code]
+        and not headline:find("Error executing ", 1, true)
+        and not headline:find("Lua:", 1, true)
+      then
         skip = true
-      elseif not headline:find("Error executing ", 1, true) and not code and is_benign_inkstone_echo(headline) then
+      elseif not headline:find("Error executing ", 1, true)
+        and not headline:find("Lua:", 1, true)
+        and not code
+        and is_benign_inkstone_echo(headline)
+      then
         skip = true
       end
 
