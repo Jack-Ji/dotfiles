@@ -497,7 +497,6 @@ hi("InkstoneFloatSbar",          "#3b4259", "#252936", 238, 236, 8,  0, "NONE")
 hi("InkstoneFloatThumb",         "#7aa2f7", "#252936", 111, 236, 12, 0, "bold")
 
 hi("InkstoneAiBadge",            "#4fd6be", "#343b50", 79,  238, 14, 0, "bold")
-hi("InkstoneAiBusy",             "#e5c07b", "#343b50", 222, 238, 11, 0, "bold")
 hi("InkstoneAiNotify",           "#1c1e26", "#ff9e64", 234, 215, 0,  3, "bold")
 hi("InkstoneAiNotifyDim",        "#ff9e64", "#3b3230", 215, 238, 3,  0, "bold")
 hi("InkstoneFeedbackReviewNotify",    "#1c1e26", "#9ece6a", 234, 114, 0,  2, "bold")

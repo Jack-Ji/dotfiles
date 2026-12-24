@@ -964,6 +964,21 @@ do
   vim.wait(40, function() return false end)
 end
 
+-- Org AI busy state routes to unified Analyse statusline spinner (no ACP:working)
+do
+  local stl_mod = require("inkstone.plugins.statusline")
+  org._set_ai_busy_for_test(true)
+  local org_busy_stl = stl_mod.render()
+  check(org.is_ai_busy()
+    and stl_mod._spinner_running()
+    and org_busy_stl:find("InkstoneAnalyseBusy", 1, true) ~= nil
+    and org_busy_stl:find("Analyse", 1, true) ~= nil,
+    "Org AI busy state triggers unified Analyse statusline spinner")
+  org._set_ai_busy_for_test(false)
+  check(not org.is_ai_busy() and not stl_mod._spinner_running(),
+    "Org AI idle state stops Analyse statusline spinner")
+end
+
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")
 

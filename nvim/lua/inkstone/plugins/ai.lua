@@ -22,7 +22,7 @@ local config = {
   debounce_ms = 3000,
   max_lines = 2500,
   max_turns_per_session = 6,
-  default_model = "gemini-helium-high",
+  default_model = "gemini-pro-orchestrator-neon",
 }
 
 local preferred_model = config.default_model
@@ -45,10 +45,6 @@ local excluded_fts = {
   text = true,
 }
 
-local spinner_frames = (platform.is_win and not platform.supports_truecolor())
-  and { "|", "/", "-", "\\" }
-  or { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
-
 local buf_state = {} -- bufnr -> { timer, last_hash, in_flight, req_seq, suggestions }
 local analysis_session = { cwd = nil, sid = nil, turns = 0 }
 local review_session = { cwd = nil, sid = nil, turns = 0 }
@@ -57,9 +53,7 @@ local rules_injected_sids = {} -- sid -> true
 local review_findings = { root = nil, mode = nil, items = {} } -- workspace multi-file review store
 local review_loaded_roots = {} -- path_key(root) -> true
 
-local spinner_timer = nil
-local spinner_idx = 1
-local active_activity = nil -- "starting" | "analyzing" | "refactoring" | "asking" | nil
+local active_activity = nil -- "analyzing" | "reviewing" | "refactoring" | "starting" | nil
 local hint_timer = nil
 local hint_shown = false
 local active_popup = nil
@@ -159,30 +153,17 @@ local function is_telemetry_analyzing()
   return type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
 end
 
+local function is_org_ai_busy()
+  local org_mod = package.loaded["inkstone.plugins.org"]
+  return type(org_mod) == "table" and type(org_mod.is_ai_busy) == "function" and org_mod.is_ai_busy() == true
+end
+
 function M.is_analyse_busy()
   return active_activity == "analyzing"
     or active_activity == "reviewing"
     or active_activity == "refactoring"
     or any_buf_in_flight()
-end
-
-local function current_activity()
-  if M.is_analyse_busy() then
-    return nil
-  end
-  if active_activity then
-    return active_activity
-  end
-  if acp.status().state == "starting" then
-    return "starting"
-  end
-  if acp.is_busy()
-    and not (type(ai_chat.is_busy) == "function" and ai_chat.is_busy())
-    and not is_telemetry_analyzing()
-  then
-    return "working"
-  end
-  return nil
+    or is_org_ai_busy()
 end
 
 local function refresh_statusline()
@@ -192,25 +173,6 @@ local function refresh_statusline()
 end
 
 local function sync_spinner()
-  local busy = current_activity() ~= nil
-  if busy then
-    if not spinner_timer then
-      spinner_timer = vim.uv.new_timer()
-      spinner_timer:start(120, 120, vim.schedule_wrap(function()
-        if current_activity() == nil then
-          spinner_timer = stop_timer(spinner_timer)
-          pcall(vim.cmd, "redrawstatus")
-          return
-        end
-        spinner_idx = (spinner_idx % #spinner_frames) + 1
-        pcall(vim.cmd, "redrawstatus")
-      end))
-    end
-  else
-    if spinner_timer then
-      spinner_timer = stop_timer(spinner_timer)
-    end
-  end
   local stl = package.loaded["inkstone.plugins.statusline"]
   if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
     pcall(stl.notify_activity_change)
@@ -320,17 +282,18 @@ local function resolve_model_candidate(available, target)
     end
   end
   if target == config.default_model then
-    local best_high, best_med, best_low, best_any = nil, nil, nil, nil
+    local orch_neon, orch_any, hel_high, hel_any = nil, nil, nil, nil
     for _, m in ipairs(available) do
       local id_l = (m.id or ""):lower()
-      if id_l:find("helium", 1, true) then
-        if not best_any then best_any = m end
-        if id_l:find("%-high$") then best_high = m end
-        if id_l:find("medium", 1, true) then best_med = m end
-        if id_l:find("low", 1, true) then best_low = m end
+      if id_l:find("orchestrator", 1, true) then
+        if not orch_any then orch_any = m end
+        if id_l:find("neon", 1, true) then orch_neon = m end
+      elseif id_l:find("helium", 1, true) then
+        if not hel_any then hel_any = m end
+        if id_l:find("%-high$") then hel_high = m end
       end
     end
-    return best_high or best_med or best_low or best_any
+    return orch_neon or orch_any or hel_high or hel_any
   end
   return nil
 end
@@ -3537,12 +3500,16 @@ local function build_status_lines()
       end
     end
   end
+  local busy_label = M.is_analyse_busy() and "analyse"
+    or ((type(ai_chat.is_busy) == "function" and ai_chat.is_busy()) and "chat")
+    or (is_telemetry_analyzing() and "feedback")
+    or "idle"
   local lines = {
     "AI (ACP) Status",
     string.rep("-", 60),
     "Available:      " .. tostring(st.available),
     "Process state:  " .. tostring(st.state),
-    "Busy:           " .. tostring(current_activity() or "idle"),
+    "Busy:           " .. busy_label,
     "Command:        " .. table.concat(st.cmd, " "),
     "Model:          " .. cur_model_label,
     "Preferred:      " .. tostring(preferred_model or "(backend default)"),
@@ -3705,18 +3672,13 @@ function M.show_status()
   fetch_quota(false)
 end
 
---- Lightweight pure-memory statusline badge descriptor with animated spinner while ACP works.
+--- Lightweight pure-memory statusline badge descriptor for AI model and suggestion counts.
 ---@param bufnr integer
 ---@return table|nil  { text = string, hl = string }
 function M.status_badge(bufnr)
   bufnr = resolve_bufnr(bufnr)
   if not acp.is_available() then
     return nil
-  end
-  local activity = current_activity()
-  if activity then
-    local frame = spinner_frames[spinner_idx] or spinner_frames[1]
-    return { text = frame .. " ACP:" .. activity, hl = "InkstoneAiBusy" }
   end
   if not config.auto then
     return { text = "AI:off", hl = "InkstoneStatusMuted" }
@@ -3970,7 +3932,6 @@ function M.setup()
     group = group,
     callback = function()
       pcall(ai_chat.flush)
-      spinner_timer = stop_timer(spinner_timer)
       hint_timer = stop_timer(hint_timer)
       for _, s in pairs(buf_state) do
         s.timer = stop_timer(s.timer)
@@ -4069,7 +4030,7 @@ end
 M._diag_ns = diag_ns
 M._ask_win = function() return ai_chat.get_transcript_win() end
 M._ask_buf = function() return ai_chat.get_transcript_buf() end
-M._spinner_running = function() return M.is_analyse_busy() or spinner_timer ~= nil end
+M._spinner_running = function() return M.is_analyse_busy() end
 M._suggestions_popup = function() return active_popup end
 M._get_suggestions = function(bufnr) return get_state(bufnr).suggestions end
 M._review_findings = function() return review_findings.items end

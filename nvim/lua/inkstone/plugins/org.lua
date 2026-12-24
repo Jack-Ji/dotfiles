@@ -2892,19 +2892,40 @@ end
 -- ---------------------------------------------------------------------------
 -- AI Report & Task Breakdown (P2)
 -- ---------------------------------------------------------------------------
+local org_ai_in_flight = 0
+
+local function notify_org_ai_status()
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
+  end
+end
+
 local function run_org_ai(prompt, cwd, cb)
   local ok_acp, acp = pcall(require, "inkstone.plugins.acp")
   if not ok_acp or not acp.is_available() then
     cb({ message = "ACP agent CLI not found in PATH." }, nil)
     return
   end
+  org_ai_in_flight = org_ai_in_flight + 1
+  notify_org_ai_status()
+  local done = false
+  local function finish(perr, text)
+    if done then
+      return
+    end
+    done = true
+    org_ai_in_flight = math.max(0, org_ai_in_flight - 1)
+    notify_org_ai_status()
+    vim.schedule(function()
+      cb(perr, text)
+    end)
+  end
   local function send(sid)
     acp.set_session_policy(sid, { allow_read_tools = true })
     acp.prompt(sid, prompt, {
       on_done = function(perr, text)
-        vim.schedule(function()
-          cb(perr, text)
-        end)
+        finish(perr, text)
       end,
     })
   end
@@ -2914,12 +2935,16 @@ local function run_org_ai(prompt, cwd, cb)
   end
   acp.new_session(cwd, function(err, sid)
     if err then
-      vim.schedule(function() cb(err, nil) end)
+      finish(err, nil)
       return
     end
     org_ai_session = { cwd = cwd, sid = sid }
     send(sid)
   end)
+end
+
+function M.is_ai_busy()
+  return org_ai_in_flight > 0
 end
 
 function M.ai_report(period, opts)
@@ -3690,6 +3715,11 @@ function M._find_undo_archive_match(bufnr, seq_before, seq_after)
     end
   end
   return nil, nil
+end
+
+M._set_ai_busy_for_test = function(flag)
+  org_ai_in_flight = flag and 1 or 0
+  notify_org_ai_status()
 end
 
 return M

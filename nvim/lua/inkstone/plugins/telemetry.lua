@@ -17,7 +17,7 @@ local dirty = false
 local events = {}
 local state = nil
 local idle_timer = nil
-local analyzing = false
+local analyzing = _G._inkstone_telemetry_analyzing == true
 local feedback_session = { cwd = nil, sid = nil }
 local last_error_sig = nil
 local last_error_ts = 0
@@ -82,6 +82,12 @@ local function notify_statusline_review()
   if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
     pcall(stl.notify_activity_change)
   end
+end
+
+local function set_analyzing(flag)
+  analyzing = flag == true
+  _G._inkstone_telemetry_analyzing = analyzing
+  notify_statusline_review()
 end
 local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 local analyze_spinner_timer = nil
@@ -2330,19 +2336,37 @@ local function build_diagnostic_prompt()
   return table.concat(parts, "\n")
 end
 
-local function pick_fast_model(available)
-  if type(available) ~= "table" then
+local function pick_default_model(available)
+  if type(available) ~= "table" or #available == 0 then
     return nil
   end
-  local best_high, best_any = nil, nil
+  local want = (type(vim.g.inkstone_ai_model) == "string" and vim.trim(vim.g.inkstone_ai_model) ~= "")
+    and vim.trim(vim.g.inkstone_ai_model):lower()
+    or "gemini-pro-orchestrator-neon"
   for _, m in ipairs(available) do
-    local id_l = tostring(m.id or ""):lower()
-    if id_l:find("helium", 1, true) then
-      if not best_any then best_any = m.id end
-      if id_l:find("%-high$") then best_high = m.id end
+    if tostring(m.id or ""):lower() == want then
+      return m.id
     end
   end
-  return best_high or best_any
+  for _, m in ipairs(available) do
+    local id_l = tostring(m.id or ""):lower()
+    local name_l = tostring(m.name or ""):lower()
+    if id_l:find(want, 1, true) or name_l:find(want, 1, true) then
+      return m.id
+    end
+  end
+  local orch_neon, orch_any, hel_high, hel_any = nil, nil, nil, nil
+  for _, m in ipairs(available) do
+    local id_l = tostring(m.id or ""):lower()
+    if id_l:find("orchestrator", 1, true) then
+      if not orch_any then orch_any = m.id end
+      if id_l:find("neon", 1, true) then orch_neon = m.id end
+    elseif id_l:find("helium", 1, true) then
+      if not hel_any then hel_any = m.id end
+      if id_l:find("%-high$") then hel_high = m.id end
+    end
+  end
+  return orch_neon or orch_any or hel_high or hel_any
 end
 
 function M.analyze(opts)
@@ -2378,8 +2402,7 @@ function M.analyze(opts)
     dirty = true
   end
 
-  analyzing = true
-  notify_statusline_review()
+  set_analyzing(true)
   if refresh_panel then
     refresh_panel()
   end
@@ -2392,8 +2415,7 @@ function M.analyze(opts)
   local prompt = build_diagnostic_prompt()
 
   local function finish(err, full_text)
-    analyzing = false
-    notify_statusline_review()
+    set_analyzing(false)
     stop_analyze_spinner()
     panel.spinner_line_idx = nil
     if refresh_panel then
@@ -2463,9 +2485,9 @@ function M.analyze(opts)
     end
     feedback_session = { cwd = cwd, sid = sid }
     acp.set_session_policy(sid, { allow_read_tools = true })
-    local fast = pick_fast_model(acp.models().available)
-    if fast and fast ~= acp.session_model(sid) then
-      acp.set_model(sid, fast, function()
+    local def_m = pick_default_model(acp.models().available)
+    if def_m and def_m ~= acp.session_model(sid) then
+      acp.set_model(sid, def_m, function()
         send_prompt(sid)
       end, { session_only = true })
       return
@@ -4533,8 +4555,7 @@ M._update_spinner_line = function()
   end
 end
 M._set_analyzing_for_test = function(flag)
-  analyzing = flag == true
-  notify_statusline_review()
+  set_analyzing(flag)
 end
 M._parse_markdown_lines = parse_markdown_lines
 M._build_diagnostic_prompt = build_diagnostic_prompt
@@ -4549,7 +4570,7 @@ M._reset_for_test = function()
   close_preview(true)
   panel.show_archived = false
   panel.spinner_line_idx = nil
-  analyzing = false
+  set_analyzing(false)
   feedback_session = { cwd = nil, sid = nil }
   last_error_sig = nil
   last_error_ts = 0

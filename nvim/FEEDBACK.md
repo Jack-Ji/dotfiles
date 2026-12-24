@@ -2,8 +2,8 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-25 00:03:34
-- **累计会话**：60 次（上次 AI 分析：2026-12-25 00:03:34）
+- **更新时间**：2026-12-25 00:13:17
+- **累计会话**：61 次（上次 AI 分析：2026-12-25 00:13:17）
 - **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 138｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
@@ -22,12 +22,12 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 ## 关键使用指标摘要
 
 - **启动耗时**：平均 `40ms` / 峰值 `54ms`（采样 20 次）
-- **AI 调用**：analyze=16 · review=0 · chat=14 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `12949ms` / 峰值 `47461ms`）
+- **AI 调用**：analyze=17 · review=0 · chat=15 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `12565ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
-- **LSP**：attach=51 · 异常退出=0
+- **LSP**：attach=52 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng` (x7)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)、`<Space>:` (x2)、`<Space><Space>` (x2)、`<Space>ag` (x2)、`<Space>ao` (x2)、`<Space>f` (x2)
-- **模块错误分布**：`ui` (x35)、`core` (x30)、`ai` (x4)、`git` (x3)、`lsp` (x3)、`cursor` (x2)
-- **高频功能使用**：`ai_chat` (x53)、`ai_list` (x8)
+- **模块错误分布**：`ui` (x35)、`core` (x30)、`ai` (x9)、`git` (x3)、`lsp` (x3)、`cursor` (x2)
+- **高频功能使用**：`ai_chat` (x55)、`ai_list` (x8)
 
 ## 已处理 / 暂不处理归档
 

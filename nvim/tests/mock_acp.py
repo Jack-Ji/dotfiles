@@ -64,6 +64,7 @@ def main():
         save_store(store)
     available_models = [
         {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+        {"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
         {"modelId": "gemini-helium-high", "name": "Gemini Helium (High)"},
         {"modelId": "gemini-helium-medium", "name": "Gemini Helium (Medium)"},
         {"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},

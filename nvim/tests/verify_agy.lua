@@ -114,8 +114,8 @@ end
 check(fix_diag ~= nil and fix_diag.severity == vim.diagnostic.severity.WARN, "diagnostic line=2 & severity=WARN")
 check(fix_diag ~= nil and fix_diag.source == "ai", "diagnostic source is generic 'ai'")
 check(fix_diag ~= nil and fix_diag.message:find("unsaved=YES", 1, true) ~= nil, "fs/read_text_file served live unsaved buffer")
-check(acp.models().current == "gemini-helium-high", "auto-switched to gemini-helium-high (got " .. tostring(acp.models().current) .. ")")
-check(statusline.render():find("AI(helium-h):2", 1, true) ~= nil, "statusline shows AI(helium-h):2 (got " .. statusline.render() .. ")")
+check(acp.models().current == "gemini-pro-orchestrator-neon", "auto-switched to gemini-pro-orchestrator-neon (got " .. tostring(acp.models().current) .. ")")
+check(statusline.render():find("AI(orch-neon):2", 1, true) ~= nil, "statusline shows AI(orch-neon):2 (got " .. statusline.render() .. ")")
 
 -- 2b. Model switcher popup & :AiModel direct switch tests
 check(ai._short_model_label("gemini-helium-medium") == "helium-m", "short_model_label helium-m")
@@ -126,7 +126,7 @@ check(ai._short_model_label("gemini-pro-orchestrator-neon") == "orch-neon", "sho
 ai.select_model()
 local picker = require("inkstone.plugins.picker")
 local mp = picker._active()
-check(mp ~= nil and #mp.items == 4, "AiModel picker opened with 4 candidates")
+check(mp ~= nil and #mp.items == 5, "AiModel picker opened with 5 candidates")
 if mp then
   local first_disp = mp.items[1] and mp.items[1].display or ""
   check(first_disp:find("Helium", 1, true) ~= nil and first_disp:find("[Fast]", 1, true) ~= nil,
@@ -144,12 +144,12 @@ if mp then
   check(p_line() == "helium ", "picker readline <C-w> killed word (got '" .. p_line() .. "')")
   p_isend("<C-e><C-u>")
   check(p_line() == "", "picker readline <C-u> killed to BOL and restored all items (got '" .. p_line() .. "')")
-  check(#mp.filtered == 4, "picker on_change restored 4 items after <C-u>")
+  check(#mp.filtered == 5, "picker on_change restored 5 items after <C-u>")
   p_isend("helium")
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = mp.prompt_buf })
   check(#mp.filtered == 2, "picker live-filtered to 2 Helium models (got " .. #mp.filtered .. ")")
   p_isend("<C-a><C-k>")
-  check(p_line() == "" and #mp.filtered == 4, "picker readline <C-a><C-k> cleared filter and restored 4 items")
+  check(p_line() == "" and #mp.filtered == 5, "picker readline <C-a><C-k> cleared filter and restored 5 items")
   p_isend("<C-y>")
   check(p_line() == "helium" and #mp.filtered == 2, "picker readline <C-y> yanked filter and re-filtered")
   picker.close()
@@ -168,9 +168,9 @@ vim.wait(2000, function() return acp.models().current == "gemini-helium-high" en
 vim.wait(80, function() return false end)
 check(acp.models().current == "gemini-helium-high", ":Ai model switched back to gemini-helium-high")
 -- Regression: config_option_update with fewer base model families MUST NOT shrink available models!
-check(#acp.models().available == 4,
+check(#acp.models().available == 5,
   "config_option_update did NOT shrink available models list (got " .. #acp.models().available .. ")")
-check(#acp.cached_models() == 4,
+check(#acp.cached_models() == 5,
   "model list persisted to disk cache (got " .. #acp.cached_models() .. ")")
 
 -- Regression: after cold stop, AiModel picker opens INSTANTLY from disk cache
@@ -178,7 +178,7 @@ acp.stop({ force = true })
 check(acp.status().state == "stopped" and #acp.models().available == 0, "ACP stopped cleanly before cache test")
 ai.select_model()
 local cp = picker._active()
-check(cp ~= nil and #cp.items == 4 and cp.loading == false,
+check(cp ~= nil and #cp.items == 5 and cp.loading == false,
   "AiModel opened INSTANTLY from cache while ACP was stopped (items=" .. tostring(cp and #cp.items) .. ")")
 picker.close()
 
@@ -189,10 +189,16 @@ ai.select_model()
 local lp = picker._active()
 check(lp ~= nil and lp.loading == true and #lp.items == 0,
   "AiModel opened immediately in loading=true state on cold miss")
+local ctl_badge = ai.status_badge(buf)
+check(not (ctl_badge and ctl_badge.text:find("ACP:", 1, true)),
+  "ai.status_badge does not emit ACP:working/ACP:starting during control RPC")
 local lp_loaded = vim.wait(3000, function()
-  return picker._active() == lp and #lp.items == 4 and lp.loading == false
+  return picker._active() == lp and #lp.items == 5 and lp.loading == false
 end, 40)
-check(lp_loaded, "AiModel cold-miss loading picker populated 4 live models")
+check(lp_loaded, "AiModel cold-miss loading picker populated 5 live models")
+local idle_badge = ai.status_badge(buf)
+check(not (idle_badge and idle_badge.text:find("ACP:", 1, true)),
+  "ai.status_badge does not emit ACP:working when idle")
 picker.close()
 vim.wait(80, function() return false end)
 

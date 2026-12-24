@@ -920,14 +920,17 @@ do
   local fb_spin_stl = statusline.render()
   local ai_badge = require("inkstone.plugins.ai").status_badge(0)
   check(tel.is_analyzing()
+    and _G._inkstone_telemetry_analyzing == true
     and statusline._spinner_running()
     and fb_spin_stl:find("InkstoneFeedbackBusy", 1, true) ~= nil
     and fb_spin_stl:find("Feedback", 1, true) ~= nil
-    and not (ai_badge and ai_badge.text:find("ACP:working", 1, true)),
-    "statusline shows InkstoneFeedbackBusy Feedback spinner without duplicate ACP:working")
+    and not (ai_badge and ai_badge.text:find("ACP:", 1, true)),
+    "statusline shows InkstoneFeedbackBusy Feedback spinner with reload-persisted flag and no ACP:* badge")
   tel._set_analyzing_for_test(false)
-  check(not tel.is_analyzing() and not statusline._spinner_running(),
-    "Feedback spinner stops cleanly when telemetry analysis finishes")
+  check(not tel.is_analyzing()
+    and _G._inkstone_telemetry_analyzing == false
+    and not statusline._spinner_running(),
+    "Feedback spinner stops cleanly and clears reload-persisted flag")
 
   local open_md = {
     "# Inkstone 体验反馈与改进清单",

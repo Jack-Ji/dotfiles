@@ -205,10 +205,12 @@ local function query_ai_activity()
   local at = package.loaded["inkstone.plugins.agent_term"]
   local ac = package.loaded["inkstone.plugins.ai_chat"]
   local ai_mod = package.loaded["inkstone.plugins.ai"]
+  local org_mod = package.loaded["inkstone.plugins.org"]
   local tel = package.loaded["inkstone.plugins.telemetry"]
   local dev_busy = type(at) == "table" and type(at.is_busy) == "function" and at.is_busy() == true
   local chat_busy = type(ac) == "table" and type(ac.is_busy) == "function" and ac.is_busy() == true
-  local analyse_busy = type(ai_mod) == "table" and type(ai_mod.is_analyse_busy) == "function" and ai_mod.is_analyse_busy() == true
+  local analyse_busy = (type(ai_mod) == "table" and type(ai_mod.is_analyse_busy) == "function" and ai_mod.is_analyse_busy() == true)
+    or (type(org_mod) == "table" and type(org_mod.is_ai_busy) == "function" and org_mod.is_ai_busy() == true)
   local fb_busy = type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
   local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
   local chat_unread = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply() == true

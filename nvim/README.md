@@ -65,7 +65,7 @@
 | `<leader>al` | 多文件四窗格建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
 | `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
 | `<leader>ac`（n/v） | 多会话持久对话（`S` 会话 · `N` 新建 · `F` 文件 · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
-| `<leader>am` / `:AI model` | 切换模型（默认 `gemini-helium-high`） |
+| `<leader>am` / `:AI model` | 切换模型（默认 `gemini-pro-orchestrator-neon`） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见（`<M-j/k>` 滚参考） · `R` 同步） |
@@ -144,7 +144,7 @@
 vim.g.inkstone_transparent = true                    -- 透明背景
 vim.g.inkstone_ai_auto = true                        -- 默认开启实时 AI 分析
 vim.g.inkstone_ai_debounce_ms = 3000                 -- 编辑停顿防抖毫秒数
-vim.g.inkstone_ai_model = "gemini-helium-high"       -- 默认快速分析模型（可随时 <leader>am 切换）
+vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon" -- 默认 AI 模型（可随时 <leader>am 切换）
 vim.g.inkstone_ai_context_budget = 100000            -- AI 上下文预算（字符数）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
