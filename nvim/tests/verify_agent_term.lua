@@ -337,30 +337,56 @@ for _, active_cmd in ipairs({
   check(vim.fn.exists(active_cmd) == 2, "active command preserved after reload: " .. active_cmd)
 end
 
--- 8b. #102: Statusline notification when hidden :InkstoneDev finishes producing output (even AFTER :InkstoneReload!)
+-- 8b. #102 & #102 #F1: Statusline running spinner + unread notification when hidden :InkstoneDev produces output
 do
   local sl_after = require("inkstone.plugins.statusline")
-  vim.g.inkstone_dev_notify_idle_ms = 80
+  local db_hl = vim.api.nvim_get_hl(0, { name = "InkstoneDevBusy", link = false })
+  check(type(db_hl) == "table" and (db_hl.fg ~= nil or db_hl.ctermfg ~= nil),
+    "highlight group defined: InkstoneDevBusy (#102 #F1)")
+  vim.g.inkstone_dev_notify_idle_ms = 140
   agent_term_after.hide()
-  vim.wait(160, function() return false end)
-  check(not agent_term_after.has_unread_reply(),
-    "hidden :InkstoneDev produces no false-positive notification while idle (#102)")
+  vim.wait(220, function() return false end)
+  check(not agent_term_after.has_unread_reply() and not agent_term_after.is_busy(),
+    "hidden :InkstoneDev produces no false-positive busy/notification while idle (#102)")
   vim.fn.chansend(st_after_reload.job_id, "HIDDEN_DEV_REPLY_TOKEN\n")
-  local got_dev_notify = vim.wait(1500, function()
-    return agent_term_after.has_unread_reply()
-  end, 25)
-  local stl_normal = sl_after.render()
+  local saw_dev_busy = vim.wait(800, function()
+    return agent_term_after.is_busy()
+  end, 15)
+  -- Temporarily simulate Chat having an unread reply while Dev is actively running
+  local chat_st = _G._inkstone_ai_chat_state
+  local prev_chat_unread = chat_st and chat_st.unread_reply
+  if chat_st then chat_st.unread_reply = true end
+  local busy_stl = sl_after.render()
   local cur_b = vim.api.nvim_get_current_buf()
   local prev_hints = vim.b[cur_b].inkstone_status_hints
+  vim.b[cur_b].inkstone_status_hints = { label = "MockPanel", hints = { { "q", "关" } } }
+  local busy_ctx_stl = sl_after.render()
+  vim.b[cur_b].inkstone_status_hints = prev_hints
+  if chat_st then chat_st.unread_reply = prev_chat_unread end
+  check(saw_dev_busy
+    and sl_after._spinner_running()
+    and busy_stl:find("InkstoneDevBusy", 1, true) ~= nil
+    and busy_stl:find("Dev", 1, true) ~= nil
+    and busy_stl:find("InkstoneAiNotify", 1, true) ~= nil
+    and busy_stl:find("Chat新回复", 1, true) ~= nil
+    and busy_ctx_stl:find("InkstoneDevBusy", 1, true) ~= nil,
+    "hidden :InkstoneDev shows InkstoneDevBusy spinner alongside Chat unread pill in normal & contextual statusline (#102 #F1)")
+
+  local got_dev_notify = vim.wait(1500, function()
+    return agent_term_after.has_unread_reply() and not agent_term_after.is_busy()
+  end, 25)
+  local stl_normal = sl_after.render()
+  prev_hints = vim.b[cur_b].inkstone_status_hints
   vim.b[cur_b].inkstone_status_hints = { label = "MockPanel", hints = { { "q", "关" } } }
   local stl_ctx = sl_after.render()
   vim.b[cur_b].inkstone_status_hints = prev_hints
   check(got_dev_notify
+    and not sl_after._spinner_running()
     and stl_normal:find("InkstoneAiNotify", 1, true) ~= nil
     and stl_normal:find("Dev新回复", 1, true) ~= nil
     and stl_ctx:find("InkstoneAiNotify", 1, true) ~= nil
     and stl_ctx:find("Dev新回复", 1, true) ~= nil,
-    "hidden :InkstoneDev reply triggers InkstoneAiNotify Dev新回复 in normal & contextual statusline after reload (#102)")
+    "hidden :InkstoneDev reply stops spinner and triggers InkstoneAiNotify Dev新回复 after idle (#102/#102 #F1)")
   agent_term_after.open({ enter = false })
   check(not agent_term_after.has_unread_reply()
     and sl_after.render():find("Dev新回复", 1, true) == nil,

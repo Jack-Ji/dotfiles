@@ -20,6 +20,9 @@ _G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
   hidden_sig = nil,
   notify_timer = nil,
   attach_gen = 0,
+  busy = false,
+  burst_ts_ms = 0,
+  burst_count = 0,
 }
 local term_state = _G._inkstone_agent_term_state
 if term_state.follow == nil then
@@ -31,6 +34,9 @@ term_state.anchor_col = tonumber(term_state.anchor_col) or 0
 term_state.last_topline = tonumber(term_state.last_topline) or 1
 term_state.unread_reply = term_state.unread_reply == true
 term_state.attach_gen = tonumber(term_state.attach_gen) or 0
+term_state.busy = term_state.busy == true
+term_state.burst_ts_ms = tonumber(term_state.burst_ts_ms) or 0
+term_state.burst_count = tonumber(term_state.burst_count) or 0
 local snap_pending = false
 local internal_snap = false
 
@@ -169,6 +175,22 @@ local function buf_content_sig(buf)
   return table.concat(out, "\n")
 end
 
+local function notify_statusline()
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
+  end
+end
+
+local function set_busy(flag)
+  local want = flag == true
+  if term_state.busy == want then
+    return
+  end
+  term_state.busy = want
+  notify_statusline()
+end
+
 local function stop_notify_timer()
   local t = term_state.notify_timer
   if t and not t:is_closing() then
@@ -177,17 +199,24 @@ local function stop_notify_timer()
   term_state.notify_timer = nil
 end
 
-local function clear_unread_reply()
+local function stop_activity_timers()
   stop_notify_timer()
+  set_busy(false)
+end
+
+local function clear_unread_reply()
+  if not term_state.busy then
+    stop_notify_timer()
+  end
   term_state.hidden_sig = nil
   if term_state.unread_reply then
     term_state.unread_reply = false
-    pcall(vim.cmd, "redrawstatus")
+    notify_statusline()
   end
 end
 
-local function schedule_hidden_reply_check(buf)
-  if is_win_open() or not is_job_alive() or buf ~= term_state.buf then
+local function schedule_activity_idle(buf)
+  if not is_job_alive() or buf ~= term_state.buf then
     return
   end
   local t = term_state.notify_timer
@@ -198,13 +227,16 @@ local function schedule_hidden_reply_check(buf)
   local delay_ms = math.max(20, tonumber(vim.g.inkstone_dev_notify_idle_ms) or 1200)
   t:stop()
   t:start(delay_ms, 0, vim.schedule_wrap(function()
-    if is_win_open() or not is_buf_valid() or buf ~= term_state.buf then
+    if buf ~= term_state.buf then
       return
     end
-    local sig = buf_content_sig(term_state.buf)
-    if sig ~= "" and sig ~= term_state.hidden_sig then
-      term_state.unread_reply = true
-      pcall(vim.cmd, "redrawstatus")
+    set_busy(false)
+    if not is_win_open() and is_buf_valid() then
+      local sig = buf_content_sig(term_state.buf)
+      if sig ~= "" and sig ~= term_state.hidden_sig then
+        term_state.unread_reply = true
+        notify_statusline()
+      end
     end
   end))
 end
@@ -398,7 +430,9 @@ local function setup_term_buf(buf)
         if is_buf_valid() then
           term_state.hidden_sig = buf_content_sig(term_state.buf)
         end
-        stop_notify_timer()
+        if not term_state.busy then
+          stop_notify_timer()
+        end
         term_state.win = nil
       end
     end,
@@ -408,12 +442,35 @@ local function setup_term_buf(buf)
   local gen = term_state.attach_gen
   vim.b[buf].inkstone_follow_attached = true
   vim.api.nvim_buf_attach(buf, false, {
-    on_lines = function()
+    on_lines = function(_, _, _, first, last, new_last)
       if buf ~= term_state.buf or term_state.attach_gen ~= gen then
         return true
       end
-      if not is_win_open() and is_job_alive() then
-        schedule_hidden_reply_check(buf)
+      if is_job_alive() then
+        local hidden_or_unfocused = (not is_win_open())
+          or vim.api.nvim_get_current_win() ~= term_state.win
+          or not term_state.in_term_mode
+        if hidden_or_unfocused then
+          term_state.unread_reply = false
+          set_busy(true)
+          schedule_activity_idle(buf)
+        else
+          local multiline = (math.abs((new_last or 0) - (first or 0)) >= 2)
+            or (math.abs((last or 0) - (first or 0)) >= 2)
+          local now = vim.uv.now()
+          if now - term_state.burst_ts_ms <= 450 then
+            term_state.burst_count = term_state.burst_count + 1
+          else
+            term_state.burst_count = 1
+          end
+          term_state.burst_ts_ms = now
+          if term_state.busy or multiline or term_state.burst_count >= 3 then
+            set_busy(true)
+            schedule_activity_idle(buf)
+          end
+        end
+      end
+      if not is_win_open() then
         return
       end
       if snap_pending or not term_state.follow then
@@ -458,12 +515,12 @@ local function start_term_in_buf(buf, cmd, cwd)
       if ev_id == term_state.job_id then
         term_state.job_id = nil
         vim.schedule(function()
+          stop_activity_timers()
           if not is_win_open() and is_buf_valid() and buf == term_state.buf then
             local sig = buf_content_sig(term_state.buf)
             if sig ~= "" and sig ~= term_state.hidden_sig then
-              stop_notify_timer()
               term_state.unread_reply = true
-              pcall(vim.cmd, "redrawstatus")
+              notify_statusline()
             end
           end
         end)
@@ -488,7 +545,9 @@ function M.hide()
   if is_buf_valid() then
     term_state.hidden_sig = buf_content_sig(term_state.buf)
   end
-  stop_notify_timer()
+  if not term_state.busy then
+    stop_notify_timer()
+  end
   local win = resolve_term_win()
   if win then
     pcall(vim.api.nvim_win_close, win, true)
@@ -500,6 +559,7 @@ function M.stop(opts)
   opts = opts or {}
   local jid = term_state.job_id
   term_state.job_id = nil
+  stop_activity_timers()
   clear_unread_reply()
   if term_state.snap_timer and not term_state.snap_timer:is_closing() then
     term_state.snap_timer:stop()
@@ -657,6 +717,10 @@ function M.send_text(text, opts)
   local payload = opts.no_newline and text or (text .. "\n")
   local ok, sent = pcall(vim.fn.chansend, term_state.job_id, payload)
   if ok and sent and sent > 0 then
+    if not opts.no_newline then
+      set_busy(true)
+      schedule_activity_idle(term_state.buf)
+    end
     if opts.enter ~= false and is_win_open() then
       vim.api.nvim_set_current_win(term_state.win)
       if #vim.api.nvim_list_uis() > 0 then
@@ -889,6 +953,10 @@ function M.setup()
   })
 end
 
+function M.is_busy()
+  return term_state.busy == true and is_job_alive()
+end
+
 function M.has_unread_reply()
   return term_state.unread_reply == true and not is_win_open()
 end
@@ -905,6 +973,7 @@ M._state = function()
     conv_id = term_state.conv_id,
     cwd = term_state.cwd,
     follow = term_state.follow,
+    busy = M.is_busy(),
     unread_reply = M.has_unread_reply(),
   }
 end

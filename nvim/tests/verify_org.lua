@@ -910,17 +910,39 @@ do
   local _, pipes = (rlines[1] or ""):gsub("|", "")
   check(p2[1] == 4 and p2[2] == 2 and #rlines == 7 and pipes == 3,
     string.format("Normal <CR> moves to next row cell 1 without adding rows/cols (got %d,%d len=%d pipes=%d) (#101 #F1)", p2[1], p2[2], #rlines, pipes))
-  -- Last row wraps back to header cell 1
+  -- Last row exits table to line 5 (blank line below) instead of wrapping to row 1 (#101 #F2)
   vim.api.nvim_feedkeys(tc_cr, "tx", false)
   local p3 = vim.api.nvim_win_get_cursor(0)
-  check(p3[1] == 1 and p3[2] == 2,
-    string.format("Normal <CR> on last row wraps to header cell 1 (got %d,%d) (#101 #F1)", p3[1], p3[2]))
+  check(p3[1] == 5 and p3[2] == 0,
+    string.format("Normal <CR> on last row exits table to line 5 (got %d,%d) (#101 #F2)", p3[1], p3[2]))
+  -- Next <CR> outside table uses native <CR> (moves down to line 6) (#101 #F2)
+  vim.api.nvim_feedkeys(tc_cr, "tx", false)
+  local p3b = vim.api.nvim_win_get_cursor(0)
+  check(p3b[1] == 6 and p3b[2] == 0,
+    string.format("Normal <CR> after exiting table resumes native <CR> to line 6 (got %d,%d) (#101 #F2)", p3b[1], p3b[2]))
   -- Non-table line falls back to native <CR> (moves down to line 7 col 0)
   vim.api.nvim_win_set_cursor(0, { 6, 4 })
   vim.api.nvim_feedkeys(tc_cr, "tx", false)
   local p4 = vim.api.nvim_win_get_cursor(0)
   check(p4[1] == 7 and p4[2] == 0,
     string.format("Normal <CR> outside table falls back to native <CR> (got %d,%d) (#101 #F1)", p4[1], p4[2]))
+
+  -- Indented line right below table lands on first non-blank; table at EOF stays on last row (#101 #F2)
+  local _, ind_l, ind_c = parser.table_cell_step({
+    "| Aaa | Bbb |",
+    "| --- | --- |",
+    "| 111 | 222 |",
+    "  after",
+  }, 3, 2, 1, { extend_col = false, next_row = true })
+  check(ind_l == 4 and ind_c == 2,
+    string.format("table_cell_step next_row exits to first non-blank of line below (got %d,%d) (#101 #F2)", ind_l, ind_c))
+  local _, eof_l, eof_c = parser.table_cell_step({
+    "| Aaa | Bbb |",
+    "| --- | --- |",
+    "| 111 | 222 |",
+  }, 3, 8, 1, { extend_col = false, next_row = true })
+  check(eof_l == 3 and eof_c == 8,
+    string.format("table_cell_step next_row at EOF stays on last row instead of wrapping (got %d,%d) (#101 #F2)", eof_l, eof_c))
 end
 
 -- #20 #F4: vim.ui.input fires opts.on_change on TextChangedI (and skips same-tick after CompleteDone)

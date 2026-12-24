@@ -167,27 +167,103 @@ local function org_segment(bufnr)
   return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
 end
 
-local function ai_notify_text()
-  local at = package.loaded["inkstone.plugins.agent_term"]
-  local ac = package.loaded["inkstone.plugins.ai_chat"]
-  local dev_u = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply()
-  local chat_u = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply()
-  if dev_u and chat_u then
-    return "★ Dev·Chat新回复"
-  elseif dev_u then
-    return "★ Dev新回复"
-  elseif chat_u then
-    return "★ Chat新回复"
+local platform = require("inkstone.core.platform")
+local spinner_frames = (platform.is_win and not platform.supports_truecolor())
+  and { "|", "/", "-", "\\" }
+  or { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+
+-- Clean up any prior statusline spinner timer on :InkstoneReload.
+if _G._inkstone_stl_spinner_timer and not _G._inkstone_stl_spinner_timer:is_closing() then
+  pcall(function()
+    _G._inkstone_stl_spinner_timer:stop()
+    _G._inkstone_stl_spinner_timer:close()
+  end)
+end
+_G._inkstone_stl_spinner_timer = nil
+
+local spinner_idx = 1
+local activity_timer = nil
+
+local function stop_activity_timer()
+  if activity_timer and not activity_timer:is_closing() then
+    pcall(function()
+      activity_timer:stop()
+      activity_timer:close()
+    end)
   end
-  return nil
+  activity_timer = nil
+  _G._inkstone_stl_spinner_timer = nil
 end
 
-local function ai_notify_segment()
-  local text = ai_notify_text()
-  if not text then
-    return ""
+local function query_ai_activity()
+  local at = package.loaded["inkstone.plugins.agent_term"]
+  local ac = package.loaded["inkstone.plugins.ai_chat"]
+  local dev_busy = type(at) == "table" and type(at.is_busy) == "function" and at.is_busy() == true
+  local chat_busy = type(ac) == "table" and type(ac.is_busy) == "function" and ac.is_busy() == true
+  local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
+  local chat_unread = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply() == true
+  return dev_busy, chat_busy, dev_unread, chat_unread
+end
+
+function M.notify_activity_change()
+  local dev_busy, chat_busy = query_ai_activity()
+  if dev_busy or chat_busy then
+    if not activity_timer or activity_timer:is_closing() then
+      activity_timer = vim.uv.new_timer()
+      _G._inkstone_stl_spinner_timer = activity_timer
+      activity_timer:start(120, 120, vim.schedule_wrap(function()
+        local db, cb = query_ai_activity()
+        if not (db or cb) then
+          stop_activity_timer()
+          pcall(vim.cmd, "redrawstatus")
+          return
+        end
+        spinner_idx = (spinner_idx % #spinner_frames) + 1
+        pcall(vim.cmd, "redrawstatus")
+      end))
+    end
+  else
+    stop_activity_timer()
   end
-  return "%#InkstoneAiNotify# " .. text .. " %#StatusLine#"
+  vim.schedule(function()
+    pcall(vim.cmd, "redrawstatus")
+  end)
+end
+
+local function ai_activity_pills()
+  local dev_busy, chat_busy, dev_unread, chat_unread = query_ai_activity()
+  local pills = {}
+  if dev_busy then
+    pills[#pills + 1] = { text = spinner_frames[spinner_idx] .. " Dev", hl = "InkstoneDevBusy" }
+  end
+  if chat_busy then
+    local chat_frame_idx = ((spinner_idx + 3) % #spinner_frames) + 1
+    pills[#pills + 1] = { text = spinner_frames[chat_frame_idx] .. " Chat", hl = "InkstoneChatBusy" }
+  end
+  local show_dev_u = dev_unread and not dev_busy
+  local show_chat_u = chat_unread and not chat_busy
+  if show_dev_u and show_chat_u then
+    pills[#pills + 1] = { text = "★ Dev·Chat新回复", hl = "InkstoneAiNotify" }
+  elseif show_dev_u then
+    pills[#pills + 1] = { text = "★ Dev新回复", hl = "InkstoneAiNotify" }
+  elseif show_chat_u then
+    pills[#pills + 1] = { text = "★ Chat新回复", hl = "InkstoneAiNotify" }
+  end
+  return pills
+end
+
+local function ai_activity_segment()
+  local pills = ai_activity_pills()
+  if #pills == 0 then
+    return "", 0
+  end
+  local parts = {}
+  local total_w = 0
+  for _, p in ipairs(pills) do
+    parts[#parts + 1] = "%#" .. p.hl .. "# " .. p.text .. " %#StatusLine#"
+    total_w = total_w + vim.fn.strdisplaywidth(p.text) + 2
+  end
+  return table.concat(parts, ""), total_w
 end
 
 local function ai_segment(bufnr)
@@ -389,9 +465,7 @@ local function render_context_statusline(info, spec, mode)
     list = spec.normal or spec.hints
   end
 
-  local ntext = ai_notify_text()
-  local nseg = ntext and ("%#InkstoneAiNotify# " .. ntext .. " %#StatusLine#") or ""
-  local notify_w = ntext and (vim.fn.strdisplaywidth(ntext) + 2) or 0
+  local nseg, notify_w = ai_activity_segment()
   local avail = vim.o.columns - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - notify_w - 14
   local used = 0
   local hint_parts = {}
@@ -700,7 +774,7 @@ function M.render()
   local right = table.concat({
     diagnostics_segment(bufnr),
     org_segment(bufnr),
-    ai_notify_segment(),
+    (ai_activity_segment()),
     ai_segment(bufnr),
     lsp_segment(bufnr),
     "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",
@@ -735,7 +809,17 @@ function M.setup()
       pcall(vim.cmd, "redrawstatus")
     end,
   })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      stop_activity_timer()
+    end,
+  })
   refresh_branch(vim.api.nvim_get_current_buf())
+end
+
+M._spinner_running = function()
+  return activity_timer ~= nil
 end
 
 return M

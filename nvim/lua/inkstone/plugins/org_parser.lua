@@ -1248,8 +1248,34 @@ function M.table_cell_step(lines, lnum, col0, dir, opts)
   local working = vim.deepcopy(lines)
   local changed = false
   if opts.next_row == true then
-    target_lnum = step_data_row(lnum, dir >= 0 and 1 or -1)
-    target_cell = 1
+    local next_r = nil
+    for r = lnum + 1, e do
+      if not M.is_table_sep_line(working[r]) then
+        next_r = r
+        break
+      end
+    end
+    if next_r then
+      target_lnum = next_r
+      target_cell = 1
+    else
+      local fs, fe, fblock = M.format_table(working, lnum)
+      if fs and fe and fblock then
+        for i = fs, fe do
+          local new_row = fblock[i - fs + 1]
+          if new_row and new_row ~= working[i] then
+            working[i] = new_row
+            changed = true
+          end
+        end
+      end
+      if e < #working then
+        local below = working[e + 1] or ""
+        local nb = below:find("%S")
+        return working, e + 1, nb and (nb - 1) or 0, changed
+      end
+      return working, lnum, math.min(#(working[lnum] or ""), col0), changed
+    end
   elseif dir > 0 and target_cell > max_cells then
     if extend_col then
       -- Extend every row in the table with one new column.

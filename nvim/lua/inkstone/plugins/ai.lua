@@ -164,7 +164,7 @@ local function current_activity()
   if acp.status().state == "starting" then
     return "starting"
   end
-  if acp.is_busy() then
+  if acp.is_busy() and not (type(ai_chat.is_busy) == "function" and ai_chat.is_busy()) then
     return "working"
   end
   return nil

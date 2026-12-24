@@ -26,12 +26,14 @@ _G._inkstone_ai_chat_state = _G._inkstone_ai_chat_state or {
   chat_modal_id = nil,
   unread_reply = false,
   unread_session_id = nil,
+  streaming = false,
 }
 local state = _G._inkstone_ai_chat_state
 state.sessions = state.sessions or {}
 state.active_idx = tonumber(state.active_idx) or 1
 state.next_session_id = tonumber(state.next_session_id) or 1
 state.unread_reply = state.unread_reply == true
+state.streaming = state.streaming == true
 
 local host = nil
 local sessions = state.sessions
@@ -45,7 +47,7 @@ local input_buf = state.input_buf
 local input_win = state.input_win
 local origin_win = state.origin_win
 local last_width = 80
-local streaming = false
+local streaming = state.streaming
 local active_sid = nil
 local turn_seq = 0
 local cancel_seq = 0
@@ -68,6 +70,13 @@ local function sync_runtime_state()
   state.input_win = input_win
   state.origin_win = origin_win
   state.chat_modal_id = chat_modal_id
+end
+
+local function notify_statusline()
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
+  end
 end
 
 local function telemetry_call(fn_name, ...)
@@ -968,7 +977,9 @@ function M.cancel()
     cancel_seq = math.max(cancel_seq, turn_seq)
     in_flight_turns = 0
     streaming = false
+    state.streaming = false
     active_sid = nil
+    notify_statusline()
     if host and host.set_activity then
       host.set_activity(nil)
     end
@@ -984,6 +995,8 @@ function M.on_acp_exit()
   active_sid = nil
   in_flight_turns = 0
   streaming = false
+  state.streaming = false
+  notify_statusline()
 end
 
 function M.all_sids()
@@ -1911,6 +1924,10 @@ function M.send(question, opts)
   local turn_finished = false
   in_flight_turns = in_flight_turns + 1
   streaming = true
+  state.streaming = true
+  state.unread_reply = false
+  state.unread_session_id = nil
+  notify_statusline()
 
   local function record_chat_telemetry(tel_opts)
     if telemetry_recorded then
@@ -1930,7 +1947,8 @@ function M.send(question, opts)
     if in_flight_turns == 0 then
       active_sid = nil
       streaming = false
-      if host and host.set_activity then host.set_activity(nil) end
+      state.streaming = false
+      notify_statusline()
     end
   end
 
@@ -1985,9 +2003,6 @@ function M.send(question, opts)
   local turn_num = math.floor(reply_idx / 2)
   local target_sess = sess
   render_transcript(true)
-  if host and host.set_activity then
-    host.set_activity("asking")
-  end
 
   ai_context.build_bundle({
     bufnr = ctx and ctx.bufnr or nil,
@@ -2722,6 +2737,10 @@ function M.setup(bridge)
       end
     end)
   end
+end
+
+function M.is_busy()
+  return streaming == true or in_flight_turns > 0 or state.streaming == true
 end
 
 function M.has_unread_reply()

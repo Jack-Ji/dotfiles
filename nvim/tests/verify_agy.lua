@@ -1446,15 +1446,30 @@ do
   chat.hide()
 end
 
--- #102: Statusline prominent notification when AI Chat finishes reply while hidden
+-- #102 & #102 #F1: Statusline running spinner for Chat + unread notification when hidden
 do
   local statusline = require("inkstone.plugins.statusline")
   local n_hl = vim.api.nvim_get_hl(0, { name = "InkstoneAiNotify", link = false })
+  local cb_hl = vim.api.nvim_get_hl(0, { name = "InkstoneChatBusy", link = false })
   check(type(n_hl) == "table" and (n_hl.bg ~= nil or n_hl.ctermbg ~= nil),
     "11: highlight group defined: InkstoneAiNotify (#102)")
+  check(type(cb_hl) == "table" and (cb_hl.fg ~= nil or cb_hl.ctermfg ~= nil),
+    "11: highlight group defined: InkstoneChatBusy (#102 #F1)")
   chat.clear_unread_reply()
   local before_n = chat.get_state().history_count
   chat.send("notify while hidden test")
+  local busy_stl = statusline.render()
+  local cur_b = vim.api.nvim_get_current_buf()
+  local prev_hints = vim.b[cur_b].inkstone_status_hints
+  vim.b[cur_b].inkstone_status_hints = { label = "MockPanel", hints = { { "q", "关" } } }
+  local busy_ctx_stl = statusline.render()
+  vim.b[cur_b].inkstone_status_hints = prev_hints
+  check(chat.is_busy()
+    and statusline._spinner_running()
+    and busy_stl:find("InkstoneChatBusy", 1, true) ~= nil
+    and busy_stl:find("Chat", 1, true) ~= nil
+    and busy_ctx_stl:find("InkstoneChatBusy", 1, true) ~= nil,
+    "11: statusline shows dedicated InkstoneChatBusy spinner while Chat runs (#102 #F1)")
   chat.hide()
   local hidden_done = vim.wait(4000, function()
     local st = chat.get_state()
@@ -1462,9 +1477,11 @@ do
   end, 40)
   local stl = statusline.render()
   check(hidden_done and chat.has_unread_reply()
+    and not chat.is_busy()
+    and not statusline._spinner_running()
     and stl:find("InkstoneAiNotify", 1, true) ~= nil
     and stl:find("Chat新回复", 1, true) ~= nil,
-    "11: statusline shows prominent InkstoneAiNotify Chat新回复 when reply completes while hidden (#102)")
+    "11: statusline shows prominent InkstoneAiNotify Chat新回复 and stops spinner when reply completes while hidden (#102/#102 #F1)")
   chat.open({ focus = "input", keep_context = true, start_insert = false })
   local stl_after = statusline.render()
   check(not chat.has_unread_reply() and stl_after:find("Chat新回复", 1, true) == nil,
@@ -1476,7 +1493,8 @@ do
   chat.hide()
   chat.cancel()
   vim.wait(120, function() return false end)
-  check(not chat.has_unread_reply(), "11: cancelled AI Chat turn does not raise unread notification (#102)")
+  check(not chat.has_unread_reply() and not chat.is_busy(),
+    "11: cancelled AI Chat turn clears busy state and does not raise unread notification (#102/#102 #F1)")
 end
 
 -- :AI! clear clears all findings AND dismissed fingerprints

@@ -2,21 +2,23 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-24 20:15:00
+- **更新时间**：2026-12-24 20:42:00
 - **累计会话**：59 次（上次 AI 分析：2026-12-24 20:01:59）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 3｜已修复 133｜暂不处理 0
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 2｜已修复 134｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待确认验收
 
-- [?] `#103` [2026-12-24 20:05:11] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: dev会话可以通过c-p/c-n使用历史记录了，但chat会话仍然不行
-  - **处理说明**：`init.lua` 将 `ai_context`/`ai_store`/`ai_chat` 加入 `reloadable_modules`（热重载不再跳过 `ai_chat.lua`）；`ai_chat.lua` 将会话/草稿/窗口/未读状态持久化至 `_G._inkstone_ai_chat_state` 并在 `setup()` 中重绑已打开窗口键位；修复 `TextChanged`/`TextChangedI` 异步触发误清 `hist_idx` 的问题（改为 `changedtick == hist_applied_tick` 精确比对）；`user_input_history()` 汇总当前工作区历史供新空会话 `<C-p>` 回溯。
 - [?] `#102` [2026-12-24 19:53:51] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): ai: 当dev/chat会话结束并产生了回复且相应窗口未打开时，在状态栏给出给出较为醒目的通知
   - **处理说明**：`colors/inkstone.lua` 新增高对比琥珀色高亮组 `InkstoneAiNotify`；`ai_chat.lua` 在隐藏状态下收到非取消/非错误/非空回复时置位未读标记，打开窗口自动清除；`agent_term.lua` 用 `attach_gen` 支持热重载重挂 `on_lines`，基于内容签名对比 + 空闲防抖（默认 `1200ms`，退出时立即检测）在抽屉隐藏产生新输出时置位未读标记，重开或聚焦自动清除；`statusline.lua` 纯内存渲染 `★ Dev新回复` / `★ Chat新回复` / `★ Dev·Chat新回复`（同时覆盖常规编辑区与上下文面板）。
+  - **追问** [?] #F1 [2026-12-24 20:37:53] 当chat和dev会话在运行时，应该在状态栏分别给出运行动画
+    - **处理** [2026-12-24 20:42:00]：`colors/inkstone.lua` 新增 `InkstoneDevBusy` 与 `InkstoneChatBusy` 高亮组；`statusline.lua` 维护纯内存 120ms 动画定时器（按相位错开分别为 `Dev` / `Chat` 渲染独立 spinner，常规编辑区与上下文面板同步展示，对应通道运行中时不与新回复角标重复，热重载及退出时自动清理定时器）；`ai_chat.lua` 导出 `is_busy()` 并在 `ai.lua` 避免重复显示 `ACP:working`；`agent_term.lua` 导出 `is_busy()`，后台/失焦输出与 `send_text` 自动点亮 `Dev` 动画，前台聚焦时仅对多行/突发输出触发以免单字符敲击闪烁，隐藏时保持动画直至空闲转为 `★ Dev新回复`。
 - [?] `#101` [2026-12-24 19:50:08] (`ft=inkstone_help`, `model=gemini-4-neon-high`, `lsp=none`): org: 当光标位于表格中且处于normal模式时，tab按键会移往下一个cell，哪怕位于最后一列
   - **处理说明**：`org_parser.table_cell_step()` 新增 `opts.extend_col`（默认 `true` 保留 Insert `<Tab>` 新增列）；`org.lua` Normal 模式 `<Tab>`/`<S-Tab>` 传 `{ extend_col = false }`，位于最后一列时自动跳过分隔行并换行至下一行首格（末行循环至表头首格），不新增列。
-  - **追问** [?] #F1 [2026-12-24 19:56:44] 同理，normal模式下ret按键会移往下一行的首个cell
+  - **追问** [x] #F1 [2026-12-24 19:56:44] 同理，normal模式下ret按键会移往下一行的首个cell
     - **处理** [2026-12-24 20:15:00]：`org_parser.table_cell_step()` 新增 `opts.next_row` 分支跳过分隔行并定位至下一行首格（末行循环至表头首格、不增删行列）；`org.lua` 在 Markdown Normal 模式绑定 `<CR>`，表格行内触发 `next_row = true`，非表格行透传原生 `<CR>`（保留 `vim.v.count`）。
+  - **追问** [?] #F2 [2026-12-24 20:36:58] 当位于表格最后一行时，ret不要回到第一行，直接移动到下一行（如果有），之后脱离表格范围恢复正常ret按键行为
+    - **处理** [2026-12-24 20:42:00]：`org_parser.table_cell_step()` 的 `opts.next_row` 分支在表格最后一个非分隔行不再回绕到表头；若表格下方存在下一行则移至该行首个非空白字符（空行则为列 0），之后离开表格范围自然恢复原生 `<CR>`；若表格已位于 EOF 则停留在当前行。
 
 ## 待处理 Bug
 
@@ -33,12 +35,12 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 ## 关键使用指标摘要
 
 - **启动耗时**：平均 `40ms` / 峰值 `54ms`（采样 20 次）
-- **AI 调用**：analyze=15 · review=0 · chat=9 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13515ms` / 峰值 `47461ms`）
+- **AI 调用**：analyze=15 · review=0 · chat=10 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `13513ms` / 峰值 `47461ms`）
 - **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
 - **LSP**：attach=51 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng`×7、`<Space>no`×4、`<Space>a`×3、`<Space>n`×3、`<Space>n|`×3、`<Space>:`×2、`<Space><Space>`×2、`<Space>ag`×2、`<Space>ao`×2、`<Space>f`×2
-- **模块错误分布**：`ui`×35、`core`×28、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
-- **高频功能使用**：`ai_chat`×38、`ai_list`×8
+- **模块错误分布**：`ui`×35、`core`×30、`ai`×4、`git`×3、`lsp`×3、`cursor`×2
+- **高频功能使用**：`ai_chat`×40、`ai_list`×8
 
 ## 已处理 / 暂不处理归档
 
@@ -476,6 +478,10 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#103` [2026-12-24 20:05:11] (`done`, 更新于 2026-12-24 20:27:09, `ft=inkstone_help`): ai: dev会话可以通过c-p/c-n使用历史记录了，但chat会话仍然不行
+  - **处理说明**：`init.lua` 将 `ai_context`/`ai_store`/`ai_chat` 加入 `reloadable_modules`（热重载不再跳过 `ai_chat.lua`）；`ai_chat.lua` 将会话/草稿/窗口/未读状态持久化至 `_G._inkstone_ai_chat_state` 并在 `setup()` 中重绑已打开窗口键位；修复 `TextChanged`/`TextChangedI` 异步触发误清 `hist_idx` 的问题（改为 `changedtick == hist_applied_tick` 精确比对）；`user_input_history()` 汇总当前工作区历史供新空会话 `<C-p>` 回溯。
+  - **历史** [2026-12-24 20:05:11] 提出: ai: dev会话可以通过c-p/c-n使用历史记录了，但chat会话仍然不行
+  - **历史** [2026-12-24 20:05:11] 修复: `init.lua` 将 `ai_context`/`ai_store`/`ai_chat` 加入 `reloadable_modules`（热重载不再跳过 `ai_chat.lua`）；`ai_chat.lua` 将会话/草稿/窗口/未读状态持久化至 `_G._inkstone_ai_chat_state` 并在 `setup()` 中重绑已打开窗口键位；修复 `TextChanged`/`TextChangedI` 异步触发误清 `hist_idx` 的问题（改为 `changedtick == hist_applied_tick` 精确比对）；`user_input_history()` 汇总当前工作区历史供新空会话 `<C-p>` 回溯。
 - [x] `#95` [2026-12-24 18:44:37] (`done`, 更新于 2026-12-24 20:03:06, `ft=inkstone_help`): feedback: 不要再自动显示详情浮窗，通过K主动唤出
   - **处理说明**：`telemetry.lua` 禁用 Feedback 面板 `CursorMoved`/`BufEnter` 自动弹出详情浮窗（仅通过 `K` 主动开关，或在 `f`/`E` 填写追问时固定参考浮窗），光标移至其他行或操作/取消追问时自动关闭。
   - **追问** [x] #F1 [2026-12-24 19:00:39] 本情况下，在详情的末尾不用再提示归档、提出意见的按键说明（不适用）；此外敲击esc可用于消除详情弹窗，而不是直接退出feedback面板（agenda同样使用该情况）
