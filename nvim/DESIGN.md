@@ -166,7 +166,7 @@ nvim/
 ### 6.1 浮窗滚动条与头部翻页提示（`ui.lua` / `lsp.lua` / `picker.lua`）
 
 - **坑点 1：`relative = "win"` 叠加浮窗在翻转锚点下偏移**
-  - Neovim 0.10.4 在 `NE`/`SW`/`SE` 锚点翻转和屏幕边缘裁剪时，`relative = "win"` 相对另一个浮窗会产生明显偏移。
+  - Neovim 在 `NE`/`SW`/`SE` 锚点翻转和屏幕边缘裁剪时，`relative = "win"` 相对另一个浮窗会产生明显偏移。
   - **方案**：改用 `relative = "editor"`，根据实际渲染后的 `nvim_win_get_position` / `width` / `height` 精确覆盖右边框列。
 - **坑点 2：Neovim 两遍布局（2-pass layout）**
   - `NE`/`SW`/`SE` 浮窗在第一次 `redraw` 后仍可能停留在旧 `wpos`，第二次 `update_screen` 才落位。
@@ -197,7 +197,7 @@ nvim/
 
 ### 6.3 原生 LSP 与语法（`lsp.lua`）
 
-- 优先复用 Neovim 0.10.4 内置语法（`rust`/`zig`/`odin`/`go`/`dart`/`php`/`c`/`cpp`/`lua`），仅内嵌缺失的 `templ`/`kage`/`glsl`/`hlsl`。
+- 优先复用 Neovim 0.13 内置语法（`rust`/`zig`/`odin`/`go`/`dart`/`php`/`c`/`cpp`/`lua`），仅内嵌缺失的 `templ`/`kage`/`glsl`/`hlsl`。
 - `LspAttach` 自动开启 Inlay Hints 与 `CursorHold` Document Highlight；多跳转结果自动接入 `picker.open`，单结果直接跳转。
 - 内置统一 `:Lsp [info|restart]` 命令（格式化/整理导入使用 `<leader>lf` / `<leader>lo`）；`PATH` 中存在对应二进制即自动挂载。
 
@@ -231,7 +231,7 @@ nvim/
   - **`@` 引用与持久 Context Tray（`:AI context`）**：支持 `@file:<path>`、`@<rel-path>`、`@buffers`、`@diff`、`@staged`、`@refs`、`@diagnostics`、`@tree`（忽略 `foo@bar.com` 等邮箱形式）；`build_bundle()` 按 **规则 25% → 显式引用/Tray 45% → LSP 20% → 文件头 10% → Repo Map 15%** 优先级受 `vim.g.inkstone_ai_context_budget` 约束裁剪。
 - **持久多会话对话面板（`ai_chat.lua` / `:AI chat` / `<leader>ac`）**：
   - 双窗格浮窗（上：Markdown 历史区，下：统一 `ui.attach_readline` + `ui.lock_float_keys("strict")` 输入框），默认以 **Normal** 模式打开（`i`/`a`/`/` 进入输入）；`<C-x>` 先以 `skip_stopinsert = true` 关闭对话，再经 `vim.schedule` 打开支持多选的 `picker.files({ multi = true, start_insert = true })`（`<Tab>`/`<S-Tab>` 勾选并移动、Normal `<Space>` 勾选、`<CR>` 批量插入去重后的 `@file`），确保文件检索框可靠进入 Insert 模式。
-  - **多会话管理与独立模型（面板内 `S`）**：每个会话独立维护 `history`、`draft`（未发送草稿）、`acp_sid`、`acp_attached`、`model_id`/`model_custom`、`rules_injected`、`injected_special` 与 `injected_files`；`M` 切模型通过 `session_only = true` 仅作用于当前会话（不污染全局 `:AI model` 与其他会话），选完或按 `<Esc>` 后始终回到对话面板并保留草稿；`N` 新建会话保留全部旧会话及各自草稿与模型，`f` 分叉会话（优先 `session/fork`），`L` 从 `session/list` 导入远端会话（`session/load` 回放历史），`d` 二次确认 / `D` 直接删除（在线会话同步 `session/close`）；`q`/`<Esc>` 隐藏保留全部会话。
+  - **多会话管理与独立模型（面板内 `S`）**：每个会话独立维护 `history`、`draft`（未发送草稿）、`acp_sid`、`acp_attached`、`model_id`/`model_custom`、`rules_injected`、`injected_special` 与 `injected_files`；`M` 切模型通过 `session_only = true` 仅作用于当前会话（不污染全局 `:AI model` 与其他会话），选完或按 `<Esc>` 后始终回到对话面板并保留草稿；`N` 新建会话保留全部旧会话及各自草稿与模型，`f` 分叉会话（优先 `session/fork`），`L` 从 `session/list` 导入远端会话（`session/load` 回放历史），`d`/`D` 经统一 `ui.confirm` 确认删除（在线会话同步 `session/close`）；`q`/`<Esc>` 隐藏保留全部会话。管理面板按 `strdisplaywidth` 动态对齐各列，超 30 字符标题以纯 ASCII `...` 截断，弹窗宽度随最长行自适应（`68..132`），顶部使用 `token使用量:` 图例；隐藏态运行与未读回复通过状态栏 `InkstoneDevBusy`/`InkstoneChatBusy`/`InkstoneAnalyseBusy`/`InkstoneFeedbackBusy` 四通道错相动画与 `InkstoneAiNotify`/`InkstoneAiNotifyDim` 闪烁角标提示。
   - **混合持久化与跨重启续聊**：按项目 `cwd` 将会话快照保存至 `stdpath("state")/inkstone_ai_chats/<sha256_16>.json`（目录权限 `0755`，每项目上限 30 个会话、每会话 100 条历史），重开 Neovim 后 0ms 恢复历史、草稿、模型与上下文列表；继续发消息时按 **`session/resume` → `session/load` → `session/new`（附最近 6 条本地对话摘要）** 三级策略自动接续服务端上下文，退出时 `VimLeavePre` 调用 `ai_chat.flush()` 落盘。
   - **已注入文件列表（面板内 `F`）**：集中展示当前会话注入过的活动代码片段与 `@file` 文件（含范围、来源、轮次、预估 token），支持 `<CR>` 居中跳转、`q`/`<Esc>` 返回对话且保留草稿。
   - **底部特殊上下文栏**：`input_win` 通过 Neovim `footer` 实时展示当前会话已注入（及 Tray 中待注入）的**非 file 特殊上下文**（`Rules(...)` / `RepoMap` / `LSP` / `Imports` / `OpenBuffers` / `@diff` / `@buffers` / `@tree` 等），对话消息头仅保留代码/文件标签避免重复。
@@ -245,7 +245,7 @@ nvim/
   - 持久化三类状态：① 单文件 L1 分析结果（`suggestions` + `lines_hash`）及 `Y`/`y` 应用快照（`accepted` / `orig_lines` / `applied_lines`），支持跨重启 0ms 恢复并保留 `U`/`u` 回退能力；② 工作区 L2 审查进度（`:AI review` / `:AI diff` 的 `review_findings`）；③ `D`/`d` 忽略指纹（`rel + category + title + snippet_hash`），同一代码未实质改动前自动屏蔽重复建议，目标行代码改动后指纹自动失效。
   - 打开或切入文件时自动校验哈希：整文件未改则直接恢复 `suggestions` 与 `last_hash`（跳过重复自动分析）；文件已改则仅保留 `snippet_hash`（未应用）或 `applied_lines`（已应用）仍匹配的行。手动 `<leader>aa` / `<leader>aA` / `<leader>aD` 始终强制重跑并刷新快照；`:AI clear`（`<leader>ax`）清当前文件建议但保留忽略指纹，`:AI! clear` 同时清空所有建议与忽略指纹。`:AI status`（`<leader>as`）显示当前工作区 `Dismissed` 指纹计数。
 - **分析防抖与去重**：`TextChanged`/`InsertLeave` 默认 3s 防抖 + `BufWritePost` 即时触发，基于 `sha256` 哈希去重、取消同 buffer 在途请求、写入诊断前校验 `changedtick`。
-- **ACP 队列与容错解析（`acp.lua` / `ai.lua`）**：`acp.lua` 为每个 session 维护 turn token、`cancelling_sessions` 与 `pending_prompts` 队列（消除 cancel/prompt 竞态与旧回调误清状态）；`ai.lua` 自动分析使用 `replace_queued = true` 并收紧至默认 600 行窗口以压低尾延迟，`ai_chat.lua` 使用 FIFO 排队与 `turn_seq`/`in_flight_turns` 确保连发均获回复。`M._parse_findings()` 清洗尾逗号并优先取最后一个合法 JSON 数组；回调检查 `res.stopReason == "cancelled"` 并附脱敏解析失败元数据。
+- **ACP 队列与容错解析（`acp.lua` / `ai.lua`）**：`acp.lua` 为每个 session 维护 turn token、`cancelling_sessions` 与 `pending_prompts` 队列（消除 cancel/prompt 竞态与旧回调误清状态）；`ai.lua` 自动分析使用 `replace_queued = true` 并收紧至默认 600 行窗口以压低尾延迟，`ai_chat.lua` 使用 FIFO 排队与 `turn_seq`/`in_flight_turns` 确保连发均获回复。`M._parse_findings()` 在 JSON 字符串内转义裸 `\n`/`\r`/`\t`、清洗尾逗号、兼容单行代码围栏与 `issues`/`results` 包装键，并按 fenced → 原文 → 最后一个合法 `[...]` 数组 → 单个 `{...}` 对象顺序解析；回调检查 `res.stopReason == "cancelled"` 并附脱敏解析失败元数据（含 `obj=`）。
 - **AI Chat 左右气泡视图（`ai_chat.lua` / `colors/inkstone.lua`）**：提问右对齐（`InkstoneChatUserBg`/`Header`）、回答左对齐（`InkstoneChatAssistantBg`/`Header`），中文安全按窗口比例限制最大宽度换行并保护 fenced code block 可读性与复制；`M.send()`/`M.cancel()` 补齐 `telemetry.record_ai_call("chat"/"cancel", ...)`。
 - **会话隔离与轮次上限**：分析会话与问答/重构会话分离；分析会话每 6 轮自动轮换，避免上下文膨胀影响延迟与配额。
 - **居中跳转**：`gd`/`gD`/`gy`/`gi`/`gr` 经 `smart_list_handler` 跳过同文件 `:edit`、写入 jumplist `m'` 并居中 `zz`；`<C-o>`/`<C-i>`/`<C-t>` 同样自动居中。
@@ -256,7 +256,7 @@ nvim/
 - **随手体验笔记**：`:InkstoneNote [text]` 一键记录使用痛点，自动附带当前 `filetype`、ACP 模型、挂载 LSP 与最近 3 条事件上下文。
 - **阈值驱动的空闲后台自我诊断**：当 `errors >= 3`、`frictions >= 8`、`notes >= 2` 或 `sessions >= 5`（有活动）且超过冷却时间（默认 30 分钟）时，在 Normal 模式、无 PUM 且 ACP 空闲时防抖触发一次只读 AI 分析（`cwd` 指向 `nvim/`，启用 `allow_read_tools = true` 并拒绝任何编辑/写盘权限），对照 `DESIGN.md` 与 Inkstone 源码定位根因并输出结构化 Bug/改进建议。
 - **自动沉淀与待确认闭环（`FEEDBACK.md` 唯一真相源）**：所有 Bug、改进建议与随手笔记均以 `<inkstone_root>/FEEDBACK.md` 为唯一真相源（`state.json` 仅保存本地统计指标与冷却元数据）。支持四态：`open`（`[ ]`）、`review`（`[?]` 待确认验收，附 `- **处理说明**：...`）、`done`（`[x]`）、`wontfix`（`[-]`）。AI 完成修复后置为 `[?]` 并附说明，用户确认后经 `x`/`<CR>` 归档为 `[x]`；按 `kind + module + title` 去重合并，手写无 `#id` 列表项或直接勾选后，打开面板、保存文件、`FocusGained`、`R` 及 `uv.fs_event` 文件监听均会实时同步。
-- **交互面板与命令（无全局快捷键）**：`:InkstoneFeedback [analyze|clear]`（默认视图隐藏已归档，按 `a`/`<Tab>` 切换；`A` 分析期间原地更新 extmark spinner，`<C-n>` 记笔记以释放小写 `n` 供 `/` 搜索跳转，`E` 编辑原始记录或在含 `followup` 的 `open` 条目上置顶固定参考浮窗编辑补充意见，`x`/`<CR>` 切状态/确认归档，`f` 仅限 `[?]` 待确认条目置顶固定可滚动参考浮窗（完整多轮 `history` 时间线，`<M-j>/<M-k>` 滚动）并提出修改意见退回 `open`，`K` 详情或长行自动预览（不再复用 `inkstone_scrollbar`），`D` 走统一 `ui.confirm` 默认取消，`R` 强制同步，`q` 关闭；不占用 `g`/`G`）。归档排序与导出使用秒级时间戳并保持最新归档在最上方；`_is_benign_vim_errmsg()` 同步过滤 `man.lua: no manual entry for ...` 等查询未命中提示。
+- **交互面板与命令（无全局快捷键）**：`:InkstoneFeedback [analyze|clear]`（默认视图隐藏已归档，按 `a`/`<Tab>` 切换；`A` 分析期间原地更新 extmark spinner，`<C-n>` 记笔记以释放小写 `n` 供 `/` 搜索跳转，`E` 编辑原始记录或在含 `followup` 的 `open` 条目上置顶固定参考浮窗编辑补充意见，`x`/`<CR>` 切状态/确认归档，`f` 仅限 `[?]` 待确认条目置顶固定可滚动参考浮窗（完整多轮 `history` 时间线，`<M-j>/<M-k>` 滚动）并提出修改意见退回 `open`，`K` 详情或长行自动预览（不再复用 `inkstone_scrollbar`），`D` 走统一 `ui.confirm` 默认取消，`R` 强制同步，`q` 关闭；不占用 `g`/`G`）。归档排序与导出使用秒级时间戳并保持最新归档在最上方；`_is_benign_vim_errmsg()` 同步过滤 `man.lua: no manual entry for ...` 与标签栈边界错误（`E73`/`E426`/`E433`/`E555`/`E556`）；指标汇总统一使用纯 ASCII ` (xN)`（避免 `EAW=A` `×` 挤压）；`FEEDBACK.md` 通过常驻 `uv.fs_event` 实时监听，存在待处理 Bug/改进时在状态栏以 `! Bug:N 改进:M`（`InkstoneFeedbackOpenNotify`/`InkstoneFeedbackOpenNotifyDim`）闪烁提醒，存在 `[?]` 待确认项时以 `? 待确认:N`（`InkstoneFeedbackReviewNotify`/`InkstoneFeedbackReviewNotifyDim`）闪烁提醒直至全部确认。
 - **浮窗分层配色、命令面板与 AI 会话增强**：`colors/inkstone.lua` 定义 `InkstoneFloatLayer2/3`（含边框/标题）供多层叠加浮窗按 `ui.float_depth()` 自动区分层级，并新增 `InkstoneTokenLow/Med/High/Crit` 及无背景 `InkstoneTokenCritFg`；`<leader>:`（需 CSI-u / tmux `extended-keys` 时支持 `<C-S-p>`）打开仅收录 Inkstone 自有命令的 Command Palette；`picker.open()` 统一按 `50 + layer * 10` 设置 `zindex`，`picker.select()` 在 `<= 12` 项时改用无输入区的单窗 Normal 菜单；`keymaps.lua` 为 `<Space>ng`、`<Space>nu`、`<Space>？` 等未匹配组合与全角标点提供引导提示。
 - **原生普通光标**：已按体验反馈移除 `cursor.lua` 呼吸闪烁、easing 动画与残影浮窗特效，热重载时自动清理残留定时器并发送 `\x1b]112\x07` 恢复原生光标。
 - **面板按键纪律**：任何支持光标自由移动的交互面板禁止占用裸 `g` / `G`，确保 `gg` / `G` 等高频跳转正常可用。

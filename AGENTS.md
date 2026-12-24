@@ -1,6 +1,6 @@
 # AGENTS.md — Inkstone Neovim Toolset Guidelines
 
-This repository hosts **Inkstone**, a personal, pure-Lua, zero-external-dependency, cross-platform Neovim (`0.10.4+` / `0.11+`) toolset under `nvim/`.
+This repository hosts **Inkstone**, a personal, pure-Lua, zero-external-dependency, cross-platform Neovim (`0.13+`) toolset under `nvim/`.
 
 ## Required Reading Order
 
@@ -17,6 +17,7 @@ Before making non-trivial changes to Inkstone:
 - **Keymap discipline**: `:Inkstone*` commands (`:InkstoneFeedback`, `:InkstoneNote`, `:InkstoneDev*`, `:InkstoneReload`) are infrequent meta-commands — **do NOT bind global `<leader>` shortcuts** for them. Keep `<leader>at` for `AI: toggle auto-analysis`. Interactive scrollable panels MUST NOT bind bare `g` or `G` so `gg`/`G` cursor jumps always work.
 - **Orthogonality & minimal entrypoints**: Keep features, `:Commands`, and keymaps strictly orthogonal — do NOT create duplicate aliases or proliferating single-purpose commands/shortcuts for actions already reachable inside a panel or via a subcommand (`:Cmd <subcmd>` with tab completion). Prefer consolidating related actions under one cohesive command or panel keymap rather than expanding the global command/keymap surface.
 - **Contextual statusline hints**: Every interactive panel, sidebar, float, or special mode view MUST surface its mode-aware shortcuts in the bottom statusline via `statusline.lua` (`vim.b[buf].inkstone_status_hints` or `statusline.register_context()`), rendered with `InkstoneStatusKey` + `InkstoneStatusMuted`, width-adaptive and pure-memory (zero subprocesses).
+- **Typography / East Asian Ambiguous width**: Avoid placing East Asian Ambiguous (`EAW=A`, e.g. `×`, `…`, `≥`, `★`, `·`) glyphs directly adjacent to text or inside aligned table columns / statusline pills; prefer pure ASCII (`...`, `(xN)`, `>=`, `!`, `?`) or explicit spacing so CJK terminals never squish or misalign.
 - **Docs formatting**: Keep every line in `nvim/README.md` and `nvim/ORG.md` `<= 200` chars and display width.
 - **Git & artifacts**: Do NOT commit or push unless explicitly asked. Ignore pre-existing untracked `.nvimlog`.
 - **Communication**: Respond concisely in Chinese with clickable `file://` links.

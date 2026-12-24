@@ -154,17 +154,32 @@ local function any_buf_in_flight()
   return false
 end
 
+local function is_telemetry_analyzing()
+  local tel = package.loaded["inkstone.plugins.telemetry"]
+  return type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
+end
+
+function M.is_analyse_busy()
+  return active_activity == "analyzing"
+    or active_activity == "reviewing"
+    or active_activity == "refactoring"
+    or any_buf_in_flight()
+end
+
 local function current_activity()
+  if M.is_analyse_busy() then
+    return nil
+  end
   if active_activity then
     return active_activity
-  end
-  if any_buf_in_flight() then
-    return "analyzing"
   end
   if acp.status().state == "starting" then
     return "starting"
   end
-  if acp.is_busy() and not (type(ai_chat.is_busy) == "function" and ai_chat.is_busy()) then
+  if acp.is_busy()
+    and not (type(ai_chat.is_busy) == "function" and ai_chat.is_busy())
+    and not is_telemetry_analyzing()
+  then
     return "working"
   end
   return nil
@@ -195,6 +210,10 @@ local function sync_spinner()
     if spinner_timer then
       spinner_timer = stop_timer(spinner_timer)
     end
+  end
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
   end
   refresh_statusline()
 end
@@ -371,13 +390,13 @@ local function severity_label_upper(sev)
   return "HINT", "DiagnosticHint", "InkstoneAiTargetHint"
 end
 
-local function extract_balanced_arrays(text)
-  local arrays = {}
+local function extract_balanced_containers(text, open_ch, close_ch)
+  local containers = {}
   local len = #text
   local i = 1
   while i <= len do
     local ch = text:sub(i, i)
-    if ch == "[" then
+    if ch == open_ch then
       local depth = 0
       local in_str = false
       local escaped = false
@@ -395,12 +414,12 @@ local function extract_balanced_arrays(text)
         else
           if c == '"' then
             in_str = true
-          elseif c == "[" then
+          elseif c == open_ch then
             depth = depth + 1
-          elseif c == "]" then
+          elseif c == close_ch then
             depth = depth - 1
             if depth == 0 then
-              arrays[#arrays + 1] = text:sub(i, j)
+              containers[#containers + 1] = text:sub(i, j)
               i = j
               break
             end
@@ -411,7 +430,7 @@ local function extract_balanced_arrays(text)
     end
     i = i + 1
   end
-  return arrays
+  return containers
 end
 
 local function extract_array_payload(decoded)
@@ -424,12 +443,51 @@ local function extract_array_payload(decoded)
   if decoded[1] ~= nil or next(decoded) == nil then
     return decoded
   end
-  for _, key in ipairs({ "findings", "suggestions", "items" }) do
+  for _, key in ipairs({ "findings", "suggestions", "items", "issues", "results" }) do
     if type(decoded[key]) == "table" then
       return decoded[key]
     end
   end
+  if decoded.message ~= nil or decoded.title ~= nil then
+    return { decoded }
+  end
   return nil
+end
+
+local function escape_control_chars_in_strings(s)
+  local out = {}
+  local in_str = false
+  local escaped = false
+  local len = #s
+  for i = 1, len do
+    local c = s:sub(i, i)
+    if in_str then
+      if escaped then
+        out[#out + 1] = c
+        escaped = false
+      elseif c == "\\" then
+        out[#out + 1] = c
+        escaped = true
+      elseif c == '"' then
+        out[#out + 1] = c
+        in_str = false
+      elseif c == "\n" then
+        out[#out + 1] = "\\n"
+      elseif c == "\r" then
+        out[#out + 1] = "\\r"
+      elseif c == "\t" then
+        out[#out + 1] = "\\t"
+      else
+        out[#out + 1] = c
+      end
+    else
+      if c == '"' then
+        in_str = true
+      end
+      out[#out + 1] = c
+    end
+  end
+  return table.concat(out)
 end
 
 local function clean_json_candidate(candidate)
@@ -437,6 +495,7 @@ local function clean_json_candidate(candidate)
     return ""
   end
   local s = candidate:gsub("^\239\187\191", "")
+  s = escape_control_chars_in_strings(s)
   -- Remove trailing commas right before closing ] or } (common LLM formatting mistake).
   s = s:gsub(",(%s*[%]}])", "%1")
   return s
@@ -523,7 +582,7 @@ function M._parse_findings(text, max_line, opts)
 
   local raw_items = nil
   local blocks = {}
-  for block in text:gmatch("```[%w_%-]*%s*\r?\n(.-)\r?\n```") do
+  for block in text:gmatch("```[%w_%-]*%s*(.-)```") do
     blocks[#blocks + 1] = block
   end
   for i = #blocks, 1, -1 do
@@ -536,9 +595,18 @@ function M._parse_findings(text, max_line, opts)
     raw_items = try_decode_findings(text)
   end
   if raw_items == nil then
-    local arrays = extract_balanced_arrays(text)
+    local arrays = extract_balanced_containers(text, "[", "]")
     for i = #arrays, 1, -1 do
       raw_items = try_decode_findings(arrays[i])
+      if raw_items ~= nil then
+        break
+      end
+    end
+  end
+  if raw_items == nil then
+    local objs = extract_balanced_containers(text, "{", "}")
+    for i = #objs, 1, -1 do
+      raw_items = try_decode_findings(objs[i])
       if raw_items ~= nil then
         break
       end
@@ -1217,7 +1285,7 @@ local function build_analysis_prompt(bufnr, start_line, end_line, opts)
     "You are an inline code reviewer inside Neovim. Do NOT call any tools, do NOT read/edit files, do NOT run commands.",
     "Analyze the provided code for real bugs, edge cases, security/memory risks, performance issues, and high-value refactors.",
     "Do NOT duplicate existing LSP diagnostics unless adding deeper insight or a concrete fix.",
-    "Return ONLY a JSON array (empty [] if no meaningful issues). Each item schema:",
+    "Return ONLY a raw JSON array starting with '[' and ending with ']' (no prose, no markdown fences). If there are no meaningful issues, output exact literal [] and nothing else. Escape all newlines inside JSON string values as \\n. Each item schema:",
     '{"line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
     "",
   }
@@ -1396,11 +1464,12 @@ function M.analyze(bufnr, opts)
           local findings, ok_parsed = M._parse_findings(full_text, line_count)
           if not ok_parsed and vim.trim(full_text or "") ~= "" then
             local detail = string.format(
-              "len=%d stop=%s fence=%s arr=%s",
+              "len=%d stop=%s fence=%s arr=%s obj=%s",
               #full_text,
               tostring(type(res) == "table" and res.stopReason or "none"),
               tostring(full_text:find("```", 1, true) ~= nil),
-              tostring(full_text:find("[", 1, true) ~= nil)
+              tostring(full_text:find("[", 1, true) ~= nil),
+              tostring(full_text:find("{", 1, true) ~= nil)
             )
             telemetry_call("record_ai_call", "analyze", elapsed_ms, { parse_error = true, detail = detail })
             if opts.manual then
@@ -1461,7 +1530,7 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
       "You are a senior architecture & code reviewer inside Neovim.",
       "You may use read-only file/search tools (fs/read_text_file, read/search) to explore related files across the repository. Do NOT edit files, do NOT run mutating shell commands.",
       "Review for real cross-file bugs, edge cases, contract mismatches, security/concurrency issues, and high-value refactors.",
-      "Return ONLY a JSON array (empty [] if no meaningful issues). Each item schema:",
+      "Return ONLY a raw JSON array starting with '[' and ending with ']' (no prose, no markdown fences). If there are no meaningful issues, output exact literal [] and nothing else. Escape all newlines inside JSON string values as \\n. Each item schema:",
       '{"file":"<repo-relative path>","line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
       "",
     }
@@ -1523,11 +1592,12 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
             })
             if not ok_parsed and vim.trim(full_text or "") ~= "" then
               local detail = string.format(
-                "len=%d stop=%s fence=%s arr=%s",
+                "len=%d stop=%s fence=%s arr=%s obj=%s",
                 #full_text,
                 tostring(type(res) == "table" and res.stopReason or "none"),
                 tostring(full_text:find("```", 1, true) ~= nil),
-                tostring(full_text:find("[", 1, true) ~= nil)
+                tostring(full_text:find("[", 1, true) ~= nil),
+                tostring(full_text:find("{", 1, true) ~= nil)
               )
               telemetry_call("record_ai_call", "review", rev_elapsed, { parse_error = true, detail = detail })
               notify_or_defer("AI review returned unparseable output.", vim.log.levels.WARN)
@@ -3999,7 +4069,7 @@ end
 M._diag_ns = diag_ns
 M._ask_win = function() return ai_chat.get_transcript_win() end
 M._ask_buf = function() return ai_chat.get_transcript_buf() end
-M._spinner_running = function() return spinner_timer ~= nil end
+M._spinner_running = function() return M.is_analyse_busy() or spinner_timer ~= nil end
 M._suggestions_popup = function() return active_popup end
 M._get_suggestions = function(bufnr) return get_state(bufnr).suggestions end
 M._review_findings = function() return review_findings.items end

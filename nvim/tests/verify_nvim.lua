@@ -498,6 +498,33 @@ assert_ok(narrow_sl:find("Explorer", 1, true) ~= nil and narrow_sl:find("Inkston
 vim.o.columns = saved_cols
 vim.api.nvim_buf_delete(ctx_buf, { force = true })
 
+-- EAW=A guardrail: normal & contextual statusline must avoid colliding ambiguous glyphs
+do
+  local bad_glyphs = { "×", "…", "≥", "★" }
+  local samples = { statusline.render() }
+  local gbuf = vim.api.nvim_create_buf(false, true)
+  local gwin = vim.api.nvim_get_current_win()
+  local saved_b = vim.api.nvim_win_get_buf(gwin)
+  vim.api.nvim_win_set_buf(gwin, gbuf)
+  for _, ft in ipairs({ "inkstone_explorer", "inkstone_outline", "inkstone_git", "inkstone_ai_sessions" }) do
+    vim.bo[gbuf].filetype = ft
+    samples[#samples + 1] = statusline.render()
+  end
+  vim.api.nvim_win_set_buf(gwin, saved_b)
+  vim.api.nvim_buf_delete(gbuf, { force = true })
+  local hit = nil
+  for _, s in ipairs(samples) do
+    for _, g in ipairs(bad_glyphs) do
+      if s:find(g, 1, true) then
+        hit = g
+        break
+      end
+    end
+    if hit then break end
+  end
+  assert_ok(hit == nil, "statusline avoids colliding EAW=A glyphs (found=" .. tostring(hit) .. ")")
+end
+
 picker.buffers()
 local pb = picker._active()
 if pb and pb.prompt_buf and vim.api.nvim_buf_is_valid(pb.prompt_buf) then

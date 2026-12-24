@@ -34,6 +34,18 @@ local empty_arr, empty_ok = ai._parse_findings("[]", 10)
 check(empty_ok and #empty_arr == 0, "ai._parse_findings accepts empty []")
 local bad_arr, bad_ok = ai._parse_findings("这不是 JSON 输出", 10)
 check(not bad_ok and #bad_arr == 0, "ai._parse_findings reports unparseable text")
+local sl_arr, sl_ok = ai._parse_findings("```json [] ```", 10)
+check(sl_ok and #sl_arr == 0, "ai._parse_findings parses single-line fenced empty array")
+local nl_raw = '[{"line":3,"end_line":4,"severity":"warn","category":"bug","title":"RawNL","message":"line1\nline2","suggestion":"if x then\n  return\nend"}]'
+local nl_arr, nl_ok = ai._parse_findings(nl_raw, 10)
+check(nl_ok and #nl_arr == 1 and nl_arr[1].suggestion == "if x then\n  return\nend",
+  "ai._parse_findings escapes raw control chars inside JSON strings")
+local obj_arr, obj_ok = ai._parse_findings('Result: {"line":4,"severity":"warn","category":"bug","title":"Single","message":"ok"}', 10)
+check(obj_ok and #obj_arr == 1 and obj_arr[1].title == "Single" and obj_arr[1].line == 4,
+  "ai._parse_findings parses single finding JSON object wrapped in prose")
+local wrap_arr, wrap_ok = ai._parse_findings('{"issues":[{"line":2,"title":"Wrap","message":"m"}]}', 10)
+check(wrap_ok and #wrap_arr == 1 and wrap_arr[1].title == "Wrap" and wrap_arr[1].line == 2,
+  "ai._parse_findings parses wrapper object with 'issues' key")
 
 -- 2. End-to-end mock ACP server test + spinner animation test
 vim.g.inkstone_acp_cmd = {
@@ -52,30 +64,47 @@ vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 vim.bo[buf].filetype = "c"
 vim.api.nvim_set_current_buf(buf)
 
+local an_hl = vim.api.nvim_get_hl(0, { name = "InkstoneAnalyseBusy", link = false })
+check(type(an_hl) == "table" and next(an_hl) ~= nil, "highlight group defined: InkstoneAnalyseBusy")
+
 ai.analyze(0, { force = true, manual = true })
 -- Sample statusline animation frames while mock server sleeps 450ms
 local seen_spinner = {}
 local spinner_on = false
 local busy_sl = ""
+local saw_dup_acp = false
+local saw_ctx_analyse = false
 vim.wait(350, function()
-  if ai._spinner_running() then
+  if ai._spinner_running() and statusline._spinner_running() then
     spinner_on = true
   end
   local b = ai.status_badge(buf)
-  if b and b.text:find("ACP:", 1, true) then
-    busy_sl = b.text
-    seen_spinner[b.text] = true
+  if b and b.text:find("ACP:analyzing", 1, true) then
+    saw_dup_acp = true
   end
-  return vim.tbl_count(seen_spinner) >= 2
+  local stl = statusline.render()
+  local m = stl:match("%%#InkstoneAnalyseBusy# (.-) %%#StatusLine#")
+  if m and m:find("Analyse", 1, true) then
+    busy_sl = m
+    seen_spinner[m] = true
+  end
+  local saved_ft = vim.bo[buf].filetype
+  vim.bo[buf].filetype = "inkstone_explorer"
+  if statusline.render():find("InkstoneAnalyseBusy", 1, true) then
+    saw_ctx_analyse = true
+  end
+  vim.bo[buf].filetype = saved_ft
+  return vim.tbl_count(seen_spinner) >= 2 and saw_ctx_analyse
 end, 40)
-check(spinner_on, "spinner timer ran during active ACP analysis")
-check(vim.tbl_count(seen_spinner) >= 2, "statusline spinner frames advanced (count=" .. vim.tbl_count(seen_spinner) .. " sample=" .. busy_sl .. ")")
+check(spinner_on and ai.is_analyse_busy(), "statusline Analyse spinner ran during active ACP analysis")
+check(vim.tbl_count(seen_spinner) >= 2 and not saw_dup_acp and saw_ctx_analyse,
+  "statusline Analyse spinner frames advanced in normal & contextual bars without duplicate ACP:analyzing (count=" .. vim.tbl_count(seen_spinner) .. " sample=" .. busy_sl .. ")")
 
 local ok_an = vim.wait(4000, function()
-  return #vim.diagnostic.get(buf, { namespace = ai._diag_ns }) == 2 and not ai._spinner_running()
+  return #vim.diagnostic.get(buf, { namespace = ai._diag_ns }) == 2 and not ai._spinner_running() and not statusline._spinner_running()
 end, 50)
-check(ok_an, "AiAnalyze populated InkstoneAi diagnostics and stopped spinner")
-check(not ai._spinner_running(), "spinner stopped cleanly when idle")
+check(ok_an, "AiAnalyze populated InkstoneAi diagnostics and stopped Analyse spinner")
+check(not ai._spinner_running() and not statusline._spinner_running(), "spinner stopped cleanly when idle")
 
 local diags = vim.diagnostic.get(buf, { namespace = ai._diag_ns })
 local fix_diag = nil

@@ -2137,6 +2137,27 @@ function M.sync_from_markdown(opts)
   return true
 end
 
+function M.is_analyzing()
+  return analyzing == true
+end
+
+function M.open_insight_counts()
+  if not loaded or not state or not is_active_env() then
+    return 0, 0
+  end
+  local bugs, imps = 0, 0
+  for _, it in ipairs(state.insights or {}) do
+    if it.status == "open" then
+      if it.kind == "bug" then
+        bugs = bugs + 1
+      else
+        imps = imps + 1
+      end
+    end
+  end
+  return bugs, imps
+end
+
 function M.pending_review_count()
   if not loaded or not state or not is_active_env() then
     return 0
@@ -2358,6 +2379,7 @@ function M.analyze(opts)
   end
 
   analyzing = true
+  notify_statusline_review()
   if refresh_panel then
     refresh_panel()
   end
@@ -2371,6 +2393,7 @@ function M.analyze(opts)
 
   local function finish(err, full_text)
     analyzing = false
+    notify_statusline_review()
     stop_analyze_spinner()
     panel.spinner_line_idx = nil
     if refresh_panel then
@@ -4511,6 +4534,7 @@ M._update_spinner_line = function()
 end
 M._set_analyzing_for_test = function(flag)
   analyzing = flag == true
+  notify_statusline_review()
 end
 M._parse_markdown_lines = parse_markdown_lines
 M._build_diagnostic_prompt = build_diagnostic_prompt

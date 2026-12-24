@@ -204,21 +204,51 @@ end
 local function query_ai_activity()
   local at = package.loaded["inkstone.plugins.agent_term"]
   local ac = package.loaded["inkstone.plugins.ai_chat"]
+  local ai_mod = package.loaded["inkstone.plugins.ai"]
   local tel = package.loaded["inkstone.plugins.telemetry"]
   local dev_busy = type(at) == "table" and type(at.is_busy) == "function" and at.is_busy() == true
   local chat_busy = type(ac) == "table" and type(ac.is_busy) == "function" and ac.is_busy() == true
+  local analyse_busy = type(ai_mod) == "table" and type(ai_mod.is_analyse_busy) == "function" and ai_mod.is_analyse_busy() == true
+  local fb_busy = type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
   local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
   local chat_unread = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply() == true
+  local open_bugs, open_imps = 0, 0
+  if type(tel) == "table" and type(tel.open_insight_counts) == "function" then
+    local b, i = tel.open_insight_counts()
+    open_bugs = tonumber(b) or 0
+    open_imps = tonumber(i) or 0
+  end
   local review_count = (type(tel) == "table" and type(tel.pending_review_count) == "function")
     and (tonumber(tel.pending_review_count()) or 0) or 0
-  return dev_busy, chat_busy, dev_unread, chat_unread, review_count
+  return {
+    dev_busy = dev_busy,
+    chat_busy = chat_busy,
+    analyse_busy = analyse_busy,
+    fb_busy = fb_busy,
+    dev_unread = dev_unread,
+    chat_unread = chat_unread,
+    open_bugs = open_bugs,
+    open_imps = open_imps,
+    review_count = review_count,
+  }
+end
+
+local function activity_has_spinner(q)
+  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy
+end
+
+local function activity_has_blink(q)
+  return (q.dev_unread and not q.dev_busy)
+    or (q.chat_unread and not q.chat_busy)
+    or (q.open_bugs > 0)
+    or (q.open_imps > 0)
+    or (q.review_count > 0)
 end
 
 function M.notify_activity_change()
-  local dev_busy, chat_busy, dev_unread, chat_unread, review_count = query_ai_activity()
-  local want_spinner = dev_busy or chat_busy
-  local has_blink = (dev_unread and not dev_busy) or (chat_unread and not chat_busy) or (review_count > 0)
-  local want_blink = (not want_spinner) and has_blink
+  local q = query_ai_activity()
+  local want_spinner = activity_has_spinner(q)
+  local want_blink = (not want_spinner) and activity_has_blink(q)
   local blink_ms = math.max(40, tonumber(vim.g.inkstone_notify_blink_ms) or 600)
 
   if want_spinner then
@@ -231,13 +261,13 @@ function M.notify_activity_change()
       _G._inkstone_stl_spinner_timer = activity_timer
       local ticks_per_blink = math.max(1, math.floor(blink_ms / 120))
       activity_timer:start(120, 120, vim.schedule_wrap(function()
-        local db, cb, du, cu, rc = query_ai_activity()
-        if not (db or cb) then
+        local cur = query_ai_activity()
+        if not activity_has_spinner(cur) then
           M.notify_activity_change()
           return
         end
         spinner_idx = (spinner_idx % #spinner_frames) + 1
-        if (du and not db) or (cu and not cb) or (rc > 0) then
+        if activity_has_blink(cur) then
           blink_ticks = blink_ticks + 1
           if blink_ticks >= ticks_per_blink then
             blink_ticks = 0
@@ -258,8 +288,8 @@ function M.notify_activity_change()
       activity_timer = vim.uv.new_timer()
       _G._inkstone_stl_spinner_timer = activity_timer
       activity_timer:start(blink_ms, blink_ms, vim.schedule_wrap(function()
-        local db, cb, du, cu, rc = query_ai_activity()
-        if db or cb or not ((du and not db) or (cu and not cb) or (rc > 0)) then
+        local cur = query_ai_activity()
+        if activity_has_spinner(cur) or not activity_has_blink(cur) then
           M.notify_activity_change()
           return
         end
@@ -276,17 +306,25 @@ function M.notify_activity_change()
 end
 
 local function ai_activity_pills()
-  local dev_busy, chat_busy, dev_unread, chat_unread, review_count = query_ai_activity()
+  local q = query_ai_activity()
   local pills = {}
-  if dev_busy then
+  if q.dev_busy then
     pills[#pills + 1] = { text = spinner_frames[spinner_idx] .. " Dev", hl = "InkstoneDevBusy" }
   end
-  if chat_busy then
-    local chat_frame_idx = ((spinner_idx + 3) % #spinner_frames) + 1
-    pills[#pills + 1] = { text = spinner_frames[chat_frame_idx] .. " Chat", hl = "InkstoneChatBusy" }
+  if q.chat_busy then
+    local idx = ((spinner_idx + 2) % #spinner_frames) + 1
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " Chat", hl = "InkstoneChatBusy" }
   end
-  local show_dev_u = dev_unread and not dev_busy
-  local show_chat_u = chat_unread and not chat_busy
+  if q.analyse_busy then
+    local idx = ((spinner_idx + 5) % #spinner_frames) + 1
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " Analyse", hl = "InkstoneAnalyseBusy" }
+  end
+  if q.fb_busy then
+    local idx = ((spinner_idx + 7) % #spinner_frames) + 1
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " Feedback", hl = "InkstoneFeedbackBusy" }
+  end
+  local show_dev_u = q.dev_unread and not q.dev_busy
+  local show_chat_u = q.chat_unread and not q.chat_busy
   local notify_hl = notify_blink_on and "InkstoneAiNotify" or "InkstoneAiNotifyDim"
   if show_dev_u and show_chat_u then
     pills[#pills + 1] = { text = "! Dev / Chat新回复", hl = notify_hl }
@@ -295,9 +333,21 @@ local function ai_activity_pills()
   elseif show_chat_u then
     pills[#pills + 1] = { text = "! Chat新回复", hl = notify_hl }
   end
-  if review_count > 0 then
+  if q.open_bugs > 0 or q.open_imps > 0 then
+    local open_hl = notify_blink_on and "InkstoneFeedbackOpenNotify" or "InkstoneFeedbackOpenNotifyDim"
+    local txt
+    if q.open_bugs > 0 and q.open_imps > 0 then
+      txt = "! Bug:" .. tostring(q.open_bugs) .. " 改进:" .. tostring(q.open_imps)
+    elseif q.open_bugs > 0 then
+      txt = "! Bug:" .. tostring(q.open_bugs)
+    else
+      txt = "! 改进:" .. tostring(q.open_imps)
+    end
+    pills[#pills + 1] = { text = txt, hl = open_hl }
+  end
+  if q.review_count > 0 then
     local rev_hl = notify_blink_on and "InkstoneFeedbackReviewNotify" or "InkstoneFeedbackReviewNotifyDim"
-    pills[#pills + 1] = { text = "? 待确认:" .. tostring(review_count), hl = rev_hl }
+    pills[#pills + 1] = { text = "? 待确认:" .. tostring(q.review_count), hl = rev_hl }
   end
   return pills
 end

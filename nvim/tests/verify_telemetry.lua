@@ -908,6 +908,80 @@ do
   check(tel.pending_review_count() == 1 and statusline._blink_running(),
     "external FEEDBACK.md [?] entry activates blinking reminder after sync")
 
+  -- Feedback analysis spinner (Feedback) & open bug/improvement blinking reminder
+  local fb_b_hl = vim.api.nvim_get_hl(0, { name = "InkstoneFeedbackBusy", link = false })
+  local fo_hl = vim.api.nvim_get_hl(0, { name = "InkstoneFeedbackOpenNotify", link = false })
+  local fod_hl = vim.api.nvim_get_hl(0, { name = "InkstoneFeedbackOpenNotifyDim", link = false })
+  check(type(fb_b_hl) == "table" and next(fb_b_hl) ~= nil, "highlight group defined: InkstoneFeedbackBusy")
+  check(type(fo_hl) == "table" and next(fo_hl) ~= nil, "highlight group defined: InkstoneFeedbackOpenNotify")
+  check(type(fod_hl) == "table" and next(fod_hl) ~= nil, "highlight group defined: InkstoneFeedbackOpenNotifyDim")
+
+  tel._set_analyzing_for_test(true)
+  local fb_spin_stl = statusline.render()
+  local ai_badge = require("inkstone.plugins.ai").status_badge(0)
+  check(tel.is_analyzing()
+    and statusline._spinner_running()
+    and fb_spin_stl:find("InkstoneFeedbackBusy", 1, true) ~= nil
+    and fb_spin_stl:find("Feedback", 1, true) ~= nil
+    and not (ai_badge and ai_badge.text:find("ACP:working", 1, true)),
+    "statusline shows InkstoneFeedbackBusy Feedback spinner without duplicate ACP:working")
+  tel._set_analyzing_for_test(false)
+  check(not tel.is_analyzing() and not statusline._spinner_running(),
+    "Feedback spinner stops cleanly when telemetry analysis finishes")
+
+  local open_md = {
+    "# Inkstone 体验反馈与改进清单",
+    "",
+    "## 待处理 Bug",
+    "",
+    "### [ ] #1 [P1] `core` 示例 Bug",
+    "- **状态**：`open` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-24 22:00:00",
+    "",
+    "## 体验改进建议",
+    "",
+    "### [ ] #2 [P2] `ui` 示例改进一",
+    "- **状态**：`open` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 22:00:00",
+    "",
+    "### [ ] #3 [P2] `ui` 示例改进二",
+    "- **状态**：`open` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-24 22:00:00",
+    "",
+  }
+  vim.fn.writefile(open_md, tel._feedback_path())
+  tel.sync_from_markdown({ force = true })
+  local ob, oi = tel.open_insight_counts()
+  local open_stl = statusline.render()
+  check(ob == 1 and oi == 2
+    and statusline._blink_running()
+    and open_stl:find("! Bug:1 改进:2", 1, true) ~= nil
+    and open_stl:find("InkstoneFeedbackOpenNotify", 1, true) ~= nil,
+    "statusline shows blinking '! Bug:1 改进:2' for collected open insights (got " .. open_stl .. ")")
+
+  local open_dim = vim.wait(400, function()
+    return statusline.render():find("InkstoneFeedbackOpenNotifyDim", 1, true) ~= nil
+  end, 20)
+  check(open_dim, "open insight notification blinks to InkstoneFeedbackOpenNotifyDim")
+
+  tel.open_panel()
+  local open_ctx_stl = statusline.render()
+  check(open_ctx_stl:find("! Bug:1 改进:2", 1, true) ~= nil,
+    "contextual statusline inside Feedback panel also shows '! Bug:1 改进:2'")
+  vim.api.nvim_feedkeys("q", "tx", false)
+
+  tel.mark_review("insight", 1, "已修复示例 Bug")
+  local mixed_stl = statusline.render()
+  check(mixed_stl:find("! 改进:2", 1, true) ~= nil
+    and mixed_stl:find("? 待确认:1", 1, true) ~= nil
+    and statusline._blink_running(),
+    "statusline displays both '! 改进:2' and '? 待确认:1' side by side (got " .. mixed_stl .. ")")
+
+  vim.fn.writefile({ "# Inkstone 体验反馈与改进清单", "" }, tel._feedback_path())
+  tel.sync_from_markdown({ force = true })
+  check(statusline.render():find("Bug:", 1, true) == nil
+    and statusline.render():find("改进:", 1, true) == nil
+    and statusline.render():find("待确认", 1, true) == nil
+    and not statusline._blink_running(),
+    "clearing all open/review insights stops blink timer and removes pills")
+
   vim.g.inkstone_notify_blink_ms = saved_blink_ms
 end
 
