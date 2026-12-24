@@ -48,6 +48,7 @@
 - `vim.g.inkstone_telemetry_enabled`（`boolean`）：是否启用本地体验遥测与异常采集，默认 `true`。
 - `vim.g.inkstone_telemetry_auto_analyze`（`boolean`）：达到阈值时是否在空闲后台自动调用 AI 自我诊断并更新 `FEEDBACK.md`，默认 `true`。
 - `vim.g.inkstone_telemetry_idle_ms`（`number`）：后台自动诊断前的空闲防抖延迟（毫秒），默认 `45000`。
+- `vim.g.inkstone_telemetry_poll_ms`（`number`）：运行期 `:messages` / `v:errmsg` 增量轮询间隔（毫秒），默认 `5000`。
 - `vim.g.inkstone_telemetry_cooldown_sec`（`number`）：自动诊断冷却时间（秒），默认 `1800`。
 - `vim.g.inkstone_telemetry_error_threshold` / `friction_threshold` / `note_threshold` / `session_threshold`（`number`）：自动分析触发阈值，默认分别为 `3` / `8` / `2` / `5`。
 - `vim.g.inkstone_feedback_path`（`string`）：自定义导出 Markdown 路径，默认 `<inkstone_root>/FEEDBACK.md`（即 `nvim/FEEDBACK.md`）。
@@ -248,7 +249,7 @@ nvim/
 
 ### 6.6 体验遥测与自我改进闭环（`telemetry.lua`）
 
-- **静默本地采集与隐私边界**：数据存放于 `stdpath("state")/inkstone_telemetry/`（`events.jsonl` 上限 400 条 + `state.json`，新建目录权限 `0755`）。自动捕获模块加载/setup 异常、`vim.notify`（`WARN`/`ERROR`，带防重入守卫）、`v:errmsg`、ACP 异常退出（排除主动 `M.stop`）、LSP 异常退出、孤儿补全文档浮窗、未匹配 `<Space>` 快捷键、启动耗时、AI 耗时/取消/解析失败及建议采纳/回退/忽略反馈（按 `category`/`filetype` 聚合）。**严禁采集业务代码正文或 AI 对话内容**，路径自动脱敏 `$HOME -> ~`。
+- **静默本地采集与隐私边界**：数据存放于 `stdpath("state")/inkstone_telemetry/`（`events.jsonl` 上限 400 条 + `state.json`，新建目录权限 `0755`）。自动捕获模块加载/setup 异常、`vim.notify`（`ERROR` 计入 `module_errors` / `new_errors_since`，`WARN` 分流为 `notify_warn` friction，带防重入守卫）、运行期 `:messages` 与 `v:errmsg` 增量轮询（支持多行 `stack traceback:` 聚合、`inkstone/` 帧路径与 `[Org]`/`[Org Sync]` 等模块前缀识别，按签名去重并在第 5/20/100/500 次重复时升级记录）、ACP 异常退出（排除主动 `M.stop`）、LSP 异常退出、孤儿补全文档浮窗、未匹配 `<Space>` 快捷键、启动耗时、AI 耗时/取消/解析失败及建议采纳/回退/忽略反馈（按 `category`/`filetype` 聚合）。**严禁采集业务代码正文或 AI 对话内容**，路径自动脱敏 `$HOME -> ~`。
 - **随手体验笔记**：`:InkstoneNote [text]` 一键记录使用痛点，自动附带当前 `filetype`、ACP 模型、挂载 LSP 与最近 3 条事件上下文。
 - **阈值驱动的空闲后台自我诊断**：当 `errors >= 3`、`frictions >= 8`、`notes >= 2` 或 `sessions >= 5`（有活动）且超过冷却时间（默认 30 分钟）时，在 Normal 模式、无 PUM 且 ACP 空闲时防抖触发一次只读 AI 分析（`cwd` 指向 `nvim/`，启用 `allow_read_tools = true` 并拒绝任何编辑/写盘权限），对照 `DESIGN.md` 与 Inkstone 源码定位根因并输出结构化 Bug/改进建议。
 - **自动沉淀与待确认闭环（`FEEDBACK.md` 唯一真相源）**：所有 Bug、改进建议与随手笔记均以 `<inkstone_root>/FEEDBACK.md` 为唯一真相源（`state.json` 仅保存本地统计指标与冷却元数据）。支持四态：`open`（`[ ]`）、`review`（`[?]` 待确认验收，附 `- **处理说明**：...`）、`done`（`[x]`）、`wontfix`（`[-]`）。AI 完成修复后置为 `[?]` 并附说明，用户确认后经 `x`/`<CR>` 归档为 `[x]`；按 `kind + module + title` 去重合并，手写无 `#id` 列表项或直接勾选后，打开面板、保存文件、`FocusGained`、`R` 及 `uv.fs_event` 文件监听均会实时同步。

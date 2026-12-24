@@ -22,8 +22,25 @@ local feedback_session = { cwd = nil, sid = nil }
 local last_error_sig = nil
 local last_error_ts = 0
 local last_v_errmsg = ""
+local msg_poll_timer = nil
+local last_messages_line_count = 0
+local seen_msg_errors = {}
+local in_messages_poll = false
+local leaving = false
+local MSG_REPEAT_MILESTONES = { [5] = true, [20] = true, [100] = true, [500] = true }
+local MAX_SEEN_MSG_ERRORS = 200
 local orig_notify = nil
 local in_notify_hook = false
+
+local function stop_msg_poll_timer()
+  if msg_poll_timer then
+    pcall(function()
+      msg_poll_timer:stop()
+      msg_poll_timer:close()
+    end)
+    msg_poll_timer = nil
+  end
+end
 local panel_ns = vim.api.nvim_create_namespace("InkstoneTelemetryPanel")
 local panel = {
   buf = nil,
@@ -99,6 +116,7 @@ local function get_config()
     friction_threshold = math.max(1, cfg_num("inkstone_telemetry_friction_threshold", 8)),
     note_threshold = math.max(1, cfg_num("inkstone_telemetry_note_threshold", 2)),
     session_threshold = math.max(1, cfg_num("inkstone_telemetry_session_threshold", 5)),
+    poll_ms = math.max(200, cfg_num("inkstone_telemetry_poll_ms", 5000)),
     headless = cfg_bool("inkstone_telemetry_headless", false),
   }
 end
@@ -447,6 +465,9 @@ local function total_activity_count()
 end
 
 function M.should_auto_analyze()
+  if leaving then
+    return false
+  end
   local c = get_config()
   if not c.enabled or not c.auto_analyze or not is_active_env() then
     return false
@@ -476,7 +497,7 @@ function M.should_auto_analyze()
 end
 
 local function arm_idle_timer(delay_ms)
-  if not M.should_auto_analyze() then
+  if leaving or not M.should_auto_analyze() then
     stop_idle_timer()
     return
   end
@@ -490,17 +511,39 @@ local function arm_idle_timer(delay_ms)
 end
 
 local function infer_module(msg)
-  local low = tostring(msg or ""):lower()
+  local low = tostring(msg or ""):lower():gsub("\\", "/")
+  local path_mod = low:match("inkstone/plugins/([%w_]+)%.lua")
+    or low:match("inkstone/core/([%w_]+)%.lua")
+  if path_mod then return path_mod end
+  if low:find("[org sync]", 1, true) then return "org_sync" end
+  if low:find("[org]", 1, true) then return "org" end
+  if low:find("[feedback]", 1, true) or low:find("[telemetry]", 1, true) then return "telemetry" end
+  if low:find("[command palette]", 1, true) or low:find("[picker]", 1, true) then return "picker" end
+  if low:find("[ai chat]", 1, true) then return "ai_chat" end
+  if low:find("[ai]", 1, true) then return "ai" end
+  if low:find("[acp]", 1, true) then return "acp" end
+  if low:find("[leader]", 1, true) then return "keymaps" end
+  if low:find("[resize]", 1, true) then return "ui" end
   if low:find("acp", 1, true) then return "acp" end
+  if low:find("ai_chat", 1, true) then return "ai_chat" end
+  if low:find("ai_context", 1, true) then return "ai_context" end
   if low:find("ai ", 1, true) or low:find("ai:", 1, true) or low:find("ai_", 1, true) then return "ai" end
   if low:find("lsp", 1, true) or low:find("clangd", 1, true) or low:find("gopls", 1, true) then return "lsp" end
+  if low:find("org_sync", 1, true) then return "org_sync" end
+  if low:find("org_parser", 1, true) or low:match("%f[%a]org%f[%A]") then return "org" end
   if low:find("git", 1, true) then return "git" end
   if low:find("picker", 1, true) then return "picker" end
   if low:find("explorer", 1, true) then return "explorer" end
   if low:find("outline", 1, true) then return "outline" end
   if low:find("complet", 1, true) then return "completion" end
   if low:find("session", 1, true) then return "session" end
-  if low:find("leader", 1, true) then return "keymaps" end
+  if low:find("cursor", 1, true) then return "cursor" end
+  if low:find("telemetry", 1, true) then return "telemetry" end
+  if low:find("statusline", 1, true) then return "statusline" end
+  if low:find("agent_term", 1, true) then return "agent_term" end
+  if low:find("editing", 1, true) then return "editing" end
+  if low:find("leader", 1, true) or low:find("keymap", 1, true) then return "keymaps" end
+  if low:find("ml_get", 1, true) or low:find("scrollbar", 1, true) or low:find("float_win", 1, true) then return "ui" end
   return "core"
 end
 
@@ -1798,6 +1841,7 @@ end
 function M.analyze(opts)
   opts = opts or {}
   ensure_loaded()
+  M.poll_runtime_errors()
   if vim.fn.filereadable(feedback_path()) == 1 then
     M.sync_from_markdown({ normalize = false })
   end
@@ -2614,6 +2658,36 @@ local function build_panel_content()
     hl_substr(mr3, ml3, "Unmatched <Space>:", "InkstoneFeedbackMenuDesc")
     hl_substr(mr3, ml3, table.concat(parts, ", "), "WarningMsg")
   end
+
+  local recent_runtime = {}
+  for _, entry in pairs(seen_msg_errors) do
+    recent_runtime[#recent_runtime + 1] = entry
+  end
+  if #recent_runtime > 0 then
+    table.sort(recent_runtime, function(a, b)
+      if (a.last_ts or 0) ~= (b.last_ts or 0) then
+        return (a.last_ts or 0) > (b.last_ts or 0)
+      end
+      if (a.count or 0) ~= (b.count or 0) then
+        return (a.count or 0) > (b.count or 0)
+      end
+      return (a.msg or "") < (b.msg or "")
+    end)
+    local mr_h = add_line("  Recent Runtime Errors:")
+    hl_substr(mr_h, "  Recent Runtime Errors:", "Recent Runtime Errors:", "InkstoneFeedbackMenuDesc")
+    local max_show = math.min(3, #recent_runtime)
+    for i = 1, max_show do
+      local e = recent_runtime[i]
+      local short_msg = e.msg or ""
+      if #short_msg > 96 then
+        short_msg = utf8_truncate(short_msg, 96) .. "..."
+      end
+      local line_txt = string.format("    [%s] %s (x%d)", e.module or "core", short_msg, e.count or 1)
+      local mr_e = add_line(line_txt)
+      hl_substr(mr_e, line_txt, "[" .. (e.module or "core") .. "]", "InkstoneFeedbackModule")
+      hl_substr(mr_e, line_txt, short_msg, "DiagnosticError")
+    end
+  end
   return lines, row_map, hls
 end
 
@@ -2822,9 +2896,6 @@ local function show_preview_for_cursor(force, popts)
   pcall(vim.api.nvim_win_set_cursor, panel.preview_win, { 1, 0 })
   panel.preview_row = row
   panel.preview_sig = sig
-  if #vim.api.nvim_list_uis() > 0 then
-    pcall(vim.cmd, "redraw")
-  end
 end
 
 local function schedule_preview()
@@ -2962,6 +3033,7 @@ end
 
 function M.open_panel()
   ensure_loaded()
+  M.poll_runtime_errors()
   if vim.fn.filereadable(feedback_path()) == 1 then
     M.sync_from_markdown({ force = true })
   end
@@ -3250,8 +3322,11 @@ function M.clear(reset_all)
   panel.show_archived = false
   events = {}
   state.notes = {}
+  seen_msg_errors = {}
   last_md_sig = nil
   if reset_all then
+    last_messages_line_count = 0
+    last_v_errmsg = ""
     state = empty_state()
     pcall(vim.fn.delete, events_path())
     pcall(vim.fn.delete, state_path())
@@ -3284,7 +3359,11 @@ local function install_notify_hook()
           and not text:find("FEEDBACK.md", 1, true)
         then
           in_notify_hook = true
-          pcall(M.record_error, infer_module(text), text, { level = lv })
+          if lv >= vim.log.levels.ERROR then
+            pcall(M.record_error, infer_module(text), text, { level = lv })
+          else
+            pcall(M.record_friction, "notify_warn", infer_module(text), text, { level = lv })
+          end
           in_notify_hook = false
         end
       end
@@ -3314,9 +3393,260 @@ function M._is_benign_vim_errmsg(msg)
   return code ~= nil and BENIGN_VIM_ERRMSG_CODES[code] == true
 end
 
+local function is_error_start_line(line)
+  if line:match("^Error executing ") then
+    return true
+  end
+  if line:match("^Error detected while processing ") then
+    return true
+  end
+  if line:match("^E%d+:") then
+    return true
+  end
+  return false
+end
+
+local function is_traceback_continuation(line)
+  if line:match("^stack traceback:") then
+    return true
+  end
+  if line:sub(1, 1) == "\t" then
+    return true
+  end
+  if line:match("^%s+%[C%]:") or line:match("^%s+%.%.%.") or line:match("^%s+[%w_./\\-]+:%d+:") then
+    return true
+  end
+  return false
+end
+
+local function is_benign_inkstone_echo(text)
+  return text:find("Inkstone feedback", 1, true) ~= nil
+    or text:find("Inkstone note", 1, true) ~= nil
+    or text:find("FEEDBACK.md", 1, true) ~= nil
+end
+
+function M._extract_message_errors(raw_text)
+  if type(raw_text) ~= "string" or raw_text == "" then
+    return {}
+  end
+  local lines = vim.split(raw_text:gsub("\r\n", "\n"), "\n", { plain = true })
+  local results = {}
+  local i = 1
+  while i <= #lines do
+    local line = lines[i]
+    if is_error_start_line(line) then
+      local block = { line }
+      local headers = { vim.trim(line) }
+      local in_tb = false
+      local prev = line
+      local j = i + 1
+      while j <= #lines do
+        local nxt = lines[j]
+        if nxt == "" then
+          break
+        end
+        if is_traceback_continuation(nxt) then
+          in_tb = true
+          block[#block + 1] = nxt
+        elseif not in_tb and prev:match(":%s*$") and is_error_start_line(nxt) then
+          block[#block + 1] = nxt
+          headers[#headers + 1] = vim.trim(nxt)
+        else
+          break
+        end
+        prev = nxt
+        j = j + 1
+      end
+      i = j
+
+      local headline = table.concat(headers, " | ")
+      local code = headline:match("(E%d+):")
+      local direct_code = headers[#headers]:match("^(E%d+):")
+      local skip = false
+      if #headers == 1 and M._is_benign_vim_errmsg(headers[1]) then
+        skip = true
+      elseif #headers == 2 and headers[1]:match("^Error detected while processing ")
+        and M._is_benign_vim_errmsg(headers[2])
+      then
+        skip = true
+      elseif direct_code and BENIGN_VIM_ERRMSG_CODES[direct_code] and not headline:find("Error executing ", 1, true) then
+        skip = true
+      elseif not headline:find("Error executing ", 1, true) and not code and is_benign_inkstone_echo(headline) then
+        skip = true
+      end
+
+      if not skip then
+        local top_frame = nil
+        local fallback_frame = nil
+        for _, bl in ipairs(block) do
+          local norm = bl:gsub("\\", "/")
+          local f = norm:match("(inkstone/plugins/[%w_./-]+:%d+)")
+            or norm:match("(inkstone/core/[%w_./-]+:%d+)")
+          if f then
+            top_frame = f
+            break
+          end
+          if not fallback_frame then
+            fallback_frame = norm:match("(inkstone/[%w_./-]+:%d+)")
+          end
+        end
+        top_frame = top_frame or fallback_frame
+
+        local mod = top_frame and infer_module(top_frame)
+          or infer_module(headline)
+        if mod == "core" then
+          local full_mod = infer_module(table.concat(block, "\n"))
+          if full_mod ~= "core" then
+            mod = full_mod
+          end
+        end
+
+        local msg = headline
+        if top_frame and not msg:gsub("\\", "/"):find(top_frame, 1, true) then
+          msg = msg .. " @ " .. top_frame
+        end
+        results[#results + 1] = {
+          module = mod,
+          code = code,
+          msg = msg,
+        }
+      end
+    else
+      i = i + 1
+    end
+  end
+  return results
+end
+
+local function prune_seen_msg_errors()
+  local keys = {}
+  for k, v in pairs(seen_msg_errors) do
+    keys[#keys + 1] = { k = k, ts = v.last_ts or 0 }
+  end
+  if #keys <= MAX_SEEN_MSG_ERRORS then
+    return
+  end
+  table.sort(keys, function(a, b) return a.ts < b.ts end)
+  for idx = 1, (#keys - MAX_SEEN_MSG_ERRORS) do
+    seen_msg_errors[keys[idx].k] = nil
+  end
+end
+
+local function record_runtime_error(mod, code, msg, source)
+  local clean_mod = tostring(mod or infer_module(msg))
+  local clean_msg = sanitize_text(msg, 280)
+  local sig = clean_mod .. "|" .. clean_msg
+  local now = os.time()
+  local entry = seen_msg_errors[sig]
+  if not entry then
+    seen_msg_errors[sig] = {
+      count = 1,
+      last_ts = now,
+      module = clean_mod,
+      code = code,
+      msg = clean_msg,
+    }
+    prune_seen_msg_errors()
+    M.record_error(clean_mod, clean_msg, { code = code, source = source })
+    return true
+  end
+  entry.count = entry.count + 1
+  entry.last_ts = now
+  if MSG_REPEAT_MILESTONES[entry.count] then
+    M.record_error(
+      clean_mod,
+      string.format("%s (x%d)", clean_msg, entry.count),
+      { code = code, source = source, repeat_count = entry.count }
+    )
+    return true
+  end
+  return false
+end
+
+function M.poll_runtime_errors()
+  if not is_active_env() or in_messages_poll then
+    return 0
+  end
+  if vim.fn.getcmdwintype() ~= "" then
+    return 0
+  end
+  local mode = vim.fn.mode(1)
+  if type(mode) == "string" and mode:sub(1, 1) == "c" then
+    return 0
+  end
+
+  in_messages_poll = true
+  local recorded = 0
+  local ok_poll = pcall(function()
+    ensure_loaded()
+    local extracted_msgs = {}
+    local ok_msg, res = pcall(vim.api.nvim_exec2, "messages", { output = true })
+    if ok_msg then
+      local raw = type(res) == "table" and res.output or (type(res) == "string" and res or "")
+      raw = raw:gsub("\r\n", "\n")
+      local all_lines = raw == "" and {} or vim.split(raw, "\n", { plain = true })
+      if #all_lines < last_messages_line_count then
+        last_messages_line_count = 0
+      end
+      if #all_lines > last_messages_line_count then
+        local slice = {}
+        for idx = last_messages_line_count + 1, #all_lines do
+          slice[#slice + 1] = all_lines[idx]
+        end
+        last_messages_line_count = #all_lines
+        local extracted = M._extract_message_errors(table.concat(slice, "\n"))
+        for _, err in ipairs(extracted) do
+          extracted_msgs[#extracted_msgs + 1] = err.msg
+          if record_runtime_error(err.module, err.code, err.msg, "messages") then
+            recorded = recorded + 1
+          end
+        end
+      end
+    end
+
+    local errmsg = vim.v.errmsg
+    if type(errmsg) == "string" and errmsg ~= "" and errmsg ~= last_v_errmsg then
+      last_v_errmsg = errmsg
+      if not M._is_benign_vim_errmsg(errmsg) then
+        local covered = false
+        for _, emsg in ipairs(extracted_msgs) do
+          if emsg:find(errmsg, 1, true) then
+            covered = true
+            break
+          end
+        end
+        if not covered then
+          local vcode = errmsg:match("^(E%d+):")
+          if record_runtime_error(infer_module(errmsg), vcode, "v:errmsg: " .. errmsg, "v_errmsg") then
+            recorded = recorded + 1
+          end
+        end
+      end
+    end
+  end)
+  in_messages_poll = false
+  return ok_poll and recorded or 0
+end
+
+local function start_msg_poll_timer()
+  stop_msg_poll_timer()
+  if leaving or not is_active_env() then
+    return
+  end
+  local poll_ms = get_config().poll_ms
+  msg_poll_timer = vim.uv.new_timer()
+  msg_poll_timer:start(poll_ms, poll_ms, vim.schedule_wrap(function()
+    if not is_active_env() or vim.fn.pumvisible() ~= 0 then
+      return
+    end
+    M.poll_runtime_errors()
+  end))
+end
+
 function M.setup()
   M.load()
   install_notify_hook()
+  start_msg_poll_timer()
 
   local group = vim.api.nvim_create_augroup("InkstoneTelemetry", { clear = true })
   vim.api.nvim_create_autocmd("VimEnter", {
@@ -3354,11 +3684,22 @@ function M.setup()
       end
     end,
   })
+  vim.api.nvim_create_autocmd("CursorHold", {
+    group = group,
+    callback = function()
+      if is_active_env() then
+        M.poll_runtime_errors()
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd({ "BufWritePost", "FileChangedShellPost", "FocusGained" }, {
     group = group,
     callback = function(ev)
       if not is_active_env() then
         return
+      end
+      if ev.event == "FocusGained" then
+        M.poll_runtime_errors()
       end
       local fp = feedback_path()
       local should_check = ev.event == "FocusGained"
@@ -3378,16 +3719,12 @@ function M.setup()
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      leaving = true
       stop_idle_timer()
       stop_panel_watcher()
       stop_analyze_spinner()
-      local errmsg = vim.v.errmsg
-      if type(errmsg) == "string" and errmsg ~= "" and errmsg ~= last_v_errmsg then
-        last_v_errmsg = errmsg
-        if not M._is_benign_vim_errmsg(errmsg) then
-          pcall(M.record_error, infer_module(errmsg), "v:errmsg: " .. errmsg)
-        end
-      end
+      stop_msg_poll_timer()
+      M.poll_runtime_errors()
       if dirty then
         M.flush()
       end
@@ -3458,11 +3795,13 @@ M._set_analyzing_for_test = function(flag)
   analyzing = flag == true
 end
 M._parse_markdown_lines = parse_markdown_lines
+M._seen_msg_errors = function() return seen_msg_errors end
 M.sync_from_markdown = M.sync_from_markdown
 M._reset_for_test = function()
   stop_idle_timer()
   stop_panel_watcher()
   stop_analyze_spinner()
+  stop_msg_poll_timer()
   close_preview(true)
   panel.show_archived = false
   panel.spinner_line_idx = nil
@@ -3470,6 +3809,11 @@ M._reset_for_test = function()
   feedback_session = { cwd = nil, sid = nil }
   last_error_sig = nil
   last_error_ts = 0
+  last_v_errmsg = ""
+  last_messages_line_count = 0
+  seen_msg_errors = {}
+  in_messages_poll = false
+  leaving = false
   last_md_sig = nil
   events = {}
   state = empty_state()

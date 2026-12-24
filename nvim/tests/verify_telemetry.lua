@@ -508,7 +508,80 @@ if pw2 and target_r then
   vim.api.nvim_feedkeys("q", "tx", false)
 end
 
--- 8. Full clear (:InkstoneFeedback! clear)
+-- 8. Runtime :messages error harvesting, module inference, dedup, and WARN/ERROR split (#28)
+local saved_auto = vim.g.inkstone_telemetry_auto_analyze
+vim.g.inkstone_telemetry_auto_analyze = false
+tel._reset_for_test()
+local sample_msgs = table.concat({
+  "Normal echo message",
+  "E486: Pattern not found: nonexistent",
+  "E21: Cannot make changes, 'modifiable' is off",
+  "Error executing vim.schedule lua callback: /home/u/dev/nvim/lua/inkstone/plugins/ui.lua:449: E315: ml_get: Invalid lnum: 6",
+  "stack traceback:",
+  "\t[C]: in function 'nvim_win_text_height'",
+  "\t/home/u/dev/nvim/lua/inkstone/plugins/ui.lua:449: in function 'visual_line_metrics'",
+  "",
+  "Error detected while processing BufEnter Autocommands for \"*\":",
+  "E5108: Error executing lua /home/u/dev/nvim/lua/inkstone/plugins/org.lua:120: attempt to index nil value",
+  "stack traceback:",
+  "\t/home/u/dev/nvim/lua/inkstone/plugins/org.lua:120: in function 'refresh_agenda'",
+}, "\n")
+local extracted = tel._extract_message_errors(sample_msgs)
+check(#extracted == 2, "extracted 2 serious errors and skipped benign E486/E21 (got " .. #extracted .. ")")
+check(extracted[1] and extracted[1].module == "ui" and extracted[1].code == "E315"
+  and extracted[1].msg:find("inkstone/plugins/ui.lua:449", 1, true) ~= nil,
+  "first message error inferred module=ui, code=E315, and kept stack frame")
+check(extracted[2] and extracted[2].module == "org"
+  and extracted[2].msg:find("inkstone/plugins/org.lua:120", 1, true) ~= nil,
+  "second message error grouped autocmd header and inferred module=org")
+
+-- Verify WARN notify goes to friction, not module_errors, and ERROR goes to module_errors (#28)
+local st_before = tel._state()
+local err_before = st_before.meta.new_errors_since
+local fric_before = st_before.meta.new_frictions_since
+vim.notify("[Org] 当前行不是待办任务，请将光标移到 TODO/复选框行后再开始计时", vim.log.levels.WARN)
+vim.wait(10, function() return false end)
+local st_warn = tel._state()
+check(st_warn.meta.new_errors_since == err_before
+  and st_warn.meta.new_frictions_since == fric_before + 1
+  and (st_warn.stats.module_errors.core or 0) == 0
+  and (st_warn.stats.module_errors.org or 0) == 0,
+  "vim.notify WARN recorded as friction instead of module_errors (#28)")
+vim.notify("[Org Sync] unexpected failure", vim.log.levels.ERROR)
+vim.wait(10, function() return false end)
+local st_err = tel._state()
+check(st_err.meta.new_errors_since == err_before + 1
+  and st_err.stats.module_errors.org_sync == 1,
+  "vim.notify ERROR inferred module=org_sync and incremented module_errors (#28)")
+
+-- Verify incremental poll_runtime_errors() watermark & dedup via live :messages
+tel._reset_for_test()
+pcall(vim.cmd, "messages clear")
+vim.v.errmsg = ""
+local function emit_msg_err(txt)
+  vim.api.nvim_echo({ { txt, "ErrorMsg" } }, true, {})
+end
+emit_msg_err("E117: Unknown function: inkstone_probe_missing_a")
+local r1 = tel.poll_runtime_errors()
+local r2 = tel.poll_runtime_errors()
+emit_msg_err("E117: Unknown function: inkstone_probe_missing_a")
+local r3 = tel.poll_runtime_errors()
+emit_msg_err("E117: Unknown function: inkstone_probe_missing_b")
+local r4 = tel.poll_runtime_errors()
+check(r1 == 1 and r2 == 0 and r3 == 0 and r4 == 1,
+  string.format("poll_runtime_errors incremental watermark & dedup works (r1=%d r2=%d r3=%d r4=%d)", r1, r2, r3, r4))
+
+-- Verify Recent Runtime Errors appears in feedback panel Metrics Summary
+tel.open_panel()
+local pb_rt = tel._panel_buf()
+local rt_text = pb_rt and table.concat(vim.api.nvim_buf_get_lines(pb_rt, 0, -1, false), "\n") or ""
+check(rt_text:find("Recent Runtime Errors:", 1, true) ~= nil
+  and rt_text:find("inkstone_probe_missing_b", 1, true) ~= nil,
+  "feedback panel Metrics Summary displays Recent Runtime Errors")
+vim.api.nvim_feedkeys("q", "tx", false)
+vim.g.inkstone_telemetry_auto_analyze = saved_auto
+
+-- 9. Full clear (:InkstoneFeedback! clear)
 vim.cmd("InkstoneFeedback! clear")
 check(#tel._state().insights == 0 and #tel._state().notes == 0 and #tel._events() == 0,
   ":InkstoneFeedback! clear reset all persisted telemetry state")

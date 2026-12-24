@@ -591,6 +591,30 @@ assert_ok(cur_bot < r_bot or cur_bot > (r_bot + h_bot + 1), "preview near bottom
 pcall(vim.api.nvim_win_close, pwin_t, true)
 pcall(vim.api.nvim_buf_delete, pbuf_t, { force = true })
 
+-- Scrollbar clamping when wrapped float buffer shrinks below prior w0 (#29)
+do
+  local sbuf = vim.api.nvim_create_buf(false, true)
+  local long_lines = {}
+  for i = 1, 25 do
+    long_lines[i] = string.rep("wrap-test-" .. i .. " ", 6)
+  end
+  vim.api.nvim_buf_set_lines(sbuf, 0, -1, false, long_lines)
+  local swin = vim.api.nvim_open_win(sbuf, true, {
+    relative = "editor", row = 1, col = 1, width = 30, height = 6, style = "minimal", border = "rounded",
+  })
+  vim.wo[swin].wrap = true
+  vim.api.nvim_win_set_cursor(swin, { 20, 0 })
+  ui_mod.update_scrollbar(swin)
+  vim.v.errmsg = ""
+  vim.api.nvim_buf_set_lines(sbuf, 0, -1, false, { "short1", "short2" })
+  local ok_sb, sb_err = pcall(ui_mod.update_scrollbar, swin)
+  assert_ok(ok_sb and vim.v.errmsg == "",
+    "ui.update_scrollbar handles shrunk wrapped buffer without E315 (#29): " .. tostring(sb_err or vim.v.errmsg))
+  ui_mod.close_scrollbar(swin)
+  pcall(vim.api.nvim_win_close, swin, true)
+  pcall(vim.api.nvim_buf_delete, sbuf, { force = true })
+end
+
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")
 

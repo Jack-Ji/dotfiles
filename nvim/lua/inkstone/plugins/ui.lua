@@ -437,15 +437,23 @@ local function border_offsets(border)
 end
 
 local function visual_line_metrics(win, buf)
-  local top_line = vim.fn.line("w0", win)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return 0, 0
+  end
+  local line_count = vim.api.nvim_buf_line_count(buf)
+  if line_count <= 0 then
+    return 0, 0
+  end
+  local top_line = math.max(1, math.min(vim.fn.line("w0", win), line_count))
   if vim.wo[win].wrap and vim.api.nvim_win_text_height then
     local ok_all, all_info = pcall(vim.api.nvim_win_text_height, win, {})
     if ok_all and all_info and all_info.all then
       local scrolled = 0
-      if top_line > 1 then
+      local end_row = math.min(top_line - 2, line_count - 1)
+      if end_row >= 0 then
         local ok_top, top_info = pcall(vim.api.nvim_win_text_height, win, {
           start_row = 0,
-          end_row = top_line - 2,
+          end_row = end_row,
         })
         if ok_top and top_info and top_info.all then
           scrolled = top_info.all
@@ -454,7 +462,7 @@ local function visual_line_metrics(win, buf)
       return all_info.all, scrolled
     end
   end
-  return vim.api.nvim_buf_line_count(buf), math.max(0, top_line - 1)
+  return line_count, math.max(0, top_line - 1)
 end
 
 --- Render or hide a 1-column scrollbar overlay along a floating window's right border.
