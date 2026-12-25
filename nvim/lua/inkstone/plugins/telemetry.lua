@@ -3,6 +3,16 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
+-- Tear down any previous module generation before advancing generation ID (prevents zombie timers/hooks on :InkstoneReload).
+if type(_G._inkstone_telemetry_cleanup) == "function" then
+  pcall(_G._inkstone_telemetry_cleanup)
+end
+_G._inkstone_telemetry_gen = (tonumber(_G._inkstone_telemetry_gen) or 0) + 1
+local MODULE_GEN = _G._inkstone_telemetry_gen
+local function is_stale_gen()
+  return _G._inkstone_telemetry_gen ~= MODULE_GEN
+end
+
 local MAX_EVENTS = 400
 local MAX_NOTES = 100
 local MAX_INSIGHTS = 120
@@ -17,8 +27,8 @@ local dirty = false
 local events = {}
 local state = nil
 local idle_timer = nil
-local analyzing = _G._inkstone_telemetry_analyzing == true
-local feedback_session = { cwd = nil, sid = nil }
+local MAX_FEEDBACK_SESSION_TURNS = 4
+local feedback_session = { cwd = nil, sid = nil, turns = 0 }
 local last_error_sig = nil
 local last_error_ts = 0
 local last_v_errmsg = ""
@@ -29,8 +39,7 @@ local in_messages_poll = false
 local leaving = false
 local MSG_REPEAT_MILESTONES = { [5] = true, [20] = true, [100] = true, [500] = true }
 local MAX_SEEN_MSG_ERRORS = 200
-local orig_notify = nil
-local in_notify_hook = false
+local my_notify_handler = nil
 
 local function stop_msg_poll_timer()
   if msg_poll_timer then
@@ -55,6 +64,7 @@ local panel = {
   preview_pinned = false,
   pending_delete = nil,
   spinner_line_idx = nil,
+  view_state = {},
 } -- rows: row_idx (1-based) -> { kind = "insight"|"note", item = tbl }
 local last_md_sig = nil
 -- Clean up any prior persistent FEEDBACK.md watcher handles across :InkstoneReload.
@@ -84,9 +94,12 @@ local function notify_statusline_review()
   end
 end
 
+local function is_analyzing()
+  return _G._inkstone_telemetry_analyzing == true
+end
+
 local function set_analyzing(flag)
-  analyzing = flag == true
-  _G._inkstone_telemetry_analyzing = analyzing
+  _G._inkstone_telemetry_analyzing = flag == true
   notify_statusline_review()
 end
 local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
@@ -108,7 +121,7 @@ local function start_analyze_spinner(refresh_cb)
   analyze_spinner_idx = 1
   analyze_spinner_timer = vim.uv.new_timer()
   analyze_spinner_timer:start(200, 200, vim.schedule_wrap(function()
-    if not analyzing then
+    if is_stale_gen() or not is_analyzing() then
       stop_analyze_spinner()
       return
     end
@@ -248,10 +261,15 @@ local function utf8_truncate(str, max_bytes)
   return ""
 end
 
-local function sanitize_text(str, max_len)
+local function sanitize_text(str, max_len, opts)
+  opts = opts or {}
   max_len = max_len or 300
   local s = tostring(str or "")
-  s = s:gsub("\r\n", "\n"):gsub("[\r\n]+", " | ")
+  if opts.keep_newlines then
+    s = s:gsub("\r\n", "\n"):gsub("\r", "\n")
+  else
+    s = s:gsub("\r\n", "\n"):gsub("[\r\n]+", " | ")
+  end
   local hp = home_prefix()
   if hp then
     local esc = hp:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
@@ -269,10 +287,10 @@ local function sanitize_text(str, max_len)
 end
 
 local function safe_notify(msg, level)
-  in_notify_hook = true
-  local fn = orig_notify or vim.notify
+  _G._inkstone_telemetry_in_notify_hook = true
+  local fn = _G._inkstone_telemetry_orig_notify or vim.notify
   pcall(fn, msg, level or vim.log.levels.INFO)
-  in_notify_hook = false
+  _G._inkstone_telemetry_in_notify_hook = false
 end
 
 local function empty_state()
@@ -297,6 +315,12 @@ local function empty_state()
         applied = 0,
         reverted = 0,
         dismissed = 0,
+        l1_rotations = 0,
+        l1_turn_latency = {},
+        chat_ctx_max_pct = 0,
+        chat_ctx_high_hits = 0,
+        chat_ctx_crit_hits = 0,
+        chat_ctx_samples = {},
         by_category = {},
         by_filetype = {},
       },
@@ -334,10 +358,16 @@ local function ensure_state_shape(s)
   s.stats.module_errors = type(s.stats.module_errors) == "table" and s.stats.module_errors or {}
   s.stats.feature_usage = type(s.stats.feature_usage) == "table" and s.stats.feature_usage or {}
   s.stats.ai = type(s.stats.ai) == "table" and s.stats.ai or base.stats.ai
-  for _, k in ipairs({ "analyses", "reviews", "chats", "cancels", "parse_failures", "acp_errors", "applied", "reverted", "dismissed" }) do
+  for _, k in ipairs({
+    "analyses", "reviews", "chats", "cancels", "parse_failures", "acp_errors",
+    "applied", "reverted", "dismissed",
+    "l1_rotations", "chat_ctx_max_pct", "chat_ctx_high_hits", "chat_ctx_crit_hits",
+  }) do
     s.stats.ai[k] = tonumber(s.stats.ai[k]) or 0
   end
   s.stats.ai.latency_ms = type(s.stats.ai.latency_ms) == "table" and s.stats.ai.latency_ms or {}
+  s.stats.ai.l1_turn_latency = type(s.stats.ai.l1_turn_latency) == "table" and s.stats.ai.l1_turn_latency or {}
+  s.stats.ai.chat_ctx_samples = type(s.stats.ai.chat_ctx_samples) == "table" and s.stats.ai.chat_ctx_samples or {}
   s.stats.ai.by_category = type(s.stats.ai.by_category) == "table" and s.stats.ai.by_category or {}
   s.stats.ai.by_filetype = type(s.stats.ai.by_filetype) == "table" and s.stats.ai.by_filetype or {}
   s.stats.lsp = type(s.stats.lsp) == "table" and s.stats.lsp or base.stats.lsp
@@ -496,7 +526,7 @@ local function total_activity_count()
 end
 
 function M.should_auto_analyze()
-  if leaving then
+  if is_stale_gen() or leaving then
     return false
   end
   local c = get_config()
@@ -504,6 +534,9 @@ function M.should_auto_analyze()
     return false
   end
   ensure_loaded()
+  if vim.fn.filereadable(feedback_path()) == 1 and type(M.sync_from_markdown) == "function" then
+    M.sync_from_markdown({ normalize = false })
+  end
   local now = os.time()
   local last_ref = math.max(state.meta.last_analyzed_at or 0, state.meta.last_auto_attempt_at or 0)
   if c.cooldown_sec > 0 and last_ref > 0 and (now - last_ref) < c.cooldown_sec then
@@ -537,6 +570,9 @@ local function arm_idle_timer(delay_ms)
   idle_timer = vim.uv.new_timer()
   idle_timer:start(wait_ms, 0, vim.schedule_wrap(function()
     stop_idle_timer()
+    if is_stale_gen() then
+      return
+    end
     M._trigger_idle_now()
   end))
 end
@@ -568,7 +604,6 @@ local function infer_module(msg)
   if low:find("outline", 1, true) then return "outline" end
   if low:find("complet", 1, true) then return "completion" end
   if low:find("session", 1, true) then return "session" end
-  if low:find("cursor", 1, true) then return "cursor" end
   if low:find("telemetry", 1, true) then return "telemetry" end
   if low:find("statusline", 1, true) then return "statusline" end
   if low:find("agent_term", 1, true) then return "agent_term" end
@@ -683,6 +718,36 @@ function M.record_ai_call(kind, duration_ms, opts)
   if ms and ms > 0 then
     cap_append(ai_s.latency_ms, math.floor(ms + 0.5), MAX_LATENCY_SAMPLES)
   end
+  if kind == "analyze" then
+    if opts.rotated then
+      ai_s.l1_rotations = ai_s.l1_rotations + 1
+    end
+    if opts.session_turn and ms and ms > 0 then
+      cap_append(ai_s.l1_turn_latency, {
+        turn = tonumber(opts.session_turn),
+        ms = math.floor(ms + 0.5),
+        input = tonumber(opts.input_tokens) or 0,
+        cache_read = tonumber(opts.cache_read_tokens) or 0,
+      }, 30)
+    end
+  elseif kind == "chat" and tonumber(opts.chat_ctx_pct) then
+    local pct = tonumber(opts.chat_ctx_pct)
+    if pct > ai_s.chat_ctx_max_pct then
+      ai_s.chat_ctx_max_pct = pct
+    end
+    if pct >= 75 then
+      ai_s.chat_ctx_high_hits = ai_s.chat_ctx_high_hits + 1
+    end
+    if pct >= 90 then
+      ai_s.chat_ctx_crit_hits = ai_s.chat_ctx_crit_hits + 1
+    end
+    cap_append(ai_s.chat_ctx_samples, {
+      pct = pct,
+      tokens = tonumber(opts.chat_ctx_tokens) or 0,
+      limit = tonumber(opts.chat_ctx_limit) or 100000,
+      turns = tonumber(opts.chat_turns) or 0,
+    }, 20)
+  end
   if opts.err then
     ai_s.acp_errors = ai_s.acp_errors + 1
     state.meta.new_errors_since = state.meta.new_errors_since + 1
@@ -698,6 +763,11 @@ function M.record_ai_call(kind, duration_ms, opts)
     ai_s.cancels = ai_s.cancels + 1
     state.meta.new_frictions_since = state.meta.new_frictions_since + 1
     push_event("ai_cancel", "ai", "warn", string.format("AI request cancelled (%s)", tostring(kind)))
+    arm_idle_timer()
+  elseif kind == "chat" and tonumber(opts.chat_ctx_pct) and tonumber(opts.chat_ctx_pct) >= 90 then
+    state.meta.new_frictions_since = state.meta.new_frictions_since + 1
+    push_event("chat_ctx_high", "ai_chat", "warn", string.format("AI chat context reached %d%% (%d/%d tok, %d turns)",
+      tonumber(opts.chat_ctx_pct), tonumber(opts.chat_ctx_tokens) or 0, tonumber(opts.chat_ctx_limit) or 100000, tonumber(opts.chat_turns) or 0))
     arm_idle_timer()
   else
     dirty = true
@@ -761,8 +831,16 @@ end
 local refresh_panel
 local update_analyze_spinner_line
 
+local function encode_md_text(str)
+  return (tostring(str or ""):gsub("\r\n", "\n"):gsub("\n", "<br>"))
+end
+
+local function decode_md_text(str)
+  return (tostring(str or ""):gsub("<br%s*/?>", "\n"))
+end
+
 function M.add_note(text)
-  local clean = sanitize_text(text, 400)
+  local clean = sanitize_text(text, 1200, { keep_newlines = true })
   if clean == "" then
     return nil
   end
@@ -859,6 +937,59 @@ local function unwrap_array(decoded)
   return nil
 end
 
+local function sanitize_json_candidate(s)
+  local out = {}
+  local in_str = false
+  local escaped = false
+  local len = #s
+  for i = 1, len do
+    local ch = s:sub(i, i)
+    if in_str then
+      if escaped then
+        out[#out + 1] = ch
+        escaped = false
+      elseif ch == "\\" then
+        out[#out + 1] = ch
+        escaped = true
+      elseif ch == '"' then
+        out[#out + 1] = ch
+        in_str = false
+      elseif ch == "\n" then
+        out[#out + 1] = "\\n"
+      elseif ch == "\r" then
+        out[#out + 1] = "\\r"
+      elseif ch == "\t" then
+        out[#out + 1] = "\\t"
+      else
+        out[#out + 1] = ch
+      end
+    else
+      if ch == '"' then
+        in_str = true
+      end
+      out[#out + 1] = ch
+    end
+  end
+  local cleaned = table.concat(out)
+  -- Strip trailing commas before closing brackets/braces.
+  return (cleaned:gsub(",(%s*[%]%}])", "%1"))
+end
+
+local function is_insight_array(arr)
+  if type(arr) ~= "table" then
+    return false
+  end
+  if #arr == 0 then
+    return true
+  end
+  for _, el in ipairs(arr) do
+    if type(el) == "table" and (el.title ~= nil or el.detail ~= nil or el.suggestion ~= nil) then
+      return true
+    end
+  end
+  return false
+end
+
 local function try_decode_array(candidate)
   if type(candidate) ~= "string" then
     return nil
@@ -868,8 +999,14 @@ local function try_decode_array(candidate)
     return nil
   end
   local ok, decoded = pcall(vim.json.decode, trimmed)
+  if not ok then
+    ok, decoded = pcall(vim.json.decode, sanitize_json_candidate(trimmed))
+  end
   if ok then
-    return unwrap_array(decoded)
+    local arr = unwrap_array(decoded)
+    if arr ~= nil and is_insight_array(arr) then
+      return arr
+    end
   end
   return nil
 end
@@ -951,22 +1088,44 @@ function M._parse_insights(text)
     return {}, false
   end
   local raw = nil
-  for block in text:gmatch("```[%w_%-]*%s*\r?\n(.-)\r?\n```") do
-    raw = try_decode_array(block)
-    if raw ~= nil then
-      break
-    end
-  end
-  if raw == nil then
-    raw = try_decode_array(text)
-  end
-  if raw == nil then
-    for _, arr in ipairs(extract_balanced_arrays(text)) do
-      raw = try_decode_array(arr)
-      if raw ~= nil then
-        break
+  local last_empty = nil
+  -- Scan both multi-line and single-line fenced blocks, preferring the last non-empty insight array.
+  for block in text:gmatch("```[%w_%-]*[ \t]*\r?\n?(.-)\r?\n?```") do
+    local cand = try_decode_array(block)
+    if cand ~= nil then
+      if #cand > 0 then
+        raw = cand
+      else
+        last_empty = cand
       end
     end
+  end
+  if raw == nil then
+    local direct = try_decode_array(text)
+    if direct ~= nil then
+      if #direct > 0 then
+        raw = direct
+      else
+        last_empty = direct
+      end
+    end
+  end
+  if raw == nil then
+    local arrs = extract_balanced_arrays(text)
+    for i = #arrs, 1, -1 do
+      local cand = try_decode_array(arrs[i])
+      if cand ~= nil then
+        if #cand > 0 then
+          raw = cand
+          break
+        elseif last_empty == nil then
+          last_empty = cand
+        end
+      end
+    end
+  end
+  if raw == nil then
+    raw = last_empty
   end
   if raw == nil then
     return {}, false
@@ -1005,11 +1164,25 @@ local function insight_key(item)
   }, "|")
 end
 
-local function merge_insights(new_items)
+local function merge_insights(new_items, opts)
   ensure_loaded()
+  opts = opts or {}
+  local open_notes_at_start = type(opts.open_note_ids_at_start) == "table" and opts.open_note_ids_at_start or nil
   local by_key = {}
+  local covered_non_open_note_ids = {}
   for _, existing in ipairs(state.insights) do
     by_key[insight_key(existing)] = existing
+    if existing.status ~= "open" then
+      for _, nid in ipairs(normalize_note_ids(existing.related_note_ids)) do
+        covered_non_open_note_ids[nid] = true
+      end
+    end
+  end
+  local note_status_by_id = {}
+  for _, n in ipairs(state.notes or {}) do
+    if n.id then
+      note_status_by_id[n.id] = n.status
+    end
   end
   local added, updated = 0, 0
   local now = os.time()
@@ -1028,25 +1201,45 @@ local function merge_insights(new_items)
         updated = updated + 1
       end
     else
-      local entry = {
-        id = state.next_insight_id,
-        kind = cand.kind,
-        priority = cand.priority,
-        module = cand.module,
-        title = cand.title,
-        evidence = cand.evidence,
-        detail = cand.detail,
-        suggestion = cand.suggestion,
-        related_note_ids = normalize_note_ids(cand.related_note_ids),
-        status = "open",
-        created_at = now,
-        updated_at = now,
-        seen_count = 1,
-      }
-      state.next_insight_id = state.next_insight_id + 1
-      state.insights[#state.insights + 1] = entry
-      by_key[k] = entry
-      added = added + 1
+      local cand_note_ids = normalize_note_ids(cand.related_note_ids)
+      local skip = false
+      if #cand_note_ids > 0 then
+        local all_resolved_during_run = open_notes_at_start ~= nil
+        local all_covered_and_closed = true
+        for _, nid in ipairs(cand_note_ids) do
+          local nst = note_status_by_id[nid]
+          if not (open_notes_at_start and open_notes_at_start[nid] and (nst == nil or nst ~= "open")) then
+            all_resolved_during_run = false
+          end
+          if not (covered_non_open_note_ids[nid] and nst ~= "open") then
+            all_covered_and_closed = false
+          end
+        end
+        if all_resolved_during_run or all_covered_and_closed then
+          skip = true
+        end
+      end
+      if not skip then
+        local entry = {
+          id = state.next_insight_id,
+          kind = cand.kind,
+          priority = cand.priority,
+          module = cand.module,
+          title = cand.title,
+          evidence = cand.evidence,
+          detail = cand.detail,
+          suggestion = cand.suggestion,
+          related_note_ids = cand_note_ids,
+          status = "open",
+          created_at = now,
+          updated_at = now,
+          seen_count = 1,
+        }
+        state.next_insight_id = state.next_insight_id + 1
+        state.insights[#state.insights + 1] = entry
+        by_key[k] = entry
+        added = added + 1
+      end
     end
   end
   while #state.insights > MAX_INSIGHTS do
@@ -1369,10 +1562,10 @@ local function append_insight_followups(lines_out, it)
   lines_out[#lines_out + 1] = "- **追问记录**："
   for _, fu in ipairs(fus) do
     lines_out[#lines_out + 1] = string.format("  - [%s] #F%d [%s] %s",
-      followup_status_mark(fu.status), fu.id, format_time(fu.ts), fu.text)
+      followup_status_mark(fu.status), fu.id, format_time(fu.ts), encode_md_text(fu.text))
     if (fu.resolution or "") ~= "" then
       lines_out[#lines_out + 1] = string.format("    - 处理 [%s]：%s",
-        format_time(fu.resolved_at or fu.ts), fu.resolution)
+        format_time(fu.resolved_at or fu.ts), encode_md_text(fu.resolution))
     end
   end
   return true
@@ -1385,10 +1578,10 @@ local function append_note_followups(lines_out, n)
   end
   for _, fu in ipairs(fus) do
     lines_out[#lines_out + 1] = string.format("  - **追问** [%s] #F%d [%s] %s",
-      followup_status_mark(fu.status), fu.id, format_time(fu.ts), fu.text)
+      followup_status_mark(fu.status), fu.id, format_time(fu.ts), encode_md_text(fu.text))
     if (fu.resolution or "") ~= "" then
       lines_out[#lines_out + 1] = string.format("    - **处理** [%s]：%s",
-        format_time(fu.resolved_at or fu.ts), fu.resolution)
+        format_time(fu.resolved_at or fu.ts), encode_md_text(fu.resolution))
     end
   end
   return true
@@ -1440,6 +1633,9 @@ function M.export_markdown(path_override)
       if not covered_review_notes[n.id] then
         review_notes[#review_notes + 1] = n
         review_count = review_count + 1
+      else
+        -- Keep notes referenced by a review insight in resolved section so external edits never drop them.
+        resolved_notes[#resolved_notes + 1] = n
       end
     else
       resolved_notes[#resolved_notes + 1] = n
@@ -1494,7 +1690,7 @@ function M.export_markdown(path_override)
         lines[#lines + 1] = "- **建议方案**：" .. it.suggestion
       end
       if it.resolution and it.resolution ~= "" then
-        lines[#lines + 1] = "- **处理说明**：" .. it.resolution
+        lines[#lines + 1] = "- **处理说明**：" .. encode_md_text(it.resolution)
       end
       local wrote_fu = append_insight_followups(lines, it)
       if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
@@ -1507,7 +1703,7 @@ function M.export_markdown(path_override)
         lines[#lines + 1] = "- **历史记录**："
         for _, h in ipairs(it.history) do
           lines[#lines + 1] = string.format("  - [%s] %s: %s",
-            format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
+            format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", encode_md_text(tostring(h.text or "")))
         end
       end
       lines[#lines + 1] = string.format("- **状态**：`%s` · 类型 `%s` · 出现 %d 次 · 更新于 %s",
@@ -1526,15 +1722,15 @@ function M.export_markdown(path_override)
       for _, n in ipairs(review_notes) do
         local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
         lines[#lines + 1] = string.format("- [?] `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
-          n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
+          n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, encode_md_text(n.text))
         if n.resolution and n.resolution ~= "" then
-          lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
+          lines[#lines + 1] = "  - **处理说明**：" .. encode_md_text(n.resolution)
         end
         local wrote_fu = append_note_followups(lines, n)
         if not wrote_fu and type(n.history) == "table" and #n.history > 0 then
           for _, h in ipairs(n.history) do
             lines[#lines + 1] = string.format("  - **历史** [%s] %s: %s",
-              format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
+              format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", encode_md_text(tostring(h.text or "")))
           end
         end
       end
@@ -1559,9 +1755,9 @@ function M.export_markdown(path_override)
     for _, n in ipairs(open_notes) do
       local lsp_str = (type(n.lsp) == "table" and #n.lsp > 0) and table.concat(n.lsp, ",") or "none"
       lines[#lines + 1] = string.format("- [ ] `#%d` [%s] (`ft=%s`, `model=%s`, `lsp=%s`): %s",
-        n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, n.text)
+        n.id, format_time(n.ts), n.ft or "none", n.model or "default", lsp_str, encode_md_text(n.text))
       if n.resolution and n.resolution ~= "" then
-        lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
+        lines[#lines + 1] = "  - **处理说明**：" .. encode_md_text(n.resolution)
       end
       append_note_followups(lines, n)
     end
@@ -1628,15 +1824,15 @@ function M.export_markdown(path_override)
       for _, n in ipairs(resolved_notes) do
         local mark = n.status == "done" and "x" or "-"
         lines[#lines + 1] = string.format("- [%s] `#%d` [%s] (`%s`, 更新于 %s, `ft=%s`): %s",
-          mark, n.id, format_time(n.ts), n.status, format_time(n.updated_at or n.ts), n.ft or "none", n.text)
+          mark, n.id, format_time(n.ts), n.status, format_time(n.updated_at or n.ts), n.ft or "none", encode_md_text(n.text))
         if n.resolution and n.resolution ~= "" then
-          lines[#lines + 1] = "  - **处理说明**：" .. n.resolution
+          lines[#lines + 1] = "  - **处理说明**：" .. encode_md_text(n.resolution)
         end
         local wrote_fu = append_note_followups(lines, n)
         if not wrote_fu and type(n.history) == "table" and #n.history > 0 then
           for _, h in ipairs(n.history) do
             lines[#lines + 1] = string.format("  - **历史** [%s] %s: %s",
-              format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", tostring(h.text or ""))
+              format_time(h.ts), HISTORY_ROLE_LABELS[h.role] or "提出", encode_md_text(tostring(h.text or "")))
           end
         end
       end
@@ -1647,7 +1843,13 @@ function M.export_markdown(path_override)
   local parent = vim.fn.fnamemodify(target, ":h")
   local ok = pcall(function()
     ensure_dir(parent)
-    vim.fn.writefile(lines, target)
+    local tmp = target .. ".tmp." .. tostring(vim.fn.getpid()) .. "." .. tostring(vim.uv.hrtime())
+    vim.fn.writefile(lines, tmp)
+    local rok = vim.uv.fs_rename(tmp, target)
+    if not rok then
+      pcall(vim.fn.delete, tmp)
+      vim.fn.writefile(lines, target)
+    end
   end)
   if ok then
     local norm_target = platform.normalize(target)
@@ -1728,6 +1930,7 @@ local function parse_markdown_lines(lines)
   local max_insight_id = 0
   local max_note_id = 0
   local had_bare_items = false
+  local last_analyzed_at = 0
 
   local function flush_insight()
     if cur_insight then
@@ -1747,7 +1950,7 @@ local function parse_markdown_lines(lines)
       local fu = {
         id = tonumber(fid_s) or (#target_note.followups + 1),
         ts = parse_time_str(fts_s),
-        text = vim.trim(ftxt or ""),
+        text = decode_md_text(vim.trim(ftxt or "")),
         status = mark_to_status(fmark, "open"),
         resolution = "",
         resolved_at = nil,
@@ -1759,13 +1962,13 @@ local function parse_markdown_lines(lines)
     if last_followup then
       local rts_s, rtxt = line:match("^%s+%-%s+%*%*处理%*%*%s+%[([^%]]+)%]：%s*(.*)$")
       if rts_s and rtxt then
-        last_followup.resolution = vim.trim(rtxt)
+        last_followup.resolution = decode_md_text(vim.trim(rtxt))
         last_followup.resolved_at = parse_time_str(rts_s)
         return true
       end
       local rtxt2 = line:match("^%s+%-%s+%*%*处理%*%*：%s*(.*)$")
       if rtxt2 then
-        last_followup.resolution = vim.trim(rtxt2)
+        last_followup.resolution = decode_md_text(vim.trim(rtxt2))
         return true
       end
     end
@@ -1824,6 +2027,12 @@ local function parse_markdown_lines(lines)
         section = "archived"
       else
         section = nil
+      end
+    elseif section == nil then
+      local la_str = line:match("上次 AI 分析：(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d:%d%d)")
+        or line:match("上次 AI 分析：(%d%d%d%d%-%d%d%-%d%d%s+%d%d:%d%d)")
+      if la_str then
+        last_analyzed_at = parse_time_str(la_str)
       end
     elseif section == "archived" and line:match("^###%s+已归档体验笔记") then
       flush_insight()
@@ -1886,7 +2095,7 @@ local function parse_markdown_lines(lines)
             ts = ts_val,
             updated_at = ts_val,
             status = mark_to_status(nmark, "review"),
-            text = vim.trim(text_s or ""),
+            text = decode_md_text(vim.trim(text_s or "")),
             resolution = "",
             ft = "none",
             model = "default",
@@ -1921,13 +2130,13 @@ local function parse_markdown_lines(lines)
         -- parsed structured independent follow-up on review note
       elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
         last_followup = nil
-        last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
+        last_note.resolution = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
         last_followup = nil
-        last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
+        last_note.followup = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
         local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
-        append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), htxt or "", parse_time_str(hts))
+        append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), decode_md_text(htxt or ""), parse_time_str(hts))
       elseif cur_insight then
         local ifmark, ifid_s, ifts_s, iftxt = line:match("^%s+%-%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
         local irts_s, irtxt = line:match("^%s+%-%s+处理%s+%[([^%]]+)%]：%s*(.*)$")
@@ -1938,7 +2147,7 @@ local function parse_markdown_lines(lines)
           local fu = {
             id = tonumber(ifid_s) or (#cur_insight.followups + 1),
             ts = parse_time_str(ifts_s),
-            text = vim.trim(iftxt or ""),
+            text = decode_md_text(vim.trim(iftxt or "")),
             status = mark_to_status(ifmark, "open"),
             resolution = "",
             resolved_at = nil,
@@ -1946,14 +2155,14 @@ local function parse_markdown_lines(lines)
           cur_insight.followups[#cur_insight.followups + 1] = fu
           last_followup = fu
         elseif last_followup and irts_s and irtxt then
-          last_followup.resolution = vim.trim(irtxt)
+          last_followup.resolution = decode_md_text(vim.trim(irtxt))
           last_followup.resolved_at = parse_time_str(irts_s)
         elseif last_followup and irtxt2 then
-          last_followup.resolution = vim.trim(irtxt2)
+          last_followup.resolution = decode_md_text(vim.trim(irtxt2))
         elseif line:match("^%-%s+%*%*追问记录%*%*：") then
           -- Follow-up timeline header; structured entries follow on indented lines.
         elseif hts and htxt then
-          append_history(cur_insight, history_role_from_label(vim.trim(hlbl or "")), htxt, parse_time_str(hts))
+          append_history(cur_insight, history_role_from_label(vim.trim(hlbl or "")), decode_md_text(htxt), parse_time_str(hts))
         elseif line:match("^%-%s+%*%*历史记录%*%*：") then
           -- Timeline header; entries follow on indented lines.
         else
@@ -1971,11 +2180,11 @@ local function parse_markdown_lines(lines)
             else
               local rs = line:match("^%-%s+%*%*处理说明%*%*：%s*(.*)$")
               if rs then
-                cur_insight.resolution = vim.trim(rs)
+                cur_insight.resolution = decode_md_text(vim.trim(rs))
               else
                 local fu = line:match("^%-%s+%*%*补充意见%*%*：%s*(.*)$")
                 if fu then
-                  cur_insight.followup = vim.trim(fu)
+                  cur_insight.followup = decode_md_text(vim.trim(fu))
                 else
                   local rn = line:match("^%-%s+%*%*关联笔记%*%*：%s*(.*)$")
                   if rn then
@@ -2012,13 +2221,13 @@ local function parse_markdown_lines(lines)
         -- parsed structured independent follow-up on open/archived note
       elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
         last_followup = nil
-        last_note.resolution = vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or "")
+        last_note.resolution = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
         last_followup = nil
-        last_note.followup = vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or "")
+        last_note.followup = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
         local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
-        append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), htxt or "", parse_time_str(hts))
+        append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), decode_md_text(htxt or ""), parse_time_str(hts))
       elseif trimmed ~= "" and not trimmed:match("^_.*_$") and line:sub(1, 1) == "-" then
         local mark, body = line:match("^%-%s+%[([ xX%-%?])%]%s+(.+)$")
         if not mark then
@@ -2038,7 +2247,7 @@ local function parse_markdown_lines(lines)
               ts = ts_val,
               updated_at = ts_val,
               status = mark_to_status(mark, default_st),
-              text = vim.trim(text_s or ""),
+              text = decode_md_text(vim.trim(text_s or "")),
               resolution = "",
               ft = "none",
               model = "default",
@@ -2087,6 +2296,7 @@ local function parse_markdown_lines(lines)
     max_insight_id = max_insight_id,
     max_note_id = max_note_id,
     had_bare_items = had_bare_items,
+    last_analyzed_at = last_analyzed_at,
   }
 end
 
@@ -2133,6 +2343,9 @@ function M.sync_from_markdown(opts)
   state.notes = parsed.notes
   state.next_insight_id = next_ins_id
   state.next_note_id = next_note_id
+  if (parsed.last_analyzed_at or 0) > (state.meta.last_analyzed_at or 0) then
+    state.meta.last_analyzed_at = parsed.last_analyzed_at
+  end
   last_md_sig = sig
   dirty = true
 
@@ -2143,8 +2356,10 @@ function M.sync_from_markdown(opts)
   return true
 end
 
-function M.is_analyzing()
-  return analyzing == true
+M.is_analyzing = is_analyzing
+
+function M.is_panel_open()
+  return panel.win ~= nil and vim.api.nvim_win_is_valid(panel.win)
 end
 
 function M.open_insight_counts()
@@ -2251,7 +2466,7 @@ local function start_panel_watcher()
           panel_watch_timer = nil
           _G._inkstone_telemetry_fs_timer = nil
         end
-        if leaving or not is_active_env() then
+        if is_stale_gen() or leaving or not is_active_env() then
           return
         end
         if M.sync_from_markdown({ normalize = false }) and panel.win and vim.api.nvim_win_is_valid(panel.win) and refresh_panel then
@@ -2314,6 +2529,12 @@ local function build_diagnostic_prompt()
 
   local payload = {
     stats = state.stats,
+    runtime_config = {
+      l1_max_turns = math.max(1, tonumber(vim.g.inkstone_ai_max_turns) or 8),
+      chat_session_token_limit = math.max(4000, tonumber(vim.g.inkstone_ai_session_token_limit) or 100000),
+      ai_context_budget = tonumber(vim.g.inkstone_ai_context_budget) or 100000,
+      ai_org_max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000,
+    },
     recent_events = recent_evs,
     notes = open_notes,
     existing_insights = existing,
@@ -2325,6 +2546,7 @@ local function build_diagnostic_prompt()
     "You may use read-only file/search tools to inspect Inkstone's Lua source files to pinpoint root causes. Do NOT edit files, do NOT run mutating commands.",
     "Skip issues already marked review, done, or wontfix in existing_insights unless there is genuinely new evidence (such as a new followup comment).",
     "Do NOT create duplicate standalone insights for items already covered by open notes; if an insight covers one or more open notes, attach their IDs via \"related_note_ids\":[<note_id>,...].",
+    "Also evaluate stats.ai.l1_rotations, stats.ai.l1_turn_latency (latency & cache_read across turns), and stats.ai.chat_ctx_* (high/crit hits vs runtime_config.chat_session_token_limit). If real evidence warrants adjusting runtime_config.l1_max_turns or runtime_config.chat_session_token_limit, emit an actionable improvement insight recommending the new value.",
     "Return ONLY a JSON array (empty [] if nothing actionable). Each item schema:",
     '{"kind":"bug|improvement","priority":"P0|P1|P2","module":"<module name>","title":"<short Chinese title>","evidence":"<specific metric/event/note>","detail":"<concise Chinese root-cause analysis>","suggestion":"<actionable Chinese improvement plan>","related_note_ids":[1]}',
     "",
@@ -2369,6 +2591,71 @@ local function pick_default_model(available)
   return orch_neon or orch_any or hel_high or hel_any
 end
 
+function M._apply_analysis_result(err, full_text, opts)
+  opts = opts or {}
+  if is_stale_gen() then
+    local cur = package.loaded["inkstone.plugins.telemetry"]
+    if type(cur) == "table" and cur ~= M and type(cur._apply_analysis_result) == "function" then
+      return cur._apply_analysis_result(err, full_text, opts)
+    end
+    _G._inkstone_telemetry_analyzing = false
+    notify_statusline_review()
+    return
+  end
+  ensure_loaded()
+  set_analyzing(false)
+  stop_analyze_spinner()
+  panel.spinner_line_idx = nil
+  if refresh_panel then
+    refresh_panel()
+  end
+  if err then
+    -- Reset feedback_session so broken/expired ACP sessions are never reused.
+    feedback_session = { cwd = nil, sid = nil, turns = 0 }
+    if opts.manual then
+      safe_notify("Inkstone feedback analysis failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
+    end
+    if opts.on_done then
+      pcall(opts.on_done, err, nil)
+    end
+    return
+  end
+  local items, parsed_ok = M._parse_insights(full_text)
+  if not parsed_ok and vim.trim(full_text or "") ~= "" then
+    if opts.manual then
+      safe_notify("Inkstone feedback analysis returned unparseable output.", vim.log.levels.WARN)
+    end
+    if opts.on_done then
+      pcall(opts.on_done, "unparseable output", nil)
+    end
+    return
+  end
+  -- Re-sync FEEDBACK.md immediately before merging so confirmations/comments saved during analysis are never reverted.
+  if vim.fn.filereadable(feedback_path()) == 1 then
+    M.sync_from_markdown({ force = true, normalize = false })
+  end
+  local added, updated = merge_insights(items, {
+    open_note_ids_at_start = opts.open_note_ids_at_start,
+  })
+  state.meta.last_analyzed_at = math.max(state.meta.last_analyzed_at or 0, os.time())
+  state.meta.new_errors_since = 0
+  state.meta.new_frictions_since = 0
+  state.meta.new_notes_since = 0
+  state.meta.sessions_since = 0
+  M.flush()
+  local ok_exp, out_path = M.export_markdown()
+  if refresh_panel then
+    refresh_panel()
+  end
+  local msg = string.format("Inkstone feedback updated: +%d new, %d updated -> %s", added, updated, ok_exp and out_path or "(export failed)")
+  if opts.manual or (opts.auto and (added > 0 or updated > 0)) then
+    safe_notify(msg, vim.log.levels.INFO)
+  end
+  if opts.on_done then
+    pcall(opts.on_done, nil, { added = added, updated = updated, path = out_path })
+  end
+end
+
 function M.analyze(opts)
   opts = opts or {}
   ensure_loaded()
@@ -2376,7 +2663,7 @@ function M.analyze(opts)
   if vim.fn.filereadable(feedback_path()) == 1 then
     M.sync_from_markdown({ normalize = false })
   end
-  if analyzing then
+  if is_analyzing() then
     if opts.manual then
       safe_notify("Inkstone feedback analysis already running.", vim.log.levels.INFO)
     end
@@ -2402,6 +2689,13 @@ function M.analyze(opts)
     dirty = true
   end
 
+  local open_note_ids_at_start = {}
+  for _, n in ipairs(state.notes or {}) do
+    if n.status == "open" and n.id then
+      open_note_ids_at_start[n.id] = true
+    end
+  end
+
   set_analyzing(true)
   if refresh_panel then
     refresh_panel()
@@ -2414,86 +2708,87 @@ function M.analyze(opts)
   local cwd = inkstone_root()
   local prompt = build_diagnostic_prompt()
 
+  local apply_opts = {
+    manual = opts.manual,
+    auto = opts.auto,
+    on_done = opts.on_done,
+    open_note_ids_at_start = open_note_ids_at_start,
+  }
+
   local function finish(err, full_text)
-    set_analyzing(false)
-    stop_analyze_spinner()
-    panel.spinner_line_idx = nil
-    if refresh_panel then
-      refresh_panel()
-    end
-    if err then
-      if opts.manual then
-        safe_notify("Inkstone feedback analysis failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
+    local ai_mod = package.loaded["inkstone.plugins.ai"]
+    if type(ai_mod) == "table" then
+      if err then
+        if type(ai_mod.report_service_error) == "function" then
+          pcall(ai_mod.report_service_error, err)
+        end
+      elseif type(ai_mod.report_service_ok) == "function" then
+        pcall(ai_mod.report_service_ok)
       end
-      if opts.on_done then
-        pcall(opts.on_done, err, nil)
-      end
-      return
     end
-    local items, parsed_ok = M._parse_insights(full_text)
-    if not parsed_ok and vim.trim(full_text or "") ~= "" then
-      if opts.manual then
-        safe_notify("Inkstone feedback analysis returned unparseable output.", vim.log.levels.WARN)
-      end
-      if opts.on_done then
-        pcall(opts.on_done, "unparseable output", nil)
-      end
-      return
-    end
-    local added, updated = merge_insights(items)
-    state.meta.last_analyzed_at = os.time()
-    state.meta.new_errors_since = 0
-    state.meta.new_frictions_since = 0
-    state.meta.new_notes_since = 0
-    state.meta.sessions_since = 0
-    M.flush()
-    local ok_exp, out_path = M.export_markdown()
-    if refresh_panel then
-      refresh_panel()
-    end
-    local msg = string.format("Inkstone feedback updated: +%d new, %d updated -> %s", added, updated, ok_exp and out_path or "(export failed)")
-    if opts.manual or (opts.auto and (added > 0 or updated > 0)) then
-      safe_notify(msg, vim.log.levels.INFO)
-    end
-    if opts.on_done then
-      pcall(opts.on_done, nil, { added = added, updated = updated, path = out_path })
-    end
+    M._apply_analysis_result(err, full_text, apply_opts)
   end
 
-  local function send_prompt(sid)
+  local create_and_send
+
+  local function send_prompt(sid, allow_retry)
+    if is_stale_gen() then
+      _G._inkstone_telemetry_analyzing = false
+      notify_statusline_review()
+      return
+    end
+    feedback_session.turns = (feedback_session.turns or 0) + 1
     acp.set_session_policy(sid, { allow_read_tools = true })
     acp.prompt(sid, prompt, {
       on_done = function(perr, full_text)
         vim.schedule(function()
+          if perr and allow_retry and not is_stale_gen() then
+            feedback_session = { cwd = nil, sid = nil, turns = 0 }
+            create_and_send()
+            return
+          end
           finish(perr, full_text)
         end)
       end,
     })
   end
 
-  if feedback_session.sid and feedback_session.cwd == cwd and acp.status().state == "ready" then
-    send_prompt(feedback_session.sid)
+  create_and_send = function()
+    acp.new_session(cwd, function(serr, sid)
+      if serr then
+        vim.schedule(function()
+          finish(serr, nil)
+        end)
+        return
+      end
+      if is_stale_gen() then
+        _G._inkstone_telemetry_analyzing = false
+        notify_statusline_review()
+        return
+      end
+      feedback_session = { cwd = cwd, sid = sid, turns = 0 }
+      acp.set_session_policy(sid, { allow_read_tools = true })
+      local def_m = pick_default_model(acp.models().available)
+      if def_m and def_m ~= acp.session_model(sid) then
+        acp.set_model(sid, def_m, function()
+          send_prompt(sid, false)
+        end, { session_only = true })
+        return
+      end
+      send_prompt(sid, false)
+    end)
+  end
+
+  if feedback_session.sid
+    and feedback_session.cwd == cwd
+    and (feedback_session.turns or 0) < MAX_FEEDBACK_SESSION_TURNS
+    and acp.status().state == "ready"
+  then
+    send_prompt(feedback_session.sid, true)
     return
   end
 
-  acp.new_session(cwd, function(serr, sid)
-    if serr then
-      vim.schedule(function()
-        finish(serr, nil)
-      end)
-      return
-    end
-    feedback_session = { cwd = cwd, sid = sid }
-    acp.set_session_policy(sid, { allow_read_tools = true })
-    local def_m = pick_default_model(acp.models().available)
-    if def_m and def_m ~= acp.session_model(sid) then
-      acp.set_model(sid, def_m, function()
-        send_prompt(sid)
-      end, { session_only = true })
-      return
-    end
-    send_prompt(sid)
-  end)
+  create_and_send()
 end
 
 local function check_orphan_completion_doc()
@@ -2512,7 +2807,7 @@ local function check_orphan_completion_doc()
 end
 
 function M._trigger_idle_now()
-  if not is_active_env() then
+  if is_stale_gen() or not is_active_env() then
     return
   end
   check_orphan_completion_doc()
@@ -2533,7 +2828,7 @@ local function apply_panel_highlights(buf, hls)
 end
 
 function M.edit_note(note_id, new_text)
-  local clean = sanitize_text(new_text, 400)
+  local clean = sanitize_text(new_text, 1200, { keep_newlines = true })
   if clean == "" then
     return false
   end
@@ -2633,7 +2928,7 @@ end
 ---@param comment string
 ---@return boolean
 function M.add_followup(kind, id, comment)
-  local clean = sanitize_text(comment, 400)
+  local clean = sanitize_text(comment, 1200, { keep_newlines = true })
   if clean == "" then
     return false
   end
@@ -2692,7 +2987,7 @@ end
 ---@param new_comment string
 ---@return boolean
 function M.edit_followup(kind, id, new_comment)
-  local clean = sanitize_text(new_comment, 400)
+  local clean = sanitize_text(new_comment, 1200, { keep_newlines = true })
   if clean == "" then
     return false
   end
@@ -2786,9 +3081,10 @@ local function build_panel_content()
   end
 
   local function add_line(text)
+    local flat = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"):gsub("\n", " / ")
     local row0 = #lines
-    lines[#lines + 1] = text
-    return row0, text
+    lines[#lines + 1] = flat
+    return row0, flat
   end
 
   local r0 = add_line("Inkstone Feedback & Self-Diagnosis")
@@ -2909,7 +3205,7 @@ local function build_panel_content()
     hl_substr(r0, prog_line, string.format("(%d%% resolved)", pct), pct == 100 and "DiagnosticOk" or "DiagnosticInfo", ppos)
   end
 
-  if analyzing then
+  if is_analyzing() then
     -- `#15` / `#69`: Emit an empty placeholder line; spinner renders via extmark virt_text
     -- so ticks NEVER mutate buffer lines or bump changedtick!
     local sr = add_line("")
@@ -3363,7 +3659,7 @@ end
 
 panel_status_hints = function()
   local label = panel.show_archived and "Feedback [Archive]" or "Feedback"
-  if analyzing then
+  if is_analyzing() then
     local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
     label = "Feedback " .. frame .. " 分析中"
   end
@@ -3453,10 +3749,32 @@ local function show_preview_for_cursor(force, popts)
   local p_lines = {}
   local p_hls = {}
   local function add_p(text, hl_group, hl_len)
-    local r = #p_lines
-    p_lines[#p_lines + 1] = text
-    if hl_group then
-      p_hls[#p_hls + 1] = { r, 0, hl_len or -1, hl_group }
+    local raw_lines = vim.split(tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"), "\n", { plain = true })
+    for idx, ln in ipairs(raw_lines) do
+      local r = #p_lines
+      p_lines[#p_lines + 1] = ln
+      if hl_group then
+        p_hls[#p_hls + 1] = { r, 0, (idx == 1 and hl_len) or -1, hl_group }
+      end
+    end
+  end
+
+  local function add_multiline(prefix, text, hl_group, prefix_hl_len, cont_indent)
+    local raw_lines = vim.split(tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"), "\n", { plain = true })
+    local indent = cont_indent or "  "
+    for idx, ln in ipairs(raw_lines) do
+      local r = #p_lines
+      if idx == 1 then
+        p_lines[#p_lines + 1] = prefix .. ln
+        if hl_group then
+          p_hls[#p_hls + 1] = { r, 0, prefix_hl_len or #prefix, hl_group }
+        end
+      else
+        p_lines[#p_lines + 1] = indent .. ln
+        if hl_group and not prefix_hl_len then
+          p_hls[#p_hls + 1] = { r, 0, -1, hl_group }
+        end
+      end
     end
   end
 
@@ -3487,10 +3805,10 @@ local function show_preview_for_cursor(force, popts)
     for _, fu in ipairs(fus) do
       local fhl = fu.status == "done" and "InkstoneFeedbackMuted" or (fu.status == "review" and "DiagnosticInfo" or "WarningMsg")
       local fprefix = string.format("[%s] 追问 #F%d (%s):", format_time(fu.ts), fu.id, followup_status_cn(fu.status))
-      add_p(fprefix .. " " .. fu.text, fhl, #fprefix)
+      add_multiline(fprefix .. " ", fu.text, fhl, #fprefix, "  ")
       if (fu.resolution or "") ~= "" then
         local rprefix = string.format("  ↳ 处理 #F%d [%s]:", fu.id, format_time(fu.resolved_at or fu.ts))
-        add_p(rprefix .. " " .. fu.resolution, fu.status == "done" and "InkstoneFeedbackMuted" or "DiagnosticOk", #rprefix)
+        add_multiline(rprefix .. " ", fu.resolution, fu.status == "done" and "InkstoneFeedbackMuted" or "DiagnosticOk", #rprefix, "    ")
       end
     end
   elseif type(it.history) == "table" and #it.history > 0 then
@@ -3499,7 +3817,7 @@ local function show_preview_for_cursor(force, popts)
       local lbl = HISTORY_ROLE_LABELS[h.role] or "提出"
       local hhl = h.role == "fix" and "DiagnosticOk" or (h.role == "followup" and "WarningMsg" or "DiagnosticInfo")
       local prefix_txt = string.format("[%s] %s:", format_time(h.ts), lbl)
-      add_p(prefix_txt .. " " .. tostring(h.text or ""), hhl, #prefix_txt)
+      add_multiline(prefix_txt .. " ", tostring(h.text or ""), hhl, #prefix_txt, "  ")
     end
   else
     if has_res then
@@ -3599,7 +3917,7 @@ end
 
 local spinner_ns = vim.api.nvim_create_namespace("InkstoneTelemetrySpinner")
 update_analyze_spinner_line = function()
-  if not analyzing or not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
+  if not is_analyzing() or not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
     return
   end
   vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
@@ -3617,7 +3935,8 @@ update_analyze_spinner_line = function()
   pcall(vim.cmd, "redrawstatus")
 end
 
-refresh_panel = function()
+refresh_panel = function(opts)
+  opts = opts or {}
   if not panel.buf or not vim.api.nvim_buf_is_valid(panel.buf) then
     return
   end
@@ -3629,7 +3948,7 @@ refresh_panel = function()
   vim.bo[panel.buf].modifiable = false
   apply_panel_highlights(panel.buf, hls)
   vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
-  if analyzing and panel.spinner_line_idx ~= nil then
+  if is_analyzing() and panel.spinner_line_idx ~= nil then
     local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
     local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
     pcall(vim.api.nvim_buf_set_extmark, panel.buf, spinner_ns, panel.spinner_line_idx, 0, {
@@ -3643,7 +3962,23 @@ refresh_panel = function()
       title = " " .. panel_title() .. " ",
       title_pos = "center",
     })
-    pcall(vim.api.nvim_win_set_cursor, panel.win, { math.min(cur, #lines), 0 })
+    if opts.restore_view then
+      local saved = opts.restore_view
+      local total_lines = math.max(1, #lines)
+      local wh = vim.api.nvim_win_get_height(panel.win)
+      local lnum = math.max(1, math.min(total_lines, saved.lnum or 1))
+      local max_top = math.max(1, total_lines - wh + 1)
+      local topline = math.max(1, math.min(max_top, saved.topline or 1))
+      local ltext = lines[lnum] or ""
+      local col = math.max(0, math.min(#ltext, saved.col or 0))
+      pcall(vim.api.nvim_win_call, panel.win, function()
+        vim.fn.winrestview({ lnum = lnum, col = col, topline = topline })
+      end)
+    elseif opts.reset_cursor then
+      pcall(vim.api.nvim_win_set_cursor, panel.win, { 1, 0 })
+    else
+      pcall(vim.api.nvim_win_set_cursor, panel.win, { math.min(cur, #lines), 0 })
+    end
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     if ok_ui then
       ui.update_scrollbar(panel.win)
@@ -3735,6 +4070,7 @@ function M.open_panel()
     M.sync_from_markdown({ force = true })
   end
   close_preview()
+  panel.view_state = {}
   if panel.win and vim.api.nvim_win_is_valid(panel.win) then
     pcall(vim.api.nvim_win_close, panel.win, true)
   end
@@ -3759,6 +4095,7 @@ function M.open_panel()
   end
   apply_panel_highlights(buf, hls)
   start_panel_watcher()
+  notify_statusline_review()
 
   local wgrp = vim.api.nvim_create_augroup("InkstoneTelemetryPanelWatch", { clear = true })
   vim.api.nvim_create_autocmd({ "BufWipeout", "WinClosed" }, {
@@ -3769,6 +4106,7 @@ function M.open_panel()
         stop_panel_watcher()
       end
       close_preview(true)
+      vim.schedule(notify_statusline_review)
     end,
   })
   vim.api.nvim_create_autocmd("BufLeave", {
@@ -3810,16 +4148,19 @@ function M.open_panel()
     local opts_copy = vim.tbl_extend("force", input_opts, {
       row = inp_row,
       zindex = 140,
+      multiline = true,
       status_hints = {
         label = "Follow-up",
         insert = {
-          { "<C-b>/<C-f>", "移动" },
+          { "<M-CR>", "换行" },
+          { "<C-/>", "撤销" },
           { "<M-j>/<M-k>", "滚参考" },
           { "<CR>", "提交" },
           { "<Esc>", "取消" },
         },
         normal = {
           { "<M-j>/<M-k>", "滚参考" },
+          { "<C-/>", "撤销" },
           { "<CR>", "提交" },
           { "<Esc>", "取消" },
         },
@@ -3857,11 +4198,7 @@ function M.open_panel()
   end, o)
   -- `#88`: Use <C-n> for new note so lowercase `n` stays free for `/` search navigation.
   vim.keymap.set("n", "<C-n>", function()
-    vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 8, wrap = true }, function(text)
-      if text and vim.trim(text) ~= "" then
-        M.add_note(text)
-      end
-    end)
+    M.open_note_input()
   end, o)
   vim.keymap.set("n", "E", function()
     if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
@@ -3902,6 +4239,21 @@ function M.open_panel()
         width = 84,
         height = 8,
         wrap = true,
+        multiline = true,
+        status_hints = {
+          label = "Note Edit",
+          insert = {
+            { "<M-CR>", "换行" },
+            { "<C-/>", "撤销" },
+            { "<CR>", "保存" },
+            { "<Esc>", "取消" },
+          },
+          normal = {
+            { "<C-/>", "撤销" },
+            { "<CR>", "保存" },
+            { "<Esc>", "取消" },
+          },
+        },
       }, function(text)
         if text and vim.trim(text) ~= "" then
           M.edit_note(note_id, text)
@@ -3965,12 +4317,21 @@ function M.open_panel()
     end)
   end, o)
   local function toggle_archived()
-    panel.show_archived = not panel.show_archived
-    close_preview()
-    refresh_panel()
+    local cur_key = panel.show_archived and "archived" or "active"
     if panel.win and vim.api.nvim_win_is_valid(panel.win) then
-      pcall(vim.api.nvim_win_set_cursor, panel.win, { 1, 0 })
+      local saved = nil
+      pcall(vim.api.nvim_win_call, panel.win, function()
+        saved = vim.fn.winsaveview()
+      end)
+      if saved then
+        panel.view_state[cur_key] = saved
+      end
     end
+    panel.show_archived = not panel.show_archived
+    local next_key = panel.show_archived and "archived" or "active"
+    close_preview()
+    local saved_next = panel.view_state[next_key]
+    refresh_panel({ restore_view = saved_next, reset_cursor = saved_next == nil })
   end
   vim.keymap.set("n", "<Tab>", toggle_archived, o)
   vim.keymap.set("n", "K", function()
@@ -4080,32 +4441,47 @@ function M.clear(reset_all)
 end
 
 local function install_notify_hook()
-  if orig_notify then
-    return
+  if type(_G._inkstone_telemetry_orig_notify) ~= "function" then
+    if vim.notify ~= _G._inkstone_telemetry_notify_wrapper then
+      _G._inkstone_telemetry_orig_notify = vim.notify
+    end
   end
-  orig_notify = vim.notify
-  vim.notify = function(msg, level, opts)
-    local res = orig_notify(msg, level, opts)
-    if not in_notify_hook and is_active_env() then
-      local lv = tonumber(level) or vim.log.levels.INFO
-      if lv >= vim.log.levels.WARN then
-        local text = tostring(msg or "")
-        if not text:find("Inkstone feedback", 1, true)
-          and not text:find("Inkstone note", 1, true)
-          and not text:find("FEEDBACK.md", 1, true)
-          and not text:lower():find("^man%.lua: no manual entry for ")
-        then
-          in_notify_hook = true
-          if lv >= vim.log.levels.ERROR then
-            pcall(M.record_error, infer_module(text), text, { level = lv })
-          else
-            pcall(M.record_friction, "notify_warn", infer_module(text), text, { level = lv })
-          end
-          in_notify_hook = false
+  if type(_G._inkstone_telemetry_notify_wrapper) ~= "function" then
+    _G._inkstone_telemetry_notify_wrapper = function(msg, level, opts)
+      local base = _G._inkstone_telemetry_orig_notify
+      local res = type(base) == "function" and base(msg, level, opts) or nil
+      local handler = _G._inkstone_telemetry_notify_handler
+      if type(handler) == "function" and not _G._inkstone_telemetry_in_notify_hook then
+        handler(msg, level, opts)
+      end
+      return res
+    end
+  end
+  my_notify_handler = function(msg, level)
+    if is_stale_gen() or not is_active_env() then
+      return
+    end
+    local lv = tonumber(level) or vim.log.levels.INFO
+    if lv >= vim.log.levels.WARN then
+      local text = tostring(msg or "")
+      if not text:find("Inkstone feedback", 1, true)
+        and not text:find("Inkstone note", 1, true)
+        and not text:find("FEEDBACK.md", 1, true)
+        and not text:lower():find("^man%.lua: no manual entry for ")
+      then
+        _G._inkstone_telemetry_in_notify_hook = true
+        if lv >= vim.log.levels.ERROR then
+          pcall(M.record_error, infer_module(text), text, { level = lv })
+        else
+          pcall(M.record_friction, "notify_warn", infer_module(text), text, { level = lv })
         end
+        _G._inkstone_telemetry_in_notify_hook = false
       end
     end
-    return res
+  end
+  _G._inkstone_telemetry_notify_handler = my_notify_handler
+  if vim.notify ~= _G._inkstone_telemetry_notify_wrapper then
+    vim.notify = _G._inkstone_telemetry_notify_wrapper
   end
 end
 
@@ -4116,15 +4492,24 @@ local BENIGN_VIM_ERRMSG_CODES = {
   E37 = true,  -- No write since last change
   E42 = true,  -- No Errors
   E73 = true,  -- Tag stack empty
+  E348 = true, -- No string under cursor
+  E349 = true, -- No identifier under cursor
   E353 = true, -- Nothing in register
+  E380 = true, -- At bottom of quickfix stack
+  E381 = true, -- At top of quickfix stack
   E384 = true, -- Search hit TOP without match
   E385 = true, -- Search hit BOTTOM without match
   E426 = true, -- Tag not found
   E433 = true, -- No tags file
   E444 = true, -- Cannot close last window
+  E446 = true, -- No file name under cursor
+  E447 = true, -- Can't find file in path
   E486 = true, -- Pattern not found
+  E490 = true, -- No fold found
+  E553 = true, -- No more items
   E555 = true, -- At bottom of tag stack
   E556 = true, -- At top of tag stack
+  E776 = true, -- No location list
 }
 
 function M._is_benign_vim_errmsg(msg)
@@ -4388,11 +4773,29 @@ local function start_msg_poll_timer()
   local poll_ms = get_config().poll_ms
   msg_poll_timer = vim.uv.new_timer()
   msg_poll_timer:start(poll_ms, poll_ms, vim.schedule_wrap(function()
-    if not is_active_env() or vim.fn.pumvisible() ~= 0 then
+    if is_stale_gen() or not is_active_env() or vim.fn.pumvisible() ~= 0 then
       return
     end
     M.poll_runtime_errors()
   end))
+end
+
+_G._inkstone_telemetry_cleanup = function()
+  leaving = true
+  stop_idle_timer()
+  stop_msg_poll_timer()
+  stop_analyze_spinner()
+  stop_panel_watcher()
+  stop_preview_timer()
+  close_preview(true)
+  if panel.win and vim.api.nvim_win_is_valid(panel.win) then
+    pcall(vim.api.nvim_win_close, panel.win, true)
+  end
+  panel.win = nil
+  panel.buf = nil
+  if my_notify_handler and _G._inkstone_telemetry_notify_handler == my_notify_handler then
+    _G._inkstone_telemetry_notify_handler = nil
+  end
 end
 
 function M.setup()
@@ -4482,6 +4885,9 @@ function M.setup()
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      if is_stale_gen() then
+        return
+      end
       leaving = true
       stop_idle_timer()
       stop_panel_watcher()
@@ -4521,13 +4927,55 @@ function M.setup()
     if args.args ~= "" then
       M.add_note(args.args)
     else
-      vim.ui.input({ prompt = "Inkstone UX note: ", width = 84, height = 8, wrap = true }, function(text)
-        if text and vim.trim(text) ~= "" then
-          M.add_note(text)
-        end
-      end)
+      M.open_note_input()
     end
   end, { nargs = "?", desc = "Record a quick UX note for Inkstone improvement" })
+end
+
+function M.open_note_input()
+  local saved_draft = type(_G._inkstone_telemetry_note_draft) == "string" and _G._inkstone_telemetry_note_draft or ""
+  vim.ui.input({
+    prompt = saved_draft ~= "" and "Inkstone UX note (已恢复草稿): " or "Inkstone UX note: ",
+    default = saved_draft,
+    width = 84,
+    height = 8,
+    wrap = true,
+    multiline = true,
+    status_hints = {
+      label = "Note",
+      insert = {
+        { "<M-CR>", "换行" },
+        { "<C-/>", "撤销" },
+        { "<CR>", "提交" },
+        { "<Esc>", "存草稿退出" },
+      },
+      normal = {
+        { "<C-/>", "撤销" },
+        { "<CR>", "提交" },
+        { "<Esc>", "存草稿退出" },
+      },
+    },
+    on_cancel = function(draft)
+      if type(draft) == "string" and vim.trim(draft) ~= "" then
+        _G._inkstone_telemetry_note_draft = draft
+        pcall(vim.api.nvim_echo, { { "[Note] 已暂存草稿（下次打开 :InkstoneNote 自动恢复）", "Comment" } }, false, {})
+      else
+        _G._inkstone_telemetry_note_draft = ""
+      end
+    end,
+  }, function(text)
+    if text and vim.trim(text) ~= "" then
+      _G._inkstone_telemetry_note_draft = ""
+      M.add_note(text)
+    end
+  end)
+end
+
+M._note_draft = function(val)
+  if val ~= nil then
+    _G._inkstone_telemetry_note_draft = val
+  end
+  return _G._inkstone_telemetry_note_draft or ""
 end
 
 -- Expose internals for headless testing.
@@ -4557,6 +5005,12 @@ end
 M._set_analyzing_for_test = function(flag)
   set_analyzing(flag)
 end
+M._set_feedback_session_for_test = function(s)
+  feedback_session = s or { cwd = nil, sid = nil, turns = 0 }
+end
+M._get_feedback_session_for_test = function()
+  return feedback_session
+end
 M._parse_markdown_lines = parse_markdown_lines
 M._build_diagnostic_prompt = build_diagnostic_prompt
 M._merge_insights = merge_insights
@@ -4571,7 +5025,7 @@ M._reset_for_test = function()
   panel.show_archived = false
   panel.spinner_line_idx = nil
   set_analyzing(false)
-  feedback_session = { cwd = nil, sid = nil }
+  feedback_session = { cwd = nil, sid = nil, turns = 0 }
   last_error_sig = nil
   last_error_ts = 0
   last_v_errmsg = ""

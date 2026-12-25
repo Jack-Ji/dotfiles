@@ -70,6 +70,23 @@ local function is_modal_win(win)
   return false
 end
 
+M.is_modal_win = is_modal_win
+
+--- Return true when at least one active modal float is currently on the stack.
+---@return boolean
+function M.has_active_modal()
+  for _, entry in ipairs(modal_stack) do
+    if entry.wins then
+      for w in pairs(entry.wins) do
+        if vim.api.nvim_win_is_valid(w) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
 --- Suppress Search/CurSearch/IncSearch on background windows while a modal float
 --- is open, and restore the original `/` register & hlsearch state on close (`#99`).
 local function begin_search_isolation()
@@ -737,54 +754,91 @@ function M._scrollbar_for(win)
   return nil
 end
 
---- Shield an interactive floating window buffer in Normal mode so stray keys
---- never escape to the editing buffer or trigger global leader/LSP/edit commands.
+--- Shield an interactive floating window buffer in Normal/Visual/Select modes so
+--- stray keys never escape to the editing buffer or trigger global leader/LSP/picker commands (#57).
 ---@param buf integer
----@param opts table|nil  { mode = "readonly" | "strict", on_fallback = function|nil }
+---@param opts table|nil  { mode = "readonly" | "strict", on_fallback = function|nil, allow = table<string,boolean>|nil }
 function M.lock_float_keys(buf, opts)
   opts = opts or {}
   local mode = opts.mode or "readonly"
   local fallback = opts.on_fallback or "<Nop>"
+  local allow = opts.allow
   local map_opts = { buffer = buf, silent = true, nowait = true }
 
-  local function block(lhs)
-    vim.keymap.set("n", lhs, fallback, map_opts)
+  local function block(lhs, modes)
+    if allow and allow[lhs] then
+      return
+    end
+    vim.keymap.set(modes or "n", lhs, fallback, map_opts)
+  end
+
+  local shared_nav_and_global_blocks = {
+    "<Space>", "<BS>", "<Del>", "<Insert>",
+    "<C-w>", "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-o>", "<C-i>", "<C-t>", "<C-^>",
+    "<C-a>", "<C-x>", "<C-r>", "<C-n>", "<C-p>", "<C-S-p>", "<C-S-P>",
+    "<A-Up>", "<A-Down>", "<A-Left>", "<A-Right>",
+    "<M-Up>", "<M-Down>", "<M-Left>", "<M-Right>",
+  }
+
+  local visual_global_blocks = {
+    "<Space>", "<Insert>",
+    "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-w>",
+    "<C-p>", "<C-S-p>", "<C-S-P>",
+    "<A-Up>", "<A-Down>", "<A-Left>", "<A-Right>",
+    "<M-Up>", "<M-Down>", "<M-Left>", "<M-Right>",
+  }
+
+  -- Block unmapped Alt+letter/digit chords in all modes so Neovim never splits
+  -- terminal ESC+key into <Esc> (closing the popup) + stray command (#130).
+  local alt_modes = { "n", "v", "x", "s", "i" }
+  for c = string.byte("a"), string.byte("z") do
+    local ch = string.char(c)
+    block("<M-" .. ch .. ">", alt_modes)
+    block("<M-" .. ch:upper() .. ">", alt_modes)
+  end
+  for c = string.byte("0"), string.byte("9") do
+    block("<M-" .. string.char(c) .. ">", alt_modes)
   end
 
   if mode == "strict" then
     for code = 33, 126 do
       local ch = string.char(code)
       if ch == "<" then
-        block("<lt>")
+        block("<lt>", { "n", "v", "x", "s" })
       elseif ch == "|" then
-        block("<Bar>")
+        block("<Bar>", { "n", "v", "x", "s" })
       else
-        block(ch)
+        block(ch, { "n", "v", "x", "s" })
       end
     end
+    for _, key in ipairs(shared_nav_and_global_blocks) do
+      block(key, { "n", "v", "x", "s" })
+    end
     for _, key in ipairs({
-      "<Space>", "<Tab>", "<S-Tab>", "<BS>", "<Del>", "<CR>",
-      "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-w>", "<C-o>", "<C-i>", "<C-t>", "<C-^>",
-      "<C-a>", "<C-x>", "<C-r>", "<C-d>", "<C-u>", "<C-f>", "<C-b>", "<C-e>", "<C-y>",
-      "<C-v>", "<C-n>", "<C-p>", "<C-g>",
+      "<Tab>", "<S-Tab>", "<CR>",
+      "<C-d>", "<C-u>", "<C-f>", "<C-b>", "<C-e>", "<C-y>",
+      "<C-v>", "<C-g>",
     }) do
-      block(key)
+      block(key, { "n", "v", "x", "s" })
     end
     return
   end
 
   -- Readonly mode: preserve j/k/h/l/g/G/0/$/^/w/b/e/?/n/N/y/v/V/<C-d/u/f/b/e/y>
-  -- while blocking window-escape, leader/LSP leaks, and buffer-mutating keys.
+  -- while blocking window-escape, picker/leader/LSP leaks, and buffer-mutating keys.
+  for _, key in ipairs(shared_nav_and_global_blocks) do
+    block(key, "n")
+  end
   for _, key in ipairs({
-    "<Space>", "<BS>", "<Del>",
-    "<C-w>", "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-o>", "<C-i>", "<C-t>", "<C-^>",
-    "<C-a>", "<C-x>", "<C-r>",
     "K", "[", "]", "gd", "gD", "gy", "gi", "gr",
     "i", "I", "a", "A", "o", "O", "s", "S", "c", "C",
     "d", "D", "x", "X", "r", "R", "p", "P", "u", "U",
     "J", "~", ".", "=", "<lt>", ">", "&", "@", "Q", "Z", ":",
   }) do
-    block(key)
+    block(key, "n")
+  end
+  for _, key in ipairs(visual_global_blocks) do
+    block(key, { "v", "x", "s" })
   end
 end
 
@@ -1157,6 +1211,106 @@ function M.attach_readline(buf, opts)
     return line, ccol, total, min_char, row
   end
 
+  -- Lightweight buffer-local undo snapshot stack for <C-/> / <C-_> (#48).
+  local rl_undo_stack = {}
+  local rl_restoring = false
+  local MAX_RL_UNDO = 100
+
+  local function capture_rl_snap()
+    if not vim.api.nvim_buf_is_valid(buf) then
+      return nil
+    end
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local cur = { 1, min_col }
+    local win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+      cur = vim.api.nvim_win_get_cursor(win)
+    end
+    return { lines = lines, cursor = { cur[1], cur[2] } }
+  end
+
+  local function snaps_equal(a, b)
+    if not a or not b or #a.lines ~= #b.lines then
+      return false
+    end
+    for i = 1, #a.lines do
+      if a.lines[i] ~= b.lines[i] then
+        return false
+      end
+    end
+    return true
+  end
+
+  local function push_rl_snap(snap)
+    if not snap then
+      return
+    end
+    local top = rl_undo_stack[#rl_undo_stack]
+    if top and snaps_equal(top, snap) then
+      return
+    end
+    rl_undo_stack[#rl_undo_stack + 1] = snap
+    if #rl_undo_stack > MAX_RL_UNDO then
+      table.remove(rl_undo_stack, 1)
+    end
+  end
+
+  local rl_last_snap = capture_rl_snap()
+  local rl_last_edit_kind = nil
+
+  local function classify_rl_edit(prev, cur)
+    if not prev or not cur then
+      return "other"
+    end
+    local pl = prev.lines[prev.cursor[1]] or ""
+    local cl = cur.lines[cur.cursor[1]] or ""
+    if #cur.lines ~= #prev.lines then
+      return "newline"
+    end
+    local diff = #cl - #pl
+    if diff == 1 then
+      local ch = cl:sub(cur.cursor[2], cur.cursor[2])
+      if ch:match("%s") then
+        return "space"
+      end
+      return "insert"
+    elseif diff > 1 then
+      return "paste"
+    elseif diff < 0 then
+      return "delete"
+    end
+    return "other"
+  end
+
+  local rl_augroup = vim.api.nvim_create_augroup("InkstoneReadlineUndo_" .. tostring(buf), { clear = true })
+  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    group = rl_augroup,
+    buffer = buf,
+    callback = function()
+      if rl_restoring then
+        return
+      end
+      local cur = capture_rl_snap()
+      if not cur or snaps_equal(rl_last_snap, cur) then
+        return
+      end
+      local kind = classify_rl_edit(rl_last_snap, cur)
+      if not rl_last_edit_kind or kind ~= rl_last_edit_kind or kind == "space" or kind == "paste" or kind == "newline" then
+        push_rl_snap(rl_last_snap)
+      end
+      rl_last_edit_kind = kind
+      rl_last_snap = cur
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = rl_augroup,
+    buffer = buf,
+    once = true,
+    callback = function()
+      pcall(vim.api.nvim_del_augroup_by_id, rl_augroup)
+    end,
+  })
+
   local on_change = opts.on_change
 
   local function apply_state(old_line, new_line, new_char, row)
@@ -1167,12 +1321,46 @@ function M.attach_readline(buf, opts)
     local clamped = math.max(min_char, math.min(total, new_char))
     local changed = new_line ~= old_line
     if changed then
+      push_rl_snap(capture_rl_snap())
+      rl_restoring = true
       vim.api.nvim_buf_set_lines(buf, row - 1, row, false, { new_line })
+      rl_restoring = false
+      rl_last_edit_kind = "readline"
     end
     local new_byte = rl_char_to_byte(new_line, clamped)
     pcall(vim.api.nvim_win_set_cursor, 0, { row, new_byte })
-    if changed and type(on_change) == "function" then
-      pcall(on_change, new_line)
+    if changed then
+      rl_last_snap = capture_rl_snap()
+      if type(on_change) == "function" then
+        pcall(on_change, new_line)
+      end
+    end
+  end
+
+  local function undo_readline()
+    if not vim.api.nvim_buf_is_valid(buf) then
+      return
+    end
+    local cur = capture_rl_snap()
+    local target = table.remove(rl_undo_stack)
+    while target and snaps_equal(target, cur) do
+      target = table.remove(rl_undo_stack)
+    end
+    if not target then
+      return
+    end
+    rl_restoring = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, target.lines)
+    rl_restoring = false
+    local row = math.max(1, math.min(#target.lines, target.cursor[1] or 1))
+    local line = target.lines[row] or ""
+    local eff_min = (row == 1) and min_col or 0
+    local col = math.max(math.min(eff_min, #line), math.min(#line, target.cursor[2] or 0))
+    pcall(vim.api.nvim_win_set_cursor, 0, { row, col })
+    rl_last_snap = capture_rl_snap()
+    rl_last_edit_kind = nil
+    if type(on_change) == "function" then
+      pcall(on_change, target.lines[1] or "")
     end
   end
 
@@ -1265,6 +1453,20 @@ function M.attach_readline(buf, opts)
   local function delete_prev_char()
     local line, ccol, total, min_char, row = read_state()
     if ccol <= min_char then
+      if row > 1 then
+        local prev = vim.api.nvim_buf_get_lines(buf, row - 2, row - 1, false)[1] or ""
+        local joined = prev .. line
+        push_rl_snap(capture_rl_snap())
+        rl_restoring = true
+        vim.api.nvim_buf_set_lines(buf, row - 2, row, false, { joined })
+        rl_restoring = false
+        rl_last_edit_kind = "readline"
+        pcall(vim.api.nvim_win_set_cursor, 0, { row - 1, #prev })
+        rl_last_snap = capture_rl_snap()
+        if type(on_change) == "function" then
+          pcall(on_change, joined)
+        end
+      end
       return
     end
     local new_line = slice(line, 0, ccol - 1) .. slice(line, ccol, total - ccol)
@@ -1273,6 +1475,21 @@ function M.attach_readline(buf, opts)
   local function delete_next_char()
     local line, ccol, total, _, row = read_state()
     if ccol >= total then
+      local lcount = vim.api.nvim_buf_line_count(buf)
+      if row < lcount then
+        local nxt = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+        local joined = line .. nxt
+        push_rl_snap(capture_rl_snap())
+        rl_restoring = true
+        vim.api.nvim_buf_set_lines(buf, row - 1, row + 1, false, { joined })
+        rl_restoring = false
+        rl_last_edit_kind = "readline"
+        pcall(vim.api.nvim_win_set_cursor, 0, { row, #line })
+        rl_last_snap = capture_rl_snap()
+        if type(on_change) == "function" then
+          pcall(on_change, joined)
+        end
+      end
       return
     end
     local new_line = slice(line, 0, ccol) .. slice(line, ccol + 1, total - ccol - 1)
@@ -1307,8 +1524,41 @@ function M.attach_readline(buf, opts)
     kill_range(min_char, ccol, min_char)
   end
   local function kill_to_eol()
-    local _, ccol, total = read_state()
-    kill_range(ccol, total, ccol)
+    local line, ccol, total, _, row = read_state()
+    if ccol < total then
+      kill_range(ccol, total, ccol)
+      return
+    end
+    -- At EOL (including empty lines), join next line or remove trailing empty last line (#48 #F3 / #126 #F2).
+    local lcount = vim.api.nvim_buf_line_count(buf)
+    if row < lcount then
+      local nxt = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+      local joined = line .. nxt
+      readline_kill_ring = "\n"
+      push_rl_snap(capture_rl_snap())
+      rl_restoring = true
+      vim.api.nvim_buf_set_lines(buf, row - 1, row + 1, false, { joined })
+      rl_restoring = false
+      rl_last_edit_kind = "readline"
+      pcall(vim.api.nvim_win_set_cursor, 0, { row, #line })
+      rl_last_snap = capture_rl_snap()
+      if type(on_change) == "function" then
+        pcall(on_change, joined)
+      end
+    elseif row > 1 and line == "" then
+      local prev = vim.api.nvim_buf_get_lines(buf, row - 2, row - 1, false)[1] or ""
+      readline_kill_ring = "\n"
+      push_rl_snap(capture_rl_snap())
+      rl_restoring = true
+      vim.api.nvim_buf_set_lines(buf, row - 1, row, false, {})
+      rl_restoring = false
+      rl_last_edit_kind = "readline"
+      pcall(vim.api.nvim_win_set_cursor, 0, { row - 1, #prev })
+      rl_last_snap = capture_rl_snap()
+      if type(on_change) == "function" then
+        pcall(on_change, prev)
+      end
+    end
   end
   local function yank()
     if readline_kill_ring == "" then
@@ -1368,6 +1618,12 @@ function M.attach_readline(buf, opts)
   bind("<C-y>", yank)
   bind("<C-t>", transpose)
   bind("<C-l>", clear_line)
+  -- Undo via <C-/> / <C-_> in both Insert and Normal modes (blocks Neovim reverse-input, #48).
+  for _, ukey in ipairs({ "<C-/>", "<C-_>" }) do
+    if not skip[ukey] then
+      vim.keymap.set({ "i", "n" }, ukey, undo_readline, { buffer = buf, silent = true, nowait = true })
+    end
+  end
 end
 
 local function install_ui_input()
@@ -1376,11 +1632,21 @@ local function install_ui_input()
     local prompt = vim.trim((opts.prompt or "Input"):gsub("\n", " "):gsub(":%s*$", ""))
     local default = opts.default or ""
     local want_height = math.max(1, tonumber(opts.height) or 1)
-    local want_wrap = opts.wrap == true or want_height > 1
-    local auto_w = math.max(40, vim.fn.strdisplaywidth(prompt) + vim.fn.strdisplaywidth(default) + 14)
+    local want_multiline = opts.multiline == true
+    local want_wrap = opts.wrap == true or want_height > 1 or want_multiline
+    local auto_w = math.max(40, vim.fn.strdisplaywidth(prompt) + vim.fn.strdisplaywidth(default:match("^[^\n]*") or default) + 14)
     local req_w = tonumber(opts.width) or (want_wrap and 84 or auto_w)
     local width = math.min(req_w, math.max(30, vim.o.columns - 8))
     local buf = vim.api.nvim_create_buf(false, true)
+    local function extract_text()
+      local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      if want_multiline then
+        while #raw_lines > 0 and vim.trim(raw_lines[1]) == "" do table.remove(raw_lines, 1) end
+        while #raw_lines > 0 and vim.trim(raw_lines[#raw_lines]) == "" do table.remove(raw_lines) end
+        return table.concat(raw_lines, "\n")
+      end
+      return want_wrap and vim.trim(table.concat(raw_lines, " ")) or (raw_lines[1] or "")
+    end
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].bufhidden = "wipe"
     if opts.status_hints ~= nil then
@@ -1414,19 +1680,25 @@ local function install_ui_input()
     local function finish(value)
       if finished then return end
       finished = true
+      local draft_text = (value == nil and vim.api.nvim_buf_is_valid(buf)) and extract_text() or nil
       M.pop_modal(modal_id)
       if vim.api.nvim_win_is_valid(win) then
         vim.api.nvim_win_close(win, true)
       end
       pcall(vim.cmd.stopinsert)
       vim.schedule(function()
+        if value == nil and type(opts.on_cancel) == "function" then
+          pcall(opts.on_cancel, draft_text or "")
+        end
         on_confirm(value)
       end)
     end
 
     if default ~= "" then
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { default })
-      pcall(vim.api.nvim_win_set_cursor, win, { 1, #default })
+      local init_lines = want_multiline and vim.split(default:gsub("\r\n", "\n"), "\n", { plain = true }) or { default }
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, init_lines)
+      local last_l = init_lines[#init_lines] or ""
+      pcall(vim.api.nvim_win_set_cursor, win, { #init_lines, #last_l })
     end
 
     M.lock_float_keys(buf, { mode = "strict" })
@@ -1501,6 +1773,19 @@ local function install_ui_input()
     end
     vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
     vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
+    if want_multiline then
+      local function insert_newline()
+        local pos = vim.api.nvim_win_get_cursor(win)
+        local row_i, col_i = pos[1], pos[2]
+        local cur = vim.api.nvim_buf_get_lines(buf, row_i - 1, row_i, false)[1] or ""
+        local before = cur:sub(1, col_i)
+        local after = cur:sub(col_i + 1)
+        vim.api.nvim_buf_set_lines(buf, row_i - 1, row_i, false, { before, after })
+        pcall(vim.api.nvim_win_set_cursor, win, { row_i + 1, 0 })
+      end
+      vim.keymap.set("i", "<M-CR>", insert_newline, o)
+      vim.keymap.set("i", "<A-CR>", insert_newline, o)
+    end
     vim.keymap.set({ "i", "n" }, "<CR>", function()
       if vim.fn.pumvisible() == 1 then
         local ci = vim.fn.complete_info({ "selected" })
@@ -1509,9 +1794,7 @@ local function install_ui_input()
           return
         end
       end
-      local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-      local text = want_wrap and vim.trim(table.concat(raw_lines, " ")) or (raw_lines[1] or "")
-      finish(text)
+      finish(extract_text())
     end, o)
     vim.keymap.set({ "i", "n" }, "<Esc>", function()
       finish(nil)
@@ -1526,8 +1809,12 @@ local function install_ui_input()
       callback = function()
         if not finished then
           finished = true
+          local draft_text = vim.api.nvim_buf_is_valid(buf) and extract_text() or ""
           M.pop_modal(modal_id)
           vim.schedule(function()
+            if type(opts.on_cancel) == "function" then
+              pcall(opts.on_cancel, draft_text)
+            end
             on_confirm(nil)
           end)
         else
@@ -1538,6 +1825,14 @@ local function install_ui_input()
 
     if #vim.api.nvim_list_uis() > 0 then
       vim.cmd.startinsert({ bang = true })
+      -- Guard against delayed stopinsert() from Command Palette / Ex closing (#61).
+      vim.schedule(function()
+        if not finished and vim.api.nvim_win_is_valid(win) and vim.api.nvim_get_current_win() == win then
+          if vim.fn.mode(1):sub(1, 1) ~= "i" then
+            pcall(vim.cmd.startinsert, { bang = true })
+          end
+        end
+      end)
     end
   end
 end
@@ -1628,6 +1923,7 @@ function M.confirm(prompt, opts, on_decision)
     end
   end
 
+  M.lock_float_keys(buf, { mode = "strict" })
   local o = { buf = buf, silent = true, nowait = true }
   local function move_row(delta)
     if not vim.api.nvim_win_is_valid(win) then return end
@@ -1799,7 +2095,7 @@ local function keymap_sections()
         { "<leader>am", "Switch model (Helium)" },
         { "<leader>at / ax", "Toggle auto / clear diag" },
         { "<leader>as", "ACP status, tokens, quota" },
-        { note = "  :AI [status|clear|cancel|restart|model|chat|context|review|diff]" },
+        { note = "  :AI [status|clear|cancel|restart|model|chat|review|diff]" },
         { note = "  :InkstoneFeedback :InkstoneNote :InkstoneDev :InkstoneReload" },
       },
     },
@@ -1830,9 +2126,9 @@ local function keymap_sections()
       rows = {
         { "<leader>na / nc", "Agenda / quick capture" },
         { "<leader>nj / n?", "Today journal / Org help" },
-        { "<leader>ns / nw", "Git sync / AI weekly report" },
+        { "<leader>nS / nw", "Git sync / AI weekly report" },
         { "<leader>no", "Clock out (global)" },
-        { note = "  md: za/zA/<Right> fold · tbl <Tab> · <M-h/l/j/k> · gd · ni/nt/np/nd/nU" },
+        { note = "  md: za/zA/<Right> fold · tbl <Tab> · <M-h/l/j/k> · gd · ni/nt/np/nd/ns/nU" },
       },
     },
   }
@@ -2086,6 +2382,8 @@ function M.show_keymaps_help(opts)
   opts = opts or {}
   local initial_tab = opts.tab == "commands" and "commands" or "keymaps"
   local cur_tab = initial_tab
+  local view_state = {}
+  local has_rendered = false
 
   local function build_tab(tab)
     local max_w = math.max(40, vim.o.columns - 6)
@@ -2109,7 +2407,17 @@ function M.show_keymaps_help(opts)
     if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
       return
     end
+    if has_rendered then
+      local saved_cur = nil
+      pcall(vim.api.nvim_win_call, win, function()
+        saved_cur = vim.fn.winsaveview()
+      end)
+      if saved_cur then
+        view_state[cur_tab] = saved_cur
+      end
+    end
     cur_tab = tab
+    has_rendered = true
     local built = build_tab(tab)
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, built.lines)
@@ -2134,7 +2442,20 @@ function M.show_keymaps_help(opts)
       title = title,
       title_pos = "center",
     })
-    pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+    local saved = view_state[tab]
+    if saved then
+      local total_lines = math.max(1, #built.lines)
+      local lnum = math.max(1, math.min(total_lines, saved.lnum or 1))
+      local max_top = math.max(1, total_lines - height + 1)
+      local topline = math.max(1, math.min(max_top, saved.topline or 1))
+      local line = built.lines[lnum] or ""
+      local col = math.max(0, math.min(#line, saved.col or 0))
+      pcall(vim.api.nvim_win_call, win, function()
+        vim.fn.winrestview({ lnum = lnum, col = col, topline = topline })
+      end)
+    else
+      pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+    end
 
     vim.b[buf].inkstone_status_hints = tab == "commands"
       and {
@@ -2178,6 +2499,147 @@ end
 
 function M.show_commands_help()
   M.show_keymaps_help({ tab = "commands" })
+end
+
+_G._inkstone_sidebar_layouts = _G._inkstone_sidebar_layouts or {}
+local sidebar_layouts = _G._inkstone_sidebar_layouts
+
+local function tab_normal_wins()
+  local wins = {}
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_config(w).relative == "" then
+      wins[#wins + 1] = w
+    end
+  end
+  return wins
+end
+
+local SIDEBAR_FTS = {
+  inkstone_agent_term = true,
+  inkstone_explorer = true,
+  inkstone_outline = true,
+}
+
+function M.snapshot_fixed_widths(exclude_win)
+  local snap = {}
+  for _, w in ipairs(tab_normal_wins()) do
+    if w ~= exclude_win then
+      local ft = vim.bo[vim.api.nvim_win_get_buf(w)].filetype
+      if vim.wo[w].winfixwidth or (SIDEBAR_FTS[ft] and vim.api.nvim_win_get_width(w) < vim.o.columns) then
+        snap[w] = vim.api.nvim_win_get_width(w)
+      end
+    end
+  end
+  return snap
+end
+
+function M.restore_fixed_widths(targets)
+  if type(targets) ~= "table" or next(targets) == nil then
+    return
+  end
+  local wins = tab_normal_wins()
+  local flex_min_col = nil
+  for _, w in ipairs(wins) do
+    local ft = vim.bo[vim.api.nvim_win_get_buf(w)].filetype
+    if not vim.wo[w].winfixwidth and not targets[w] and not SIDEBAR_FTS[ft] then
+      local col = vim.api.nvim_win_get_position(w)[2]
+      if not flex_min_col or col < flex_min_col then
+        flex_min_col = col
+      end
+    end
+  end
+  if not flex_min_col then
+    return
+  end
+  local left_wins, right_wins = {}, {}
+  local total_fixed = 0
+  for w, target in pairs(targets) do
+    if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_config(w).relative == "" then
+      local col = vim.api.nvim_win_get_position(w)[2]
+      local item = { win = w, col = col, target = target }
+      total_fixed = total_fixed + target + 1
+      if col < flex_min_col then
+        left_wins[#left_wins + 1] = item
+      else
+        right_wins[#right_wins + 1] = item
+      end
+    end
+  end
+  if total_fixed > vim.o.columns - 12 then
+    return
+  end
+  table.sort(left_wins, function(a, b) return a.col < b.col end)
+  table.sort(right_wins, function(a, b) return a.col > b.col end)
+  for _, item in ipairs(right_wins) do
+    if vim.api.nvim_win_is_valid(item.win) and vim.api.nvim_win_get_width(item.win) ~= item.target then
+      pcall(vim.api.nvim_win_resize, item.win, item.target, -1, { anchor = "right" })
+    end
+  end
+  for _, item in ipairs(left_wins) do
+    if vim.api.nvim_win_is_valid(item.win) and vim.api.nvim_win_get_width(item.win) ~= item.target then
+      pcall(vim.api.nvim_win_resize, item.win, item.target, -1, { anchor = "left" })
+    end
+  end
+end
+
+local function compute_close_targets(closed_win, entry)
+  local cur_snap = M.snapshot_fixed_widths(closed_win)
+  local targets = {}
+  for w, cur_w in pairs(cur_snap) do
+    if entry
+      and entry.pre_open and entry.pre_open[w]
+      and entry.after_open and entry.after_open[w]
+      and cur_w == entry.after_open[w]
+    then
+      targets[w] = entry.pre_open[w]
+    else
+      targets[w] = cur_w
+    end
+  end
+  return targets
+end
+
+function M.register_sidebar_win(win, pre_open_snap, desired_width)
+  for k in pairs(sidebar_layouts) do
+    if not vim.api.nvim_win_is_valid(k) then
+      sidebar_layouts[k] = nil
+    end
+  end
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  local open_targets = {}
+  local sum, count = 0, 0
+  for w, width in pairs(pre_open_snap or {}) do
+    if w ~= win and vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_config(w).relative == "" then
+      open_targets[w] = width
+      sum = sum + width
+      count = count + 1
+    end
+  end
+  if desired_width and desired_width > 0 then
+    open_targets[win] = desired_width
+    sum = sum + desired_width
+    count = count + 1
+  end
+  if sum + count <= vim.o.columns - math.max(16, vim.o.winwidth) then
+    M.restore_fixed_widths(open_targets)
+  end
+  sidebar_layouts[win] = {
+    pre_open = vim.deepcopy(pre_open_snap or {}),
+    after_open = M.snapshot_fixed_widths(win),
+  }
+end
+
+function M.close_sidebar_win(win)
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  local entry = sidebar_layouts[win]
+  sidebar_layouts[win] = nil
+  local targets = compute_close_targets(win, entry)
+  pcall(vim.api.nvim_win_close, win, true)
+  M.restore_fixed_widths(targets)
 end
 
 function M.setup()
@@ -2306,6 +2768,23 @@ function M.setup()
         modal_bounce_pending = true
         vim.schedule(bounce_to_modal)
       end
+    end,
+  })
+
+  local sgrp = vim.api.nvim_create_augroup("InkstoneSidebarLayout", { clear = true })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = sgrp,
+    callback = function(ev)
+      local closed = tonumber(ev.match)
+      local entry = closed and sidebar_layouts[closed]
+      if not entry then
+        return
+      end
+      sidebar_layouts[closed] = nil
+      local targets = compute_close_targets(closed, entry)
+      vim.schedule(function()
+        M.restore_fixed_widths(targets)
+      end)
     end,
   })
 

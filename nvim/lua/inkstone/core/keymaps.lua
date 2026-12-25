@@ -188,9 +188,19 @@ map("v", ">", ">gv", { desc = "Indent right and keep selection" })
 map("n", "J", "mzJ`z", { desc = "Join lines keeping cursor position" })
 map("n", "n", "nzzzv", { desc = "Next search result centered" })
 map("n", "N", "Nzzzv", { desc = "Previous search result centered" })
-map("n", "<C-o>", "<C-o>zz", { desc = "Jump back and center" })
-map("n", "<C-i>", "<C-i>zz", { desc = "Jump forward and center" })
-map("n", "<C-t>", "<C-t>zz", { desc = "Pop tag stack and center" })
+-- Jump navigation: pure Lua callback avoids compound <Cmd> E1255 errors (#64),
+-- prefixing count1 prevents Ex from stripping <C-i> ASCII 9 whitespace (#125),
+-- and skipping `zz` in terminal buffers keeps full-screen :InkstoneDev bottom-anchored (#54).
+local function jump_and_center(key)
+  local term = vim.api.nvim_replace_termcodes(key, true, false, true)
+  pcall(vim.cmd.normal, { args = { tostring(vim.v.count1) .. term }, bang = true })
+  if vim.bo.buftype ~= "terminal" then
+    pcall(vim.cmd.normal, { args = { "zz" }, bang = true })
+  end
+end
+map("n", "<C-o>", function() jump_and_center("<C-o>") end, { silent = true, desc = "Jump back and center (skip terminal)" })
+map("n", "<C-i>", function() jump_and_center("<C-i>") end, { silent = true, desc = "Jump forward and center (skip terminal)" })
+map("n", "<C-t>", function() jump_and_center("<C-t>") end, { silent = true, desc = "Pop tag stack and center (skip terminal)" })
 
 -- Swallow unmatched rapid <leader> (<Space>) chords so typos never fall through
 -- into destructive Normal/Insert commands (valid mappings still match natively).
@@ -200,7 +210,10 @@ local VALID_LEADER_PREFIXES = {
 }
 
 local UNMATCHED_LEADER_HINTS = {
-  ["<Space>ng"] = "<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>ns Org同步 / <leader>gg Git状态",
+  ["<Space>ng"] = "<leader>fn 搜笔记 / <leader>fg 全文搜索 / <leader>nS Org同步 / <leader>gg Git状态",
+  ["<Space>ns"] = "<leader>ns 仅在 Markdown/Org 文档内设置 @sched（全局同步请用 <leader>nS）",
+  ["<Space>nr"] = "<leader>nw 生成 AI 周报 (:Org report)",
+  ["<Space>ad"] = "<leader>aD 审查 Git Diff / <leader>d 查看行诊断",
   ["<Space>n|"] = "表格内直接按 <Tab> 格式化并跳格",
   ["<Space>ag"] = ":InkstoneDev 打开开发抽屉 / <leader>ac AI对话 / <leader>gg Git状态",
   ["<Space>ao"] = "<leader>al AI建议列表 / <leader>o 符号大纲",
@@ -218,6 +231,25 @@ function M._leader_hint(chord)
   local exact = UNMATCHED_LEADER_HINTS[chord]
   if exact then
     return exact
+  end
+  -- Dynamic case-flip fallback for mistyped uppercase/lowercase leader chords (#63).
+  local suffix = chord:match("^<Space>(.+)$")
+  if suffix and #suffix >= 1 then
+    local last = suffix:sub(-1)
+    if last:match("%a") then
+      local flipped_last = last == last:lower() and last:upper() or last:lower()
+      local flipped_suffix = suffix:sub(1, -2) .. flipped_last
+      local leader = vim.g.mapleader or "\\"
+      local raw_flipped = leader .. flipped_suffix
+      local info = vim.fn.maparg(raw_flipped, "n", false, true)
+      if type(info) ~= "table" or info.lhs == nil or info.lhs == "" then
+        info = vim.fn.maparg("<Space>" .. flipped_suffix, "n", false, true)
+      end
+      if type(info) == "table" and info.lhs and info.lhs ~= "" then
+        local desc = (info.desc and info.desc ~= "") and ("（" .. info.desc .. "，区分大小写）") or "（区分大小写）"
+        return "<leader>" .. flipped_suffix .. desc
+      end
+    end
   end
   for _, fw in ipairs({ "？", "：", "｜", "，", "。", "；" }) do
     if chord:find(fw, 1, true) then

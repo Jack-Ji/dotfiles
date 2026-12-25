@@ -865,29 +865,43 @@ do
   end, 20)
   check(blinked_dim, "review notification blinks to InkstoneFeedbackReviewNotifyDim")
 
+  -- Other contextual panels still display '? 待确认:2', while Feedback panel itself suppresses it (#120)
+  local cur_b = vim.api.nvim_get_current_buf()
+  local prev_hints = vim.b[cur_b].inkstone_status_hints
+  vim.b[cur_b].inkstone_status_hints = { label = "MockPanel", hints = { { "q", "关" } } }
+  local stl_other_ctx = statusline.render()
+  vim.b[cur_b].inkstone_status_hints = prev_hints
+  check(stl_other_ctx:find("? 待确认:2", 1, true) ~= nil,
+    "contextual statusline outside Feedback panel also shows '? 待确认:2'")
+
   tel.open_panel()
   local pb_r = tel._panel_buf()
   local pw_r = tel._panel_win()
-  local stl_ctx = statusline.render()
-  check(stl_ctx:find("? 待确认:2", 1, true) ~= nil,
-    "contextual statusline inside Feedback panel also shows '? 待确认:2'")
+  check(statusline.render():find("? 待确认:", 1, true) == nil,
+    "Feedback panel suppresses redundant '? 待确认' pill while open (#120)")
 
   local row1 = find_row_in(pb_r, "待确认测试一")
   if row1 then
     vim.api.nvim_win_set_cursor(pw_r, { row1, 0 })
     vim.api.nvim_feedkeys("x", "tx", false)
   end
+  vim.api.nvim_feedkeys("q", "tx", false)
+  vim.wait(30, function() return false end)
   check(tel.pending_review_count() == 1
     and statusline._blink_running()
     and statusline.render():find("? 待确认:1", 1, true) ~= nil,
-    "confirming first [?] keeps blinking with '? 待确认:1'")
+    "confirming first [?] keeps blinking with '? 待确认:1' after closing panel")
 
+  tel.open_panel()
+  pb_r = tel._panel_buf()
+  pw_r = tel._panel_win()
   local row2 = find_row_in(pb_r, "待确认测试二")
   if row2 then
     vim.api.nvim_win_set_cursor(pw_r, { row2, 0 })
     vim.api.nvim_feedkeys("x", "tx", false)
   end
   vim.api.nvim_feedkeys("q", "tx", false)
+  vim.wait(30, function() return false end)
   check(tel.pending_review_count() == 0
     and statusline.render():find("待确认", 1, true) == nil
     and not statusline._blink_running(),
@@ -932,6 +946,8 @@ do
     and not statusline._spinner_running(),
     "Feedback spinner stops cleanly and clears reload-persisted flag")
 
+  local saved_auto_az = vim.g.inkstone_telemetry_auto_analyze
+  vim.g.inkstone_telemetry_auto_analyze = false
   local open_md = {
     "# Inkstone 体验反馈与改进清单",
     "",
@@ -964,11 +980,18 @@ do
   end, 20)
   check(open_dim, "open insight notification blinks to InkstoneFeedbackOpenNotifyDim")
 
-  tel.open_panel()
+  local cur_b2 = vim.api.nvim_get_current_buf()
+  local prev_hints2 = vim.b[cur_b2].inkstone_status_hints
+  vim.b[cur_b2].inkstone_status_hints = { label = "MockPanel", hints = { { "q", "关" } } }
   local open_ctx_stl = statusline.render()
+  vim.b[cur_b2].inkstone_status_hints = prev_hints2
   check(open_ctx_stl:find("! Bug:1 改进:2", 1, true) ~= nil,
-    "contextual statusline inside Feedback panel also shows '! Bug:1 改进:2'")
+    "contextual statusline outside Feedback panel also shows '! Bug:1 改进:2'")
+  tel.open_panel()
+  check(statusline.render():find("Bug:", 1, true) == nil,
+    "Feedback panel suppresses redundant '! Bug/改进' pill while open (#120)")
   vim.api.nvim_feedkeys("q", "tx", false)
+  vim.wait(30, function() return false end)
 
   tel.mark_review("insight", 1, "已修复示例 Bug")
   local mixed_stl = statusline.render()
@@ -985,7 +1008,359 @@ do
     and not statusline._blink_running(),
     "clearing all open/review insights stops blink timer and removes pills")
 
+  -- Context window & L1 turn-rotation telemetry + diagnostic prompt evaluation
+  local fric_pre = tel._state().meta.new_frictions_since
+  tel.record_ai_call("analyze", 1420, { session_turn = 8, rotated = true, input_tokens = 5200, cache_read_tokens = 4100 })
+  tel.record_ai_call("chat", 980, { chat_ctx_tokens = 92000, chat_ctx_limit = 100000, chat_ctx_pct = 92, chat_turns = 12 })
+  local st_ctx = tel._state()
+  check(st_ctx.stats.ai.l1_rotations >= 1
+    and #st_ctx.stats.ai.l1_turn_latency >= 1
+    and st_ctx.stats.ai.l1_turn_latency[#st_ctx.stats.ai.l1_turn_latency].cache_read == 4100,
+    "telemetry records L1 rotation count, turn latency, and cache_read tokens")
+  check(st_ctx.stats.ai.chat_ctx_max_pct >= 92
+    and st_ctx.stats.ai.chat_ctx_high_hits >= 1
+    and st_ctx.stats.ai.chat_ctx_crit_hits >= 1
+    and st_ctx.meta.new_frictions_since > fric_pre,
+    "telemetry records chat context utilization and emits friction at >= 90%")
+  local dp = tel._build_diagnostic_prompt()
+  check(dp:find("runtime_config", 1, true) ~= nil
+    and dp:find("l1_max_turns", 1, true) ~= nil
+    and dp:find("chat_session_token_limit", 1, true) ~= nil,
+    "diagnostic prompt includes runtime_config for L1 turns & chat context tuning")
+
+  vim.g.inkstone_telemetry_auto_analyze = saved_auto_az
   vim.g.inkstone_notify_blink_ms = saved_blink_ms
+end
+
+-- 8b. #58 (per-view cursor on <Tab>) & #120 (suppress statusline badges while Feedback panel is open)
+do
+  local sl_mod = require("inkstone.plugins.statusline")
+  tel.add_note("panel_cursor_test_a")
+  tel.add_note("panel_cursor_test_b")
+  tel.open_panel()
+  local fw = vim.api.nvim_get_current_win()
+  local fb = vim.api.nvim_get_current_buf()
+  local open_stl = sl_mod.render()
+  check(tel.is_panel_open()
+    and open_stl:find("? 待确认:", 1, true) == nil
+    and open_stl:find("! Bug:", 1, true) == nil,
+    "open Feedback panel suppresses redundant statusline review/open pills (#120)")
+  local line_cnt = vim.api.nvim_buf_line_count(fb)
+  local pick_row = math.min(line_cnt, 6)
+  vim.api.nvim_win_set_cursor(fw, { pick_row, 0 })
+  local tab_k = vim.api.nvim_replace_termcodes("<Tab>", true, false, true)
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> archived
+  local arch_row = vim.api.nvim_win_get_cursor(fw)[1]
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> active
+  local back_row = vim.api.nvim_win_get_cursor(fw)[1]
+  check(arch_row == 1 and back_row == pick_row,
+    string.format("Feedback <Tab> preserves per-view cursor (arch=%d back=%d want=%d) (#58)", arch_row, back_row, pick_row))
+  pcall(vim.api.nvim_win_close, fw, true)
+  vim.wait(30, function() return false end)
+  check(not tel.is_panel_open(), "closing Feedback panel updates is_panel_open() (#120)")
+end
+
+-- 8c. #61 (note draft persistence across cancel/reopen) & #48 #F1 (multiline note/followup round-trip + preview)
+do
+  tel._note_draft("")
+  tel.open_note_input()
+  local nb = vim.api.nvim_get_current_buf()
+  local nw = vim.api.nvim_get_current_win()
+  vim.api.nvim_buf_set_lines(nb, 0, -1, false, { "draft line 1", "draft line 2" })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "mx", false)
+  vim.wait(40, function() return tel._note_draft() ~= "" end, 10)
+  check(tel._note_draft() == "draft line 1\ndraft line 2",
+    "cancelling :InkstoneNote preserves multiline draft (#61)")
+  tel.open_note_input()
+  local nb2 = vim.api.nvim_get_current_buf()
+  local restored = table.concat(vim.api.nvim_buf_get_lines(nb2, 0, -1, false), "\n")
+  check(restored == "draft line 1\ndraft line 2",
+    "reopening :InkstoneNote restores saved draft (#61)")
+  pcall(vim.api.nvim_win_close, vim.api.nvim_get_current_win(), true)
+  tel._note_draft("")
+
+  local mn = tel.add_note("第一行问题\n第二行补充")
+  tel.mark_review("note", mn.id, "修复说明")
+  tel.add_followup("note", mn.id, "追问第一行\n追问第二行")
+  tel.sync_from_markdown({ force = true })
+  local found_mn = nil
+  for _, n in ipairs(tel._state().notes) do
+    if n.id == mn.id then found_mn = n break end
+  end
+  check(found_mn ~= nil
+    and found_mn.text == "第一行问题\n第二行补充"
+    and found_mn.followups[1].text == "追问第一行\n追问第二行",
+    "multiline note & followup round-trip cleanly via FEEDBACK.md <br> (#48 #F1)")
+  tel.open_panel()
+  local pbuf = tel._panel_buf()
+  local pwin = tel._panel_win()
+  local row_mn = find_row_in(pbuf, "第一行问题")
+  if row_mn then
+    vim.api.nvim_win_set_cursor(pwin, { row_mn, 0 })
+    vim.api.nvim_feedkeys("K", "mx", false)
+  end
+  check(tel._preview_win() ~= nil, "opening K preview for multiline note/followup succeeds without buffer error (#48 #F1)")
+  pcall(vim.api.nvim_win_close, pwin, true)
+  vim.wait(30, function() return false end)
+end
+
+-- 8b. Concurrent AI analysis merge safety, :InkstoneReload zombie isolation, and last_analyzed_at sync
+do
+  tel._reset_for_test()
+  pcall(vim.fn.delete, fb_path)
+  local now_ts = os.time()
+  local st8 = tel._state()
+  st8.insights = {
+    {
+      id = 1, kind = "bug", priority = "P1", module = "core",
+      title = "并发确认项A", evidence = "e1", detail = "d1", suggestion = "s1",
+      resolution = "fixed A", status = "review", created_at = now_ts, updated_at = now_ts, seen_count = 1,
+    },
+    {
+      id = 2, kind = "improvement", priority = "P1", module = "ui",
+      title = "并发追问项B", evidence = "e2", detail = "d2", suggestion = "s2",
+      resolution = "fixed B", status = "review", created_at = now_ts, updated_at = now_ts, seen_count = 1,
+    },
+  }
+  st8.next_insight_id = 3
+  tel.export_markdown()
+  local note_n = tel.add_note("并发分析期间确认的笔记N")
+  tel.export_markdown()
+
+  -- Simulate user confirming #1 -> done, adding follow-up on #2 -> open, and confirming note_n -> done.
+  -- Snapshot pre-edit markdown first, apply edits to FEEDBACK.md, then revert in-memory state to stale pre-edit snapshot!
+  local saved_disk_md
+  do
+    local cur_state = tel._state()
+    cur_state.insights[1].status = "done"
+    cur_state.insights[1].updated_at = now_ts + 5
+    tel.export_markdown()
+    tel.add_followup("insight", 2, "需要保留的并发追问内容")
+    tel.set_note_status(note_n.id, "done")
+    saved_disk_md = vim.fn.readfile(fb_path)
+  end
+  -- Revert in-memory state back to stale pre-edit snapshot (as if analysis started before user edits).
+  local stale_st = tel._state()
+  stale_st.insights = {
+    {
+      id = 1, kind = "bug", priority = "P1", module = "core",
+      title = "并发确认项A", evidence = "e1", detail = "d1", suggestion = "s1",
+      resolution = "fixed A", status = "review", created_at = now_ts, updated_at = now_ts, seen_count = 1,
+    },
+    {
+      id = 2, kind = "improvement", priority = "P1", module = "ui",
+      title = "并发追问项B", evidence = "e2", detail = "d2", suggestion = "s2",
+      resolution = "fixed B", status = "review", created_at = now_ts, updated_at = now_ts, seen_count = 1,
+    },
+  }
+  stale_st.notes = {
+    {
+      id = note_n.id, ts = now_ts, updated_at = now_ts, status = "open",
+      text = "并发分析期间确认的笔记N", ft = "none", model = "default", lsp = {}, recent_events = {},
+    },
+  }
+  vim.fn.writefile(saved_disk_md, fb_path)
+
+  local ai_payload = vim.json.encode({
+    {
+      kind = "bug", priority = "P1", module = "core",
+      title = "并发确认项A", evidence = "stale", detail = "stale", suggestion = "stale",
+    },
+    {
+      kind = "improvement", priority = "P2", module = "telemetry",
+      title = "引用已确认笔记N的旧建议", evidence = "note", detail = "note", suggestion = "note",
+      related_note_ids = { note_n.id },
+    },
+    {
+      kind = "bug", priority = "P1", module = "org",
+      title = "真正新增的问题NEW", evidence = "new", detail = "new", suggestion = "new",
+    },
+  })
+  tel._apply_analysis_result(nil, ai_payload, { open_note_ids_at_start = { [note_n.id] = true } })
+
+  local after = tel._state()
+  local by_id = {}
+  for _, it in ipairs(after.insights) do by_id[it.id] = it end
+  local found_new, found_resurrected = nil, nil
+  for _, it in ipairs(after.insights) do
+    if it.title == "真正新增的问题NEW" then found_new = it end
+    if it.title == "引用已确认笔记N的旧建议" then found_resurrected = it end
+  end
+  local note_after = nil
+  for _, n in ipairs(after.notes) do
+    if n.id == note_n.id then note_after = n end
+  end
+  check(by_id[1] ~= nil and by_id[1].status == "done",
+    "AI merge preserves user-confirmed [x] insight instead of reverting to [?]")
+  check(by_id[2] ~= nil and by_id[2].status == "open"
+    and type(by_id[2].followups) == "table" and #by_id[2].followups == 1
+    and by_id[2].followups[1].text == "需要保留的并发追问内容",
+    "AI merge preserves user follow-up comment and open status")
+  check(note_after ~= nil and note_after.status == "done",
+    "AI merge preserves user-confirmed note status")
+  check(found_resurrected == nil,
+    "AI merge skips stale insight referencing note resolved during analysis")
+  check(found_new ~= nil and found_new.status == "open",
+    "AI merge still appends brand-new insight alongside preserved user edits")
+
+  -- Verify last_analyzed_at header round-trips monotonically from FEEDBACK.md
+  local expected_la = after.meta.last_analyzed_at
+  check(expected_la and expected_la > 0, "last_analyzed_at populated after AI merge")
+  after.meta.last_analyzed_at = 0
+  tel.sync_from_markdown({ force = true })
+  check(tel._state().meta.last_analyzed_at == expected_la,
+    string.format("sync_from_markdown restores last_analyzed_at from header (want %d got %d)",
+      expected_la, tel._state().meta.last_analyzed_at))
+
+  -- Verify multiline resolution/history round-trip through <br>
+  local ml_ins = tel._state().insights[1]
+  tel.mark_review("insight", ml_ins.id, "修复第一行\n修复第二行")
+  tel.sync_from_markdown({ force = true })
+  local ml_after = nil
+  for _, it in ipairs(tel._state().insights) do
+    if it.id == ml_ins.id then ml_after = it break end
+  end
+  check(ml_after ~= nil and ml_after.resolution == "修复第一行\n修复第二行",
+    "multiline insight resolution round-trips cleanly via FEEDBACK.md <br>")
+
+  -- Verify :InkstoneReload advances module generation, avoids duplicate vim.notify hooks, and hands off in-flight AI result
+  local old_tel = tel
+  local old_gen = _G._inkstone_telemetry_gen
+  package.loaded["inkstone.plugins.telemetry"] = nil
+  local new_tel = require("inkstone.plugins.telemetry")
+  new_tel.setup()
+  check(_G._inkstone_telemetry_gen == old_gen + 1,
+    "reloading telemetry increments _G._inkstone_telemetry_gen")
+
+  local err_before = new_tel._state().meta.new_errors_since or 0
+  vim.notify("Reload single count error", vim.log.levels.ERROR)
+  local err_after = new_tel._state().meta.new_errors_since or 0
+  check(err_after == err_before + 1,
+    string.format("reloaded telemetry does not stack vim.notify hooks (delta=%d)", err_after - err_before))
+
+  -- User confirms the newly added insight on new_tel, then stale old_tel finishes an in-flight analysis
+  local target_new_id = nil
+  for _, it in ipairs(new_tel._state().insights) do
+    if it.title == "真正新增的问题NEW" then target_new_id = it.id break end
+  end
+  check(target_new_id ~= nil, "new_tel sees newly added insight after reload")
+  if target_new_id then
+    new_tel.mark_review("insight", target_new_id, "reloaded review")
+    local handoff_payload = vim.json.encode({
+      {
+        kind = "improvement", priority = "P2", module = "core",
+        title = "重载交接新增建议", evidence = "handoff", detail = "handoff", suggestion = "handoff",
+      },
+    })
+    old_tel._apply_analysis_result(nil, handoff_payload, {})
+    local post_handoff = new_tel._state()
+    local kept_review, got_handoff = false, false
+    for _, it in ipairs(post_handoff.insights) do
+      if it.id == target_new_id and it.status == "review" then kept_review = true end
+      if it.title == "重载交接新增建议" then got_handoff = true end
+    end
+    check(kept_review and got_handoff,
+      "stale generation delegates AI result to active telemetry without reverting edits")
+  end
+
+  -- Rebind tel to the active generation for section 9 cleanup.
+  tel = new_tel
+end
+
+-- #65: E349 and benign cursor/navigation errors are filtered and never attributed to obsolete 'cursor' module
+do
+  for _, emsg in ipairs({
+    "E348: No string under cursor",
+    "E349: No identifier under cursor",
+    "E380: At bottom of quickfix stack",
+    "E381: At top of quickfix stack",
+    "E446: No file name under cursor",
+    "E447: Can't find file \"foo\" in path",
+    "E490: No fold found",
+    "E553: No more items",
+    "E776: No location list",
+  }) do
+    check(tel._is_benign_vim_errmsg(emsg), "benign Vim error filtered: " .. emsg .. " (#65)")
+  end
+  -- Drain any prior :messages lines from earlier sections on the freshly reloaded module first.
+  tel.poll_runtime_errors()
+  local st_pre = tel._state()
+  local err_pre = st_pre.meta.new_errors_since or 0
+  local cur_mod_pre = st_pre.stats.module_errors.cursor or 0
+  vim.v.errmsg = "E349: No identifier under cursor"
+  tel.poll_runtime_errors()
+  vim.v.errmsg = ""
+  local st_post = tel._state()
+  check((st_post.meta.new_errors_since or 0) == err_pre
+    and (st_post.stats.module_errors.cursor or 0) == cur_mod_pre,
+    string.format("E349 does not increment new_errors_since or module_errors.cursor (err %d->%d cur %d->%d) (#65)",
+      err_pre, st_post.meta.new_errors_since or 0, cur_mod_pre, st_post.stats.module_errors.cursor or 0))
+  local ex_cur = tel._extract_message_errors("E999: Fake cursor runtime error")
+  check(#ex_cur == 1 and ex_cur[1].module == "core",
+    "generic error mentioning 'cursor' no longer maps to obsolete cursor module (#65)")
+end
+
+-- 8c. Resilient _parse_insights() & stale feedback_session auto-recovery / turn rotation
+do
+  local noisy = '分析引用了笔记 [1] 与级别 [P1]，结论如下：\n'
+    .. '[{"kind":"bug","priority":"P1","module":"telemetry","title":"解析容错测试","evidence":"e","detail":"第一行\n第二行","suggestion":"s",},]'
+  local parsed_n, ok_n = tel._parse_insights(noisy)
+  check(ok_n and #parsed_n == 1 and parsed_n[1].title == "解析容错测试",
+    "_parse_insights skips prose [1]/[P1], handles raw newline & trailing commas")
+  local empty_sl, ok_sl = tel._parse_insights("```json [] ```")
+  check(ok_sl and #empty_sl == 0,
+    "_parse_insights accepts single-line fenced empty array")
+
+  -- Simulate stale reused ACP session failing once -> auto-retries with fresh session and succeeds.
+  local orig_prompt = acp.prompt
+  local orig_new_session = acp.new_session
+  local orig_status = acp.status
+  local orig_is_avail = acp.is_available
+  local orig_set_policy = acp.set_session_policy
+  local orig_models = acp.models
+  local orig_sess_model = acp.session_model
+  local new_sess_calls = 0
+  local prompt_sids = {}
+  local done_err = "not-called"
+  acp.is_available = function() return true end
+  acp.status = function() return { state = "ready" } end
+  acp.set_session_policy = function() end
+  acp.models = function() return { available = {} } end
+  acp.session_model = function() return nil end
+  acp.new_session = function(_, cb)
+    new_sess_calls = new_sess_calls + 1
+    cb(nil, "fresh-sid-" .. tostring(new_sess_calls))
+  end
+  acp.prompt = function(sid, _, opts)
+    prompt_sids[#prompt_sids + 1] = sid
+    if sid == "stale-dead-sid" then
+      opts.on_done({ message = "Session not found" }, nil)
+    else
+      opts.on_done(nil, "[]")
+    end
+  end
+  tel._set_feedback_session_for_test({ cwd = tel._inkstone_root(), sid = "stale-dead-sid", turns = 1 })
+  tel.analyze({ manual = false, on_done = function(e) done_err = e end })
+  vim.wait(300, function() return done_err ~= "not-called" end, 10)
+  check(done_err == nil and new_sess_calls == 1 and prompt_sids[1] == "stale-dead-sid" and prompt_sids[2] == "fresh-sid-1",
+    string.format("analyze() retries once with fresh session when reused sid fails (calls=%d sids=%s err=%s)",
+      new_sess_calls, vim.inspect(prompt_sids), tostring(done_err)))
+
+  -- Verify turn rotation forces a new session once turns >= 4.
+  tel._set_feedback_session_for_test({ cwd = tel._inkstone_root(), sid = "old-4turn-sid", turns = 4 })
+  done_err = "not-called"
+  tel.analyze({ manual = false, on_done = function(e) done_err = e end })
+  vim.wait(300, function() return done_err ~= "not-called" end, 10)
+  check(done_err == nil and new_sess_calls == 2 and prompt_sids[3] == "fresh-sid-2",
+    "analyze() rotates feedback_session after reaching max turn cap")
+
+  acp.prompt = orig_prompt
+  acp.new_session = orig_new_session
+  acp.status = orig_status
+  acp.is_available = orig_is_avail
+  acp.set_session_policy = orig_set_policy
+  acp.models = orig_models
+  acp.session_model = orig_sess_model
 end
 
 -- 9. Full clear (:InkstoneFeedback! clear)

@@ -527,21 +527,28 @@ vim.cmd("undo")
 local undone_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 check(undone_lines[2] == "    return a / b;" and #undone_lines == 3, "AiFix is undoable with u")
 
--- 5. AiRefactor -> diff preview -> apply
+-- 5. AiRefactor -> hunk review preview -> apply all -> close
 ai.refactor({ start_line = 1, end_line = 3, instruction = "handle divide by zero" })
+local ref_win_id = nil
 local ref_win = vim.wait(3000, function()
   for _, w in ipairs(vim.api.nvim_list_wins()) do
-    if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "diff" then
+    local wb = vim.api.nvim_win_get_buf(w)
+    local h = vim.b[wb].inkstone_status_hints
+    if vim.bo[wb].filetype == "diff" or (type(h) == "table" and h.label == "REFACTOR") then
+      ref_win_id = w
       return true
     end
   end
   return false
 end, 50)
-check(ref_win, "AiRefactor opened diff preview float")
+check(ref_win, "AiRefactor opened hunk review preview float")
 vim.api.nvim_feedkeys("a", "tx", false)
 vim.wait(100, function() return false end)
 local ref_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 check(ref_lines[1]:find("safe_div", 1, true) ~= nil, "AiRefactor applied new code in-buffer")
+if ref_win_id and vim.api.nvim_win_is_valid(ref_win_id) then
+  pcall(vim.api.nvim_win_close, ref_win_id, true)
+end
 
 -- 6. AiAsk -> streaming markdown float
 ai.ask({ question = "这个函数有什么风险？", start_line = 1, end_line = 3 })
@@ -1341,12 +1348,136 @@ check(rpop ~= nil and #ai._review_findings() == 2 and #rpop.filtered == 2 and rp
 ai._close_suggestions_popup()
 
 -- 9g. Batch 3 AI Chat & Context checks (#35, #36, #37, #38, #39, #57)
-check(ctx.tray_select_all(tmp_repo) == true and #ctx.tray_items() == 6,
-  "9g: tray_select_all selected all 6 context kinds (#37)")
+check(ctx.tray_select_all(tmp_repo) == true and #ctx.tray_items() == 7,
+  "9g: tray_select_all selected all 7 context kinds (#37/@org)")
 check(ctx.tray_select_all(tmp_repo) == false and #ctx.tray_items() == 0,
   "9g: second tray_select_all cleared all context kinds (#37)")
 local dm_res = ctx.parse_mentions("@dir:" .. tmp_repo, tmp_repo)
-check(#dm_res.items >= 3, "9g: parse_mentions expanded @dir: recursively (" .. #dm_res.items .. " files) (#39)")
+check(dm_res.items and #dm_res.items >= 3, "9g: parse_mentions expanded @dir: recursively (" .. #dm_res.items .. " files) (#39)")
+
+-- 9i. Org context integration (repo TODO/NOTES, :INKSTONE-AI: incl. journal/, :<repo>: excl. journal/, skip archive/reports)
+do
+  local saved_org_dir = vim.g.inkstone_org_dir
+  local saved_org_ctx = vim.g.inkstone_ai_org_context
+  local org_root = tmp_repo .. "_org_notes"
+  local proj_dir = tmp_repo .. "/my-app"
+  vim.fn.mkdir(proj_dir, "p", 0x1ed)
+  vim.fn.mkdir(org_root .. "/journal", "p", 0x1ed)
+  vim.fn.mkdir(org_root .. "/archive", "p", 0x1ed)
+  vim.fn.mkdir(org_root .. "/reports", "p", 0x1ed)
+  vim.g.inkstone_org_dir = org_root
+  vim.g.inkstone_ai_org_context = true
+
+  vim.fn.writefile({
+    "## DOING [#A] 实现缓存层 @due(2026-12-30)",
+    "## TODO 支持流式解析",
+    "## DONE 已完成旧任务",
+    "## CANCEL 已取消任务",
+  }, proj_dir .. "/TODO.md")
+  vim.fn.writefile({
+    "## 架构设计",
+    "保持零外部依赖。",
+    "## DONE 废弃方案",
+    "不要包含我。",
+  }, proj_dir .. "/NOTES.md")
+  vim.fn.writefile({
+    "## 个人偏好 :INKSTONE-AI:",
+    "优先简洁正交设计，避免过度抽象。",
+    "## 其他项目 :otherproj:",
+    "不应串入当前项目。",
+    "## My App 设计备忘 :my-app:",
+    "后续会接入多后端插件。",
+  }, org_root .. "/design.md")
+  vim.fn.writefile({
+    "## 今日思考 :INKSTONE-AI:",
+    "报错信息需要附带可执行修复建议。",
+    "## 私密日记",
+    "绝不应泄露。",
+    "## 日记项目杂念 :my-app:",
+    "未打 INKSTONE-AI 的日记不应抽取。",
+  }, org_root .. "/journal/2026-12-25.md")
+  vim.fn.writefile({
+    "## 归档偏好 :INKSTONE-AI:",
+    "archive 目录不应被抽取。",
+  }, org_root .. "/archive/old.md")
+  vim.fn.writefile({
+    "## 报告 :INKSTONE-AI:",
+    "reports 目录不应被抽取。",
+  }, org_root .. "/reports/weekly.md")
+
+  local oc = ctx.org_context(proj_dir, { max_chars = 4000 })
+  check(oc.text ~= nil and oc.hash ~= nil and oc.badge ~= nil,
+    "9i: org_context returned text, hash, and badge (badge=" .. tostring(oc.badge) .. ")")
+  check(oc.text:find("实现缓存层", 1, true) ~= nil
+    and oc.text:find("支持流式解析", 1, true) ~= nil
+    and oc.text:find("已完成旧任务", 1, true) == nil
+    and oc.text:find("已取消任务", 1, true) == nil,
+    "9i: org_context included open repo TODOs and excluded DONE/CANCEL")
+  check(oc.text:find("保持零外部依赖", 1, true) ~= nil
+    and oc.text:find("废弃方案", 1, true) == nil,
+    "9i: org_context included repo NOTES.md and excluded DONE subtree")
+  check(oc.text:find("优先简洁正交设计", 1, true) ~= nil
+    and oc.text:find("后续会接入多后端插件", 1, true) ~= nil
+    and oc.text:find("不应串入当前项目", 1, true) == nil,
+    "9i: org_context extracted :INKSTONE-AI: and :<repo>: while excluding other repos")
+  check(oc.text:find("报错信息需要附带可执行修复建议", 1, true) ~= nil
+    and oc.text:find("绝不应泄露", 1, true) == nil
+    and oc.text:find("未打 INKSTONE-AI 的日记不应抽取", 1, true) == nil,
+    "9i: journal/ only extracted entries tagged :INKSTONE-AI:")
+  check(oc.text:find("archive 目录不应被抽取", 1, true) == nil
+    and oc.text:find("reports 目录不应被抽取", 1, true) == nil,
+    "9i: archive/ and reports/ strictly excluded even with :INKSTONE-AI:")
+
+  -- @org mention parsing & bundle inclusion
+  local om = ctx.parse_mentions("请检查 @org 计划冲突", proj_dir)
+  check(#om.items == 1 and om.items[1].kind == "org", "9i: parse_mentions parsed @org")
+  local got_bundle = nil
+  ctx.build_bundle({
+    bufnr = buf,
+    root = proj_dir,
+    include_org = true,
+    include_rules = false,
+    include_repo_map = false,
+  }, function(b) got_bundle = b end)
+  vim.wait(300, function() return got_bundle ~= nil end, 20)
+  check(got_bundle ~= nil and got_bundle.org_hash == oc.hash
+    and got_bundle.text:find("实现缓存层", 1, true) ~= nil
+    and table.concat(got_bundle.special_injected or {}, ","):find("Org(", 1, true) ~= nil,
+    "9i: build_bundle injected Org context with hash and Org(...) special tag")
+
+  -- L1 prompt embeds Org context & design category
+  local l1_prompt = ai._build_analysis_prompt(buf, 1, 3, { org_context_text = oc.text })
+  check(l1_prompt:find("Project Org Context", 1, true) ~= nil
+    and l1_prompt:find("design", 1, true) ~= nil
+    and l1_prompt:find("实现缓存层", 1, true) ~= nil,
+    "9i: L1 analysis prompt embeds Org context and design category")
+
+  -- Hash updates immediately when TODO.md changes
+  vim.fn.writefile({ "## DOING [#A] 新增并发限流" }, proj_dir .. "/TODO.md")
+  local oc2 = ctx.org_context(proj_dir, { max_chars = 4000 })
+  check(oc2.hash ~= oc.hash and oc2.text:find("新增并发限流", 1, true) ~= nil,
+    "9i: org_context hash updates immediately when TODO.md changes")
+
+  -- L1 rotation limit = 8 and rotation re-injects rules & org_context (regression for stale sid check)
+  check(ai._config().max_turns_per_session == 8,
+    "9i: L1 max_turns_per_session defaults to 8 (got " .. tostring(ai._config().max_turns_per_session) .. ")")
+  ai._set_analysis_session_for_test("sid_rot_test", proj_dir, 3, true, oc.hash)
+  local wr1, nb1, no1 = ai._should_inject_l1_context(proj_dir, oc.hash)
+  check(not wr1 and not nb1 and not no1,
+    "9i: L1 mid-session same org_hash skips redundant rules/org re-injection")
+  local wr2, nb2, no2 = ai._should_inject_l1_context(proj_dir, oc2.hash)
+  check(not wr2 and not nb2 and no2,
+    "9i: L1 mid-session changed org_hash re-injects only org_context")
+  ai._set_analysis_session_for_test("sid_rot_test", proj_dir, 8, true, oc.hash)
+  local wr3, nb3, no3 = ai._should_inject_l1_context(proj_dir, oc.hash)
+  check(wr3 and nb3 and no3,
+    "9i: L1 rotation at turn 8 re-injects both project_rules and org_context")
+
+  vim.g.inkstone_org_dir = saved_org_dir
+  vim.g.inkstone_ai_org_context = saved_org_ctx
+  vim.fn.delete(org_root, "rf")
+  vim.fn.delete(proj_dir, "rf")
+end
 local cur_sid = chat.get_state().active_session_id
 check(chat.rename_session(cur_sid, "重构网络层") == true and chat.get_state().sessions[chat.get_state().active_idx].title == "重构网络层",
   "9g: rename_session updated session title (#35)")
@@ -1604,6 +1735,430 @@ do
   check(not chat.has_unread_reply() and not chat.is_busy(),
     "11: cancelled AI Chat turn clears busy state and does not raise unread notification (#102/#102 #F1)")
 end
+
+-- #56: open_diff_preview enforces readonly, status_hints, strict navigation & no bare g/G
+do
+  local dbuf, dwin = ai._open_diff_preview(buf, 1, 1, "local fixed = 1", "DiffTest", function() end)
+  local gmap = vim.fn.maparg("g", "n", false, true)
+  local Gmap = vim.fn.maparg("G", "n", false, true)
+  local imap = vim.fn.maparg("i", "n", false, true)
+  check(vim.bo[dbuf].readonly == true
+    and vim.bo[dbuf].modifiable == false
+    and vim.b[dbuf].inkstone_status_hints ~= nil
+    and imap.rhs == "<Nop>"
+    and (not gmap or gmap.buffer ~= 1)
+    and (not Gmap or Gmap.buffer ~= 1),
+    "open_diff_preview is readonly with status_hints, blocks edits, keeps bare g/G unbound (#56)")
+  pcall(vim.api.nvim_win_close, dwin, true)
+end
+
+-- #47: undoing an applied AI fix via editor `u` syncs finding.accepted = false
+do
+  local ubuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[ubuf].buftype = ""
+  local ufile = tmp_repo .. "/undo_sync.lua"
+  vim.fn.writefile({ "local a = 1", "local b = 2", "local c = 3" }, ufile)
+  vim.cmd("edit " .. vim.fn.fnameescape(ufile))
+  local real_b = vim.api.nvim_get_current_buf()
+  local f1 = { line = 1, end_line = 1, severity = "warn", title = "Fix a", message = "m", suggestion = "local a = 10\nlocal a2 = 20", accepted = false }
+  local f2 = { line = 3, end_line = 3, severity = "info", title = "Note c", message = "m", accepted = false }
+  local st_b = ai._get_buf_state(real_b)
+  st_b.suggestions = { f1, f2 }
+  ai._apply_finding_fix(real_b, f1, 1)
+  local applied_ok = f1.accepted == true and f2.line == 4
+  vim.cmd("normal! u")
+  local synced = ai._sync_undone_findings(real_b)
+  check(applied_ok and synced == 1 and f1.accepted == false and f2.line == 3,
+    string.format("undoing applied AI fix syncs accepted=false and restores sibling line (applied=%s synced=%d f2=%d) (#47)",
+      tostring(applied_ok), synced, f2.line))
+  pcall(vim.api.nvim_buf_delete, ubuf, { force = true })
+end
+
+-- #52: global :AI context removed; per-session context_tray isolated & forked
+do
+  check(vim.fn.exists(":AI") == 2, ":AI command exists")
+  local s1 = chat.new_session({ force = true, quiet = true })
+  s1.context_tray = { { kind = "org", key = "org", label = "@org" } }
+  local s2 = chat.new_session({ force = true, quiet = true })
+  s2.context_tray = { { kind = "diff", key = "diff", label = "@diff" } }
+  check(#(s1.context_tray or {}) == 1 and s1.context_tray[1].kind == "org"
+    and #(s2.context_tray or {}) == 1 and s2.context_tray[1].kind == "diff",
+    "sessions maintain isolated per-session context_tray (#52)")
+  chat.switch_session({ id = s1.id })
+  local fk = chat.fork_session(nil)
+  fk.context_tray[1].kind = "tree"
+  check(s1.context_tray[1].kind == "org", "fork_session deep-copies context_tray (#52)")
+end
+
+-- #46: offline sessions are excluded from non_custom_sids() / all_sids()
+do
+  local osess = chat.new_session({ force = true, quiet = true })
+  osess.acp_sid = "offline-stale-sid-123"
+  osess.acp_attached = false
+  osess.model_custom = false
+  local found_offline = false
+  for _, sid in ipairs(chat.non_custom_sids()) do
+    if sid == "offline-stale-sid-123" then found_offline = true break end
+  end
+  check(not found_offline, "non_custom_sids skips unattached offline sessions (#46)")
+  osess.acp_sid = nil
+end
+
+-- #53: switching sessions does NOT cancel background turn & unread badge renders in Sessions Manager
+do
+  local bg_sess = chat.new_session({ force = true, quiet = true })
+  bg_sess.streaming = true
+  bg_sess.in_flight_turns = 1
+  local fg_sess = chat.new_session({ force = true, quiet = true })
+  chat.switch_session({ id = fg_sess.id })
+  check(bg_sess.streaming == true and bg_sess.in_flight_turns == 1,
+    "switching chat session does not cancel background session streaming (#53)")
+  bg_sess.streaming = false
+  bg_sess.in_flight_turns = 0
+  bg_sess.unread_reply = true
+  local sm = chat.open_sessions_manager({ reopen_chat = false })
+  local sm_lines = vim.api.nvim_buf_get_lines(sm.buf, 0, -1, false)
+  local saw_new = table.concat(sm_lines, "\n"):find("[NEW]", 1, true) ~= nil
+  local had_timer = sm.blink_timer ~= nil
+  pcall(vim.api.nvim_win_close, sm.win, true)
+  vim.wait(40, function() return false end)
+  check(saw_new and had_timer and (sm.blink_timer == nil or sm.blink_timer:is_closing()),
+    "Sessions Manager shows blinking [NEW] badge and cleans timer on close (#53)")
+  bg_sess.unread_reply = false
+end
+
+-- #56 #F1, #62, #62 #F1, #62 #F2, #62 #F3 & #62 #F4: spacious 2-column 3-pane refactor preview with blank-line spacing & related reasoning highlight
+;(function()
+  local parsed_ref = ai._parse_refactor_output("### 重构思路\n- 优化 `alpha_val` 初始化值\n- 调整 `gamma_val` 返回配置\n```lua\nlocal alpha_val = 10\nlocal beta_val = 2\nlocal gamma_val = 30\n```")
+  check(#parsed_ref.reasoning == 2 and parsed_ref.code:find("local alpha_val = 10", 1, true) ~= nil,
+    "_parse_refactor_output extracts reasoning bullets and replacement code (#62)")
+  local rf = tmp_repo .. "/ref_hunks.lua"
+  vim.fn.writefile({ "local alpha_val = 1", "local beta_val = 2", "local gamma_val = 3" }, rf)
+  vim.cmd("edit " .. vim.fn.fnameescape(rf))
+  local rb = vim.api.nvim_get_current_buf()
+  local rfb, rfw, ctrl = ai._open_refactor_preview(rb, 1, 3, "local alpha_val = 10\nlocal beta_val = 2\nlocal gamma_val = 30", {
+    title = "RefactorHunkTest",
+    reasoning = parsed_ref.reasoning,
+  })
+  local reason_lines = vim.api.nvim_buf_get_lines(ctrl.reason_buf, 0, -1, false)
+  local reason_txt = table.concat(reason_lines, "\n")
+  local list_txt = table.concat(vim.api.nvim_buf_get_lines(rfb, 0, -1, false), "\n")
+  local diff_txt1 = table.concat(vim.api.nvim_buf_get_lines(ctrl.diff_buf, 0, -1, false), "\n")
+  local reason_pos = vim.api.nvim_win_get_position(ctrl.reason_win)
+  local list_pos = vim.api.nvim_win_get_position(rfw)
+  local diff_pos = vim.api.nvim_win_get_position(ctrl.diff_win)
+  local reason_h = vim.api.nvim_win_get_height(ctrl.reason_win)
+  local diff_h = vim.api.nvim_win_get_height(ctrl.diff_win)
+  local r_marks1 = vim.api.nvim_buf_get_extmarks(ctrl.reason_buf, -1, 0, -1, { details = true })
+  local has_bullet_hl = false
+  local bg_rows1 = {}
+  for _, m in ipairs(r_marks1) do
+    if m[4] and m[4].hl_group == "Special" then has_bullet_hl = true end
+    if m[4] and m[4].line_hl_group == "InkstoneAiTargetInfo" then bg_rows1[m[2]] = true end
+  end
+  local up_m, mj_m, tab_m = {}, {}, {}
+  vim.api.nvim_buf_call(rfb, function()
+    up_m = vim.fn.maparg("<Down>", "n", false, true)
+    mj_m = vim.fn.maparg("<M-j>", "n", false, true)
+    tab_m = vim.fn.maparg("<Tab>", "n", false, true)
+  end)
+  check(vim.bo[rfb].readonly == true
+    and vim.bo[ctrl.reason_buf].readonly == true
+    and vim.bo[ctrl.diff_buf].readonly == true
+    and reason_pos[2] == list_pos[2]
+    and reason_pos[1] < list_pos[1]
+    and diff_pos[2] > list_pos[2]
+    and reason_h >= math.floor((diff_h - 2) * 2 / 3)
+    and vim.wo[ctrl.reason_win].wrap == true
+    and has_bullet_hl
+    and #reason_lines == 3 and reason_lines[2] == ""
+    and bg_rows1[0] == true and not bg_rows1[2]
+    and #ctrl.hunks == 2
+    and reason_txt:find("alpha_val", 1, true) ~= nil
+    and list_txt:find("#1 ", 1, true) ~= nil
+    and list_txt:find("#2 ", 1, true) ~= nil
+    and diff_txt1:find("local alpha_val = 10", 1, true) ~= nil
+    and type(up_m.callback) == "function"
+    and type(mj_m.callback) == "function"
+    and (tab_m.rhs == "<Nop>" or tab_m.callback == nil),
+    "3-pane refactor preview separates reasoning bullets with blank lines & highlights hunk #1 rationale (#62 #F3/#62 #F4)")
+  -- Move cursor onto Hunk #2 row inside bottom-left list buffer and verify diff + reasoning background highlight update live
+  vim.api.nvim_win_set_cursor(rfw, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = rfb })
+  local diff_txt2 = table.concat(vim.api.nvim_buf_get_lines(ctrl.diff_buf, 0, -1, false), "\n")
+  local r_marks2 = vim.api.nvim_buf_get_extmarks(ctrl.reason_buf, -1, 0, -1, { details = true })
+  local bg_rows2 = {}
+  for _, m in ipairs(r_marks2) do
+    if m[4] and m[4].line_hl_group == "InkstoneAiTargetInfo" then bg_rows2[m[2]] = true end
+  end
+  check(diff_txt2:find("local beta_val = 2", 1, true) ~= nil
+    and diff_txt2:find("local gamma_val = 30", 1, true) ~= nil
+    and not bg_rows2[0] and bg_rows2[2] == true,
+    "moving cursor to hunk #2 updates right diff preview & switches reasoning background highlight (#62 #F3/#62 #F4)")
+  ctrl.apply_hunk(1)
+  local l_after1 = vim.api.nvim_buf_get_lines(rb, 0, -1, false)
+  check(l_after1[1] == "local alpha_val = 10" and l_after1[3] == "local gamma_val = 3",
+    "applying hunk #1 updates only hunk #1 (#62)")
+  ctrl.revert_hunk(1)
+  local l_rev1 = vim.api.nvim_buf_get_lines(rb, 0, -1, false)
+  check(l_rev1[1] == "local alpha_val = 1", "reverting hunk #1 restores original lines (#62)")
+  ctrl.apply_all()
+  local l_all = vim.api.nvim_buf_get_lines(rb, 0, -1, false)
+  check(l_all[1] == "local alpha_val = 10" and l_all[3] == "local gamma_val = 30",
+    "apply_all applies both hunks cleanly (#62)")
+  pcall(vim.api.nvim_win_close, rfw, true)
+  vim.wait(30, function() return false end)
+  check(not vim.api.nvim_win_is_valid(ctrl.reason_win) and not vim.api.nvim_win_is_valid(ctrl.diff_win),
+    "closing refactor hunk list cascades to close reasoning and diff panes (#62 #F3)")
+end)()
+
+-- #126, #126 #F1 & #126 #F2: AI Chat multiline <M-CR>/<BS>/<C-k>, <C-p>/<C-n> vertical move, Insert-only <C-u> & block recall after reply
+;(function()
+  local rs = chat.new_session({ force = true, quiet = true })
+  rs.history = {
+    { role = "user", text = "first q\nsecond line" },
+    { role = "assistant", text = "first reply" },
+  }
+  rs.acp_sid = "fake-live-sid"
+  rs.acp_attached = true
+  chat.open({ focus = "input", keep_context = true, start_insert = false })
+  local ib = chat.get_input_buf()
+  local iw = chat.get_input_win()
+  local mcr, bs_map, ck_map, cu_i, cu_n, cp_m, cn_m = {}, {}, {}, {}, {}, {}, {}
+  vim.api.nvim_buf_call(ib, function()
+    mcr = vim.fn.maparg("<M-CR>", "i", false, true)
+    bs_map = vim.fn.maparg("<BS>", "i", false, true)
+    ck_map = vim.fn.maparg("<C-k>", "i", false, true)
+    cu_i = vim.fn.maparg("<C-u>", "i", false, true)
+    cu_n = vim.fn.maparg("<C-u>", "n", false, true)
+    cp_m = vim.fn.maparg("<C-p>", "i", false, true)
+    cn_m = vim.fn.maparg("<C-n>", "i", false, true)
+  end)
+  check(type(mcr.callback) == "function", "AI Chat input maps <M-CR> for multiline editing (#126)")
+  check(type(cu_i.callback) == "function" and cu_n.callback == nil,
+    "AI Chat <C-u> recall is mapped ONLY in Insert mode (#126 #F2)")
+  -- Replied turn cannot be recalled
+  local blocked_recall = chat.recall_last_message()
+  check(blocked_recall == nil and #rs.history == 2,
+    "recall_last_message blocks recalling a turn that already received a reply (#126 #F2)")
+  -- Multiline <BS> shrinks height back to 1
+  vim.api.nvim_buf_set_lines(ib, 0, -1, false, { "hello" })
+  vim.api.nvim_win_set_cursor(iw, { 1, 5 })
+  mcr.callback()
+  local h2 = vim.api.nvim_win_get_height(iw)
+  bs_map.callback()
+  local ib_after_bs = vim.api.nvim_buf_get_lines(ib, 0, -1, false)
+  check(h2 == 2 and #ib_after_bs == 1 and vim.api.nvim_win_get_height(iw) == 1,
+    "AI Chat <BS> after <M-CR> joins lines and shrinks input_win back to height 1 (#126 #F1)")
+  -- Multiline <C-p>/<C-n> moves cursor vertically without clobbering text
+  vim.api.nvim_buf_set_lines(ib, 0, -1, false, { "line 1", "line 2" })
+  vim.api.nvim_win_set_cursor(iw, { 2, 3 })
+  cp_m.callback()
+  local r_up = vim.api.nvim_win_get_cursor(iw)[1]
+  cn_m.callback()
+  local r_dn = vim.api.nvim_win_get_cursor(iw)[1]
+  check(r_up == 1 and r_dn == 2 and vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1] == "line 1",
+    "AI Chat <C-p>/<C-n> moves cursor vertically in multiline mode (#126 #F2)")
+  -- Multiline <C-k> deletes empty line and shrinks height
+  vim.api.nvim_buf_set_lines(ib, 0, -1, false, { "line 1", "", "line 3" })
+  vim.api.nvim_win_set_cursor(iw, { 2, 0 })
+  ck_map.callback()
+  local after_ck = vim.api.nvim_buf_get_lines(ib, 0, -1, false)
+  check(#after_ck == 2 and after_ck[2] == "line 3" and vim.api.nvim_win_get_height(iw) == 2,
+    "AI Chat <C-k> deletes empty line and syncs input_win height (#126 #F2)")
+  -- Unreplied / cancelled turn CAN be recalled via Insert <C-u>
+  rs.history[2].text = ""
+  cu_i.callback()
+  local ib_lines = vim.api.nvim_buf_get_lines(ib, 0, -1, false)
+  check(table.concat(ib_lines, "\n") == "first q\nsecond line"
+    and #ib_lines == 2
+    and vim.api.nvim_win_get_height(iw) == 2
+    and #rs.history == 0
+    and rs.acp_attached == false
+    and rs.acp_sid == nil,
+    "Insert <C-u> recalls unreplied multiline prompt, expands input_win, and detaches sid (#126/#126 #F1/#126 #F2)")
+  chat.hide()
+end)()
+
+-- 10. Statusline AI service health badges (offline + inline :xx% gradient, no AI:quota)
+;(function()
+  local off_hl = vim.api.nvim_get_hl(0, { name = "InkstoneAiOffline", link = false })
+  local q_old = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota", link = false })
+  local q100 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota100", link = false })
+  local q70 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota70", link = false })
+  local q50 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota50", link = false })
+  local q30 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota30", link = false })
+  local qlow = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuotaLow", link = false })
+  check(off_hl and off_hl.fg and off_hl.bg
+    and (not q_old or (q_old.fg == nil and q_old.bg == nil))
+    and q100 and q100.fg and q70 and q70.fg and q50 and q50.fg and q30 and q30.fg and qlow and qlow.fg
+    and q100.fg ~= q70.fg and q70.fg ~= q50.fg and q50.fg ~= q30.fg and q30.fg ~= qlow.fg,
+    "10: InkstoneAiQuota removed and 5-tier quota gradient highlights defined distinctly")
+
+  check(ai.classify_service_error("fetch failed: ECONNREFUSED") == "offline"
+    and ai.classify_service_error("network is unreachable") == "offline"
+    and ai.classify_service_error("503 Service Unavailable") == "offline"
+    and ai.classify_service_error("unauthenticated: login required") == "offline"
+    and ai.classify_service_error("failed to fetch quota: Post \"https://api.example.com\": dial tcp: lookup api.example.com: no such host") == "offline"
+    and ai.classify_service_error("GetUserStatus quota: rpc error: code = Unavailable desc = transport is closing") == "offline"
+    and ai.classify_service_error("failed to fetch quota: service unavailable") == "offline"
+    and ai.classify_service_error("Error in quota_manager.go: context deadline exceeded") == "offline"
+    and ai.classify_service_error("获取额度失败：网络不可用") == "offline"
+    and ai.classify_service_error({ message = "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded" }) == nil
+    and ai.classify_service_error("rate limit exceeded") == nil
+    and ai.classify_service_error("模型额度不足") == nil
+    and ai.classify_service_error("unavailable") == nil
+    and ai.classify_service_error("timeout") == nil
+    and ai.classify_service_error("I1225 21:00:00.123456 1 server.go:10] network config timeout=5s") == nil
+    and ai.classify_service_error("no quota groups found") == nil
+    and ai.classify_service_error("Request cancelled") == nil
+    and ai.classify_service_error("ACP server stopped") == nil,
+    "10: classify_service_error strictly detects offline, ignores quota/glog/bare-words/cancel/stop")
+
+  local prev_usage_cmd = vim.g.inkstone_ai_usage_cmd
+  ai._reset_health_for_test()
+
+  -- parse_usage_json skips disabled buckets
+  local disabled_json = vim.json.encode({
+    status = "SUCCESS",
+    command = {
+      name = "usage",
+      data = {
+        groups = {
+          {
+            name = "Gemini Models",
+            buckets = {
+              { window = "weekly", remaining_fraction = 0.52 },
+              { window = "5h", remaining_fraction = 0, disabled = true },
+            },
+          },
+        },
+      },
+    },
+  })
+  local pg, perr = ai._parse_usage_json(disabled_json)
+  check(perr == nil and pg and #pg == 1 and #pg[1].buckets == 1 and pg[1].buckets[1].remaining_pct == 52,
+    "10: parse_usage_json skips disabled buckets")
+
+  -- 5-tier gradient inline :xx% after model name (never AI:quota)
+  local cur_m = tostring(acp.models().current or "")
+  if cur_m:lower():find("gemini", 1, true) or cur_m == "" then
+    local cases = {
+      { pct = 85, hl = "InkstoneAiQuota100" },
+      { pct = 55, hl = "InkstoneAiQuota70" },
+      { pct = 40, hl = "InkstoneAiQuota50" },
+      { pct = 20, hl = "InkstoneAiQuota30" },
+      { pct = 0,  hl = "InkstoneAiQuotaLow" },
+    }
+    for _, c in ipairs(cases) do
+      ai._set_quota_cache_for_test({
+        state = "ready",
+        fetched_at = os.time(),
+        groups = {
+          { name = "Gemini Models", buckets = { { label = "5-Hour", used_pct = 100 - c.pct, remaining_pct = c.pct } } },
+          { name = "Claude and GPT models", buckets = { { label = "Weekly", used_pct = 100, remaining_pct = 0 } } },
+        },
+      })
+      local b = ai.status_badge(buf)
+      local stl = statusline.render()
+      local eval = vim.api.nvim_eval_statusline(stl, {})
+      local fmt_ok = b and (b.text:match("^AI%([^%)]*:" .. c.pct .. "%%%)") ~= nil or b.text:match("^AI%(" .. c.pct .. "%%%)") ~= nil)
+      check(fmt_ok
+        and not b.text:find("AI:quota", 1, true)
+        and b.quota_hl == c.hl
+        and stl:find(c.hl, 1, true) ~= nil
+        and eval.str:find(c.pct .. "%)", 1, true) ~= nil
+        and eval.str:find("#InkstoneAiQuota", 1, true) == nil,
+        "10: online badge renders AI(<model>:" .. c.pct .. "%) with " .. c.hl .. " (got '" .. tostring(b and b.text) .. "')")
+    end
+  end
+
+  -- Offline runtime error & AI:off precedence & recovery back to :xx%
+  ai.report_service_error({ message = "fetch failed: ECONNREFUSED" })
+  local b_off = ai.status_badge(buf)
+  local stl_off = statusline.render()
+  check(b_off and b_off.text == "AI:offline" and b_off.hl == "InkstoneAiOffline"
+    and stl_off:find("InkstoneAiOffline", 1, true) ~= nil
+    and stl_off:find("AI:offline", 1, true) ~= nil,
+    "10: statusline shows AI:offline with InkstoneAiOffline on offline error")
+
+  local st_lines_off = table.concat(ai._status_lines_for_test(), "\n")
+  check(st_lines_off:find("Service health: offline", 1, true) ~= nil,
+    "10: :AI status includes Service health: offline")
+
+  ai.toggle_auto()
+  local b_toggle_off = ai.status_badge(buf)
+  check(b_toggle_off and b_toggle_off.text == "AI:off" and b_toggle_off.hl == "InkstoneStatusMuted",
+    "10: AI:off takes precedence over AI:offline")
+  ai.toggle_auto()
+  check(ai.status_badge(buf).text == "AI:offline", "10: toggling AI back ON restores AI:offline")
+
+  ai.report_service_ok()
+  local b_ok = ai.status_badge(buf)
+  check(b_ok and b_ok.text ~= "AI:offline" and not b_ok.text:find("AI:quota", 1, true),
+    "10: report_service_ok restores healthy AI badge (got " .. tostring(b_ok and b_ok.text) .. ")")
+
+  -- Quota exhaustion error never flips badge to AI:offline
+  ai.report_service_error({ message = "HTTP 429 RESOURCE_EXHAUSTED: quota exceeded" })
+  check(ai.status_badge(buf).text ~= "AI:offline",
+    "10: quota exhaustion error does not flip badge to AI:offline")
+
+  -- Async fetch_quota integration: offline stderr -> JSON ERROR -> healthy JSON recovery
+  vim.g.inkstone_ai_usage_cmd = { "python3", "-c", "import sys; sys.stderr.write('failed to fetch quota: dial tcp: lookup example: no such host\\n'); sys.exit(1)" }
+  ai._reset_health_for_test()
+  ai._fetch_quota_for_test(true)
+  local fq_off = vim.wait(3000, function()
+    local b = ai.status_badge(buf)
+    return b and b.text == "AI:offline" and b.hl == "InkstoneAiOffline"
+  end, 40)
+  check(fq_off, "10: async fetch_quota offline stderr mentioning quota sets AI:offline")
+
+  local err_usage_json = vim.json.encode({
+    status = "ERROR",
+    error = "failed to fetch quota: dial tcp: no such host",
+  })
+  vim.g.inkstone_ai_usage_cmd = { "python3", "-c", "print(" .. string.format("%q", err_usage_json) .. ")" }
+  ai._reset_health_for_test()
+  ai._fetch_quota_for_test(true)
+  local fq_json_off = vim.wait(3000, function()
+    local b = ai.status_badge(buf)
+    return b and b.text == "AI:offline" and b.hl == "InkstoneAiOffline"
+  end, 40)
+  check(fq_json_off, "10: async fetch_quota JSON ERROR mentioning quota sets AI:offline")
+
+  local healthy_usage = vim.json.encode({
+    status = "SUCCESS",
+    command = {
+      name = "usage",
+      data = {
+        groups = {
+          {
+            name = "Gemini Models",
+            buckets = { { window = "5h", remaining_fraction = 0.8, reset_time = "2026-12-26T00:00:00Z" } },
+          },
+          {
+            name = "Claude and GPT models",
+            buckets = { { window = "weekly", remaining_fraction = 0.9, reset_time = "2026-12-26T00:00:00Z" } },
+          },
+        },
+      },
+    },
+  })
+  -- Rapid double fetch_quota(true) kills the first job; must NOT trigger false AI:offline
+  vim.g.inkstone_ai_usage_cmd = { "python3", "-c", "import time; time.sleep(0.2); print(" .. string.format("%q", healthy_usage) .. ")" }
+  ai._reset_health_for_test()
+  ai._fetch_quota_for_test(true)
+  vim.g.inkstone_ai_usage_cmd = { "python3", "-c", "print(" .. string.format("%q", healthy_usage) .. ")" }
+  ai._fetch_quota_for_test(true)
+  local fq_ok = vim.wait(3000, function()
+    local b = ai.status_badge(buf)
+    return b and b.text:find("80%)", 1, true) ~= nil and b.quota_hl == "InkstoneAiQuota100"
+  end, 40)
+  check(fq_ok, "10: rapid double fetch_quota clears superseded job safely and shows 80%) InkstoneAiQuota100")
+
+  ai._reset_health_for_test()
+  vim.g.inkstone_ai_usage_cmd = prev_usage_cmd
+end)()
 
 -- :AI! clear clears all findings AND dismissed fingerprints
 vim.cmd("AI! clear")

@@ -6,7 +6,8 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstoneExplorer")
 
-local sidebar_state = {
+-- Persist live sidebar handle and tree state across :InkstoneReload.
+_G._inkstone_explorer_state = _G._inkstone_explorer_state or {
   buf = nil,
   win = nil,
   root = nil,
@@ -18,6 +19,7 @@ local sidebar_state = {
   width = 32,
   is_inline = false,
 }
+local sidebar_state = _G._inkstone_explorer_state
 
 local dir_views = {} -- bufnr -> inline directory view table
 local hijacking = false
@@ -424,7 +426,12 @@ end
 
 function M.close()
   if sidebar_state.win and vim.api.nvim_win_is_valid(sidebar_state.win) then
-    vim.api.nvim_win_close(sidebar_state.win, true)
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.close_sidebar_win) == "function" then
+      ui.close_sidebar_win(sidebar_state.win)
+    else
+      pcall(vim.api.nvim_win_close, sidebar_state.win, true)
+    end
   end
   sidebar_state.win = nil
 end
@@ -471,6 +478,8 @@ function M.open(root, opts)
     end
   end
 
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  local pre_snap = (ok_ui and type(ui.snapshot_fixed_widths) == "function") and ui.snapshot_fixed_widths() or nil
   vim.cmd("topleft vertical " .. sidebar_state.width .. "split")
   sidebar_state.win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(sidebar_state.win, sidebar_state.buf)
@@ -488,6 +497,9 @@ function M.open(root, opts)
   end
   if not focus and vim.api.nvim_win_is_valid(prev_win) then
     vim.api.nvim_set_current_win(prev_win)
+  end
+  if ok_ui and type(ui.register_sidebar_win) == "function" then
+    ui.register_sidebar_win(sidebar_state.win, pre_snap, sidebar_state.width)
   end
 end
 
@@ -616,6 +628,15 @@ local function hijack_directory(bufnr)
 end
 
 function M.setup()
+  if sidebar_state.buf and vim.api.nvim_buf_is_valid(sidebar_state.buf) then
+    setup_keymaps(sidebar_state.buf, sidebar_state)
+    if not M.is_open() then
+      local bw = vim.fn.bufwinid(sidebar_state.buf)
+      if bw and bw ~= -1 and vim.api.nvim_win_is_valid(bw) then
+        sidebar_state.win = bw
+      end
+    end
+  end
   local group = vim.api.nvim_create_augroup("InkstoneExplorer", { clear = true })
   vim.api.nvim_create_autocmd("BufEnter", {
     group = group,

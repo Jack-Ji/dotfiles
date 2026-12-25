@@ -70,23 +70,23 @@
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见（`<M-j/k>` 滚参考） · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
-| `:InkstoneDev [sub\|id]` | 右侧保活 `agy` 抽屉（子命令 `new` / `sessions` / `send` 或会话 ID） |
+| `:InkstoneDev [sub\|id]` | 右侧保活 `agy` 抽屉（子命令 `new` / `send` 或会话 ID） |
 | `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
 
 ### Org 与写作（`:Org`，完整教程见 [ORG.md](ORG.md)）
 
 | 快捷键 / 命令 | 说明 |
 | --- | --- |
-| `<leader>na` / `:Org agenda` | 多色 Agenda 仪表盘（`I/O` 计时 · `u` 撤销 · `K` 详情 · `A` 已归档 · `/` 过滤含 `:tag`） |
+| `<leader>na` / `:Org agenda` | 多色 Agenda 仪表盘（`I/O` 计时 · `d` 截止 · `s` 计划 · `<C-s>` 同步 · `u` 撤销 · `K` 详情 · `<Tab>` 已归档 · `/` 过滤） |
 | `<leader>nc` / `:Org capture` | 快速捕获待办（纯插入模式，自动附带 `file:line`，`<C-t>` 切目标，`<C-p>` 切优先级） |
 | `<leader>nj` / `<leader>n?` | 打开今日工作日志 / 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
 | `<leader>fn` | 搜索笔记与标题（`:tag` 按标签 · `<C-a>` 归档 · `<C-d>` 删除） |
-| `<leader>ns` / `:Org sync status` | 异步 Git 双向同步 / 查看同步状态（初始化用 `:Org sync init [remote]`） |
+| `<leader>nS` / `:Org sync status` | 异步 Git 双向同步（状态栏动画与 diff 统计）/ 查看同步状态（初始化用 `:Org sync init [remote]`） |
 | `<leader>nw` / `:Org report` | AI 生成周报 / 日报（`daily` / `weekly`，汇总任务、计时与 `git log`） |
 | `md`: `za` / `zA` / `<Right>` / `<S-Tab>` | 折叠/展开当前节（展开定位首行） / 循环全局层级 |
 | `md`: 表格 `<Tab>` / `<S-Tab>` | 自动格式化并前后切换单元格（末列自动新增列；`:tag` 按 `<Tab>` 补全） |
 | `md`: `<M-h/l/j/k>` | 子树升降级 / 同级上下移动（自动保持空行间隔） |
-| `md`: `<leader>nt/np/nd/nS/nA/nU` | 切状态 / 优先级 / 截止或计划（实时校验） / 归档 / 撤销归档 |
+| `md`: `<leader>nt/np/nd/ns/nA/nU` | 切状态 / 优先级 / 截止或计划（实时校验） / 归档 / 撤销归档 |
 | `md`: `<leader>ni` · 全局 `<leader>no` | 开始计时（仅 TODO 行） / 停止计时（可选取消继续计时） |
 | `md`: `gd` / `<leader>nb` / `<leader>nB` | 跳双链或源码 / 查反链 / AI 拆解子任务 |
 
@@ -147,6 +147,8 @@ vim.g.inkstone_ai_debounce_ms = 3000                 -- 编辑停顿防抖毫秒
 vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon" -- 默认 AI 模型（可随时 <leader>am 切换）
 vim.g.inkstone_ai_context_budget = 100000            -- AI 上下文预算（字符数）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
+vim.g.inkstone_ai_org_context = true                 -- 自动注入工程 Org 与 :INKSTONE-AI: 偏好
+vim.g.inkstone_ai_org_max_chars = 3000               -- Org 上下文上限（字符数）
 vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
 vim.g.inkstone_telemetry_enabled = true              -- 启用本地体验遥测与异常采集
 vim.g.inkstone_telemetry_auto_analyze = true         -- 达阈值后空闲自动分析并更新 FEEDBACK.md

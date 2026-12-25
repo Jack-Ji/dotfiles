@@ -171,8 +171,17 @@ local function parse_heading(line, lnum, file_path)
     cursor = after_p
   end
 
-  local cookie = cursor:match("%[(%d+/%d+)%]") or cursor:match("%[(%d+%%)%]")
-  local title_no_cookie = vim.trim(cursor:gsub("%s*%[%d+/%d+%]", ""):gsub("%s*%[%d+%%%]", ""))
+  local cookie = cursor:match("%[(%d+/%d+)%]")
+    or cursor:match("%[(%d+%%)%]")
+    or cursor:match("%[(/)%]")
+    or cursor:match("%[(%%)%]")
+  local title_no_cookie = vim.trim(
+    cursor
+      :gsub("%s*%[%d+/%d+%]", "")
+      :gsub("%s*%[%d+%%%]", "")
+      :gsub("%s*%[/%]", "")
+      :gsub("%s*%[%%%]", "")
+  )
   local title, tags, due, sched, done = extract_meta(title_no_cookie)
 
   return {
@@ -679,42 +688,183 @@ function M.set_date_on_line(line, kind, date_str)
   return cleaned
 end
 
---- Recalculate [x/y] and [p%] progress cookies on all headings.
+--- Recalculate [x/y], [/], [p%], and [%] progress cookies on headings and parent checkboxes (#59).
 ---@param lines string[]
 ---@return string[], boolean
+local function split_checkbox_prefix(line)
+  if type(line) ~= "string" then
+    return "", ""
+  end
+  local pfx, rest = line:match("^(%s*[%-%*%+]%s+%[[%s/xX%-]%])(.*)$")
+  if not pfx then
+    pfx, rest = line:match("^(%s*%d+%.%s+%[[%s/xX%-]%])(.*)$")
+  end
+  if pfx then
+    return pfx, rest
+  end
+  return "", line
+end
+
+local function replace_cookie_token(orig_line, done_n, total_n)
+  local pfx, body = split_checkbox_prefix(orig_line)
+  local pct = total_n > 0 and math.floor(done_n / total_n * 100 + 0.5) or 0
+  if body:find("%[%d+/%d+%]") then
+    return pfx .. (body:gsub("%[%d+/%d+%]", string.format("[%d/%d]", done_n, total_n), 1))
+  elseif body:find("%[/%]") then
+    return pfx .. (body:gsub("%[/%]", string.format("[%d/%d]", done_n, total_n), 1))
+  elseif body:find("%[%d+%%%]") then
+    return pfx .. (body:gsub("%[%d+%%%]", string.format("[%d%%]", pct), 1))
+  elseif body:find("%[%%%]") then
+    return pfx .. (body:gsub("%[%%%]", string.format("[%d%%]", pct), 1))
+  end
+  return orig_line
+end
+
+local function has_cookie_token(line)
+  local _, body = split_checkbox_prefix(line)
+  return body ~= "" and (
+    body:find("%[%d+/%d+%]") ~= nil
+    or body:find("%[/%]") ~= nil
+    or body:find("%[%d+%%%]") ~= nil
+    or body:find("%[%%%]") ~= nil
+  )
+end
+
+M.has_cookie_token = has_cookie_token
+
+--- Normalize malformed Markdown checkbox lines while editing (#59 #F1).
+--- Returns: new_line, changed, col_delta
+---@param line string
+---@param opts table|nil  { insert_mode = boolean, col0 = integer }
+---@return string, boolean, integer
+function M.normalize_checkbox_line(line, opts)
+  opts = opts or {}
+  if type(line) ~= "string" then
+    return line, false, 0
+  end
+  local col0 = tonumber(opts.col0) or #line
+  local is_ins = opts.insert_mode == true
+
+  -- 1) Leading `-[]` / `*[]` / `+[]` / `1.[]` -> `- [ ] `
+  local indent, marker, rest = line:match("^(%s*)([%-%*%+])%[%](.*)$")
+  if not indent then
+    indent, marker, rest = line:match("^(%s*)(%d+%.)%[%](.*)$")
+  end
+  if indent then
+    local end_b = #indent + #marker + 2
+    if is_ins and col0 < end_b then
+      return line, false, 0
+    end
+    local tail = rest:gsub("^%s*", "")
+    local nl = indent .. marker .. " [ ] " .. tail
+    return nl, true, #nl - #line
+  end
+
+  -- 2) Leading `- []` / `* []` / `+ []` / `1. []` -> `- [ ] `
+  indent, marker, rest = line:match("^(%s*)([%-%*%+])%s+%[%](.*)$")
+  if not indent then
+    indent, marker, rest = line:match("^(%s*)(%d+%.)%s+%[%](.*)$")
+  end
+  if indent then
+    local end_b = #indent + #marker + 3
+    if is_ins and col0 < end_b then
+      return line, false, 0
+    end
+    local tail = rest:gsub("^%s*", "")
+    local nl = indent .. marker .. " [ ] " .. tail
+    return nl, true, #nl - #line
+  end
+
+  -- 3) Double-char typo inside brackets: `[x ]` / `[ x]` / `[/ ]` / `[ /]` / `[- ]` / `[ -]` / `[  ]`
+  local pfx, inner, after = line:match("^(%s*[%-%*%+]%s+%[)([%s/xX%-][%s/xX%-])(%].*)$")
+  if not pfx then
+    pfx, inner, after = line:match("^(%s*%d+%.%s+%[)([%s/xX%-][%s/xX%-])(%].*)$")
+  end
+  if pfx then
+    local fixed_mark = nil
+    if inner:find("[xX]") then fixed_mark = "x"
+    elseif inner:find("/") then fixed_mark = "/"
+    elseif inner:find("%-") then fixed_mark = "-"
+    elseif inner == "  " then fixed_mark = " "
+    end
+    if fixed_mark then
+      local nl = pfx .. fixed_mark .. after
+      return nl, true, #nl - #line
+    end
+  end
+
+  -- 4) Missing space between marker and checkbox: `-[ ]` / `-[x]` / `-[/]` / `-[-]`
+  local ind4, mk4, state4, rest4 = line:match("^(%s*)([%-%*%+])%[([%s/xX%-])%](.*)$")
+  if not ind4 then
+    ind4, mk4, state4, rest4 = line:match("^(%s*)(%d+%.)%[([%s/xX%-])%](.*)$")
+  end
+  if ind4 then
+    local tail = rest4:gsub("^%s*", "")
+    local nl = ind4 .. mk4 .. " [" .. state4 .. "] " .. tail
+    return nl, true, #nl - #line
+  end
+
+  -- 5) Missing space after `]`: `- [x]foo` / `- [ ]foo`
+  local pfx5, rest5 = line:match("^(%s*[%-%*%+]%s+%[[%s/xX%-]%])(%S.*)$")
+  if not pfx5 then
+    pfx5, rest5 = line:match("^(%s*%d+%.%s+%[[%s/xX%-]%])(%S.*)$")
+  end
+  if pfx5 then
+    local nl = pfx5 .. " " .. rest5
+    return nl, true, 1
+  end
+
+  return line, false, 0
+end
+
 function M.update_cookies(lines)
   local parsed = M.parse_lines(lines)
   local copy = vim.deepcopy(lines)
   local changed = false
   local hs = parsed.headings
 
+  -- 1) Update heading cookies ([d/d], [/], [d%], [%]).
   for idx, h in ipairs(hs) do
     if h.cookie then
-      local s, e = M.subtree_range(lines, h.lnum)
-      local next_heading_line = e + 1
+      local _, e = M.subtree_range(lines, h.lnum)
+      e = e or #lines
+      local next_heading_line = #lines + 1
       for j = idx + 1, #hs do
         next_heading_line = hs[j].lnum
         break
       end
 
-      -- 1) Prefer direct checkboxes under this heading (before first child heading).
+      -- Prefer direct (shallowest-indent) checkboxes under this heading (before first child heading).
       local done_n, total_n = 0, 0
+      local top_indent = nil
       local fence_char, fence_len = nil, 0
+      local direct_cbs = {}
       for ln = h.lnum + 1, math.min(e, next_heading_line - 1) do
         local in_fence
         fence_char, fence_len, in_fence = update_fence_state(lines[ln], fence_char, fence_len)
         if not in_fence then
           local cb = parse_checkbox(lines[ln], ln)
           if cb and cb.state ~= "CANCEL" then
+            local ind = tonumber(cb.indent) or 0
+            if not top_indent or ind < top_indent then
+              top_indent = ind
+            end
+            direct_cbs[#direct_cbs + 1] = { cb = cb, ind = ind }
+          end
+        end
+      end
+      if top_indent ~= nil then
+        for _, entry in ipairs(direct_cbs) do
+          if entry.ind == top_indent then
             total_n = total_n + 1
-            if cb.state == "DONE" then
+            if entry.cb.state == "DONE" then
               done_n = done_n + 1
             end
           end
         end
       end
 
-      -- 2) Fallback: count direct child headings with task keywords.
+      -- Fallback: count direct child headings with task keywords.
       if total_n == 0 then
         local child_lvl = h.level + 1
         for j = idx + 1, #hs do
@@ -732,19 +882,71 @@ function M.update_cookies(lines)
       end
 
       local orig_line = copy[h.lnum]
-      local new_line = orig_line
-      if orig_line:find("%[%d+/%d+%]") then
-        local rep = string.format("[%d/%d]", done_n, total_n)
-        new_line = orig_line:gsub("%[%d+/%d+%]", rep, 1)
-      elseif orig_line:find("%[%d+%%%]") then
-        local pct = total_n > 0 and math.floor(done_n / total_n * 100 + 0.5) or 0
-        local rep = string.format("[%d%%]", pct)
-        new_line = orig_line:gsub("%[%d+%%%]", rep, 1)
-      end
-
+      local new_line = replace_cookie_token(orig_line, done_n, total_n)
       if new_line ~= orig_line then
         copy[h.lnum] = new_line
         changed = true
+      end
+    end
+  end
+
+  -- 2) Update parent checkbox cookies ([d/d], [/], [d%], [%]) from deeper child checkboxes (#59).
+  local fence_char, fence_len = nil, 0
+  for ln = 1, #lines do
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(lines[ln], fence_char, fence_len)
+    if not in_fence then
+      local parent_cb = parse_checkbox(lines[ln], ln)
+      if parent_cb and has_cookie_token(lines[ln]) then
+        local parent_ind = tonumber(parent_cb.indent) or 0
+        local child_ind = nil
+        local children = {}
+        local fc2, fl2 = fence_char, fence_len
+        for cln = ln + 1, #lines do
+          local in_f2
+          fc2, fl2, in_f2 = update_fence_state(lines[cln], fc2, fl2)
+          if not in_f2 then
+            local cl = lines[cln]
+            if cl:match("^#+%s+") then
+              break
+            end
+            local ccb = parse_checkbox(cl, cln)
+            if ccb then
+              local cind = tonumber(ccb.indent) or 0
+              if cind <= parent_ind then
+                break
+              end
+              if ccb.state ~= "CANCEL" then
+                if not child_ind or cind < child_ind then
+                  child_ind = cind
+                end
+                children[#children + 1] = { cb = ccb, ind = cind }
+              end
+            elseif vim.trim(cl) ~= "" then
+              local raw_ind = #(cl:match("^(%s*)") or "")
+              if raw_ind <= parent_ind then
+                break
+              end
+            end
+          end
+        end
+        local done_n, total_n = 0, 0
+        if child_ind ~= nil then
+          for _, ch in ipairs(children) do
+            if ch.ind == child_ind then
+              total_n = total_n + 1
+              if ch.cb.state == "DONE" then
+                done_n = done_n + 1
+              end
+            end
+          end
+        end
+        local orig_line = copy[ln]
+        local new_line = replace_cookie_token(orig_line, done_n, total_n)
+        if new_line ~= orig_line then
+          copy[ln] = new_line
+          changed = true
+        end
       end
     end
   end
@@ -996,14 +1198,14 @@ function M.link_at_cursor(line, col0)
     pos = e + 1
   end
 
-  -- 2) Check path:line reference (supports Windows drive paths)
+  -- 2) Check path:line reference (supports ~/, Windows drive paths, @/+, skips URLs)
   pos = 1
   while true do
-    local s, e, tok = line:find("([%a%d_./\\:%-]+)", pos)
+    local s, e, tok = line:find("([%a%d_./\\:%-~@+]+)", pos)
     if not s then
       break
     end
-    if col1 >= s and col1 <= e then
+    if col1 >= s and col1 <= e and not tok:match("^%a+://") then
       local p, ln = tok:match("^(%a:[^:]+):(%d+)$")
       if not p then
         p, ln = tok:match("^([^:]+):(%d+)$")

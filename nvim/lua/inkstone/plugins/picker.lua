@@ -1401,10 +1401,40 @@ function M.directories(opts)
   return s
 end
 
---- Build Sublime-style command palette items (Inkstone SSOT commands only, #19 / #32).
+--- Build Sublime-style command palette items (Inkstone SSOT commands only, #19 / #32 / #60).
 ---@return table[]
 function M._build_command_palette_items()
   local items = {}
+
+  local function make_item(exec, desc, key, needs_arg, parts)
+    local key_suffix = key and ("  (" .. key .. ")") or ""
+    local label = exec .. (needs_arg and " ..." or "")
+    local prefix = "[Inkstone] "
+    local display = string.format("%s%-26s %s%s", prefix, label, tostring(desc or ""), key_suffix)
+    local cmd_col = #prefix
+    local part_cols = {}
+    local search_pos = cmd_col + 1
+    for i, part in ipairs(parts) do
+      local s = display:lower():find(part, search_pos, true)
+      if s then
+        part_cols[i] = s - 1
+        search_pos = s + #part
+      else
+        part_cols[i] = cmd_col
+      end
+    end
+    return {
+      cmd = exec,
+      exec = exec,
+      needs_arg = needs_arg,
+      parts = parts,
+      depth = #parts,
+      cmd_col = cmd_col,
+      part_cols = part_cols,
+      desc = tostring(desc or ""),
+      display = display,
+    }
+  end
 
   local ok_sl, statusline = pcall(require, "inkstone.plugins.statusline")
   if ok_sl and type(statusline.get_command_hints) == "function" then
@@ -1412,6 +1442,7 @@ function M._build_command_palette_items()
     for _, name in ipairs(meta.order or {}) do
       local spec = meta.commands[name]
       if spec then
+        local has_root = false
         for _, sub in ipairs(spec.subcommands or {}) do
           local sname = tostring(sub[1] or "")
           if sname ~= "!" then
@@ -1419,37 +1450,190 @@ function M._build_command_palette_items()
             local is_arg = sname:sub(1, 1) == "<" or sname:sub(1, 1) == "["
             local exec = (is_empty or is_arg) and name or (name .. " " .. sname)
             local needs_arg = is_arg or (sub.usage and sub.usage:find("[", 1, true) ~= nil and sname == "send")
-            local key_suffix = sub.key and ("  (" .. sub.key .. ")") or ""
-            local label = exec .. (needs_arg and " …" or "")
-            items[#items + 1] = {
-              cmd = exec,
-              exec = exec,
-              needs_arg = needs_arg,
-              display = string.format("[Inkstone] %-26s %s%s", label, tostring(sub[2] or spec.desc or ""), key_suffix),
-            }
+            local parts = { name:lower() }
+            if not is_empty and not is_arg then
+              parts[#parts + 1] = sname:lower()
+            end
+            if #parts == 1 then
+              has_root = true
+            end
+            items[#items + 1] = make_item(exec, sub[2] or spec.desc or "", sub.key, needs_arg, parts)
             if type(sub.sub) == "table" then
               for _, l2 in ipairs(sub.sub) do
                 local l2name = tostring(l2[1] or "")
                 local l2_empty = (l2name == "(空)")
                 local l2_exec = l2_empty and (name .. " " .. sname) or (name .. " " .. sname .. " " .. l2name)
                 local l2_arg = (l2name == "init")
-                local l2_key = l2.key and ("  (" .. l2.key .. ")") or ""
                 if not l2_empty then
-                  items[#items + 1] = {
-                    cmd = l2_exec,
-                    exec = l2_exec,
-                    needs_arg = l2_arg,
-                    display = string.format("[Inkstone] %-26s %s%s", l2_exec .. (l2_arg and " …" or ""), tostring(l2[2] or ""), l2_key),
-                  }
+                  local l2_parts = { name:lower(), sname:lower(), l2name:lower() }
+                  items[#items + 1] = make_item(l2_exec, l2[2] or "", l2.key, l2_arg, l2_parts)
                 end
               end
             end
           end
         end
+        if not has_root then
+          table.insert(items, make_item(name, spec.desc or "", spec.key, false, { name:lower() }))
+        end
       end
     end
   end
   return items
+end
+
+--- Staged fuzzy filter for Command Palette (#60):
+--- - Without spaces: prioritize top-level commands (depth == 1).
+--- - With spaces (incl. trailing space): expand subcommands and fuzzy-match each segment independently.
+---@param all_items table[]
+---@param raw_query string|nil
+---@return table[], table<integer, integer[]>
+function M._filter_command_palette(all_items, raw_query)
+  local clean = (raw_query or ""):gsub("^%s*:+", "")
+  local has_space = clean:find("%s") ~= nil
+  local trailing_space = clean:match("%s$") ~= nil
+  local segs = {}
+  for tok in clean:gmatch("%S+") do
+    segs[#segs + 1] = tok:lower()
+  end
+
+  local function fuzzy_segment(text, seg)
+    if not text or seg == "" then
+      return nil, nil
+    end
+    local ok, res = pcall(vim.fn.matchfuzzypos, { text }, seg)
+    if ok and type(res) == "table" and type(res[1]) == "table" and #res[1] > 0 then
+      local positions = res[2] and res[2][1] or {}
+      local score = (res[3] and res[3][1]) or 0
+      if text:sub(1, #seg):lower() == seg then
+        score = score + 200
+      end
+      return score, positions
+    end
+    local s, e = text:lower():find(seg, 1, true)
+    if s then
+      local positions = {}
+      for p = s - 1, e - 1 do
+        positions[#positions + 1] = p
+      end
+      return (s == 1 and 180 or 80), positions
+    end
+    return nil, nil
+  end
+
+  if not has_space then
+    if #segs == 0 then
+      local filtered, pos = {}, {}
+      for _, it in ipairs(all_items) do
+        if it.depth == 1 then
+          filtered[#filtered + 1] = it
+        end
+      end
+      return filtered, pos
+    end
+    local q = segs[1]
+    local function match_pool(pool)
+      local scored = {}
+      for idx, it in ipairs(pool) do
+        local sc, p = fuzzy_segment(it.parts[1], q)
+        if sc then
+          local mapped = {}
+          local col0 = (it.part_cols and it.part_cols[1]) or it.cmd_col or 0
+          for _, c in ipairs(p or {}) do
+            mapped[#mapped + 1] = col0 + c
+          end
+          scored[#scored + 1] = { item = it, score = sc - (it.depth - 1) * 10, pos = mapped, idx = idx }
+        elseif it.desc and it.desc:lower():find(q, 1, true) then
+          local s, e = it.display:lower():find(q, (it.cmd_col or 0) + 1, true)
+          local mapped = {}
+          if s then
+            for c = s - 1, e - 1 do
+              mapped[#mapped + 1] = c
+            end
+          end
+          scored[#scored + 1] = { item = it, score = 10 - (it.depth - 1) * 5, pos = mapped, idx = idx }
+        end
+      end
+      table.sort(scored, function(a, b)
+        if a.score ~= b.score then
+          return a.score > b.score
+        end
+        if a.item.depth ~= b.item.depth then
+          return a.item.depth < b.item.depth
+        end
+        return a.idx < b.idx
+      end)
+      local filtered, pos = {}, {}
+      for i, e in ipairs(scored) do
+        filtered[i] = e.item
+        pos[i] = e.pos
+      end
+      return filtered, pos
+    end
+
+    local roots = {}
+    for _, it in ipairs(all_items) do
+      if it.depth == 1 then
+        roots[#roots + 1] = it
+      end
+    end
+    local f, p = match_pool(roots)
+    if #f > 0 then
+      return f, p
+    end
+    local subs = {}
+    for _, it in ipairs(all_items) do
+      if it.depth > 1 then
+        subs[#subs + 1] = it
+      end
+    end
+    return match_pool(subs)
+  end
+
+  local min_depth = trailing_space and (#segs + 1) or math.max(2, #segs)
+  local scored = {}
+  for idx, it in ipairs(all_items) do
+    if it.depth >= min_depth then
+      local total_score = 0
+      local all_ok = true
+      local mapped_pos = {}
+      for i = 1, #segs do
+        local part = it.parts[i]
+        local sc, p = fuzzy_segment(part, segs[i])
+        if not sc then
+          all_ok = false
+          break
+        end
+        total_score = total_score + sc
+        local col0 = (it.part_cols and it.part_cols[i]) or it.cmd_col or 0
+        for _, c in ipairs(p or {}) do
+          mapped_pos[#mapped_pos + 1] = col0 + c
+        end
+      end
+      if all_ok then
+        scored[#scored + 1] = {
+          item = it,
+          score = total_score - (it.depth - #segs) * 5,
+          pos = mapped_pos,
+          idx = idx,
+        }
+      end
+    end
+  end
+  table.sort(scored, function(a, b)
+    if a.score ~= b.score then
+      return a.score > b.score
+    end
+    if a.item.depth ~= b.item.depth then
+      return a.item.depth < b.item.depth
+    end
+    return a.idx < b.idx
+  end)
+  local filtered, pos = {}, {}
+  for i, e in ipairs(scored) do
+    filtered[i] = e.item
+    pos[i] = e.pos
+  end
+  return filtered, pos
 end
 
 function M.command_palette()
@@ -1460,9 +1644,11 @@ function M.command_palette()
     items = all_items,
     preview = false,
     dynamic_query = function(st, query)
-      -- Allow typing commands with or without a leading ':'.
-      local clean = (query or ""):gsub("^%s*:+", "")
-      filter_items(st, all_items, clean)
+      local filtered, positions = M._filter_command_palette(all_items, query)
+      st.filtered = filtered
+      st.match_pos = positions
+      st.cursor = 1
+      render_results(st)
     end,
     on_choice = function(choice)
       if not choice or not choice.exec then
@@ -1720,22 +1906,33 @@ function M.locations(title, locations)
 end
 
 function M.setup()
+  local function guarded(fn)
+    return function()
+      local cur_win = vim.api.nvim_get_current_win()
+      local cfg = vim.api.nvim_win_get_config(cur_win)
+      local ok_ui, ui_mod = pcall(require, "inkstone.plugins.ui")
+      if (cfg and cfg.relative ~= "") or (ok_ui and type(ui_mod.is_modal_win) == "function" and ui_mod.is_modal_win(cur_win)) then
+        return
+      end
+      return fn()
+    end
+  end
   local map = vim.keymap.set
-  map("n", "<C-p>", M.files, { desc = "Picker: find files" })
-  map("n", "<C-S-p>", M.command_palette, { desc = "Picker: command palette" })
-  map("n", "<C-S-P>", M.command_palette, { desc = "Picker: command palette" })
-  map("n", "<leader>:", M.command_palette, { desc = "Picker: command palette" })
-  map("n", "<leader>ff", M.files, { desc = "Picker: find files" })
-  map("n", "<leader>fg", M.live_grep, { desc = "Picker: live grep" })
-  map("n", "<leader>fb", M.buffers, { desc = "Picker: buffers" })
-  map("n", "<leader>fr", M.recent, { desc = "Picker: recent files" })
-  map("n", "<leader>fd", M.diagnostics, { desc = "Picker: diagnostics" })
-  map("n", "<leader>fs", M.lsp_symbols, { desc = "Picker: document symbols" })
-  map("n", "<leader>fS", M.lsp_workspace_symbols, { desc = "Picker: workspace symbols" })
-  map("n", "<leader>fc", M.commands, { desc = "Picker: commands" })
-  map("n", "<leader>fk", M.keymaps, { desc = "Picker: keymaps" })
-  map("n", "<leader>fh", M.help, { desc = "Picker: help tags" })
-  map("n", "<leader>fp", M.resume, { desc = "Picker: resume last picker" })
+  map("n", "<C-p>", guarded(M.files), { desc = "Picker: find files" })
+  map("n", "<C-S-p>", guarded(M.command_palette), { desc = "Picker: command palette" })
+  map("n", "<C-S-P>", guarded(M.command_palette), { desc = "Picker: command palette" })
+  map("n", "<leader>:", guarded(M.command_palette), { desc = "Picker: command palette" })
+  map("n", "<leader>ff", guarded(M.files), { desc = "Picker: find files" })
+  map("n", "<leader>fg", guarded(M.live_grep), { desc = "Picker: live grep" })
+  map("n", "<leader>fb", guarded(M.buffers), { desc = "Picker: buffers" })
+  map("n", "<leader>fr", guarded(M.recent), { desc = "Picker: recent files" })
+  map("n", "<leader>fd", guarded(M.diagnostics), { desc = "Picker: diagnostics" })
+  map("n", "<leader>fs", guarded(M.lsp_symbols), { desc = "Picker: document symbols" })
+  map("n", "<leader>fS", guarded(M.lsp_workspace_symbols), { desc = "Picker: workspace symbols" })
+  map("n", "<leader>fc", guarded(M.commands), { desc = "Picker: commands" })
+  map("n", "<leader>fk", guarded(M.keymaps), { desc = "Picker: keymaps" })
+  map("n", "<leader>fh", guarded(M.help), { desc = "Picker: help tags" })
+  map("n", "<leader>fp", guarded(M.resume), { desc = "Picker: resume last picker" })
 end
 
 return M

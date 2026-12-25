@@ -15,9 +15,14 @@ local sync_timer = nil
 local in_flight = false
 
 local function refresh_statusline()
-  vim.schedule(function()
-    pcall(vim.cmd, "redrawstatus")
-  end)
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
+  else
+    vim.schedule(function()
+      pcall(vim.cmd, "redrawstatus")
+    end)
+  end
 end
 
 local function ensure_dir(dir)
@@ -58,15 +63,50 @@ function M.status()
   return vim.deepcopy(sync_state)
 end
 
+function M.is_syncing()
+  return in_flight == true or sync_state.state == "syncing"
+end
+
 function M.status_badge()
-  if sync_state.state == "syncing" then
-    return { text = "ORG:sync", hl = "InkstoneOrgDoing" }
-  elseif sync_state.state == "conflict" then
+  if sync_state.state == "conflict" then
     return { text = "ORG:conflict", hl = "InkstoneOrgOverdue" }
   elseif sync_state.state == "error" then
     return { text = "ORG:err", hl = "InkstoneOrgOverdue" }
   end
   return nil
+end
+
+function M._parse_shortstat(out)
+  local s = tostring(out or "")
+  local files = tonumber(s:match("(%d+)%s+file[s]?%s+changed")) or 0
+  local ins = tonumber(s:match("(%d+)%s+insertion")) or 0
+  local del = tonumber(s:match("(%d+)%s+deletion")) or 0
+  if files == 0 and ins == 0 and del == 0 then
+    return nil
+  end
+  return { files = files, ins = ins, del = del }
+end
+
+function M._format_sync_summary(local_stat, pull_stat, branch, has_remote)
+  local function fmt_stat(label, st)
+    if not st then
+      return nil
+    end
+    return string.format("%s %d 文件 (+%d/-%d)", label, st.files, st.ins, st.del)
+  end
+  local parts = {}
+  local ls = fmt_stat("本地提交", local_stat)
+  local ps = fmt_stat("拉取合并", pull_stat)
+  if ls then parts[#parts + 1] = ls end
+  if ps then parts[#parts + 1] = ps end
+  if #parts == 0 then
+    if has_remote then
+      return string.format("已是最新 (%s)，无变更", branch or "main")
+    end
+    return "本地仓库已干净（无 origin 远端）"
+  end
+  local prefix = has_remote and string.format("同步完成 (%s): ", branch or "main") or "本地提交完成（无 origin 远端）: "
+  return prefix .. table.concat(parts, "; ")
 end
 
 function M.stop_timers()
@@ -188,8 +228,11 @@ function M.sync(org_dir, opts, cb)
   opts = opts or {}
   local function done(ok, msg)
     in_flight = false
+    refresh_statusline()
     if opts.manual then
       vim.notify("[Org Sync] " .. tostring(msg), ok and vim.log.levels.INFO or vim.log.levels.WARN)
+    elseif ok then
+      pcall(vim.api.nvim_echo, { { "[Org Sync] " .. tostring(msg), "DiagnosticInfo" } }, false, {})
     end
     if cb then
       cb(ok, msg)
@@ -217,7 +260,7 @@ function M.sync(org_dir, opts, cb)
   sync_state.conflict_files = {}
   set_status("syncing", "syncing...")
 
-  local function do_push(branch, committed)
+  local function do_push(branch, local_stat, pull_stat)
     run_git(org_dir, { "push", "-u", "origin", branch }, function(pres)
       if pres.code ~= 0 then
         local err = M._format_sync_error(vim.trim(pres.stderr or pres.stdout or "git push failed"))
@@ -226,13 +269,14 @@ function M.sync(org_dir, opts, cb)
         return
       end
       sync_state.last_sync_at = os.time()
-      local msg = committed and ("synced & pushed (" .. branch .. ")") or ("up to date (" .. branch .. ")")
-      set_status("ok", msg)
-      done(true, msg)
+      local summary = M._format_sync_summary(local_stat, pull_stat, branch, true)
+      sync_state.last_summary = summary
+      set_status("ok", summary)
+      done(true, summary)
     end)
   end
 
-  local function do_pull_then_push(branch, committed)
+  local function do_pull_then_push(branch, local_stat)
     run_git(org_dir, { "ls-remote", "--heads", "origin", branch }, function(lres)
       if lres.code ~= 0 then
         local err = M._format_sync_error(vim.trim(lres.stderr or "failed to contact remote"))
@@ -242,52 +286,66 @@ function M.sync(org_dir, opts, cb)
       end
       if vim.trim(lres.stdout or "") == "" then
         -- Empty remote branch: push directly.
-        do_push(branch, committed)
+        do_push(branch, local_stat, nil)
         return
       end
-      run_git(org_dir, { "pull", "--rebase", "--autostash", "origin", branch }, function(pull_res)
-        if pull_res.code == 0 then
-          do_push(branch, committed)
-          return
-        end
-        run_git(org_dir, { "diff", "--name-only", "--diff-filter=U" }, function(dres)
-          local files = {}
-          for line in (dres.stdout or ""):gmatch("[^\r\n]+") do
-            local clean = vim.trim(line)
-            if clean ~= "" then
-              files[#files + 1] = clean
+      run_git(org_dir, { "rev-parse", "HEAD" }, function(hres)
+        local before_head = (hres.code == 0 and vim.trim(hres.stdout or "") ~= "") and vim.trim(hres.stdout) or nil
+        run_git(org_dir, { "pull", "--rebase", "--autostash", "origin", branch }, function(pull_res)
+          if pull_res.code == 0 then
+            if before_head then
+              run_git(org_dir, { "diff", "--shortstat", before_head, "HEAD" }, function(sdres)
+                local pull_stat = sdres.code == 0 and M._parse_shortstat(sdres.stdout) or nil
+                if pull_stat then
+                  vim.schedule(function() pcall(vim.cmd, "checktime") end)
+                end
+                do_push(branch, local_stat, pull_stat)
+              end)
+            else
+              do_push(branch, local_stat, nil)
             end
+            return
           end
-          if #files > 0 then
-            sync_state.conflict_files = files
-            local msg = "conflict in: " .. table.concat(files, ", ")
-            set_status("conflict", msg)
-            done(false, msg)
-          else
-            local err = M._format_sync_error(vim.trim(pull_res.stderr or pull_res.stdout or "git pull failed"))
-            set_status("error", err)
-            done(false, "pull failed: " .. err)
-          end
+          run_git(org_dir, { "diff", "--name-only", "--diff-filter=U" }, function(dres)
+            local files = {}
+            for line in (dres.stdout or ""):gmatch("[^\r\n]+") do
+              local clean = vim.trim(line)
+              if clean ~= "" then
+                files[#files + 1] = clean
+              end
+            end
+            if #files > 0 then
+              sync_state.conflict_files = files
+              local msg = "conflict in: " .. table.concat(files, ", ")
+              set_status("conflict", msg)
+              done(false, msg)
+            else
+              local err = M._format_sync_error(vim.trim(pull_res.stderr or pull_res.stdout or "git pull failed"))
+              set_status("error", err)
+              done(false, "pull failed: " .. err)
+            end
+          end)
         end)
       end)
     end)
   end
 
-  local function after_commit(committed)
+  local function after_commit(local_stat)
     run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
       if rres.code ~= 0 then
         sync_state.remote = nil
         sync_state.last_sync_at = os.time()
-        local msg = committed and "committed locally (no origin remote)" or "clean locally (no origin remote)"
-        set_status("ok", msg)
-        done(true, msg)
+        local summary = M._format_sync_summary(local_stat, nil, nil, false)
+        sync_state.last_summary = summary
+        set_status("ok", summary)
+        done(true, summary)
         return
       end
       sync_state.remote = vim.trim(rres.stdout or "")
       run_git(org_dir, { "symbolic-ref", "--short", "HEAD" }, function(bres)
         local branch = (bres.code == 0 and vim.trim(bres.stdout or "") ~= "") and vim.trim(bres.stdout) or "main"
         sync_state.branch = branch
-        do_pull_then_push(branch, committed)
+        do_pull_then_push(branch, local_stat)
       end)
     end)
   end
@@ -300,7 +358,7 @@ function M.sync(org_dir, opts, cb)
       return
     end
     if vim.trim(sres.stdout or "") == "" then
-      after_commit(false)
+      after_commit(nil)
       return
     end
     run_git(org_dir, { "add", "-A" }, function(ares)
@@ -310,14 +368,17 @@ function M.sync(org_dir, opts, cb)
         done(false, err)
         return
       end
-      local msg = "org: sync " .. os.date("%Y-%m-%d %H:%M:%S")
-      run_git(org_dir, { "commit", "-m", msg }, function(cres)
-        if cres.code ~= 0 then
-          -- Could be "nothing to commit" race; continue gracefully.
-          after_commit(false)
-          return
-        end
-        after_commit(true)
+      run_git(org_dir, { "diff", "--cached", "--shortstat" }, function(stres)
+        local local_stat = stres.code == 0 and M._parse_shortstat(stres.stdout) or nil
+        local msg = "org: sync " .. os.date("%Y-%m-%d %H:%M:%S")
+        run_git(org_dir, { "commit", "-m", msg }, function(cres)
+          if cres.code ~= 0 then
+            -- Could be "nothing to commit" race; continue gracefully.
+            after_commit(nil)
+            return
+          end
+          after_commit(local_stat)
+        end)
       end)
     end)
   end)

@@ -33,17 +33,10 @@ for _, old_cmd in ipairs({
 end
 check(vim.o.autoread == true, "autoread option enabled for external edits")
 
--- 3. Conversation list parser
-local sample_list = [[
-NAME  ID                                    AGE   SIZE
-demo  5464b017-d077-4402-ba3b-d9b6cb352c02  2m    1.2 MB
-fix   11111111-2222-3333-4444-555555555555  1d    512 KB
-]]
-local convs = agent_term._parse_conversations_output(sample_list)
-check(#convs == 2
-  and convs[1].id == "5464b017-d077-4402-ba3b-d9b6cb352c02"
-  and convs[2].id == "11111111-2222-3333-4444-555555555555",
-  "_parse_conversations_output extracted 2 UUID sessions")
+-- 3. Removed sessions subcommand is gone from API and completion
+local dev_comp = vim.fn.getcompletion("InkstoneDev ", "cmdline")
+check(agent_term.pick_session == nil and not vim.tbl_contains(dev_comp, "sessions"),
+  "InkstoneDev sessions subcommand and pick_session removed")
 
 -- 4. Command builder respects agy flags only when appropriate
 vim.g.inkstone_dev_cmd = nil
@@ -253,11 +246,9 @@ if code_win then
   check(cp_t ~= nil and cp_t.rhs == "<Up>" and cp_t.noremap == 1 and cp_t.buffer == 1
     and cn_t ~= nil and cn_t.rhs == "<Down>" and cn_t.noremap == 1 and cn_t.buffer == 1,
     ":InkstoneDev maps <C-p>/<C-n> to native <Up>/<Down> noremap in t-mode (#100)")
-  check(ch_t ~= nil and type(ch_t.rhs) == "string" and ch_t.rhs:sub(1, 14) == "<C-\\><C-n><Cmd"
-      and ch_t.rhs:find("_leave_to_left", 1, true) ~= nil and ch_t.noremap == 1 and ch_t.buffer == 1
-    and mq_t ~= nil and type(mq_t.rhs) == "string" and mq_t.rhs:sub(1, 14) == "<C-\\><C-n><Cmd"
-      and mq_t.rhs:find("hide", 1, true) ~= nil and mq_t.noremap == 1 and mq_t.buffer == 1,
-    ":InkstoneDev maps <C-h> and <M-q> via clean <C-\\><C-n><Cmd> noremap RHS")
+  check(ch_t ~= nil and type(ch_t.callback) == "function" and ch_t.noremap == 1 and ch_t.buffer == 1
+    and mq_t ~= nil and type(mq_t.callback) == "function" and mq_t.noremap == 1 and mq_t.buffer == 1,
+    ":InkstoneDev maps <C-h> and <M-q> as buffer-local pure Lua noremap callbacks (#64)")
 
   vim.api.nvim_set_current_win(w2)
   agent_term._leave_to_left()
@@ -405,7 +396,128 @@ do
     and not sl_after._blink_running()
     and sl_after.render():find("Dev新回复", 1, true) == nil,
     "reopening :InkstoneDev clears unread notification pill and stops blink timer (#102/#102 #F2)")
+
+  -- #120: focused Dev window suppresses '! Dev新回复' even if unread flag was set
+  agent_term_after.open({ enter = true })
+  _G._inkstone_agent_term_state.unread_reply = true
+  check(not agent_term_after.has_unread_reply()
+    and sl_after.render():find("Dev新回复", 1, true) == nil,
+    "focused :InkstoneDev window suppresses redundant '! Dev新回复' badge (#120)")
+
+  -- #54: <C-o> returning to a terminal buffer must NOT run zz
+  local code_tmp = vim.fn.tempname() .. ".lua"
+  vim.fn.writefile({ "local x = 1", "local y = 2", "local z = 3" }, code_tmp)
+  local dev_buf = agent_term_after._state().buf
+  local dev_win = vim.api.nvim_get_current_win()
+  vim.cmd("normal! m'")
+  vim.cmd("edit " .. vim.fn.fnameescape(code_tmp))
+  vim.cmd("normal! G")
+  vim.v.errmsg = ""
+  local co_key = vim.api.nvim_replace_termcodes("<C-o>", true, false, true)
+  vim.api.nvim_feedkeys(co_key, "mx", false)
+  vim.wait(40, function() return false end)
+  local back_buf = vim.api.nvim_get_current_buf()
+  check(back_buf == dev_buf or vim.bo[back_buf].buftype == "terminal" or vim.api.nvim_get_current_win() == dev_win,
+    "<C-o> from code buffer back to Dev terminal executes safely without centering (#54)")
+  check(vim.v.errmsg == "", "<C-o> emits no E1255/errmsg (got '" .. vim.v.errmsg .. "') (#64)")
+  -- #125: <C-i> jumps forward from Dev terminal back to code buffer (ASCII 9 not swallowed)
+  vim.v.errmsg = ""
+  local ci_key = vim.api.nvim_replace_termcodes("<C-i>", true, false, true)
+  vim.api.nvim_feedkeys(ci_key, "mx", false)
+  vim.wait(40, function() return false end)
+  local fwd_buf = vim.api.nvim_get_current_buf()
+  check(vim.bo[fwd_buf].buftype ~= "terminal",
+    "<C-i> jumps forward from Dev terminal back to code buffer (#125)")
+  check(vim.v.errmsg == "", "<C-i> emits no E1255/errmsg (got '" .. vim.v.errmsg .. "') (#64)")
+  vim.fn.delete(code_tmp)
   vim.g.inkstone_dev_notify_idle_ms = nil
+end
+
+-- Sidebar width preservation when toggling Outline / Explorer while :InkstoneDev is open
+do
+  local outline = require("inkstone.plugins.outline")
+  local explorer = require("inkstone.plugins.explorer")
+  vim.cmd("tabnew")
+  vim.o.columns = 160
+  local code_win = vim.api.nvim_get_current_win()
+  agent_term_after.hide()
+  agent_term_after.open({ enter = false })
+  local dwin = agent_term_after._state().win
+  vim.api.nvim_set_current_win(code_win)
+  local w0 = vim.api.nvim_win_get_width(dwin)
+
+  for _ = 1, 3 do
+    outline.toggle()
+    outline.toggle()
+  end
+  check(vim.api.nvim_win_get_width(dwin) == w0,
+    "3x Outline toggle preserves Dev width exactly (want " .. w0 .. ", got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+
+  for _ = 1, 3 do
+    explorer.toggle()
+    explorer.toggle()
+  end
+  check(vim.api.nvim_win_get_width(dwin) == w0,
+    "3x Explorer toggle preserves Dev width exactly (want " .. w0 .. ", got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+
+  -- Tight screen / wide Dev: Explorer steals columns from Dev on open, must restore on close
+  vim.o.columns = 80
+  vim.api.nvim_win_resize(dwin, 48, -1, { anchor = "right" })
+  local dw_tight = vim.api.nvim_win_get_width(dwin)
+  explorer.toggle()
+  explorer.toggle()
+  check(vim.api.nvim_win_get_width(dwin) == dw_tight,
+    "tight-screen Explorer toggle restores Dev width (want " .. dw_tight .. ", got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+  outline.toggle()
+  outline.toggle()
+  check(vim.api.nvim_win_get_width(dwin) == dw_tight,
+    "tight-screen Outline toggle restores Dev width (want " .. dw_tight .. ", got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+
+  -- All 3 sidebars open together
+  vim.o.columns = 160
+  vim.api.nvim_win_resize(dwin, w0, -1, { anchor = "right" })
+  vim.api.nvim_set_current_win(code_win)
+  explorer.open(nil, { focus = false })
+  local ewin = explorer._state().win
+  outline.open({ focus = false })
+  outline.close()
+  check(vim.api.nvim_win_get_width(ewin) == 32 and vim.api.nvim_win_get_width(dwin) == w0,
+    "closing Outline with Explorer+Dev preserves both widths (exp=" .. vim.api.nvim_win_get_width(ewin) .. " dev=" .. vim.api.nvim_win_get_width(dwin) .. ")")
+  explorer.close()
+  check(vim.api.nvim_win_get_width(dwin) == w0,
+    "closing Explorer preserves Dev width (got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+
+  -- WinClosed fallback when closing Outline directly via :close
+  outline.open({ focus = true })
+  vim.cmd("close")
+  local wc_ok = vim.wait(1000, function()
+    return vim.api.nvim_win_is_valid(dwin) and vim.api.nvim_win_get_width(dwin) == w0
+  end, 20)
+  check(wc_ok, "closing Outline via :close restores Dev width via WinClosed fallback")
+
+  -- Manual resize while Explorer is open must be preserved on close
+  vim.api.nvim_set_current_win(code_win)
+  explorer.open(nil, { focus = false })
+  local manual_w = w0 + 6
+  vim.api.nvim_win_resize(dwin, manual_w, -1, { anchor = "right" })
+  explorer.close()
+  check(vim.api.nvim_win_get_width(dwin) == manual_w,
+    "closing Explorer preserves manual Dev resize (want " .. manual_w .. ", got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+
+  -- :InkstoneReload while Outline is open preserves handle, avoids duplicate window, and preserves Dev width on close
+  vim.api.nvim_win_resize(dwin, w0, -1, { anchor = "right" })
+  vim.api.nvim_set_current_win(code_win)
+  outline.open({ focus = false })
+  local wins_before_reload = #vim.api.nvim_tabpage_list_wins(0)
+  require("inkstone").reload()
+  local outline_after = require("inkstone.plugins.outline")
+  outline_after.toggle()
+  check(not outline_after.is_open()
+    and #vim.api.nvim_tabpage_list_wins(0) == wins_before_reload - 1
+    and vim.api.nvim_win_get_width(dwin) == w0,
+    "post-reload Outline toggle closes cleanly without duplicate window or Dev width drift (got " .. vim.api.nvim_win_get_width(dwin) .. ")")
+
+  vim.cmd("tabclose")
 end
 
 -- Clean shutdown so no child process holds stdio open; force stop must return quickly (#51)

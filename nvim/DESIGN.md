@@ -45,6 +45,9 @@
 - `vim.g.inkstone_ai_model`（`string`）：默认 ACP 模型 ID，默认 `"gemini-pro-orchestrator-neon"`；运行中可通过 `:AI model` / `<leader>am` 随时切换。
 - `vim.g.inkstone_ai_context_budget`（`number`）：AI 上下文 Bundle 总字符预算，默认 `100000`（范围 `4000..400000`）。
 - `vim.g.inkstone_ai_rules_max_chars`（`number`）：项目规则/设计文档自动注入上限（字符数），默认 `10000`。
+- `vim.g.inkstone_ai_org_context`（`boolean`）：是否自动向 AI 注入当前工程与白名单 Org 上下文，默认 `true`。
+- `vim.g.inkstone_ai_org_max_chars`（`number`）：Org 上下文自动注入上限（字符数），默认 `3000`（L2 最高不超过预算 15% 与 `6000`）。
+- `vim.g.inkstone_ai_org_tags`（`string | string[]`）：额外匹配 `org_dir` 笔记的项目别名标签（默认匹配归一化仓库目录名 `:<repo>:` 与全局 `:INKSTONE-AI:`）。
 - `vim.g.inkstone_ai_headless`（`boolean`）：仅用于无头测试，允许在无 UI 环境下触发自动分析。
 - `vim.g.inkstone_telemetry_enabled`（`boolean`）：是否启用本地体验遥测与异常采集，默认 `true`。
 - `vim.g.inkstone_telemetry_auto_analyze`（`boolean`）：达到阈值时是否在空闲后台自动调用 AI 自我诊断并更新 `FEEDBACK.md`，默认 `true`。
@@ -228,7 +231,8 @@ nvim/
   - **严格权限边界**：`acp.lua` 仅在会话显式允许只读探索 **且** `toolCall.kind` 为 `"read"`/`"search"` 时放行；缺失 `toolCall` 或任何 `edit`/`write`/`delete`/`execute` 请求一律拒绝，`fs/read_text_file` 优先返回内存中未保存缓冲区并对无 `limit` 的超大文件截断至 2000 行。
   - **语义块与关联上下文**：未选中范围时，`<leader>ar` / `<leader>ac` 经 `ai_context.semantic_range()` 按 **Treesitter → LSP `documentSymbol` → `±30` 行** 展开至完整函数/类型，并补充顶部 `import`/`#include` 声明与有界异步 LSP 定义/引用/工作区诊断（600ms 超时兜底）。
   - **Repo Map 与规则发现**：按 `root` 缓存 60s（优先 `git ls-files`，回退纯 Lua `vim.fs.dir` + 常见清单文件片段），并按优先级自动发现 `.inkstone-ai.md` / `AGENTS.md` / `CLAUDE.md` / `.cursorrules` / `DESIGN.md`（最多 2 个文件、受预算上限裁剪）。
-  - **`@` 引用与持久 Context Tray（`:AI context`）**：支持 `@file:<path>`、`@<rel-path>`、`@buffers`、`@diff`、`@staged`、`@refs`、`@diagnostics`、`@tree`（忽略 `foo@bar.com` 等邮箱形式）；`build_bundle()` 按 **规则 25% → 显式引用/Tray 45% → LSP 20% → 文件头 10% → Repo Map 15%** 优先级受 `vim.g.inkstone_ai_context_budget` 约束裁剪。
+  - **`@` 引用与会话级 Context Tray（Chat 内 `C`）**：支持 `@file:<path>`、`@<rel-path>`、`@buffers`、`@diff`、`@staged`、`@refs`、`@diagnostics`、`@tree`、`@org`（忽略 `foo@bar.com` 等邮箱形式）；`build_bundle()` 按 **规则 25% → Org 15% → 显式引用/Tray 45% → LSP 20% → 文件头 10% → Repo Map 15%** 优先级受 `vim.g.inkstone_ai_context_budget` 约束裁剪。已移除全局 `:AI context`，改为各 Chat 会话独立持久化/分叉 `context_tray`。
+  - **Org 计划与偏好上下文注入（`ai_context.org_context()`）**：L1 自动按会话哈希去重注入（首轮注入、内容变更自动重注，并过滤 `DONE`/`CANCEL`）；L2 审查、Diff 审查、重构与 Chat 自动携带并支持 `category: "design"` 前瞻性建议。数据源涵盖当前计时任务、仓库 `TODO.md`/`NOTES.md`，以及 `org_dir` 中标记 `:INKSTONE-AI:`（含 `journal/`）的全局偏好与标记 `:<repo>:`（排除 `journal/`）的工程设计笔记；始终跳过 `archive/` 与 `reports/`。`:AI status` 与 Chat 底部栏实时展示 `Org(...)` 命中摘要。
 - **持久多会话对话面板（`ai_chat.lua` / `:AI chat` / `<leader>ac`）**：
   - 双窗格浮窗（上：Markdown 历史区，下：统一 `ui.attach_readline` + `ui.lock_float_keys("strict")` 输入框），默认以 **Normal** 模式打开（`i`/`a`/`/` 进入输入）；`<C-x>` 先以 `skip_stopinsert = true` 关闭对话，再经 `vim.schedule` 打开支持多选的 `picker.files({ multi = true, start_insert = true })`（`<Tab>`/`<S-Tab>` 勾选并移动、Normal `<Space>` 勾选、`<CR>` 批量插入去重后的 `@file`），确保文件检索框可靠进入 Insert 模式。
   - **多会话管理与独立模型（面板内 `S`）**：每个会话独立维护 `history`、`draft`（未发送草稿）、`acp_sid`、`acp_attached`、`model_id`/`model_custom`、`rules_injected`、`injected_special` 与 `injected_files`；`M` 切模型通过 `session_only = true` 仅作用于当前会话（不污染全局 `:AI model` 与其他会话），选完或按 `<Esc>` 后始终回到对话面板并保留草稿；`N` 新建会话保留全部旧会话及各自草稿与模型，`f` 分叉会话（优先 `session/fork`），`L` 从 `session/list` 导入远端会话（`session/load` 回放历史），`d`/`D` 经统一 `ui.confirm` 确认删除（在线会话同步 `session/close`）；`q`/`<Esc>` 隐藏保留全部会话。管理面板按 `strdisplaywidth` 动态对齐各列，超 30 字符标题以纯 ASCII `...` 截断，弹窗宽度随最长行自适应（`68..132`），顶部使用 `token使用量:` 图例；隐藏态运行与未读回复通过状态栏 `InkstoneDevBusy`/`InkstoneChatBusy`/`InkstoneAnalyseBusy`/`InkstoneFeedbackBusy` 四通道错相动画与 `InkstoneAiNotify`/`InkstoneAiNotifyDim` 闪烁角标提示；已移除笼统的 `ACP:working`/`ACP:starting` 兜底（所有业务层 AI 含代码分析/审查/重构与 Org AI 周报/拆解统一归入 `Analyse`，遥测自诊统一归入 `Feedback` 并跨 `:InkstoneReload` 保活，轻量控制 RPC 不产生噪音）。
@@ -236,7 +240,7 @@ nvim/
   - **已注入文件列表（面板内 `F`）**：集中展示当前会话注入过的活动代码片段与 `@file` 文件（含范围、来源、轮次、预估 token），支持 `<CR>` 居中跳转、`q`/`<Esc>` 返回对话且保留草稿。
   - **底部特殊上下文栏**：`input_win` 通过 Neovim `footer` 实时展示当前会话已注入（及 Tray 中待注入）的**非 file 特殊上下文**（`Rules(...)` / `RepoMap` / `LSP` / `Imports` / `OpenBuffers` / `@diff` / `@buffers` / `@tree` 等），对话消息头仅保留代码/文件标签避免重复。
   - 历史区按 `<CR>` / `gf` 解析 `path:line`（含 Windows 盘符路径）或 `L<line>` 直接居中跳转。
-  - Context Tray（面板内 `C` / `:AI context`）为**固定高度直接勾选清单**（仅保留 `buffers`/`diff`/`staged`/`refs`/`diagnostics`/`tree` 6 项，不含 `@file`，`<Space>`/`<CR>`/`x` 或快捷键直接勾选/取消，窗口高度不随勾选状态变化）。
+  - Context Tray（仅面板内 `C` 入口）为**固定高度直接勾选清单**（支持 `buffers`/`diff`/`staged`/`refs`/`diagnostics`/`tree`/`org` 7 项，不含 `@file`，`<Space>`/`<CR>`/`x` 或快捷键直接勾选/取消，`A` 全选，`C` 清空，按会话独立隔离并随会话落盘/分叉）。
 - **多文件四窗格建议弹窗（`<leader>al`）**：
   - 兼容 L1 单文件 `buf_state` 与 L2 工作区 `review_findings`（按 `S` 在 `Buffer` / `Workspace` 范围间切换）；跨文件场景显示相对 `file:line`，搜索覆盖文件名，右侧预览按目标文件自身内容与 `filetype` 动态高亮。
   - `Y`/`y`（应用）、`U`/`u`（回退）、`D`/`d`（删除）通过 `bufadd` + `bufload` 在后台缓冲区就地修改并同步偏移同文件后续行号，全程保持弹窗焦点不丢失；状态栏在存在其他文件待处理建议时显示 `AI(model):本地/总数`。
@@ -247,14 +251,14 @@ nvim/
 - **分析防抖与去重**：`TextChanged`/`InsertLeave` 默认 3s 防抖 + `BufWritePost` 即时触发，基于 `sha256` 哈希去重、取消同 buffer 在途请求、写入诊断前校验 `changedtick`。
 - **ACP 队列与容错解析（`acp.lua` / `ai.lua`）**：`acp.lua` 为每个 session 维护 turn token、`cancelling_sessions` 与 `pending_prompts` 队列（消除 cancel/prompt 竞态与旧回调误清状态）；`ai.lua` 自动分析使用 `replace_queued = true` 并收紧至默认 600 行窗口以压低尾延迟，`ai_chat.lua` 使用 FIFO 排队与 `turn_seq`/`in_flight_turns` 确保连发均获回复。`M._parse_findings()` 在 JSON 字符串内转义裸 `\n`/`\r`/`\t`、清洗尾逗号、兼容单行代码围栏与 `issues`/`results` 包装键，并按 fenced → 原文 → 最后一个合法 `[...]` 数组 → 单个 `{...}` 对象顺序解析；回调检查 `res.stopReason == "cancelled"` 并附脱敏解析失败元数据（含 `obj=`）。
 - **AI Chat 左右气泡视图（`ai_chat.lua` / `colors/inkstone.lua`）**：提问右对齐（`InkstoneChatUserBg`/`Header`）、回答左对齐（`InkstoneChatAssistantBg`/`Header`），中文安全按窗口比例限制最大宽度换行并保护 fenced code block 可读性与复制；`M.send()`/`M.cancel()` 补齐 `telemetry.record_ai_call("chat"/"cancel", ...)`。
-- **会话隔离与轮次上限**：分析会话与问答/重构会话分离；分析会话每 6 轮自动轮换，避免上下文膨胀影响延迟与配额。
+- **会话隔离与轮次上限**：分析会话与问答/重构会话分离；分析会话每 8 轮自动轮换（可经 `vim.g.inkstone_ai_max_turns` 调整，轮换时自动重注 `project_rules` 与 `org_context`），避免上下文膨胀影响延迟与配额。
 - **居中跳转**：`gd`/`gD`/`gy`/`gi`/`gr` 经 `smart_list_handler` 跳过同文件 `:edit`、写入 jumplist `m'` 并居中 `zz`；`<C-o>`/`<C-i>`/`<C-t>` 同样自动居中。
 
 ### 6.6 体验遥测与自我改进闭环（`telemetry.lua`）
 
 - **静默本地采集与隐私边界**：数据存放于 `stdpath("state")/inkstone_telemetry/`（`events.jsonl` 上限 400 条 + `state.json`，新建目录权限 `0755`）。自动捕获模块加载/setup 异常、`vim.notify`（`ERROR` 计入 `module_errors` / `new_errors_since`，`WARN` 分流为 `notify_warn` friction，带防重入守卫）、运行期 `:messages` 与 `v:errmsg` 增量轮询（支持多行 `stack traceback:` 聚合、`inkstone/` 帧路径与 `[Org]`/`[Org Sync]` 等模块前缀识别，按签名去重并在第 5/20/100/500 次重复时升级记录）、ACP 异常退出（排除主动 `M.stop`）、LSP 异常退出、孤儿补全文档浮窗、未匹配 `<Space>` 快捷键、启动耗时、AI 耗时/取消/解析失败及建议采纳/回退/忽略反馈（按 `category`/`filetype` 聚合）。**严禁采集业务代码正文或 AI 对话内容**，路径自动脱敏 `$HOME -> ~`。
 - **随手体验笔记**：`:InkstoneNote [text]` 一键记录使用痛点，自动附带当前 `filetype`、ACP 模型、挂载 LSP 与最近 3 条事件上下文。
-- **阈值驱动的空闲后台自我诊断**：当 `errors >= 3`、`frictions >= 8`、`notes >= 2` 或 `sessions >= 5`（有活动）且超过冷却时间（默认 30 分钟）时，在 Normal 模式、无 PUM 且 ACP 空闲时防抖触发一次只读 AI 分析（`cwd` 指向 `nvim/`，启用 `allow_read_tools = true` 并拒绝任何编辑/写盘权限），对照 `DESIGN.md` 与 Inkstone 源码定位根因并输出结构化 Bug/改进建议。
+- **阈值驱动的空闲后台自我诊断**：当 `errors >= 3`、`frictions >= 8`、`notes >= 2` 或 `sessions >= 5`（有活动）且超过冷却时间（默认 30 分钟）时，在 Normal 模式、无 PUM 且 ACP 空闲时防抖触发一次只读 AI 分析（`cwd` 指向 `nvim/`，启用 `allow_read_tools = true` 并拒绝任何编辑/写盘权限），对照 `DESIGN.md`、`runtime_config`（含 `l1_max_turns` 与 `chat_session_token_limit`）与 Inkstone 源码定位根因并输出结构化 Bug/改进建议（含 L1 轮次上限与 Chat 上下文窗口调优评估）。
 - **自动沉淀与待确认闭环（`FEEDBACK.md` 唯一真相源）**：所有 Bug、改进建议与随手笔记均以 `<inkstone_root>/FEEDBACK.md` 为唯一真相源（`state.json` 仅保存本地统计指标与冷却元数据）。支持四态：`open`（`[ ]`）、`review`（`[?]` 待确认验收，附 `- **处理说明**：...`）、`done`（`[x]`）、`wontfix`（`[-]`）。AI 完成修复后置为 `[?]` 并附说明，用户确认后经 `x`/`<CR>` 归档为 `[x]`；按 `kind + module + title` 去重合并，手写无 `#id` 列表项或直接勾选后，打开面板、保存文件、`FocusGained`、`R` 及 `uv.fs_event` 文件监听均会实时同步。
 - **交互面板与命令（无全局快捷键）**：`:InkstoneFeedback [analyze|clear]`（默认视图隐藏已归档，按 `a`/`<Tab>` 切换；`A` 分析期间原地更新 extmark spinner，`<C-n>` 记笔记以释放小写 `n` 供 `/` 搜索跳转，`E` 编辑原始记录或在含 `followup` 的 `open` 条目上置顶固定参考浮窗编辑补充意见，`x`/`<CR>` 切状态/确认归档，`f` 仅限 `[?]` 待确认条目置顶固定可滚动参考浮窗（完整多轮 `history` 时间线，`<M-j>/<M-k>` 滚动）并提出修改意见退回 `open`，`K` 详情或长行自动预览（不再复用 `inkstone_scrollbar`），`D` 走统一 `ui.confirm` 默认取消，`R` 强制同步，`q` 关闭；不占用 `g`/`G`）。归档排序与导出使用秒级时间戳并保持最新归档在最上方；`_is_benign_vim_errmsg()` 同步过滤 `man.lua: no manual entry for ...` 与标签栈边界错误（`E73`/`E426`/`E433`/`E555`/`E556`）；指标汇总统一使用纯 ASCII ` (xN)`（避免 `EAW=A` `×` 挤压）；`FEEDBACK.md` 通过常驻 `uv.fs_event` 实时监听，存在待处理 Bug/改进时在状态栏以 `! Bug:N 改进:M`（`InkstoneFeedbackOpenNotify`/`InkstoneFeedbackOpenNotifyDim`）闪烁提醒，存在 `[?]` 待确认项时以 `? 待确认:N`（`InkstoneFeedbackReviewNotify`/`InkstoneFeedbackReviewNotifyDim`）闪烁提醒直至全部确认。
 - **浮窗分层配色、命令面板与 AI 会话增强**：`colors/inkstone.lua` 定义 `InkstoneFloatLayer2/3`（含边框/标题）供多层叠加浮窗按 `ui.float_depth()` 自动区分层级，并新增 `InkstoneTokenLow/Med/High/Crit` 及无背景 `InkstoneTokenCritFg`；`<leader>:`（需 CSI-u / tmux `extended-keys` 时支持 `<C-S-p>`）打开仅收录 Inkstone 自有命令的 Command Palette；`picker.open()` 统一按 `50 + layer * 10` 设置 `zindex`，`picker.select()` 在 `<= 12` 项时改用无输入区的单窗 Normal 菜单；`keymaps.lua` 为 `<Space>ng`、`<Space>nu`、`<Space>？` 等未匹配组合与全角标点提供引导提示。
@@ -264,7 +268,7 @@ nvim/
 ### 6.8 内嵌 `agy` 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
 
 - **纯命令入口**：`:Inkstone*` 系列属于非常规/元工具命令，统一不绑定全局 `<leader>` 快捷键，保留 `<leader>at` 专用于 AI 自动分析开关。
-- **保活右侧抽屉**：`agent_term.lua` 通过 `_G._inkstone_agent_term_state` 跨热重载保存 PTY 句柄，统一由 `:InkstoneDev [new|sessions|send|<conv-id>]` 驱动（默认 `-c` 续聊，带 ID 则 `-r` 接管指定会话，`!` 强制重启，`sessions` 解析 `agy conversations list` 接入 `picker.open`，`send` 支持选区/行号投喂）；抽屉内 `<C-h>` 回代码窗，`<M-q>` / Normal `q` 仅隐藏不杀进程，`VimLeavePre` 采用进程组 `SIGKILL` 快速退出（不阻塞等待配额或网络超时）。
+- **保活右侧抽屉**：`agent_term.lua` 通过 `_G._inkstone_agent_term_state` 跨热重载保存 PTY 句柄，统一由 `:InkstoneDev [new|send|<conv-id>]` 驱动（默认 `-c` 续聊，带 ID 则 `-r` 接管指定会话，`!` 强制重启，`send` 支持选区/行号投喂）；抽屉内 `<C-h>` 回代码窗，`<M-q>` / Normal `q` 仅隐藏不杀进程，`VimLeavePre` 采用进程组 `SIGKILL` 快速退出（不阻塞等待配额或网络超时）。
 - **自动重载与热更新**：`options.lua` 启用 `autoread`，`autocmds.lua` 在 `FocusGained`/`BufEnter`/`TermLeave`/`CursorHold` 执行 `checktime`；`:InkstoneReload [mod]` 安全重载核心 UI/工具模块与主题并保持 `agy` 抽屉存活。
 - **跨机器开发上下文**：仓库根目录维护 `AGENTS.md`（AI 入口指令与硬性约束），`nvim/tests/` 收纳 5 套隔离 `XDG_*` 回归测试（`./nvim/tests/run.sh`），换机 `git pull` 即可完整接续 Inkstone 开发上下文。
 

@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（仅含脱敏元数据、错误信号与手动笔记，不含业务源码或对话正文）。
 
-- **更新时间**：2026-12-25 00:13:17
-- **累计会话**：61 次（上次 AI 分析：2026-12-25 00:13:17）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 138｜暂不处理 0
+- **更新时间**：2026-12-25 21:43:47
+- **累计会话**：64 次（上次 AI 分析：2026-12-25 21:43:47）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 163｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待处理 Bug
@@ -21,15 +21,243 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `40ms` / 峰值 `54ms`（采样 20 次）
-- **AI 调用**：analyze=17 · review=0 · chat=15 · cancel=0 · parse_fail=8 · acp_err=1（平均耗时 `12565ms` / 峰值 `47461ms`）
-- **AI 建议采纳**：采纳 0 (0%) · 回退 0 (0%) · 忽略 2 (100%)
-- **LSP**：attach=52 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x7)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)、`<Space>:` (x2)、`<Space><Space>` (x2)、`<Space>ag` (x2)、`<Space>ao` (x2)、`<Space>f` (x2)
-- **模块错误分布**：`ui` (x35)、`core` (x30)、`ai` (x9)、`git` (x3)、`lsp` (x3)、`cursor` (x2)
-- **高频功能使用**：`ai_chat` (x55)、`ai_list` (x8)
+- **启动耗时**：平均 `41ms` / 峰值 `54ms`（采样 20 次）
+- **AI 调用**：analyze=24 · review=3 · chat=28 · cancel=5 · parse_fail=9 · acp_err=1（平均耗时 `61529ms` / 峰值 `421601ms`）
+- **AI 建议采纳**：采纳 3 (38%) · 回退 3 (38%) · 忽略 2 (25%)
+- **LSP**：attach=57 · 异常退出=0
+- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x9)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)、`<Space>:` (x2)、`<Space><Space>` (x2)
+- **模块错误分布**：`core` (x54)、`ui` (x35)、`ai` (x9)、`cursor` (x4)、`git` (x3)、`lsp` (x3)
+- **高频功能使用**：`ai_chat` (x76)、`ai_list` (x33)、`ai_refactor` (x11)
 
 ## 已处理 / 暂不处理归档
+
+### [x] #62 [P1] `ai` AI Refactor 缺少重构思路说明、分块审阅批准回退及退出二次确认
+- **依据**：Note #123 (feature_usage.ai_refactor=5): refactor结果缺原因思路说明，仅能整段接受/抛弃，建议分块审阅批准回退，退出前二次确认
+- **原因分析**：1) ai.lua:3019 run_refactor() 提示词强制只输出单个代码块，_extract_code_block() 丢弃了重构原因与思路说明；2) ai.lua:1165 open_diff_preview() 仅展示扁平 unified diff，<CR>/a 一次性整段覆写 start_line..end_line，不支持按 hunk 逐块审阅、批准与回退；3) ai.lua:1241 q/<Esc> 直接关闭弹窗丢弃计划，无二次确认。
+- **建议方案**：1) 升级 run_refactor() 提示词与解析器，输出结构化重构原因/思路摘要与目标代码；2) 基于 vim.text.diff(indices) 构建分块审阅浮窗(顶部展示思路，按 hunk 支持 ]h/[h 切块、y/<CR> 单块批准、u 单块回退、A 全部应用并动态维护行偏移与 status_hints)；3) q/<Esc> 退出前调 ui.confirm() 默认取消并提示退出后重构计划不可找回；4) 补 verify_agy.lua 测试。
+- **处理说明**：`ai.lua` 升级 `M.refactor()` 提示词要求先输出 `### 重构思路` 要点再给代码块，新增 `_parse_refactor_output()` 与分块审阅弹窗 `open_refactor_preview()`（支持逐块批准/回退、全应用/全回退、动态偏移同步、严格只读、`q/<Esc>` 调 `ui.confirm` 默认取消）；已在 `verify_agy.lua` 补齐断言。
+- **追问记录**：
+  - [x] #F1 [2026-12-25 15:11:00] 意见：<br>1. 重构思路文字冗长难读，考虑放置到左侧单独浮窗中，限制宽度，方便阅读<br>2. 随着光标在重构块中的移动，在右侧单独浮窗中展示相应的代码diff预览
+    - 处理 [2026-12-25 15:18:00]：`ai.lua` 重构 `open_refactor_preview()` 为三浮窗两栏布局：左上独立「重构思路」浮窗限宽 `<=46` 列自动换行，左下紧凑「重构块」列表，右侧独立「代码 Diff 预览」浮窗随 `CursorMoved`/切块实时刷新（含上下 3 行上下文）；支持 `<Tab>`/`<S-Tab>` 切窗、`<M-j>`/`<M-k>` 滚 Diff 及三窗联动关闭与单模态管理；已在 `verify_agy.lua` 补齐断言。
+  - [x] #F2 [2026-12-25 16:03:20] 意见：<br>1. 重构思路所在浮窗单独占据左侧，支持通过up/down翻阅<br>2. 取消tab切换浮窗，不好用<br>3. 像前一个版本一样，在居中浮窗直接给出所有重构代码块，随着光标的移动在右侧浮窗中跟着展示代码的diff效果，注意上下文多一些，支持通过M-j/M-k翻阅右侧浮窗
+    - 处理 [2026-12-25 16:08:00]：`ai.lua` 重构 `open_refactor_preview()` 为三列并排浮窗：左侧独立「重构思路」浮窗（限宽 `<=38` 列、不可聚焦、支持 `<Up>`/`<Down>` 滚动），居中主浮窗内联展示全部重构块及增删行，移除 `<Tab>` 切窗；右侧独立「代码 Diff 预览」浮窗随光标移动实时渲染并从原缓冲读取上下各 10 行带行号上下文（支持 `<M-j>`/`<M-k>` 滚动）；已在 `verify_agy.lua` 补齐断言。
+  - [x] #F3 [2026-12-25 16:33:35] 空间太紧凑了，还是改回上个版本的3格模式，但是整体加宽加高；左上展示重构思路，占据整体2/3以上高度，通过up/down滚动，高亮展示列表字符提升阅读体验；左下列出所有重构块，j/k移动；右侧给出diff预览，同样上下文多一些
+    - 处理 [2026-12-25 16:36:00]：`ai.lua` 将 `open_refactor_preview()` 升级为加宽加高的两栏三格布局（最宽 196 / 最高 52，随终端自适应）：左上「重构思路」占左侧 `70%` 高度（`>= 2/3`，支持 `<Up>`/`<Down>` 滚动，高亮列表前缀、加粗与行内代码），左下紧凑「重构块」列表（`j`/`k` 移动实时联动右侧），右侧「代码 Diff 预览」从原缓冲拉取上下各 12 行上下文（支持 `<M-j>`/`<M-k>` 滚动）；保持移除 `<Tab>` 切窗；已在 `verify_agy.lua` 补齐断言。
+  - [x] #F4 [2026-12-25 16:45:28] 左侧浮窗进一步加宽；多条重构思路之间用空行隔开，不要挤在一起；当选中某个重构块时，同时背景高亮与之较为相关的重构思路
+    - 处理 [2026-12-25 16:48:00]：`ai.lua` 将左侧栏加宽至整体 `44%`（上限 `76` 列，窄屏保留右侧 `>= 34` 列），在多条重构思路间插入空行分隔；新增 `find_related_reasoning()` 按反引号符号、行号范围与代码标识符实时评分（无匹配时按块序号比例兜底），切换重构块时用 `InkstoneAiTargetInfo` 整行背景高亮相关思路并按需自动滚动可见；已在 `verify_agy.lua` 补齐断言。
+- **关联笔记**：#123
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 16:59:37
+
+### [x] #48 [P1] `ui` Feedback 编辑区 (vim.ui.input) 无法通过 Ctrl+/ 回退修改
+- **依据**：Note #106: feedback: 问题描述编辑区无法通过c-/回退修改
+- **原因分析**：telemetry.lua 新建/编辑笔记与追问均调用 vim.ui.input()；ui.lua install_ui_input() 启用 lock_float_keys(strict) 禁用了 Normal 模式 u/<C-r>，且 attach_readline() 仅绑定 <C-a/e/w/u/k/y> 等键并通过 nvim_buf_set_lines 直接改写行，未绑定 <C-/> 与 <C-_>（终端 Ctrl+/ 编码）也未维护撤销栈。
+- **建议方案**：1) 在 ui.lua attach_readline() 中维护缓冲区级轻量 undo 快照栈（在 Readline 变更及文本编辑点压栈），同时绑定 Insert/Normal 模式下的 <C-/> 与 <C-_> 执行回退并恢复光标；2) 避免 Neovim 默认 <C-_> 触发反向输入；3) 在 verify_ui.lua 补充输入与 Readline 删除后按 <C-/>/<C-_> 回退的回归测试。
+- **处理说明**：`ui.lua` `attach_readline()` 增加缓冲区级轻量 undo 快照栈（记录 Readline 与文本边界快照），并在 Insert/Normal 模式绑定 `<C-/>` 与 `<C-_>` 执行回退与光标恢复（同时阻断 Neovim 默认反向输入）；已在 `verify_nvim.lua` 补齐断言。
+- **追问记录**：
+  - [x] #F1 [2026-12-25 13:41:12] note和follow编辑框支持alt回车编辑（注意完整处理记录里面的显示排版）
+    - 处理 [2026-12-25 14:00:00]：`ui.lua` `install_ui_input()` 新增 `opts.multiline` 支持 `<M-CR>`/`<A-CR>` 插入换行并按 `\n` 提交；`telemetry.lua` 为 Note/Follow-up 启用多行与 `keep_newlines`，`FEEDBACK.md` 通过 `<br>` 无损往返，列表折叠为单行预览，`K` 详情与 `完整处理记录` 浮窗按缩进对齐多行渲染；已在 `verify_nvim.lua`/`verify_telemetry.lua` 补齐断言。
+  - [x] #F2 [2026-12-25 14:50:50] 回车后无法退格删除
+    - 处理 [2026-12-25 15:18:00]：`ui.lua` `attach_readline()` 升级 `delete_prev_char()`（`<BS>`/`<C-h>`）在非首行行首时自动将当前行并入上一行并恢复光标到拼接处（同步更新 undo 快照与 `on_change` 回调），并升级 `delete_next_char()`（`<Del>`/`<C-d>`）在非末行行尾时并入下一行；已在 `verify_nvim.lua` 补齐断言。
+  - [x] #F3 [2026-12-25 15:46:47] ctrl-k应可以删除空行
+    - 处理 [2026-12-25 16:08:00]：`ui.lua` `attach_readline()` 升级 `kill_to_eol()`（`<C-k>`），在行尾（含空行）自动将下一行并入当前行或删除末尾空行，同步维护 undo 快照与 `on_change`；已在 `verify_nvim.lua` 补齐断言。
+- **关联笔记**：#106
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 16:15:31
+
+### [x] #59 [P1] `org` Org 编辑增强：自动解析 [/] 进度、插入态 Tab 调层级及修正 - [] 格式
+- **依据**：Insight #59 Followup #F1 (ts=1798173674): 复制粘贴/dd/填x/删x未刷新进度；删x或空格形成[]及行首-[]未自动修正
+- **原因分析**：1) org.lua:3668 TextChanged/InsertLeave 仅在 InsertLeave 调 schedule_cookie_refresh()，Normal 态 p/dd/rx/x/>> 触发 TextChanged 不刷新进度；2) org.lua:392 normalize_empty_checkbox_line() 仅挂 TextChangedI、正则 %s+ 漏掉行首 -[] 且 pos[2]<prefix_end 拦截删 x/空格后的 []；3) Insert 填 x 常产生 [x ]/[ x] 及 -[x]/- [x]foo，parse_checkbox 无法识别。
+- **建议方案**：1) TextChanged/InsertLeave/TextChangedI 统一节流触发进度刷新与规范化(用 undojoin 合并撤销块并用 undotree().seq_cur 避开 u 回退)；2) 扩展规范化覆盖行首 -[]、Normal/Insert 删字符后的 []、-[ ]/-[x] 缺空格、- [x]foo 后缺空格及 [x ]/[ x]/[/ ]/[ -] 双字符误填，同步刷新高亮与状态栏计数；3) BufWipeout/VimLeavePre 清理 cookie_timers 并补 verify_org.lua 测试。
+- **处理说明**：`org_parser.lua` 扩展识别 `[/]`/`[%]` 占位进度（通过 `split_checkbox_prefix()` 剥离行首复选框标记避免误改 `- [/]` DOING 状态）、按浅层缩进统计标题与父复选框子项；`org.lua` 增加 `TextChangedI`/`InsertLeave` 节流自动刷新、`normalize_empty_checkbox_line()` 自动修正行首 `- []` 为 `- [ ] `，并在 Insert `<Tab>`/`<S-Tab>` 支持 PUM 导航与任务缩进/标题升降级联动刷新父进度；已在 `verify_org.lua` 补齐断言。
+- **追问记录**：
+  - [x] #F1 [2026-12-25 13:34:47] 完成进度的更新不够智能，当复制粘贴添加任务、dd删除任务、填x标记任务完成、删除x时均未能正常刷新；此外删除x或空格形成的'[]'未得到自动修正；在任务行首输入-[]也是个很明显的修正信号；请根据以上思路将其它你能想到自动修复和更新工作也做...
+    - 处理 [2026-12-25 14:00:00]：`org_parser.lua` 新增 `normalize_checkbox_line()` 统一自动修复 `-[]`/`- []`/`-[x]`/`- [x]foo`/`[x ]`/`[ x]`/`[/ ]`/`[  ]`；`org.lua` 在 `TextChanged`/`TextChangedI`/`InsertLeave` 统一规范化（`undojoin` 合并撤销块且跳过 `u` 回退）并节流刷新进度 cookie 与高亮，并在 `BufWipeout`/`VimLeavePre` 清理 `cookie_timers`；已在 `verify_org.lua` 补齐断言。
+  - [x] #F2 [2026-12-25 14:31:20] 粘贴新增任务后，通过u回退时仅回退了进度，新增的任务仍然在；进度刷新操作是否不应该进入undo栈？
+    - 处理 [2026-12-25 15:18:00]：`org.lua` 在 `update_cookies_in_buf()` 内通过 `nvim_buf_call` + `undojoin` 将进度刷新并入前一步编辑的撤销块，并同步 `last_undo_seq`；用户触发 `u` 时立即停止待执行 `cookie_timers` 并在定时回调里校验 `cur_seq >= last_undo_seq`，保证一次 `u` 同步回退任务和进度；已在 `verify_org.lua` 补齐断言。
+- **关联笔记**：#118
+- **状态**：`done` · 类型 `improvement` · 出现 2 次 · 更新于 2026-12-25 15:27:23
+
+### [x] #64 [P1] `keymaps` <C-o>/<C-i>/<C-t> 复合 <Cmd> 映射触发 E1255 错误
+- **依据**：recent_events 在 ts=1798178520 连续记录 E1255: <Cmd> mapping must end with <CR> (首次及 x5 里程碑)，module_errors.core 由 30 增至 32
+- **原因分析**：为修复 #125 中 normal! 吞掉 <C-i>(\t)，core/keymaps.lua:192-194 将 <C-o>/<C-i>/<C-t> 改为前置跳转键接 <Cmd>lua ...<CR> 的复合映射；跳转期间触发切窗/BufEnter/终端状态变化时，typebuf 中残留的 <Cmd> 易触发 E1255。agent_term.lua:349-350 存在同类 <C-\><C-n><Cmd> 复合映射，且 verify_agent_term.lua:424-441 未校验 vim.v.errmsg=="" 致漏检。
+- **建议方案**：1) 将 core/keymaps.lua:192-194 的 <C-o>/<C-i>/<C-t> 改回纯 Lua 回调：用 pcall(vim.cmd.normal, { args = { vim.v.count1 .. term }, bang = true }) 执行跳转（前置计数防 Ex 吞掉 <C-i> 并保留计数），buftype~='terminal' 时再居中 zz，彻底移除 <Cmd>；2) 将 agent_term.lua:349-350 的复合 <Cmd> 审计改为纯 Lua 回调；3) 在 verify_agent_term.lua 补齐跳转前后 vim.v.errmsg=="" 断言。
+- **处理说明**：`core/keymaps.lua` 将 `<C-o>`/`<C-i>`/`<C-t>` 改为纯 Lua 回调（`tostring(vim.v.count1) .. term` 前置计数防 Ex 吞掉 `<C-i>` 并彻底移除 `<Cmd>`）；`agent_term.lua` 将 `<C-h>`/`<M-q>` 改为 `vim.cmd.stopinsert()` 纯 Lua 回调；已在 `verify_agent_term.lua` 补齐 `vim.v.errmsg == ""` 断言。
+- **历史记录**：
+  - [2026-12-25 14:26:26] 提出: <C-o>/<C-i>/<C-t> 复合 <Cmd> 映射触发 E1255 错误
+  - [2026-12-25 15:18:00] 修复: `core/keymaps.lua` 将 `<C-o>`/`<C-i>`/`<C-t>` 改为纯 Lua 回调（`tostring(vim.v.count1) .. term` 前置计数防 Ex 吞掉 `<C-i>` 并彻底移除 `<Cmd>`）；`agent_term.lua` 将 `<C-h>`/`<M-q>` 改为 `vim.cmd.stopinsert()` 纯 Lua 回调；已在 `verify_agent_term.lua` 补齐 `vim.v.errmsg == ""` 断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 15:22:41
+
+### [x] #65 [P2] `telemetry` E349 等良性交互报错未过滤且误归类至已移除的 cursor 模块
+- **依据**：recent_events 新增 error (ts=1798178575, module=cursor): E349: No identifier under cursor，导致已移除模块 module_errors.cursor 增至 3 并计入 new_errors_since
+- **原因分析**：1) telemetry.lua:4253-4270 的 BENIGN_VIM_ERRMSG_CODES 遗漏 E349（空白处按 gd/*/#/K/<C-]> 触发）及 E348/E446/E447/E490/E553/E380/E381/E776 等良性交互报错，被 poll_runtime_errors() 误记为错误；2) telemetry.lua:589 的 infer_module() 仍残留已删除插件的 cursor 子串规则，将含 cursor 的通用 Vim 报错归入不存在的 cursor 模块。
+- **建议方案**：1) 在 telemetry.lua:4253-4270 的 BENIGN_VIM_ERRMSG_CODES 中补充 E349 及同类良性交互错误码（E348/E446/E447/E490/E553/E380/E381/E776）；2) 删除 telemetry.lua:589 infer_module() 中已废弃的 cursor 子串分支；3) 在 tests/verify_telemetry.lua 补充 E349 过滤且不污染 module_errors 的断言。
+- **处理说明**：`telemetry.lua` 在 `BENIGN_VIM_ERRMSG_CODES` 中补充 `E348`/`E349`/`E380`/`E381`/`E446`/`E447`/`E490`/`E553`/`E776`，并删除 `infer_module()` 中已移除插件的 `cursor` 子串规则；已在 `verify_telemetry.lua` 补齐断言。
+- **历史记录**：
+  - [2026-12-25 14:29:44] 提出: E349 等良性交互报错未过滤且误归类至已移除的 cursor 模块
+  - [2026-12-25 15:18:00] 修复: `telemetry.lua` 在 `BENIGN_VIM_ERRMSG_CODES` 中补充 `E348`/`E349`/`E380`/`E381`/`E446`/`E447`/`E490`/`E553`/`E776`，并删除 `infer_module()` 中已移除插件的 `cursor` 子串规则；已在 `verify_telemetry.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 15:22:12
+
+### [x] #56 [P1] `ai` Refactor 输入框按 Esc 取消仍触发任务，且 Diff 结果窗非严格只读
+- **依据**：Note #114: ai: 打开了refactor启动窗口后esc仍然启动了分析任务；refactor结果缓冲区应该为只读模式，只允许normal光标移动
+- **原因分析**：1) ai.lua:2991 run_refactor(instruction) 未区分 nil 取消与空串，把 vim.ui.input 按 Esc 传回的 nil 当成空指令并回退默认文案继续发起 ACP 请求；2) ai.lua:1192 open_diff_preview() 异步弹出浮窗时未 stopinsert、未设 bo.readonly=true 与 status_hints，且 readonly 键锁未屏蔽 Visual/部分快捷键。
+- **建议方案**：1) ai.lua run_refactor() 开头先判 if instruction == nil then return end 彻底响应 Esc/<C-c> 取消；2) open_diff_preview() 调用 stopinsert、设 bo.readonly=true/modifiable=false 并补 status_hints，用 strict 键锁仅放行 Normal 光标移动(h/j/k/l/gg/G/<C-d/u/f/b>)及 <CR>/a 应用、q/<Esc> 关闭；3) 补充 verify_ai.lua 回归测试。
+- **处理说明**：`ai.lua` 的 `run_refactor()` 开头显式 `if instruction == nil then return end` 响应 Esc 取消；`open_diff_preview()` 调用 `stopinsert`、设置 `readonly=true`/`modifiable=false`/`swapfile=false` 与 `DIFF` 状态栏提示，并采用 `strict` 键锁仅放行 Normal 移动键（保留裸 `g`/`G` 供 `gg`/`G`）及 `<CR>/a/q/<Esc>`；已在 `verify_agy.lua` 补齐断言。
+- **追问记录**：
+  - [x] #F1 [2026-12-25 13:03:02] refactor的结果没有提供重构原因和思路说明，且要么整体接受要么整体抛弃，建议分块进行审阅、批准、回退；退出重构弹窗前要二次确认，提示退出后重构计划不可找回
+    - 处理 [2026-12-25 14:00:00]：已与 #62 一并实现：`ai.lua` 新增重构思路解析与分块审阅弹窗 `open_refactor_preview()`（支持逐块批准/回退、全应用/全回退、动态行偏移及退出前 `ui.confirm` 默认取消确认）。
+- **关联笔记**：#114
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 15:00:00
+
+### [x] #61 [P1] `telemetry` :InkstoneNote 打开后停留在 Normal 模式且未保留上次编辑草稿
+- **依据**：Note #122 (ft=inkstone_help): 进入:InkstoneNote时光标处于normal模式，没有意义；另外保留上次编辑的草稿
+- **原因分析**：1) ui.lua:1710 install_ui_input() 仅同步调用 startinsert! 缺少 vim.schedule 二次兜底；经命令面板(picker.lua:66 close_active() 的 stopinsert)或 Ex 命令行触发 :InkstoneNote 时，延迟生效的 stopinsert 会把刚打开的输入框踢回 Normal 模式；2) ui.lua finish(nil) 取消时未回传当前文本，telemetry.lua:4607/3948 亦无草稿缓存。
+- **建议方案**：1) ui.lua install_ui_input() 增加 vim.schedule 校验(窗口有效且未结束、非 Insert 时补调 startinsert!)，并支持 opts.on_cancel(draft) 在 <Esc>/<C-c>/WinClosed 时回传未提交文本；2) telemetry.lua 抽离共享 open_note_input() 统一 :InkstoneNote 与面板 <C-n>，取消时缓存草稿、重开自动回填(光标置末)、提交成功后清空并补 status_hints；3) 补充回归测试。
+- **处理说明**：`ui.lua` `install_ui_input()` 增加 `vim.schedule` 二次 `startinsert!` 兜底及 `opts.on_cancel(draft)` 取消回传草稿；`telemetry.lua` 抽离共享 `open_note_input()` 统一 `:InkstoneNote` 与面板 `<C-n>`，跨热重载暂存/自动回填未提交草稿并在提交后清空；已在 `verify_nvim.lua`/`verify_telemetry.lua` 补齐断言。
+- **关联笔记**：#122
+- **历史记录**：
+  - [2026-12-25 14:00:00] 提出: :InkstoneNote 打开后停留在 Normal 模式且未保留上次编辑草稿
+  - [2026-12-25 14:00:00] 修复: `ui.lua` `install_ui_input()` 增加 `vim.schedule` 二次 `startinsert!` 兜底及 `opts.on_cancel(draft)` 取消回传草稿；`telemetry.lua` 抽离共享 `open_note_input()` 统一 `:InkstoneNote` 与面板 `<C-n>`，跨热重载暂存/自动回填未提交草稿并在提交后清空；已在 `verify_nvim.lua`/`verify_telemetry.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 14:59:57
+
+### [x] #63 [P2] `keymaps` 未匹配 Leader 组合缺少大小写误按自动纠偏与 <Space>ad 引导提示
+- **依据**：recent_events 新增 <Space>ad (x2, ts=1798172859)、<Space>nr (x1, ts=1798174072)；unmatched_leaders 含 <Space>ad(x2)/<Space>nu(x2)/<Space>aS(x1)/<Space>nA(x1) 等大小写错位
+- **原因分析**：core/keymaps.lua:206 UNMATCHED_LEADER_HINTS 仅依赖手工静态表，未覆盖近期出现的 <Space>ad（对应 <leader>aD 审查 Git Diff 或 <leader>d 诊断）与 <Space>nr（对应 <leader>nw 周报），也未动态检测末位大小写切换后的已映射按键，导致同类大小写误按反复缺失引导。
+- **建议方案**：1) 在 core/keymaps.lua _leader_hint() 中增加动态大小写兜底：若将末字符切换大小写后存在已映射 <leader> 键（查 maparg 读取 desc），自动提示正确大小写快捷键；2) 补充 <Space>ad 与 <Space>nr 静态提示；3) 在 verify_nvim.lua 增加大小写误按自动引导断言。
+- **处理说明**：`core/keymaps.lua` 在 `UNMATCHED_LEADER_HINTS` 补充 `<Space>ad` 与 `<Space>nr` 静态引导，并在 `_leader_hint()` 增加末字母大小写翻转后的动态 `maparg()` 查表纠偏；已在 `verify_nvim.lua` 补齐断言。
+- **历史记录**：
+  - [2026-12-25 14:00:00] 提出: 未匹配 Leader 组合缺少大小写误按自动纠偏与 <Space>ad 引导提示
+  - [2026-12-25 14:00:00] 修复: `core/keymaps.lua` 在 `UNMATCHED_LEADER_HINTS` 补充 `<Space>ad` 与 `<Space>nr` 静态引导，并在 `_leader_hint()` 增加末字母大小写翻转后的动态 `maparg()` 查表纠偏；已在 `verify_nvim.lua` 补齐断言。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 14:59:46
+
+### [x] #46 [P1] `ai` 切换 AI 模型向未附着/过期会话发送请求触发 Session not found
+- **依据**：recent_events 连续记录 5 次错误 (ts=1798128271..1798128405): Failed to switch AI model: Session not found: 73a251d4-... (count=4 + v:errmsg x1)
+- **原因分析**：ai_chat.lua 的 non_custom_sids() 与 switch_model_action() 未校验 acp_attached==true，将磁盘恢复或旧 ACP 进程遗留的离线 acp_sid 交给 ai.lua apply_model_choice() 调用 acp.set_model()；且对已过期的 analysis/review/chat sid 未识别 Session not found 并清理，导致每次切模型均报 ERROR。
+- **建议方案**：1) ai_chat.lua 的 non_custom_sids() 与 switch_model_action() 仅对 acp_attached==true 会话发 set_model，离线会话仅更新本地 model_id 并落盘；2) ai.lua apply_model_choice() 捕获 Session not found 时自动失效对应过期 sid/重置 acp_attached 而不报错；3) 补充离线会话切模型与过期 sid 自愈回归测试。
+- **处理说明**：`ai_chat.lua` 的 `all_sids()`/`non_custom_sids()` 与 `switch_model_action()` 仅对 `acp_attached==true` 会话发送 `set_model`，离线会话仅更新本地模型并落盘，并新增 `invalidate_acp_sid()`；`ai.lua` `apply_model_choice()` 遇 `Session not found` 自动失效过期 sid 不再误报；已在 `verify_agy.lua` 补齐断言。
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 切换 AI 模型向未附着/过期会话发送请求触发 Session not found
+  - [2026-12-25 12:19:00] 修复: `ai_chat.lua` 的 `all_sids()`/`non_custom_sids()` 与 `switch_model_action()` 仅对 `acp_attached==true` 会话发送 `set_model`，离线会话仅更新本地模型并落盘，并新增 `invalidate_acp_sid()`；`ai.lua` `apply_model_choice()` 遇 `Session not found` 自动失效过期 sid 不再误报；已在 `verify_agy.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 13:42:50
+
+### [x] #47 [P1] `ai` 编辑器按 u 撤销已应用的 AI 修复后未同步回退建议状态
+- **依据**：Note #105; recent_events 紧邻出现 Unable to revert: lines changed since apply. (x2, ts=1798130050) 与 ai_reverted (x2, ts=1798130140)
+- **原因分析**：ai.lua apply_finding_fix() 应用修改后设 finding.accepted=true 并提示 press 'u' to undo，但未记录 undotree().seq_cur 也未在 TextChanged 中监听撤销；用户在代码区按 u 回退后，建议仍保持已应用状态，后续在 <leader>al 按 u 回退会因行内容不匹配触发 Unable to revert 告警。
+- **建议方案**：1) apply_finding_fix() 记录应用前后 undotree().seq_cur 与原行范围；2) 在 TextChanged 中检测当前 buffer 的 undo 是否回退某已应用 finding（匹配 seq 或行内容恢复为 orig_lines），同步置 accepted=false、还原兄弟 finding 偏移、更新持久化与诊断，并在底部提示已同步回退该 AI 建议状态；3) 补充 verify_ai.lua 回归测试。
+- **处理说明**：`ai.lua` `apply_finding_fix()` 记录 `undo_seq_before`/`undo_seq_after` 与原始行范围，并通过 `internal_buf_mutating` 区分内部写与用户撤销；在 `TextChanged` 中调用 `sync_undone_findings()` 检测回退，同步置 `accepted=false`、还原兄弟建议偏移、更新持久化与诊断并在底部提示；已在 `verify_agy.lua` 补齐断言。
+- **关联笔记**：#105
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 编辑器按 u 撤销已应用的 AI 修复后未同步回退建议状态
+  - [2026-12-25 12:19:00] 修复: `ai.lua` `apply_finding_fix()` 记录 `undo_seq_before`/`undo_seq_after` 与原始行范围，并通过 `internal_buf_mutating` 区分内部写与用户撤销；在 `TextChanged` 中调用 `sync_undone_findings()` 检测回退，同步置 `accepted=false`、还原兄弟建议偏移、更新持久化与诊断并在底部提示；已在 `verify_agy.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 13:42:20
+
+### [x] #49 [P1] `org` Markdown 按 u 撤销涉及归档子树时应前置拦截并提示用 <leader>nU
+- **依据**：Note #107: org: 检查u回退影响的内容，如果与子树归档相关联，则临时禁止u操作并提示需通過<leader>nU回退归档
+- **原因分析**：org.lua attach_markdown_buffer() 当前的 Normal u 映射会先无条件执行 normal! u 再事后弹 ui.confirm，若用户取消确认或用 Nu 跨越归档节点（_find_undo_archive_match 仅做单步 seq 精确相等判断），会导致源文档与 archive.md 出现重复副本且未在撤销前阻止操作。
+- **建议方案**：1) 在 Normal u 映射中先依据 undotree() 预判回退 count1 步经过的 seq 是否命中/跨越 archive_undo_stack 中同文件的归档记录；2) 命中时直接临时禁止执行 u（保持源 buffer 不变、不再弹确认框），并在底部以 WarningMsg 提示需按 <leader>nU 同步回退归档；3) <leader>nU 恢复弹栈后自动解除限制，更新 verify_org.lua 测试。
+- **处理说明**：`org.lua` 将归档 `undo_after` 移至 `update_cookies_in_buf()` 之后避免 seq 漂移；新增 `_predict_undo_archive_hit()` 遍历 `undotree()` 预判 `u`/`Nu` 是否命中或跨越归档记录，Markdown Normal `u` 命中时直接前置拦截并提示按 `<leader>nU` 同步回退（不改 buffer、不弹 confirm）；已在 `verify_org.lua` 补齐断言。
+- **关联笔记**：#107
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: Markdown 按 u 撤销涉及归档子树时应前置拦截并提示用 <leader>nU
+  - [2026-12-25 12:19:00] 修复: `org.lua` 将归档 `undo_after` 移至 `update_cookies_in_buf()` 之后避免 seq 漂移；新增 `_predict_undo_archive_hit()` 遍历 `undotree()` 预判 `u`/`Nu` 是否命中或跨越归档记录，Markdown Normal `u` 命中时直接前置拦截并提示按 `<leader>nU` 同步回退（不改 buffer、不弹 confirm）；已在 `verify_org.lua` 补齐断言。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 13:34:53
+
+### [x] #50 [P1] `org` Org Capture 写入的代码引用路径丢失项目根，gd 跳转失败
+- **依据**：Note #108; recent_events 同期出现 File not found: ~/notes/demo/main.odin (x4), ~/notes/nvim/ORG.md (x1) 与 LSP textDocument/definition not supported (x4)
+- **原因分析**：三处缺陷叠加：1) org.lua code_ref_for_cursor() 捕获到全局 ~/notes/inbox.md 时仅写相对路径 rel:line 丢失原项目根；2) follow_link() 调 project_root_for(bufnr) 未传 exclude_org_dir=true，误将含 .git 的 ~/notes 当作项目根；3) org_parser.link_at_cursor() 字符集缺 ~，且 gd 未命中时在 Markdown 中盲调 vim.lsp.buf.definition() 触发告警。
+- **建议方案**：1) 捕获到全局 notes 且源文件在 org_dir 外时，ref 写入规范绝对路径（支持 ~/ 缩写）；2) link_at_cursor() 字符集补充 ~，follow_link() 展开 ~/ 并对历史相对路径按 exclude_org_dir 项目根/cwd/已开代码 buffer 依次解析；3) Markdown 的 gd 优先跳转行内 ref，且仅在存在支持 definition 的 LSP 时回退调用；补充回归测试。
+- **处理说明**：`org_parser.lua` `link_at_cursor()` 扩展支持 `~@+` 并过滤 URL；`org.lua` `code_ref_for_cursor()` 对全局 `inbox`/`journal` 捕获写入 `~/` 缩写规范绝对路径（仓库 `TODO.md` 保留相对路径），`follow_link()` 支持 `~/` 展开、`(ref: ...)` 回退与 `exclude_org_dir=true` 多级解析，Markdown `gd` 仅在挂载支持 `textDocument/definition` 的 LSP 时才回退调用；已在 `verify_org.lua` 补齐断言。
+- **关联笔记**：#108
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: Org Capture 写入的代码引用路径丢失项目根，gd 跳转失败
+  - [2026-12-25 12:19:00] 修复: `org_parser.lua` `link_at_cursor()` 扩展支持 `~@+` 并过滤 URL；`org.lua` `code_ref_for_cursor()` 对全局 `inbox`/`journal` 捕获写入 `~/` 缩写规范绝对路径（仓库 `TODO.md` 保留相对路径），`follow_link()` 支持 `~/` 展开、`(ref: ...)` 回退与 `exclude_org_dir=true` 多级解析，Markdown `gd` 仅在挂载支持 `textDocument/definition` 的 LSP 时才回退调用；已在 `verify_org.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 13:24:44
+
+### [x] #51 [P1] `org_sync` Org Sync 同步中状态栏缺少动画，完成后缺少含 diff 统计的结果提示
+- **依据**：Note #109: org: 当sync时在状态栏应该展示动画，而不是简单的ORG:sync标识，完成后在底部给出同步结果，包括diff统计
+- **原因分析**：org_sync.lua status_badge() 仅返回静态 ORG:sync 且未接入 statusline.lua 的 120ms spinner 定时器（且在 org.lua 中会被计时徽章遮挡）；同时 org_sync.sync() 未采集 commit/pull 前后的 git diff --shortstat，完成提示仅有通用文案（自动同步更是静默），无法直观看到变更文件数与增删行统计。
+- **建议方案**：1) org_sync.lua 暴露 is_syncing() 并在状态切换时调 statusline.notify_activity_change()，在 statusline.lua 的 activity spinner 接入动画徽章（如 ⠋ OrgSync，独立于计时徽章）；2) sync() 采集本地提交与 pull --rebase 前后的 --shortstat（文件数/+增/-删），完成后在底部输出含 diff 统计的中文摘要；3) 补充 verify_org.lua 回归测试。
+- **处理说明**：`colors/inkstone.lua` 新增 `InkstoneOrgSyncBusy`；`org_sync.lua` 暴露 `is_syncing()`、通知 `statusline.notify_activity_change()`、移除静态 `ORG:sync`，并在 `commit`/`pull --rebase` 采集 `--shortstat` 后输出含纯 ASCII `(+N/-M)` 统计的中文结果摘要及 `checktime`；`statusline.lua` 接入独立于计时徽章的 `OrgSync` 动画胶囊；已在 `verify_org.lua` 补齐断言。
+- **关联笔记**：#109
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: Org Sync 同步中状态栏缺少动画，完成后缺少含 diff 统计的结果提示
+  - [2026-12-25 12:19:00] 修复: `colors/inkstone.lua` 新增 `InkstoneOrgSyncBusy`；`org_sync.lua` 暴露 `is_syncing()`、通知 `statusline.notify_activity_change()`、移除静态 `ORG:sync`，并在 `commit`/`pull --rebase` 采集 `--shortstat` 后输出含纯 ASCII `(+N/-M)` 统计的中文结果摘要及 `checktime`；`statusline.lua` 接入独立于计时徽章的 `OrgSync` 动画胶囊；已在 `verify_org.lua` 补齐断言。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 13:23:13
+
+### [x] #52 [P1] `ai` 移除全局 :AI context 命令，改为在各 Chat 会话内独立配置上下文注入
+- **依据**：Note #110: ai: 全局命令'AI context'用处不大，正常应该去聊天会话中设置指定会话的上下文注入项
+- **原因分析**：ai.lua 暴露了全局 :AI context 子命令（并同步出现在 statusline 命令提示、命令面板与速查表中），而 ai_context.lua 的 Context Tray 实为模块级全局单例 local tray = {}，导致在某一 Chat 会话内按 C 勾选 @diff/@buffers 会串扰其他会话，且未随会话持久化或分叉隔离。
+- **建议方案**：1) 移除全局 :AI context 子命令并同步清理 statusline.lua cmd_hints、ui.lua 速查表及文档，入口收敛到 Chat 面板内 C 键；2) 改造 ai_context.lua open_tray()/build_bundle() 支持传入会话级 tray 状态，在 ai_chat.lua 为每个会话持久化独立 context_tray（含 fork 深拷贝与标题标注 Session #N）；3) 补充多会话上下文隔离测试。
+- **处理说明**：移除全局 `:AI context` 子命令及 `statusline.lua`/`ui.lua`/`DESIGN.md`/`ORG.md` 引用（修正 `inkstone_ai_context` 提示为 `C 清空`）；改造 `ai_context.lua` 全部 Tray 函数、`build_bundle()` 与 `open_tray()` 支持传入会话独立 `tray`（保留 `@org` 项）；`ai_chat.lua` 按会话持久化并 `fork` 深拷贝 `context_tray`；已在 `verify_nvim.lua`/`verify_agy.lua` 补齐断言。
+- **关联笔记**：#110
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 移除全局 :AI context 命令，改为在各 Chat 会话内独立配置上下文注入
+  - [2026-12-25 12:19:00] 修复: 移除全局 `:AI context` 子命令及 `statusline.lua`/`ui.lua`/`DESIGN.md`/`ORG.md` 引用（修正 `inkstone_ai_context` 提示为 `C 清空`）；改造 `ai_context.lua` 全部 Tray 函数、`build_bundle()` 与 `open_tray()` 支持传入会话独立 `tray`（保留 `@org` 项）；`ai_chat.lua` 按会话持久化并 `fork` 深拷贝 `context_tray`；已在 `verify_nvim.lua`/`verify_agy.lua` 补齐断言。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 13:19:43
+
+### [x] #53 [P1] `ai_chat` 切换 Chat 会话时错误中断旧会话生成，且会话列表缺少未读闪烁提示
+- **依据**：Note #111; recent_events 紧邻出现 ai_cancel: AI request cancelled (chat) (ts=1798161954)
+- **原因分析**：acp.lua 已按 session_id 隔离 active_turns，但 ai_chat.lua 仍使用全局单槽 streaming/active_sid/turn_seq/cancel_seq，导致 switch_session() 与 new_session() 在 streaming 为真时直接调 M.cancel() 杀掉旧会话请求；同时未读标记仅有全局 state.unread_reply，且会话列表弹窗缺少单会话未读标记与闪烁定时器。
+- **建议方案**：1) 将 streaming/turn_seq/cancel_seq/unread_reply 下沉到各会话对象，移除 switch_session()/new_session() 中的 M.cancel()，支持后台并行接收响应并落盘；2) 非当前会话（或隐藏态）完成回复时标记该会话 unread_reply=true 并通知状态栏，切入该会话时清除；3) 会话列表为未读会话展示徽章并用定时器闪烁（关窗清理定时器），补充回归测试。
+- **处理说明**：`ai_chat.lua` 将 `streaming`/`turn_seq`/`cancel_seq`/`in_flight_turns`/`unread_reply` 下沉到各会话对象，移除 `new_session()`/`switch_session()` 中的 `M.cancel()`，支持后台并行生成与切入自动清除未读；Sessions Manager 新增纯 ASCII `[NEW]`/`[...]` 徽章与闪烁定时器（关窗自动清理），且无徽章行保留无尾随空格对齐；已在 `verify_agy.lua` 补齐断言。
+- **关联笔记**：#111
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 切换 Chat 会话时错误中断旧会话生成，且会话列表缺少未读闪烁提示
+  - [2026-12-25 12:19:00] 修复: `ai_chat.lua` 将 `streaming`/`turn_seq`/`cancel_seq`/`in_flight_turns`/`unread_reply` 下沉到各会话对象，移除 `new_session()`/`switch_session()` 中的 `M.cancel()`，支持后台并行生成与切入自动清除未读；Sessions Manager 新增纯 ASCII `[NEW]`/`[...]` 徽章与闪烁定时器（关窗自动清理），且无徽章行保留无尾随空格对齐；已在 `verify_agy.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 13:18:44
+
+### [x] #54 [P1] `agent_term` 全屏 Dev 终端通过 <C-o> 跳回时因全局 zz 映射导致输入栏居中
+- **依据**：Note #112: ai: 当dev会话窗口占据全屏时，通过c-o从代码编辑缓冲区跳回到dev会话会导致输入栏居中
+- **原因分析**：keymaps.lua:190 将全局 Normal <C-o>/<C-i> 映射为 <C-o>zz/<C-i>zz；全屏 Dev 终端同窗切代码后按 <C-o> 返回 inkstone_agent_term buffer 时，zz 会将底部输入行居中导致下半屏留空；且 agent_term.lua 未监听 BufEnter/BufWinEnter，CursorMoved 见 cur_top 变动反将 follow 置 false 使底对齐失效。
+- **建议方案**：1) keymaps.lua 改造 <C-o>/<C-i>/<C-t>，执行跳转后仅在目标 buffer buftype ~= 'terminal' 时再执行 zz；2) agent_term.lua 在 setup_term_buf() 增补 BufEnter/BufWinEnter 监听，更新 term_state.win 并在 follow=true 时调用 snap_to_bottom() 保持视口贴底；3) 补充同窗 <C-o> 返回 Dev 终端不居中的回归测试。
+- **处理说明**：`core/keymaps.lua` 改造 `<C-o>/<C-i>/<C-t>` 仅在 `buftype ~= "terminal"` 时执行 `zz`；`agent_term.lua` 增补 `BufEnter`/`BufWinEnter`/`FocusGained` 监听以更新 `term_state.win` 并在 `follow=true` 时 `snap_to_bottom()`（含 `vim.schedule` 二次保底）；已在 `verify_agent_term.lua` 补齐断言。
+- **关联笔记**：#112
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 全屏 Dev 终端通过 <C-o> 跳回时因全局 zz 映射导致输入栏居中
+  - [2026-12-25 12:19:00] 修复: `core/keymaps.lua` 改造 `<C-o>/<C-i>/<C-t>` 仅在 `buftype ~= "terminal"` 时执行 `zz`；`agent_term.lua` 增补 `BufEnter`/`BufWinEnter`/`FocusGained` 监听以更新 `term_state.win` 并在 `follow=true` 时 `snap_to_bottom()`（含 `vim.schedule` 二次保底）；已在 `verify_agent_term.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 13:10:11
+
+### [x] #55 [P1] `org` Agenda 隐藏 @sched 且缺计划日期快捷键，需调整计划与同步键位
+- **依据**：Note #113: org: agenda中为显示任务的sched状态，也没有快捷键进行添加（建议用s，命令也改为<leader>as），同步按键调整c-s（命令改为<leader>aS）
+- **原因分析**：org.lua:1620 build_agenda_content() 用 if t.due ... elseif t.sched 拼接日期，任务同时含 @due 与 @sched 时会隐藏 @sched；open_agenda() 仅绑定 d 设截止、s 同步，缺设 @sched 快捷键；另外 <leader>as 已被 ai.lua 占用于 AI status，Org 键位在 <leader>n*（现计划 <leader>nS、同步 <leader>ns）。
+- **建议方案**：1) Agenda 行同时展示并独立高亮 @due 与 @sched；2) Agenda 内 s 绑定设 @sched（复用 date_input_validated），同步改绑 <C-s> 并更新状态栏提示；3) 为避免冲突 AI <leader>as，建议在 Org 命名空间对调为 <leader>ns 设 @sched（md 局部）与 <leader>nS 同步（全局），同步更新 statusline/help/速查表及 verify_org.lua 测试。
+- **处理说明**：`org.lua` Agenda 同时渲染并独立高亮 `@due` 与 `@sched`（过期红/今日黄），`s` 设 `@sched`、`<C-s>` 同步；为避免与 AI `<leader>as` 冲突，对调为 Markdown 局部 `<leader>ns` 设 `@sched`、全局 `<leader>nS` 同步；同步更新 `keymaps.lua`、`statusline.lua`、`ui.lua`、`README.md`、`ORG.md` 与 `verify_nvim.lua`/`verify_org.lua`。
+- **关联笔记**：#113
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: Agenda 隐藏 @sched 且缺计划日期快捷键，需调整计划与同步键位
+  - [2026-12-25 12:19:00] 修复: `org.lua` Agenda 同时渲染并独立高亮 `@due` 与 `@sched`（过期红/今日黄），`s` 设 `@sched`、`<C-s>` 同步；为避免与 AI `<leader>as` 冲突，对调为 Markdown 局部 `<leader>ns` 设 `@sched`、全局 `<leader>nS` 同步；同步更新 `keymaps.lua`、`statusline.lua`、`ui.lua`、`README.md`、`ORG.md` 与 `verify_nvim.lua`/`verify_org.lua`。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 13:05:06
+
+### [x] #57 [P1] `ui` 模态浮窗未屏蔽 <C-p>/<C-S-p> 等全局快捷键，按键泄露唤出无关弹窗
+- **依据**：Note #115: 模态弹窗打开后应屏蔽不响应与当前功能无关的快捷按键，比如ctrl-p总是会唤出fuzzy文件搜索弹窗
+- **原因分析**：ui.lua:742 lock_float_keys() 在 readonly 模式（Feedback/Agenda/Help/Diff/Chat 历史等全部浮窗）未屏蔽 <C-p>、<C-S-p>、<C-n>、<A-Arrows> 等全局快捷键，strict 模式也遗漏 <C-S-p>/<A-Arrows> 且未屏蔽 Visual 模式全局 <leader> 键，导致按 <C-p> 直接穿透触发 picker.files()。
+- **建议方案**：1) 强化 ui.lua lock_float_keys()：在 readonly 与 strict 模式统一阻断 <C-p>/<C-S-p>/<C-S-P>/<A-Up/Down/Left/Right>/<Insert> 及非白名单全局 Normal/Visual 映射（保留浮窗自身随后绑定的局部键）；2) 在 picker.lua 全局入口或 modal 守卫层补充防穿透校验；3) 在 verify_ui.lua 补充模态窗按 <C-p> 不唤出 picker 的测试。
+- **处理说明**：`ui.lua` 导出 `is_modal_win()`/`has_active_modal()`，强化 `lock_float_keys()` 在 `readonly`/`strict` 的 Normal/Visual/Select 模式统一屏蔽 `<C-p>/<C-S-p>/<C-S-P>/<A-Arrows>/<M-Arrows>/<Insert>/<Space>` 并支持 `opts.allow` 白名单；`picker.lua` 为全局入口快捷键增加浮窗/模态守卫；已在 `verify_nvim.lua` 补齐断言。
+- **关联笔记**：#115
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 模态浮窗未屏蔽 <C-p>/<C-S-p> 等全局快捷键，按键泄露唤出无关弹窗
+  - [2026-12-25 12:19:00] 修复: `ui.lua` 导出 `is_modal_win()`/`has_active_modal()`，强化 `lock_float_keys()` 在 `readonly`/`strict` 的 Normal/Visual/Select 模式统一屏蔽 `<C-p>/<C-S-p>/<C-S-P>/<A-Arrows>/<M-Arrows>/<Insert>/<Space>` 并支持 `opts.allow` 白名单；`picker.lua` 为全局入口快捷键增加浮窗/模态守卫；已在 `verify_nvim.lua` 补齐断言。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-25 12:47:10
+
+### [x] #58 [P2] `ui` 弹出面板按 <Tab> 切换数据视图时未保留各视图上次光标位置
+- **依据**：Note #116: 在弹出面板内通过tab切换数据视图时应该保留上一次的光标位置
+- **原因分析**：三处 <Tab> 切换视图面板均丢失原光标：1) telemetry.lua:3869 toggle_archived() 切完视图硬编码重置光标到 {1,0}；2) ui.lua:2116 show_keymaps_help() apply_tab() 同样硬重置 {1,0}；3) org.lua:2063 Agenda <Tab> 切 active/archived 时 refresh_agenda() 沿用旧视图行号并被短视图截断，切回后丢失原位。
+- **建议方案**：为上述面板（Feedback、Agenda、Keymaps/Commands 帮助窗）各维护按视图键索引的 view_cursor/topline 状态表：按 <Tab> 离开前保存当前视图的 {lnum, col, topline}，切入目标视图渲染后按目标行数钳制并恢复上次位置（首次进入默认第 1 行）并同步更新滚动条；补充三面板切换视图保位回归测试。
+- **处理说明**：在 `ui.lua`（`show_keymaps_help`）、`telemetry.lua`（Feedback 面板）、`org.lua`（Agenda 面板）三处维护按视图键索引的 `winsaveview()` 状态表（每次重开面板时重置），按 `<Tab>` 切换前保存当前视图并钳制恢复目标视图光标与 `topline`、刷新滚动条；已在 `verify_nvim.lua`、`verify_telemetry.lua`、`verify_org.lua` 补齐断言。
+- **关联笔记**：#116
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 弹出面板按 <Tab> 切换数据视图时未保留各视图上次光标位置
+  - [2026-12-25 12:19:00] 修复: 在 `ui.lua`（`show_keymaps_help`）、`telemetry.lua`（Feedback 面板）、`org.lua`（Agenda 面板）三处维护按视图键索引的 `winsaveview()` 状态表（每次重开面板时重置），按 `<Tab>` 切换前保存当前视图并钳制恢复目标视图光标与 `topline`、刷新滚动条；已在 `verify_nvim.lua`、`verify_telemetry.lua`、`verify_org.lua` 补齐断言。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 12:43:34
+
+### [x] #60 [P1] `picker` 命令面板应分阶段展示主命令与子命令，并支持各段独立模糊匹配
+- **依据**：Note #119: 命令面板中搜索指令时应该优先显示不携带子命令的指令，添加空格后再匹配显示携带子命令的指令，支持不完整的输入（指令各部分独立模糊匹配）
+- **原因分析**：picker.lua:1405 _build_command_palette_items() 将所有主命令与一/二级子命令拍平（且 AI/Org/Lsp/Session 缺少无参主命令项，无层级 parts 字段）；command_palette() 直接将整串 query 交给 filter_items() 对整行 display 做单次 matchfuzzypos，未区分无空格（主命令优先）与含空格（子命令匹配），也不支持按空格分段独立模糊匹配。
+- **建议方案**：1) _build_command_palette_items() 为各顶层命令补齐主命令项并附带 parts/depth 元数据；2) command_palette() 改为分段过滤：无空格时优先展示主命令(depth=1)模糊匹配，含空格(含尾随空格)后展开子命令，按空格切分对 parts[i] 逐段独立模糊匹配并聚合评分与高亮（如 'o sy s' 命中 'Org sync status'）；3) 补充 verify_picker.lua 测试。
+- **处理说明**：`picker.lua` 重构 `_build_command_palette_items()` 为顶层命令补齐 `depth=1` 主命令项并记录 `parts`/`part_cols`（占位符改纯 ASCII `...`）；新增 `_filter_command_palette()` 实现无空格优先主命令、含空格（含尾随空格）展开子命令并按段独立模糊匹配（如 `o sy s` 命中 `Org sync status`）；已在 `verify_nvim.lua` 补齐断言。
+- **关联笔记**：#119
+- **历史记录**：
+  - [2026-12-25 12:19:00] 提出: 命令面板应分阶段展示主命令与子命令，并支持各段独立模糊匹配
+  - [2026-12-25 12:19:00] 修复: `picker.lua` 重构 `_build_command_palette_items()` 为顶层命令补齐 `depth=1` 主命令项并记录 `parts`/`part_cols`（占位符改纯 ASCII `...`）；新增 `_filter_command_palette()` 实现无空格优先主命令、含空格（含尾随空格）展开子命令并按段独立模糊匹配（如 `o sy s` 命中 `Org sync status`）；已在 `verify_nvim.lua` 补齐断言。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-25 12:26:10
 
 ### [x] #45 [P1] `telemetry` E73 标签栈为空被误记为 core 错误并污染计数
 - **依据**：recent_events 最新事件(ts=1798115279)出现 module=core 的 "E73: Tag stack empty" 共 count=9 次；module_errors.core 累计达 30（高于自动诊断阈值 error_threshold=3）
@@ -475,6 +703,100 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#126` [2026-12-25 13:18:34] (`done`, 更新于 2026-12-25 16:21:39, `ft=inkstone_help`): ai: chat会话发出的问题无法像agy一样撤回，也不支持alt换行编辑
+  - **处理说明**：`ai_chat.lua` 为输入框绑定 `<M-CR>`/`<A-CR>` 插入换行并新增 `sync_input_height()` 动态伸缩 `1..6` 行（提交/草稿/历史同步支持多行）；新增 `M.recall_last_message()`（Normal `u`）撤回上一条问题回填输入框、移除对应轮次并解绑 `acp_sid`；已在 `verify_agy.lua` 补齐断言。
+  - **追问** [x] #F1 [2026-12-25 14:53:13] 换行后无法退格；回到normal模式再撤回太麻烦，建议直接用ctrl-u
+    - **处理** [2026-12-25 15:18:00]：依赖 `ui.lua` `attach_readline()` 多行 `<BS>`/`<Del>` 并行，并在 `ai_chat.lua` 传入 `skip={ ["<C-u>"]=true }` + `on_change` 联动 `sync_input_height()` 与草稿保存，在 `input_buf` 的 Insert/Normal 模式直接绑定 `<C-u>` 撤回上一条提问（同时保留历史窗 Normal `<C-u>` 翻页与状态栏提示）；已在 `verify_agy.lua` 补齐断言。
+  - **追问** [x] #F2 [2026-12-25 15:46:25] c-u应该只适用于插入模式；且已经收到响应的请求应该不能撤回；进入多行编辑后，ctrl-p/ctrl-n的功能应该切换为纵向移动光标；参考agy的多行编辑功能，ctrl-k应该可以删除空行
+    - **处理** [2026-12-25 16:08:00]：`ai_chat.lua` 将 `<C-u>` 撤回限制为仅 Insert 模式；`recall_last_message()` 拦截已收到有效回复的轮次并提示无法撤回；`<C-p>`/`<C-n>` 在多行输入时改为纵向移动光标（单行保持历史切换）；`<C-k>` 复用 `ui.lua` 空行删除并联动 `sync_input_height()`；已在 `verify_agy.lua` 补齐断言。
+- [x] `#130` [2026-12-25 15:26:03] (`done`, 更新于 2026-12-25 16:19:36, `ft=inkstone_help`): alt-n会导致大部分弹窗意外关闭
+  - **处理说明**：`ui.lua` 在 `lock_float_keys()` 中统一于 `n/v/x/s/i` 模式拦截未显式重绑的 `<M-a>`..`<M-z>`/`<M-A>`..`<M-Z>`/`<M-0>`..`<M-9>`（防止终端 `ESC+n` 被拆解为 `<Esc>` 关闭浮窗），并在 `ui.confirm()` 中接入 `lock_float_keys(strict)`；已在 `verify_nvim.lua` 补齐 `float_win` 与 `ui.confirm` 断言。
+  - **历史** [2026-12-25 15:26:03] 提出: alt-n会导致大部分弹窗意外关闭
+  - **历史** [2026-12-25 15:26:03] 修复: `ui.lua` 在 `lock_float_keys()` 中统一于 `n/v/x/s/i` 模式拦截未显式重绑的 `<M-a>`..`<M-z>`/`<M-A>`..`<M-Z>`/`<M-0>`..`<M-9>`（防止终端 `ESC+n` 被拆解为 `<Esc>` 关闭浮窗），并在 `ui.confirm()` 中接入 `lock_float_keys(strict)`；已在 `verify_nvim.lua` 补齐 `float_win` 与 `ui.confirm` 断言。
+- [x] `#131` [2026-12-25 15:28:53] (`done`, 更新于 2026-12-25 16:18:51, `ft=inkstone_help`): org agenda: 归档操作只限于整个子任务树，单个任务不适用；回退已归档任务时没有在org文件内正确追加空行
+  - **处理说明**：`org.lua` Agenda `a` 拦截非标题任务（`kind ~= "heading"`）并提示仅支持归档标题子任务树（确认提示补充行数）；归档回退 `u` 在命中会话记录时原样保留 `orig_lines` 空行，从 `archive.md` 兜底恢复时仅移除归档附加的单个分隔空行并在紧邻下一标题或文末追加空行（直接插入 `restored` 以避免开窗 buffer 丢失空行）；已在 `verify_org.lua` 补齐断言。
+  - **历史** [2026-12-25 15:28:53] 提出: org agenda: 归档操作只限于整个子任务树，单个任务不适用；回退已归档任务时没有在org文件内正确追加空行
+  - **历史** [2026-12-25 15:28:53] 修复: `org.lua` Agenda `a` 拦截非标题任务（`kind ~= "heading"`）并提示仅支持归档标题子任务树（确认提示补充行数）；归档回退 `u` 在命中会话记录时原样保留 `orig_lines` 空行，从 `archive.md` 兜底恢复时仅移除归档附加的单个分隔空行并在紧邻下一标题或文末追加空行（直接插入 `restored` 以避免开窗 buffer 丢失空行）；已在 `verify_org.lua` 补齐断言。
+- [x] `#124` [2026-12-25 13:06:23] (`done`, 更新于 2026-12-25 15:53:05, `ft=inkstone_help`): org: 编辑sched、due时间时，当sched晚于due时应该给出错误告警
+  - **处理说明**：`org.lua` 新增 `_check_sched_vs_due()`，在 `date_input_validated()` 实时 footer 校验及 `<leader>nd`/`<leader>ns`/Agenda `d`/`s` 提交时检测 `@sched > @due` 并以 `ErrorMsg` 明确告警；已在 `verify_org.lua` 补齐断言。
+  - **追问** [x] #F1 [2026-12-25 14:57:47] 校验不够及时，提交时未出现错误提示，下次打开才出现
+    - **处理** [2026-12-25 15:18:00]：`org.lua` `date_input_validated()` 放宽浮窗最小宽度至 `66` 列完整展示报错、为 `attach_readline` 传入 `on_change=update_validation_footer` 并增加 `InsertEnter` 触发实时校验，`<CR>` 检测到 `@sched > @due` 时拦截提交并保持红字 footer 与 `ErrorMsg` 提示；`apply_date` 预填当前行已有日期并将直调/Agenda 错误提示改为 `vim.schedule` 输出避免被重绘冲掉；已在 `verify_org.lua` 补齐断言。
+- [x] `#125` [2026-12-25 13:09:46] (`done`, 更新于 2026-12-25 14:59:31, `ft=inkstone_help`): normal模式下无法通过c-i/c-o在编辑缓冲区和dev ai会话之间切换
+  - **处理说明**：`core/keymaps.lua` 将 `<C-o>/<C-i>/<C-t>` 改为原生 `<Cmd>` 映射（修复 `vim.cmd("normal! \t")` 把 `<C-i>` 当空白吞掉导致跳转失效的问题），并在终端 buffer 内跳过 `zz`；已在 `verify_agent_term.lua` 补齐往返断言。
+  - **历史** [2026-12-25 13:09:46] 提出: normal模式下无法通过c-i/c-o在编辑缓冲区和dev ai会话之间切换
+  - **历史** [2026-12-25 13:09:46] 修复: `core/keymaps.lua` 将 `<C-o>/<C-i>/<C-t>` 改为原生 `<Cmd>` 映射（修复 `vim.cmd("normal! \t")` 把 `<C-i>` 当空白吞掉导致跳转失效的问题），并在终端 buffer 内跳过 `zz`；已在 `verify_agent_term.lua` 补齐往返断言。
+- [x] `#121` [2026-12-25 11:21:02] (`done`, 更新于 2026-12-25 14:54:39, `ft=inkstone_help`): 代码、文件编辑缓冲区中，进入insert模式后光标要进行闪烁，参考当前:InkstoneDev体验
+  - **处理说明**：`core/options.lua` 新增原生 `opt.guicursor`（`i-ci-ve`/`r-cr-o`/`t` 启用 `blinkwait300-blinkoff450-blinkon450`，Normal/Visual 保持稳态方块）；`init.lua` 将 `inkstone.core.options` 加入 `:InkstoneReload` 核心重载并移除 `cleanup_legacy_cursor_anim()` 中的 `set guicursor&`；已在 `verify_nvim.lua` 补齐断言。
+  - **追问** [x] #F1 [2026-12-25 13:44:59] 实现不成功，插入模式下没有看到光标闪烁
+    - **处理** [2026-12-25 14:00:00]：缩短等待时间并将亮暗周期调整为更明显的 `blinkwait300-blinkoff450-blinkon450`，且 `:InkstoneReload` 现已重载 `core.options` 并停止重置 `guicursor&`。
+- [x] `#127` [2026-12-25 13:30:10] (`done`, 更新于 2026-12-25 14:51:03, `ft=inkstone_help`): org: 每次重新打开agenda应清空undo操作，避免意外回退
+  - **处理说明**：`org.lua` `M.open_agenda()` 打开时重置 `agenda_state.undo_stack = {}`；已在 `verify_org.lua` 补齐断言。
+  - **历史** [2026-12-25 13:30:10] 提出: org: 每次重新打开agenda应清空undo操作，避免意外回退
+  - **历史** [2026-12-25 13:30:10] 修复: `org.lua` `M.open_agenda()` 打开时重置 `agenda_state.undo_stack = {}`；已在 `verify_org.lua` 补齐断言。
+- [x] `#122` [2026-12-25 12:46:39] (`done`, 更新于 2026-12-25 14:00:00, `ft=inkstone_help`): 进入:InkstoneNote时光标处于normal模式，没有意义；另外保留上次编辑的草稿
+  - **处理说明**：已合并至 #61
+  - **历史** [2026-12-25 12:46:39] 提出: 进入:InkstoneNote时光标处于normal模式，没有意义；另外保留上次编辑的草稿
+  - **历史** [2026-12-25 14:00:00] 修复: 已合并至 #61
+- [x] `#120` [2026-12-25 11:19:04] (`done`, 更新于 2026-12-25 13:49:39, `ft=inkstone_help`): ai: 当dev会话全屏时，即使光标当前已经位于dev会话中了，状态栏仍然在提示有新dev响应，明显冗余；其它提示也要注意类似问题
+  - **处理说明**：`agent_term.lua` 新增 `is_focused()` 并在 `has_unread_reply()`/`schedule_activity_idle()` 中抑制当前聚焦窗口的 `! Dev新回复`（同时修复 `resolve_term_win()` 校验 buffer）；`telemetry.lua` 新增 `is_panel_open()` 并在打开/关闭 Feedback 面板时刷新状态栏，`statusline.lua` 在面板打开期间抑制冗余的 `! Bug/改进` 与 `? 待确认` 提醒；`ai_chat.lua` 在打开并查看当前会话时同步清除未读；已在 `verify_agent_term.lua`/`verify_telemetry.lua` 补齐断言。
+  - **历史** [2026-12-25 11:19:04] 提出: ai: 当dev会话全屏时，即使光标当前已经位于dev会话中了，状态栏仍然在提示有新dev响应，明显冗余；其它提示也要注意类似问题
+  - **历史** [2026-12-25 11:19:04] 修复: `agent_term.lua` 新增 `is_focused()` 并在 `has_unread_reply()`/`schedule_activity_idle()` 中抑制当前聚焦窗口的 `! Dev新回复`（同时修复 `resolve_term_win()` 校验 buffer）；`telemetry.lua` 新增 `is_panel_open()` 并在打开/关闭 Feedback 面板时刷新状态栏，`statusline.lua` 在面板打开期间抑制冗余的 `! Bug/改进` 与 `? 待确认` 提醒；`ai_chat.lua` 在打开并查看当前会话时同步清除未读；已在 `verify_agent_term.lua`/`verify_telemetry.lua` 补齐断言。
+- [x] `#119` [2026-12-25 11:05:49] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): 命令面板中搜索指令时应该优先显示不携带子命令的指令，添加空格后再匹配显示携带子命令的指令，支持不完整的输入（指令各部分独立模糊匹配）
+  - **处理说明**：已合并至 #60
+  - **历史** [2026-12-25 11:05:49] 提出: 命令面板中搜索指令时应该优先显示不携带子命令的指令，添加空格后再匹配显示携带子命令的指令，支持不完整的输入（指令各部分独立模糊匹配）
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #60
+- [x] `#118` [2026-12-25 10:54:28] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): org: 提升输入智能。在任务后方输入[/]后应该自动根据子任务情况刷新整理完成进度；在插入编辑新任务时可通过tab/shift-tab调整任务层级，同步刷新父任务完成进度；在任务行首输入- []后应当自动将其调整为- [ ]这样的合法格式
+  - **处理说明**：已合并至 #59
+  - **历史** [2026-12-25 10:54:28] 提出: org: 提升输入智能。在任务后方输入[/]后应该自动根据子任务情况刷新整理完成进度；在插入编辑新任务时可通过tab/shift-tab调整任务层级，同步刷新父任务完成进度；在任务行首输入- []后应当自动将其调整为- [ ]这样的合法格式
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #59
+- [x] `#116` [2026-12-25 10:36:09] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): 在弹出面板内通过tab切换数据视图时应该保留上一次的光标位置
+  - **处理说明**：已合并至 #58
+  - **历史** [2026-12-25 10:36:09] 提出: 在弹出面板内通过tab切换数据视图时应该保留上一次的光标位置
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #58
+- [x] `#115` [2026-12-25 10:16:48] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): 模态弹窗打开后应屏蔽不响应与当前功能无关的快捷按键，比如ctrl-p总是会唤出fuzzy文件搜索弹窗
+  - **处理说明**：已合并至 #57
+  - **历史** [2026-12-25 10:16:48] 提出: 模态弹窗打开后应屏蔽不响应与当前功能无关的快捷按键，比如ctrl-p总是会唤出fuzzy文件搜索弹窗
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #57
+- [x] `#114` [2026-12-25 10:11:43] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): ai: 打开了refactor启动窗口后esc仍然启动了分析任务；refactor结果缓冲区应该为只读模式，只允许normal光标移动
+  - **处理说明**：已合并至 #56
+  - **历史** [2026-12-25 10:11:43] 提出: ai: 打开了refactor启动窗口后esc仍然启动了分析任务；refactor结果缓冲区应该为只读模式，只允许normal光标移动
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #56
+- [x] `#113` [2026-12-25 09:58:16] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): org: agenda中为显示任务的sched状态，也没有快捷键进行添加（建议用s，命令也改为<leader>as），同步按键调整c-s（命令改为<leader>aS）
+  - **处理说明**：已合并至 #55
+  - **历史** [2026-12-25 09:58:16] 提出: org: agenda中为显示任务的sched状态，也没有快捷键进行添加（建议用s，命令也改为<leader>as），同步按键调整c-s（命令改为<leader>aS）
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #55
+- [x] `#112` [2026-12-25 09:38:43] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): ai: 当dev会话窗口占据全屏时，通过c-o从代码编辑缓冲区跳回到dev会话会导致输入栏居中
+  - **处理说明**：已合并至 #54
+  - **历史** [2026-12-25 09:38:43] 提出: ai: 当dev会话窗口占据全屏时，通过c-o从代码编辑缓冲区跳回到dev会话会导致输入栏居中
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #54
+- [x] `#111` [2026-12-25 09:32:56] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): ai: 切换chat会话时不应导致旧会话的响应被取消中断，并且在多会话列表有未读新响应的会话需要闪烁
+  - **处理说明**：已合并至 #53
+  - **历史** [2026-12-25 09:32:56] 提出: ai: 切换chat会话时不应导致旧会话的响应被取消中断，并且在多会话列表有未读新响应的会话需要闪烁
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #53
+- [x] `#110` [2026-12-25 09:25:06] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): ai: 全局命令'AI context'用处不大，正常应该去聊天会话中设置指定会话的上下文注入项
+  - **处理说明**：已合并至 #52
+  - **历史** [2026-12-25 09:25:06] 提出: ai: 全局命令'AI context'用处不大，正常应该去聊天会话中设置指定会话的上下文注入项
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #52
+- [x] `#109` [2026-12-25 08:50:51] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): org: 当sync时在状态栏应该展示动画，而不是简单的ORG:sync标识，完成后在底部给出同步结果，包括diff统计
+  - **处理说明**：已合并至 #51
+  - **历史** [2026-12-25 08:50:51] 提出: org: 当sync时在状态栏应该展示动画，而不是简单的ORG:sync标识，完成后在底部给出同步结果，包括diff统计
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #51
+- [x] `#108` [2026-12-25 08:47:42] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): org: capture的任务中的代码引用无法跳转
+  - **处理说明**：已合并至 #50
+  - **历史** [2026-12-25 08:47:42] 提出: org: capture的任务中的代码引用无法跳转
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #50
+- [x] `#107` [2026-12-25 08:42:41] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): org: 检查u回退影响的内容，如果与子树归档相关联，则临时禁止u操作并提示需通過<leader>nU回退归档
+  - **处理说明**：已合并至 #49
+  - **历史** [2026-12-25 08:42:41] 提出: org: 检查u回退影响的内容，如果与子树归档相关联，则临时禁止u操作并提示需通過<leader>nU回退归档
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #49
+- [x] `#106` [2026-12-25 08:40:41] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): feedback: 问题描述编辑区无法通过c-/回退修改
+  - **处理说明**：已合并至 #48
+  - **历史** [2026-12-25 08:40:41] 提出: feedback: 问题描述编辑区无法通过c-/回退修改
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #48
+- [x] `#105` [2026-12-25 00:37:33] (`done`, 更新于 2026-12-25 12:19:00, `ft=inkstone_help`): ai: 已经应用了某条ai建议后，在代码编辑中通过u回退修改时应该判断回退的内容是否与某个ai建议关联，如果相关联应该同步回退ai建议的应用状态，并在底部进行提示
+  - **处理说明**：已合并至 #47
+  - **历史** [2026-12-25 00:37:33] 提出: ai: 已经应用了某条ai建议后，在代码编辑中通过u回退修改时应该判断回退的内容是否与某个ai建议关联，如果相关联应该同步回退ai建议的应用状态，并在底部进行提示
+  - **历史** [2026-12-25 12:19:00] 修复: 已合并至 #47
 - [x] `#104` [2026-12-24 20:59:24] (`done`, 更新于 2026-12-24 22:41:05, `ft=inkstone_help`): ai: chat多会话面板列出多个会话时没有注意列对齐，如果会话名称过长可以省略多余字符（最多显示10个字符）
   - **处理说明**：`ai_chat.lua` 新增 `fit_chars()`（清理控制空白、超 30 字符截断为前 27 字符 + 纯 ASCII `...`，避免东亚歧义宽 `…` 错位，同时放宽会话标题存储上限至 40 字符）与 `pad_display()` 按 `strdisplaywidth` 动态计算各列宽度对齐，`●` 后增加双空格防止歧义宽贴紧 `#id`，弹窗宽度按最长行动态自适应（`68..132` 列）、分隔线宽度同步匹配；`telemetry.lua` 将 `Unmatched <Space>:` 与 Markdown 摘要中的 `×` 统一改为纯 ASCII ` (xN)` 并分项高亮；在 `verify_agy.lua`、`verify_telemetry.lua` 补齐断言。
   - **历史** [2026-12-24 20:59:24] 提出: ai: chat多会话面板列出多个会话时没有注意列对齐，如果会话名称过长可以省略多余字符（最多显示10个字符）
@@ -750,38 +1072,6 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
   - **处理说明**：`telemetry.lua` 新增 `followup`（`**补充意见**`）字段与 `f` 快捷键（8 行宽框输入）：对 `[?]` 或任意条目提出意见后自动退回 `open` 待处理状态，保留原 `处理说明` 并在面板与浮窗中同步展示。
   - **历史** [2026-12-23 22:44:00] 提出: feedback: 针对ai对问题的处理结果，可以提出进一步修改意见，而不是只能确认归档
   - **历史** [2026-12-23 23:56:00] 修复: `telemetry.lua` 新增 `followup`（`**补充意见**`）字段与 `f` 快捷键（8 行宽框输入）：对 `[?]` 或任意条目提出意见后自动退回 `open` 待处理状态，保留原 `处理说明` 并在面板与浮窗中同步展示。
-- [x] `#17` [2026-12-23 11:51:00] (`done`, 更新于 2026-12-23 23:02:00, `ft=markdown`): 命令速查表中应给出配套的快捷按键，如果有的话
-  - **处理说明**：在 `statusline.lua` `cmd_hints` 中补齐各子命令配套 `<leader>` 快捷键并在 `ui.lua` `<leader>?` Commands 标签页高亮展示；子命令提示与命令速查表共用同一份 SSOT 数据。
-  - **历史** [2026-12-23 11:51:00] 提出: 命令速查表中应给出配套的快捷按键，如果有的话
-  - **历史** [2026-12-23 23:02:00] 修复: 在 `statusline.lua` `cmd_hints` 中补齐各子命令配套 `<leader>` 快捷键并在 `ui.lua` `<leader>?` Commands 标签页高亮展示；子命令提示与命令速查表共用同一份 SSOT 数据。
-- [x] `#18` [2026-12-23 11:53:00] (`done`, 更新于 2026-12-23 22:59:00, `ft=inkstone_agent_term`): 对光标进行闪烁，增加醒目性，闪烁频率和颜色渐变速度接近人体呼吸，避免过快干扰注意力；光标的移动增加easing过渡动画，提升交互体验
-  - **处理说明**：新增 `cursor.lua`（已兼容 Neovim 0.10.4 的 `guicursor`），将全模式闪烁节奏调慢至呼吸感（`blinkwait1000-blinkoff1000-blinkon1400`），并为 Normal/Visual 大跨度跳转添加缓动拖尾动画（TUI 实际闪烁频率由宿主终端决定）。
-  - **历史** [2026-12-23 11:53:00] 提出: 对光标进行闪烁，增加醒目性，闪烁频率和颜色渐变速度接近人体呼吸，避免过快干扰注意力；光标的移动增加easing过渡动画，提升交互体验
-  - **历史** [2026-12-23 22:59:00] 修复: 新增 `cursor.lua`（已兼容 Neovim 0.10.4 的 `guicursor`），将全模式闪烁节奏调慢至呼吸感（`blinkwait1000-blinkoff1000-blinkon1400`），并为 Normal/Visual 大跨度跳转添加缓动拖尾动画（TUI 实际闪烁频率由宿主终端决定）。
-- [x] `#19` [2026-12-23 11:54:00] (`done`, 更新于 2026-12-23 22:57:00, `ft=inkstone_agent_term`): ai会话窗口大小变化会严重卡顿，估计其根本原因是会话内容的重新排版计算消耗了大量时间
-  - **处理说明**：`core/keymaps.lua` 在存在可见终端分屏时合并 `<A-Left>`/`<A-Right>` 调整（移动浮动竖线预览，停手 160ms 后单次 `nvim_win_set_width`），`agent_term.lua` 以 35ms 节流自动滚动；实测 10k scrollback 与 `agy` PTY 下避免了高频 `SIGWINCH` 重排。
-  - **历史** [2026-12-23 11:54:00] 提出: ai会话窗口大小变化会严重卡顿，估计其根本原因是会话内容的重新排版计算消耗了大量时间
-  - **历史** [2026-12-23 22:57:00] 修复: `core/keymaps.lua` 在存在可见终端分屏时合并 `<A-Left>`/`<A-Right>` 调整（移动浮动竖线预览，停手 160ms 后单次 `nvim_win_set_width`），`agent_term.lua` 以 35ms 节流自动滚动；实测 10k scrollback 与 `agy` PTY 下避免了高频 `SIGWINCH` 重排。
-- [x] `#20` [2026-12-23 11:55:00] (`done`, 更新于 2026-12-23 22:52:00, `ft=inkstone_agent_term`): 代码工程的outline窗口内容不应该列举结构体内部字段，会导致整体太过冗长
-  - **处理说明**：`outline.lua` 在 LSP `documentSymbol` 与 ctags 路径中过滤 `Field`/`Property`/`EnumMember` 及函数局部变量，仅保留可导航声明与方法。
-  - **历史** [2026-12-23 11:55:00] 提出: 代码工程的outline窗口内容不应该列举结构体内部字段，会导致整体太过冗长
-  - **历史** [2026-12-23 22:52:00] 修复: `outline.lua` 在 LSP `documentSymbol` 与 ctags 路径中过滤 `Field`/`Property`/`EnumMember` 及函数局部变量，仅保留可导航声明与方法。
-- [x] `#21` [2026-12-23 11:58:00] (`done`, 更新于 2026-12-23 22:50:00, `ft=inkstone_agent_term`): feedback面板中触发ai分析解决指定条目的g键用处不大可以删除（因为通常是全部一起分析和解决），今后在决定快捷按键时要注意按键冲突，尽量避免类似G/gg这样高频使用的光标跳转命令无法正常工作，其它面板如要支持光标自由移动也应该遵循该准则
-  - **处理说明**：移除反馈面板 `g` 按键映射，审计确认其它可滚动面板未占用裸 `g`/`G`，并将“交互面板禁止占用裸 `g`/`G`”写入 `AGENTS.md` 与 `DESIGN.md`。
-  - **历史** [2026-12-23 11:58:00] 提出: feedback面板中触发ai分析解决指定条目的g键用处不大可以删除（因为通常是全部一起分析和解决），今后在决定快捷按键时要注意按键冲突，尽量避免类似G/gg这样高频使用的光标跳转命令无法正常工作，其它面板如要支持光标自由移动也应该遵循该准则
-  - **历史** [2026-12-23 22:50:00] 修复: 移除反馈面板 `g` 按键映射，审计确认其它可滚动面板未占用裸 `g`/`G`，并将“交互面板禁止占用裸 `g`/`G`”写入 `AGENTS.md` 与 `DESIGN.md`。
-- [x] `#22` [2026-12-23 12:09:00] (`done`, 更新于 2026-12-23 22:49:00, `ft=inkstone_help`): InkstoneNote中编辑文字时ctrl-n/ctrl-p没有正常表现为光标换行，且自动换行有时会提早发生导致出现大幅空白，严重影响编辑工作；此外将行数增加5行，进一步改善编辑体验
-  - **处理说明**：`ui.lua` `install_ui_input` 在换行模式下关闭 `linebreak`/`breakindent`（修复中文早换行留白），并绑定 Insert/Normal 模式 `<C-n>`/`<C-p>`/`<Down>`/`<Up>` 按视觉行移动；`InkstoneNote` 与反馈面板 `n`/`E` 高度从 `3` 行增加至 `8` 行。
-  - **历史** [2026-12-23 12:09:00] 提出: InkstoneNote中编辑文字时ctrl-n/ctrl-p没有正常表现为光标换行，且自动换行有时会提早发生导致出现大幅空白，严重影响编辑工作；此外将行数增加5行，进一步改善编辑体验
-  - **历史** [2026-12-23 22:49:00] 修复: `ui.lua` `install_ui_input` 在换行模式下关闭 `linebreak`/`breakindent`（修复中文早换行留白），并绑定 Insert/Normal 模式 `<C-n>`/`<C-p>`/`<Down>`/`<Up>` 按视觉行移动；`InkstoneNote` 与反馈面板 `n`/`E` 高度从 `3` 行增加至 `8` 行。
-- [x] `#23` [2026-12-23 12:11:00] (`done`, 更新于 2026-12-23 22:47:00, `ft=inkstone_help`): feedback面板中archived的内容应该独立切换展示（类似org），避免整个面板内容过于冗长
-  - **处理说明**：反馈面板默认仅展示待确认与待处理条目（底部提示已归档数量），按 `a` 或 `<Tab>` 切换查看已归档（`done`/`wontfix`）视图。
-  - **历史** [2026-12-23 12:11:00] 提出: feedback面板中archived的内容应该独立切换展示（类似org），避免整个面板内容过于冗长
-  - **历史** [2026-12-23 22:47:00] 修复: 反馈面板默认仅展示待确认与待处理条目（底部提示已归档数量），按 `a` 或 `<Tab>` 切换查看已归档（`done`/`wontfix`）视图。
-- [x] `#24` [2026-12-23 12:17:00] (`done`, 更新于 2026-12-23 22:46:00, `ft=inkstone_help`): feedback面板的export功能有点多余，FEEDBACK.md已经成为source of truth了，编辑修改后直接同步合并写入文件即可
-  - **处理说明**：移除反馈面板 `e` 快捷键及 `:InkstoneFeedback export` 子命令（仅保留内部 `M.export_markdown` 自动写盘 `FEEDBACK.md`），同步更新命令补全与 `statusline.lua` 子命令提示。
-  - **历史** [2026-12-23 12:17:00] 提出: feedback面板的export功能有点多余，FEEDBACK.md已经成为source of truth了，编辑修改后直接同步合并写入文件即可
-  - **历史** [2026-12-23 22:46:00] 修复: 移除反馈面板 `e` 快捷键及 `:InkstoneFeedback export` 子命令（仅保留内部 `M.export_markdown` 自动写盘 `FEEDBACK.md`），同步更新命令补全与 `statusline.lua` 子命令提示。
 - [x] `#25` [2026-12-23 12:19:00] (`done`, 更新于 2026-12-23 22:46:00, `ft=inkstone_help`): feedback面板的y命令没什么用，FEEDBACK.md文件已经很容易查看了
   - **处理说明**：移除反馈面板内的 `y` 快捷键及 `yank_open_markdown` 实现，同步精简菜单与状态栏提示。
   - **历史** [2026-12-23 12:19:00] 提出: feedback面板的y命令没什么用，FEEDBACK.md文件已经很容易查看了
@@ -810,14 +1100,4 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
   - **处理说明**：已合并至 #43
   - **追问** [x] #F1 [2026-12-23 12:49:00] 基本功能有了，但仍然有缺陷：1)在任务标题下新增行应该添加的是具体任务，而不是新的任务标题；2)在表格头下新增行应该自动在数据区添加新一行数据，而不是多了一行头部
   - **追问** [x] #F2 [2026-12-23 12:49:00] 没有区分O和o两类行插入情况，O是在上方插入，不应该根据下方标题内容确定插入效果
-- [x] `#1` [2026-12-22 10:34:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org：不同todo状态字符的含义不够清晰，只在x状态下标识了已办结
-- [x] `#2` [2026-12-22 10:36:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: 编辑过程中的快捷按键提示不足，应根据光标所在行支持的状态切换操作对快捷键进行提示说明
-- [x] `#3` [2026-12-22 10:40:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: M-j/M-k 移动子树时应注意与邻居子树保持空行间隔，现行做法是挤在一起
-- [x] `#4` [2026-12-22 10:53:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: <leader>nf的功能明显应属于fuzzy picker，按键更改为<leader>fn
-- [x] `#5` [2026-12-22 11:02:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: u撤销归档操作没有随着撤回对archive.md的变动
-- [x] `#6` [2026-12-22 11:05:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: agenda中当前生效的filter没有展示出来
-- [x] `#7` [2026-12-22 11:06:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: 项目的todo似乎没有正常聚合到agenda中
-- [x] `#8` [2026-12-22 11:09:00] (`done`, 更新于 2026-12-22 11:53:00, `ft=markdown`): org: 没有地方能查看已归档内容，建议在agenda中增加特殊模式可切换查看已归档条目
-- [x] `#9` [2026-12-22 11:12:00] (`done`, 更新于 2026-12-22 11:52:00, `ft=markdown`): InkstoneNote：编辑框太小了，建议加宽2倍，增加高度至可容纳3行文字，并自动换行
-- [x] `#11` [2026-12-22 11:16:00] (`done`, 更新于 2026-12-22 11:52:00, `ft=inkstone_help`): InkstoreFeedback: 增加E快捷键支持再次编辑修改指定条目
 

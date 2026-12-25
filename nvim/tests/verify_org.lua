@@ -572,8 +572,8 @@ check(h_todo.bg == nil and h_todo.bold == true,
   "InkstoneOrgHintTodo uses bold foreground with no background pill (#41)")
 local gmaps = {}
 for _, m in ipairs(vim.api.nvim_get_keymap("n")) do gmaps[m.lhs] = true end
-check(not gmaps[" nU"] and not gmaps[" ni"] and gmaps[" no"] == true,
-  "buffer-only <leader>nU/<leader>ni removed from global keymaps while <leader>no is global (#11/#33)")
+check(not gmaps[" nU"] and not gmaps[" ni"] and not gmaps[" ns"] and gmaps[" no"] == true and gmaps[" nS"] == true,
+  "buffer-only <leader>nU/<leader>ni/<leader>ns removed from global keymaps while <leader>no/<leader>nS are global (#11/#33/#55)")
 local ssh_hint = sync._format_sync_error("git@git.sr.ht: Permission denied (publickey).")
 check(ssh_hint:find("ssh-add -l", 1, true) ~= nil, "org_sync._format_sync_error attaches SSH hint (#26)")
 
@@ -977,6 +977,269 @@ do
   org._set_ai_busy_for_test(false)
   check(not org.is_ai_busy() and not stl_mod._spinner_running(),
     "Org AI idle state stops Analyse statusline spinner")
+end
+
+-- #50: ~/ link parsing & global capture path
+do
+  local lk = parser.link_at_cursor("See ~/dev/demo/main.odin:42 for details", 8)
+  check(lk ~= nil and lk.kind == "path" and lk.target == "~/dev/demo/main.odin" and lk.line == 42,
+    "link_at_cursor parses ~/path:line (#50)")
+  local url_lk = parser.link_at_cursor("https://example.com:8080/foo", 10)
+  check(url_lk == nil, "link_at_cursor ignores http/https URLs (#50)")
+  local ref = org._code_ref_for_cursor(vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win(), { target = "inbox" })
+  check(ref == nil or ref:match("^[/~]") ~= nil or ref:match("^%a:"),
+    "global inbox capture writes absolute/home-relative ref when outside org_dir (#50)")
+end
+
+-- #59: [/] / [%] cookies, nested checkbox progress & leading `- []` normalization
+do
+  local c_lines, c_changed = parser.update_cookies({
+    "# Project [/]",
+    "- [ ] Parent [/]",
+    "  - [x] Sub 1",
+    "  - [ ] Sub 2",
+    "- [x] Sibling",
+  })
+  check(c_changed
+    and c_lines[1] == "# Project [1/2]"
+    and c_lines[2] == "- [ ] Parent [1/2]",
+    string.format("update_cookies handles [/] and nested parent checkboxes (h=%q p=%q) (#59)",
+      tostring(c_lines[1]), tostring(c_lines[2])))
+  local nbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[nbuf].filetype = "markdown"
+  local nwin = vim.api.nvim_open_win(nbuf, true, { relative = "editor", width = 40, height = 4, row = 1, col = 1, border = "rounded" })
+  vim.api.nvim_buf_set_lines(nbuf, 0, -1, false, { "- []fix me" })
+  vim.api.nvim_win_set_cursor(nwin, { 1, 4 })
+  org._normalize_empty_checkbox_line(nbuf)
+  local norm_l = vim.api.nvim_buf_get_lines(nbuf, 0, 1, false)[1]
+  check(norm_l == "- [ ] fix me",
+    string.format("normalize_empty_checkbox_line turns '- []fix me' into '- [ ] fix me' (got %q) (#59)", tostring(norm_l)))
+  pcall(vim.api.nvim_win_close, nwin, true)
+  pcall(vim.api.nvim_buf_delete, nbuf, { force = true })
+end
+
+-- #51: org_sync shortstat parsing & summary formatting
+do
+  local st1 = sync._parse_shortstat(" 2 files changed, 14 insertions(+), 3 deletions(-)")
+  local st2 = sync._parse_shortstat(" 1 file changed, 5 insertions(+)")
+  local sum = sync._format_sync_summary(st1, st2, "main", true)
+  check(st1 and st1.files == 2 and st1.ins == 14 and st1.del == 3
+    and sum:find("2 文件 (+14/-3)", 1, true) ~= nil
+    and sum:find("1 文件 (+5/-0)", 1, true) ~= nil,
+    "org_sync parses shortstat and formats Chinese summary with ASCII diff stats (#51)")
+  check(type(sync.is_syncing) == "function", "org_sync exposes is_syncing() (#51)")
+end
+
+-- #55 & #58: Agenda renders both @due & @sched and preserves per-view cursor across <Tab>
+do
+  local sched_file = notes_dir .. "/sched_both.md"
+  vim.fn.writefile({
+    "# Schedule Test",
+    "## TODO Both dates @due(" .. parser.today_str(2) .. ") @sched(" .. parser.today_str(0) .. ")",
+  }, sched_file)
+  org.open_agenda({ scope = "global" })
+  local abuf2 = org._agenda_buf()
+  local awin2 = org._agenda_win()
+  local alines2 = vim.api.nvim_buf_get_lines(abuf2, 0, -1, false)
+  local ajoined2 = table.concat(alines2, "\n")
+  check(ajoined2:find("@due(", 1, true) ~= nil and ajoined2:find("@sched(", 1, true) ~= nil,
+    "Agenda renders both @due and @sched when both exist (#55)")
+  local pick = math.min(#alines2, 4)
+  vim.api.nvim_win_set_cursor(awin2, { pick, 0 })
+  local tab_k = vim.api.nvim_replace_termcodes("<Tab>", true, false, true)
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> archived
+  local arch_c = vim.api.nvim_win_get_cursor(awin2)[1]
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> active
+  local back_c = vim.api.nvim_win_get_cursor(awin2)[1]
+  check(arch_c == 1 and back_c == pick,
+    string.format("Agenda <Tab> preserves per-view cursor (arch=%d back=%d want=%d) (#58)", arch_c, back_c, pick))
+  pcall(vim.api.nvim_win_close, awin2, true)
+end
+
+-- #49: _predict_undo_archive_hit blocks single/multi-step undo crossing archive commit
+do
+  local pfile = notes_dir .. "/pred_undo.md"
+  vim.fn.writefile({ "# Root", "## TODO Task to archive", "body line" }, pfile)
+  vim.cmd("edit " .. vim.fn.fnameescape(pfile))
+  local pb = vim.api.nvim_get_current_buf()
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  org.archive_subtree()
+  local hit1_idx, hit1 = org._predict_undo_archive_hit(pb, 1)
+  vim.cmd("let &undolevels = &undolevels")
+  vim.api.nvim_buf_set_lines(pb, 0, 1, false, { "# Root edited" })
+  local hit1_after = org._predict_undo_archive_hit(pb, 1)
+  local hit2_idx, hit2 = org._predict_undo_archive_hit(pb, 2)
+  check(hit1_idx ~= nil and hit1 ~= nil and hit1_after == nil and hit2_idx ~= nil and hit2 ~= nil,
+    string.format("_predict_undo_archive_hit blocks 1u/2u crossing archive (#49) (h1=%s h1a=%s h2=%s)",
+      tostring(hit1_idx), tostring(hit1_after), tostring(hit2_idx)))
+  org.unarchive_last()
+end
+
+-- #59 #F1: normalize_checkbox_line handles -[], - [], -[x], - [x]foo, and [x ]/[ x]
+do
+  local cases = {
+    { "-[]task", "- [ ] task" },
+    { "- []task", "- [ ] task" },
+    { "-[x]done", "- [x] done" },
+    { "- [x]done", "- [x] done" },
+    { "- [x ] done", "- [x] done" },
+    { "- [ x] done", "- [x] done" },
+    { "- [/ ] doing", "- [/] doing" },
+    { "- [  ] todo", "- [ ] todo" },
+  }
+  for _, c in ipairs(cases) do
+    local got, ch = parser.normalize_checkbox_line(c[1], { insert_mode = false })
+    check(ch and got == c[2],
+      string.format("normalize_checkbox_line(%q) -> %q (got %q) (#59 #F1)", c[1], c[2], tostring(got)))
+  end
+end
+
+-- #127: reopening Agenda clears undo_stack
+do
+  org.open_agenda({ scope = "global" })
+  local aw = org._agenda_win()
+  check(org._agenda_undo_count() == 0, "reopening Agenda resets undo_stack to 0 (#127)")
+  if aw then pcall(vim.api.nvim_win_close, aw, true) end
+end
+
+-- #124: _check_sched_vs_due warns when @sched is later than @due
+do
+  local ok1, msg1 = org._check_sched_vs_due("2026-12-20", "2026-12-25")
+  local ok2 = org._check_sched_vs_due("2026-12-25", "2026-12-20")
+  local ok3 = org._check_sched_vs_due("2026-12-25", "2026-12-25")
+  check(not ok1 and msg1 ~= nil and msg1:find("晚于截止日期", 1, true) ~= nil and ok2 and ok3,
+    "_check_sched_vs_due flags sched > due and allows sched <= due (#124)")
+end
+
+-- #59 #F2: cookie refresh merges into preceding user edit undo block via undojoin
+do
+  local ub = vim.api.nvim_create_buf(true, false)
+  vim.bo[ub].filetype = "markdown"
+  vim.api.nvim_buf_set_lines(ub, 0, -1, false, { "# H [0/1]", "- [ ] task1" })
+  vim.api.nvim_set_current_buf(ub)
+  vim.cmd("let &undolevels = &undolevels")
+  vim.cmd("normal! Gyy")
+  vim.cmd("normal! p")
+  org._update_cookies_in_buf(ub)
+  local pasted = vim.api.nvim_buf_get_lines(ub, 0, -1, false)
+  vim.cmd("normal! u")
+  local undone = vim.api.nvim_buf_get_lines(ub, 0, -1, false)
+  check(#pasted == 3 and pasted[1] == "# H [0/2]" and #undone == 2 and undone[1] == "# H [0/1]",
+    string.format("single undo reverts both pasted task and cookie refresh (pasted=%s undone=%s) (#59 #F2)",
+      vim.inspect(pasted), vim.inspect(undone)))
+  pcall(vim.api.nvim_buf_delete, ub, { force = true })
+end
+
+-- #124 #F1: date_input_validated blocks submit on @sched > @due and updates footer live on <BS>
+do
+  local submitted = nil
+  local db, dw = org._open_date_input_for_test("Schedule: ", "2026-12-25", function(val)
+    submitted = val
+  end, { kind = "sched", other_date = "2026-12-20" })
+  local fcfg = vim.api.nvim_win_get_config(dw).footer
+  local ftxt = (type(fcfg) == "table" and fcfg[1] and fcfg[1][1]) or ""
+  local fhl = (type(fcfg) == "table" and fcfg[1] and fcfg[1][2]) or ""
+  local cr_map = {}
+  vim.api.nvim_buf_call(db, function()
+    cr_map = vim.fn.maparg("<CR>", "i", false, true)
+  end)
+  cr_map.callback()
+  local still_open = vim.api.nvim_win_is_valid(dw)
+  check(submitted == nil and still_open and fhl == "DiagnosticError" and ftxt:find("晚于截止日期", 1, true) ~= nil,
+    string.format("date_input_validated blocks @sched > @due submit with red footer (open=%s hl=%s txt=%q) (#124 #F1)",
+      tostring(still_open), fhl, ftxt))
+  -- Fix last digit via readline <BS> + buffer edit (2026-12-25 -> 2026-12-20) and confirm live footer update & submit
+  local bs_map = {}
+  vim.api.nvim_buf_call(db, function()
+    bs_map = vim.fn.maparg("<BS>", "i", false, true)
+  end)
+  vim.api.nvim_win_set_cursor(dw, { 1, 10 })
+  bs_map.callback()
+  vim.api.nvim_buf_set_lines(db, 0, 1, false, { "2026-12-20" })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = db })
+  local fcfg2 = vim.api.nvim_win_get_config(dw).footer
+  local fhl2 = (type(fcfg2) == "table" and fcfg2[1] and fcfg2[1][2]) or ""
+  cr_map.callback()
+  vim.wait(40, function() return submitted ~= nil end, 10)
+  check(fhl2 == "DiagnosticOk" and submitted == "2026-12-20",
+    string.format("fixing @sched updates footer to DiagnosticOk and allows submit (hl=%s val=%s) (#124 #F1)",
+      fhl2, tostring(submitted)))
+end
+
+-- #131: Agenda archive rejects single checkbox task & preserves blank line on restore
+do
+  local af = notes_dir .. "/arch_blank_131.md"
+  local today_s = parser.today_str(0)
+  vim.fn.writefile({
+    "## TODO Parent Heading131 @due(" .. today_s .. ")",
+    "- [ ] SingleCheckbox131 @due(" .. today_s .. ")",
+    "",
+    "## TODO SiblingHeading131 @due(" .. today_s .. ")",
+    "- [ ] next item",
+  }, af)
+  vim.cmd("edit! " .. vim.fn.fnameescape(af))
+  local sbuf = vim.api.nvim_get_current_buf()
+  org.open_agenda({ scope = "global" })
+  local aw = org._agenda_win()
+  local ab = org._agenda_buf()
+  local cb_row = nil
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
+    if l:find("SingleCheckbox131", 1, true) then cb_row = i; break end
+  end
+  check(cb_row ~= nil, "Agenda shows single checkbox task (#131)")
+  if cb_row then
+    vim.api.nvim_win_set_cursor(aw, { cb_row, 0 })
+    vim.api.nvim_feedkeys("a", "tx", false)
+  end
+  check(#vim.api.nvim_buf_get_lines(sbuf, 0, -1, false) == 5,
+    "Agenda 'a' refuses to archive a single checkbox task (#131)")
+  -- Archive heading subtree and restore it via Agenda Archived 'u' (with session undo record)
+  local hd_row = nil
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
+    if l:find("Parent Heading131", 1, true) then hd_row = i; break end
+  end
+  if hd_row then
+    vim.api.nvim_win_set_cursor(aw, { hd_row, 0 })
+    vim.api.nvim_feedkeys("a", "tx", false)
+  end
+  local after_arch = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
+  check(#after_arch == 2, "Agenda 'a' archives heading subtree cleanly (#131)")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+  local rr1 = nil
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
+    if l:find("Parent Heading131", 1, true) then rr1 = i; break end
+  end
+  if rr1 then
+    vim.api.nvim_win_set_cursor(aw, { rr1, 0 })
+    vim.api.nvim_feedkeys("u", "tx", false)
+  end
+  local rest1 = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
+  check(#rest1 == 5 and rest1[3] == "" and rest1[4]:find("SiblingHeading131", 1, true) ~= nil,
+    "Agenda archive 'u' preserves blank separator line before next heading (#131, got " .. vim.inspect(rest1) .. ")")
+  -- Also test restore fallback without session undo record (archive.md direct parse)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+  local hd_row2 = nil
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
+    if l:find("Parent Heading131", 1, true) then hd_row2 = i; break end
+  end
+  if hd_row2 then
+    vim.api.nvim_win_set_cursor(aw, { hd_row2, 0 })
+    vim.api.nvim_feedkeys("a", "tx", false)
+  end
+  org._archive_undo_clear()
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+  local rr2 = nil
+  for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
+    if l:find("Parent Heading131", 1, true) then rr2 = i; break end
+  end
+  if rr2 then
+    vim.api.nvim_win_set_cursor(aw, { rr2, 0 })
+    vim.api.nvim_feedkeys("u", "tx", false)
+  end
+  local rest2 = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
+  check(#rest2 == 5 and rest2[3] == "" and rest2[4]:find("SiblingHeading131", 1, true) ~= nil,
+    "Agenda archive 'u' fallback restores blank separator line before next heading (#131, got " .. vim.inspect(rest2) .. ")")
+  pcall(vim.api.nvim_win_close, aw, true)
 end
 
 acp.stop({ force = true })

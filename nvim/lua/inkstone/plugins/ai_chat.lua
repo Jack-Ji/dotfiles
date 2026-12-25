@@ -11,6 +11,20 @@ local M = {}
 local MAX_PERSISTED_SESSIONS = 30
 local MAX_PERSISTED_HISTORY = 100
 
+local function report_service_health(err, ok_opts)
+  local ai_mod = package.loaded["inkstone.plugins.ai"]
+  if type(ai_mod) ~= "table" then
+    return
+  end
+  if err then
+    if type(ai_mod.report_service_error) == "function" then
+      pcall(ai_mod.report_service_error, err)
+    end
+  elseif type(ai_mod.report_service_ok) == "function" then
+    pcall(ai_mod.report_service_ok, ok_opts)
+  end
+end
+
 -- Keep live chat sessions, drafts, open windows, and unread state across :InkstoneReload.
 _G._inkstone_ai_chat_state = _G._inkstone_ai_chat_state or {
   sessions = {},
@@ -193,14 +207,60 @@ local function make_session(cwd, ctx, model_id)
     model_id = default_m,
     model_custom = false,
     rules_injected = false,
+    org_hash = nil,
     injected_special = {},
     injected_special_set = {},
     injected_files = {},
     injected_files_map = {},
+    context_tray = {},
     draft = "",
     history = {},
     active_context = ctx and vim.deepcopy(ctx) or nil,
+    streaming = false,
+    turn_seq = 0,
+    cancel_seq = 0,
+    in_flight_turns = 0,
+    unread_reply = false,
   }
+end
+
+local function any_session_streaming()
+  for _, s in ipairs(sessions) do
+    if s.streaming == true or (tonumber(s.in_flight_turns) or 0) > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+local function any_session_unread()
+  for _, s in ipairs(sessions) do
+    if s.unread_reply == true then
+      return true
+    end
+  end
+  return false
+end
+
+local function unread_session_count(exclude_sess)
+  local n = 0
+  for _, s in ipairs(sessions) do
+    if s ~= exclude_sess and s.unread_reply == true then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+local function sync_global_flags()
+  local busy = any_session_streaming()
+  local unread = any_session_unread()
+  streaming = busy
+  state.streaming = busy
+  state.unread_reply = unread
+  if not unread then
+    state.unread_session_id = nil
+  end
 end
 
 local function store_dir()
@@ -250,6 +310,7 @@ local function serialize_session(s)
     rules_injected = s.rules_injected == true,
     injected_special = vim.deepcopy(s.injected_special or {}),
     injected_files = files,
+    context_tray = vim.deepcopy(s.context_tray or {}),
     draft = s.draft or "",
     history = hist,
   }
@@ -327,9 +388,15 @@ local function hydrate_session(raw, fallback_cwd)
     injected_special_set = special_set,
     injected_files = files,
     injected_files_map = files_map,
+    context_tray = type(raw.context_tray) == "table" and vim.deepcopy(raw.context_tray) or {},
     draft = type(raw.draft) == "string" and raw.draft or "",
     history = hist,
     active_context = nil,
+    streaming = false,
+    turn_seq = 0,
+    cancel_seq = 0,
+    in_flight_turns = 0,
+    unread_reply = false,
   }
 end
 
@@ -342,7 +409,7 @@ local function save_workspace_sessions(cwd)
   local list_to_save = {}
   local has_content = false
   for _, s in ipairs(sessions) do
-    if #s.history > 0 or (s.draft and s.draft ~= "") or s.acp_sid then
+    if #s.history > 0 or (s.draft and s.draft ~= "") or s.acp_sid or #(s.context_tray or {}) > 0 then
       has_content = true
     end
     list_to_save[#list_to_save + 1] = serialize_session(s)
@@ -528,17 +595,59 @@ end
 local function save_draft()
   if input_buf and vim.api.nvim_buf_is_valid(input_buf) then
     local sess = ensure_current_session()
-    sess.draft = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+    local lines = vim.api.nvim_buf_get_lines(input_buf, 0, -1, false)
+    sess.draft = table.concat(lines, "\n")
   end
+end
+
+local function sync_input_height()
+  if not input_buf or not vim.api.nvim_buf_is_valid(input_buf)
+    or not input_win or not vim.api.nvim_win_is_valid(input_win) then
+    return
+  end
+  local line_cnt = math.max(1, vim.api.nvim_buf_line_count(input_buf))
+  local max_ih = math.max(1, math.min(6, math.floor(vim.o.lines * 0.25)))
+  local target_ih = math.max(1, math.min(max_ih, line_cnt))
+  local cur_ih = vim.api.nvim_win_get_height(input_win)
+  if cur_ih == target_ih then
+    return
+  end
+  local total_w = vim.api.nvim_win_get_width(input_win)
+  local in_cfg = vim.api.nvim_win_get_config(input_win)
+  local in_pos = vim.api.nvim_win_get_position(input_win)
+  local delta = target_ih - cur_ih
+  local new_in_row = math.max(4, in_pos[1] - delta)
+  pcall(vim.api.nvim_win_set_config, input_win, {
+    relative = "editor",
+    row = new_in_row,
+    col = in_pos[2],
+    width = total_w,
+    height = target_ih,
+  })
+  if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
+    local t_pos = vim.api.nvim_win_get_position(transcript_win)
+    local t_h = math.max(4, new_in_row - t_pos[1] - 2)
+    pcall(vim.api.nvim_win_set_config, transcript_win, {
+      relative = "editor",
+      row = t_pos[1],
+      col = t_pos[2],
+      width = total_w,
+      height = t_h,
+    })
+  end
+  local _ = in_cfg
 end
 
 local function sync_input_draft()
   if input_buf and vim.api.nvim_buf_is_valid(input_buf) then
     local sess = ensure_current_session()
-    local line = sess.draft or ""
-    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { line })
+    local text = sess.draft or ""
+    local lines = text ~= "" and vim.split(text:gsub("\r\n", "\n"), "\n", { plain = true }) or { "" }
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, lines)
+    sync_input_height()
     if input_win and vim.api.nvim_win_is_valid(input_win) then
-      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #line })
+      local last = lines[#lines] or ""
+      pcall(vim.api.nvim_win_set_cursor, input_win, { #lines, #last })
     end
   end
 end
@@ -614,8 +723,12 @@ local function build_header_title()
       sess.active_context.end_line
     )
   end
-  if streaming then
+  if sess.streaming then
     parts[#parts + 1] = "streaming..."
+  end
+  local other_unread = unread_session_count(sess)
+  if other_unread > 0 then
+    parts[#parts + 1] = string.format("[%d unread]", other_unread)
   end
   return " " .. table.concat(parts, " · ") .. " "
 end
@@ -642,7 +755,7 @@ local function build_context_footer(sess, max_w)
 
   local pending = {}
   local pending_seen = {}
-  for _, it in ipairs(ai_context.tray_items()) do
+  for _, it in ipairs(sess.context_tray or {}) do
     if it.kind ~= "file" and not sess.injected_special_set[it.label] and not pending_seen[it.label] then
       pending_seen[it.label] = true
       pending[#pending + 1] = it.label
@@ -985,25 +1098,33 @@ local function capture_context(bufnr, opts)
   }
 end
 
-function M.cancel()
-  local had_active = streaming or active_sid ~= nil or in_flight_turns > 0
-  local sid = active_sid
-  if sid then
+function M.cancel(target_sess)
+  local sess = target_sess or ensure_current_session()
+  if not sess then
+    return
+  end
+  local had_active = sess.streaming == true or (tonumber(sess.in_flight_turns) or 0) > 0
+  local sid = sess.acp_sid
+  if had_active and sid and sess.acp_attached then
     acp.cancel(sid, { clear_queue = true })
   elseif had_active then
     telemetry_call("record_ai_call", "cancel", 0, { cancelled = true })
   end
   if had_active then
-    cancel_seq = math.max(cancel_seq, turn_seq)
-    in_flight_turns = 0
-    streaming = false
-    state.streaming = false
-    active_sid = nil
-    notify_statusline()
-    if host and host.set_activity then
-      host.set_activity(nil)
+    sess.cancel_seq = math.max(tonumber(sess.cancel_seq) or 0, tonumber(sess.turn_seq) or 0)
+    sess.in_flight_turns = 0
+    sess.streaming = false
+    sync_global_flags()
+    if not streaming then
+      active_sid = nil
+      if host and host.set_activity then
+        host.set_activity(nil)
+      end
     end
-    render_transcript(false)
+    notify_statusline()
+    if ensure_current_session() == sess then
+      render_transcript(false)
+    end
   end
 end
 
@@ -1011,19 +1132,38 @@ function M.on_acp_exit()
   for _, s in ipairs(sessions) do
     -- Preserve acp_sid for seamless online session/resume on next turn!
     s.acp_attached = false
+    s.streaming = false
+    s.in_flight_turns = 0
   end
   active_sid = nil
   in_flight_turns = 0
-  streaming = false
-  state.streaming = false
+  sync_global_flags()
   notify_statusline()
+end
+
+function M.invalidate_acp_sid(sid)
+  if type(sid) ~= "string" or sid == "" then
+    return false
+  end
+  local changed = false
+  for _, s in ipairs(sessions) do
+    if s.acp_sid == sid then
+      s.acp_sid = nil
+      s.acp_attached = false
+      changed = true
+    end
+  end
+  if changed then
+    save_workspace_sessions(loaded_cwd)
+  end
+  return changed
 end
 
 function M.all_sids()
   local out = {}
   local seen = {}
   for _, s in ipairs(sessions) do
-    if s.acp_sid and not seen[s.acp_sid] then
+    if s.acp_sid and s.acp_attached == true and not seen[s.acp_sid] then
       seen[s.acp_sid] = true
       out[#out + 1] = s.acp_sid
     end
@@ -1035,7 +1175,7 @@ function M.non_custom_sids()
   local out = {}
   local seen = {}
   for _, s in ipairs(sessions) do
-    if not s.model_custom and s.acp_sid and not seen[s.acp_sid] then
+    if not s.model_custom and s.acp_sid and s.acp_attached == true and not seen[s.acp_sid] then
       seen[s.acp_sid] = true
       out[#out + 1] = s.acp_sid
     end
@@ -1084,9 +1224,6 @@ end
 function M.new_session(opts)
   opts = opts or {}
   save_draft()
-  if streaming then
-    M.cancel()
-  end
   local cur = ensure_current_session(opts.cwd)
   if #cur.history == 0 and not opts.force then
     render_transcript(false)
@@ -1109,7 +1246,7 @@ function M.new_session(opts)
   return nsess
 end
 
---- Switch active chat session by 1-based index or { id = N }.
+--- Switch active chat session by 1-based index or { id = N } without cancelling background turns (#53).
 ---@param idx_or_id integer|table
 ---@return boolean
 function M.switch_session(idx_or_id)
@@ -1133,11 +1270,14 @@ function M.switch_session(idx_or_id)
   if not target_idx then
     return false
   end
-  if streaming then
-    M.cancel()
-  end
   active_idx = target_idx
+  local target = sessions[active_idx]
+  if target and target.unread_reply then
+    target.unread_reply = false
+  end
+  sync_global_flags()
   sync_runtime_state()
+  notify_statusline()
   save_workspace_sessions(loaded_cwd)
   sync_input_draft()
   render_transcript(true)
@@ -1166,6 +1306,7 @@ function M.fork_session(idx, cb)
   for _, f in ipairs(forked.injected_files) do
     forked.injected_files_map[platform.path_key(f.path)] = f
   end
+  forked.context_tray = vim.deepcopy(src.context_tray or {})
   sessions[#sessions + 1] = forked
   active_idx = #sessions
   sync_runtime_state()
@@ -1286,8 +1427,8 @@ function M.delete_session(idx)
     return false
   end
   local removed = sessions[idx]
-  if streaming and removed.acp_sid and removed.acp_sid == active_sid then
-    M.cancel()
+  if removed.streaming then
+    M.cancel(removed)
   end
   if removed.acp_sid and removed.acp_attached and acp.capabilities().close then
     acp.close_session(removed.acp_sid)
@@ -1311,12 +1452,25 @@ function M.delete_session(idx)
   return true
 end
 
+local function stop_sessions_blink(ui_state)
+  if ui_state and ui_state.blink_timer and not ui_state.blink_timer:is_closing() then
+    pcall(function()
+      ui_state.blink_timer:stop()
+      ui_state.blink_timer:close()
+    end)
+  end
+  if ui_state then
+    ui_state.blink_timer = nil
+  end
+end
+
 local function close_sessions_manager()
   local ui_state = sessions_ui
   if not ui_state then
     return nil
   end
   sessions_ui = nil
+  stop_sessions_blink(ui_state)
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     if ui.pop_modal and ui_state.modal_id then
@@ -1413,11 +1567,19 @@ local function render_sessions_manager(st)
     lines[#lines + 1] = "  (无匹配会话 — 按 X 清除搜索)"
   else
     local rows = {}
+    local has_unread_in_list = false
     local w = { id = 3, title = 10, model = 10, tok = 10, turns = 3, time = 5, tag = 5 }
     for pos, real_idx in ipairs(indices) do
       local s = sessions[real_idx]
       local turns = math.floor(#s.history / 2)
       local acp_tag = (s.acp_sid and s.acp_attached) and "live" or (s.acp_sid and "saved" or "new")
+      local status_badge = ""
+      if s.streaming then
+        status_badge = "[...]"
+      elseif s.unread_reply then
+        status_badge = "[NEW]"
+        has_unread_in_list = true
+      end
       local tstats = M._session_token_stats(s)
       local r = {
         cur = (pos == st.cursor) and "▸" or " ",
@@ -1429,6 +1591,7 @@ local function render_sessions_manager(st)
         turns = tostring(turns) .. "t",
         time = s.created_at or "",
         tag = "[" .. acp_tag .. "]",
+        badge = status_badge,
         hl = tstats.hl,
       }
       for _, k in ipairs({ "id", "title", "model", "tok", "turns", "time", "tag" }) do
@@ -1444,11 +1607,45 @@ local function render_sessions_manager(st)
         pad_display(r.tok, w.tok),
         pad_display(r.turns, w.turns, true),
         pad_display(r.time, w.time),
-        r.tag,
+        (r.badge ~= "" and pad_display(r.tag, w.tag) or r.tag),
       }, "  ")
+      if r.badge ~= "" then
+        row_txt = row_txt .. "  " .. r.badge
+      end
       local r0 = #lines
       lines[#lines + 1] = row_txt
       hls[#hls + 1] = { r0, 0, #row_txt, r.hl }
+      if r.badge == "[NEW]" then
+        local bs, be = row_txt:find("[NEW]", 1, true)
+        if bs then
+          local bhl = (st.blink_on ~= false) and "InkstoneAiNotify" or "InkstoneAiNotifyDim"
+          hls[#hls + 1] = { r0, bs - 1, be, bhl }
+        end
+      elseif r.badge == "[...]" then
+        local bs, be = row_txt:find("[...]", 1, true)
+        if bs then
+          hls[#hls + 1] = { r0, bs - 1, be, "InkstoneChatBusy" }
+        end
+      end
+    end
+
+    if has_unread_in_list then
+      if not st.blink_timer or st.blink_timer:is_closing() then
+        local blink_ms = math.max(40, tonumber(vim.g.inkstone_notify_blink_ms) or 600)
+        st.blink_on = true
+        st.blink_timer = vim.uv.new_timer()
+        st.blink_timer:start(blink_ms, blink_ms, vim.schedule_wrap(function()
+          if sessions_ui ~= st or not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
+            stop_sessions_blink(st)
+            return
+          end
+          st.blink_on = not st.blink_on
+          render_sessions_manager(st)
+        end))
+      end
+    else
+      stop_sessions_blink(st)
+      st.blink_on = true
     end
   end
   if st.pending_delete_id then
@@ -1535,6 +1732,8 @@ function M.open_sessions_manager(opts)
     indices = filter_session_indices(""),
     filter = "",
     pending_delete_id = nil,
+    blink_on = true,
+    blink_timer = nil,
     on_close = opts.on_close,
     reopen_chat = opts.reopen_chat,
   }
@@ -1979,16 +2178,18 @@ function M.send(question, opts)
     M.open(opts)
   end
 
-  turn_seq = turn_seq + 1
-  local my_seq = turn_seq
+  local sess = ensure_current_session()
+  local target_sess = sess
+  target_sess.turn_seq = (tonumber(target_sess.turn_seq) or 0) + 1
+  local my_seq = target_sess.turn_seq
   local req_start_hr = vim.uv.hrtime()
   local telemetry_recorded = false
   local turn_finished = false
+  target_sess.in_flight_turns = (tonumber(target_sess.in_flight_turns) or 0) + 1
+  target_sess.streaming = true
+  target_sess.unread_reply = false
   in_flight_turns = in_flight_turns + 1
-  streaming = true
-  state.streaming = true
-  state.unread_reply = false
-  state.unread_session_id = nil
+  sync_global_flags()
   notify_statusline()
 
   local function record_chat_telemetry(tel_opts)
@@ -1997,7 +2198,15 @@ function M.send(question, opts)
     end
     telemetry_recorded = true
     local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
-    telemetry_call("record_ai_call", "chat", elapsed_ms, tel_opts or {})
+    local payload = vim.deepcopy(tel_opts or {})
+    local ok_ts, tstats = pcall(M._session_token_stats, target_sess)
+    if ok_ts and type(tstats) == "table" then
+      payload.chat_ctx_tokens = tstats.tokens
+      payload.chat_ctx_limit = tstats.limit
+      payload.chat_ctx_pct = tstats.pct
+      payload.chat_turns = math.floor(#(target_sess.history or {}) / 2)
+    end
+    telemetry_call("record_ai_call", "chat", elapsed_ms, payload)
   end
 
   local function finish_turn()
@@ -2006,15 +2215,17 @@ function M.send(question, opts)
     end
     turn_finished = true
     in_flight_turns = math.max(0, in_flight_turns - 1)
-    if in_flight_turns == 0 then
-      active_sid = nil
-      streaming = false
-      state.streaming = false
-      notify_statusline()
+    target_sess.in_flight_turns = math.max(0, (tonumber(target_sess.in_flight_turns) or 0) - 1)
+    if target_sess.in_flight_turns == 0 then
+      target_sess.streaming = false
     end
+    sync_global_flags()
+    if not streaming then
+      active_sid = nil
+    end
+    notify_statusline()
   end
 
-  local sess = ensure_current_session()
   local ctx = sess.active_context
   local root = root_for_ctx(sess)
   local parsed = ai_context.parse_mentions(question, root)
@@ -2044,7 +2255,7 @@ function M.send(question, opts)
       push_file_tag(it.label)
     end
   end
-  for _, it in ipairs(ai_context.tray_items()) do
+  for _, it in ipairs(target_sess.context_tray or {}) do
     if it.kind == "file" then
       push_file_tag(it.label)
     end
@@ -2063,8 +2274,10 @@ function M.send(question, opts)
   }
   local reply_idx = #sess.history
   local turn_num = math.floor(reply_idx / 2)
-  local target_sess = sess
   render_transcript(true)
+
+  local cur_org = ai_context.org_context(root, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
+  local need_org = cur_org.text ~= nil and ((not already_injected) or (sess.org_hash ~= cur_org.hash))
 
   ai_context.build_bundle({
     bufnr = ctx and ctx.bufnr or nil,
@@ -2074,13 +2287,18 @@ function M.send(question, opts)
     mode = "ask",
     extra_mentions = parsed.items,
     include_tray = true,
+    tray_items = target_sess.context_tray,
     include_rules = not already_injected,
+    include_org = need_org,
     include_repo_map = not already_injected,
     include_lsp = is_first_turn or #parsed.items > 0,
     include_header = is_first_turn,
     diag_ns = host and host.diag_ns or nil,
   }, function(bundle)
-    if my_seq <= cancel_seq then
+    if bundle and bundle.org_hash then
+      target_sess.org_hash = bundle.org_hash
+    end
+    if my_seq <= (tonumber(target_sess.cancel_seq) or 0) then
       finish_turn()
       record_chat_telemetry({ cancelled = true })
       if target_sess.history[reply_idx] then
@@ -2167,12 +2385,14 @@ function M.send(question, opts)
         on_done = function(perr, full_text, res)
           finish_turn()
           target_sess.updated_at = os.time()
-          local is_cancelled = (my_seq <= cancel_seq) or (type(res) == "table" and res.stopReason == "cancelled")
+          local is_cancelled = (my_seq <= (tonumber(target_sess.cancel_seq) or 0)) or (type(res) == "table" and res.stopReason == "cancelled")
           if is_cancelled then
             record_chat_telemetry({ cancelled = true })
           elseif perr then
+            report_service_health(perr)
             record_chat_telemetry({ err = perr.message or tostring(perr) })
           else
+            report_service_health(nil)
             record_chat_telemetry({})
           end
           if target_sess.history[reply_idx] then
@@ -2191,13 +2411,18 @@ function M.send(question, opts)
           save_workspace_sessions(loaded_cwd or root)
           vim.schedule(function()
             local reply_text = (target_sess.history[reply_idx] and target_sess.history[reply_idx].text) or ""
-            if (not is_cancelled) and (not perr) and vim.trim(reply_text) ~= "" and not is_open() then
-              state.unread_reply = true
+            local viewing_target = is_open() and (ensure_current_session() == target_sess)
+            if (not is_cancelled) and (not perr) and vim.trim(reply_text) ~= "" and (not viewing_target) then
+              target_sess.unread_reply = true
               state.unread_session_id = target_sess.id
+              sync_global_flags()
               notify_statusline()
             end
+            if sessions_ui then
+              render_sessions_manager(sessions_ui)
+            end
             if ensure_current_session() == target_sess then
-              render_transcript(my_seq == turn_seq)
+              render_transcript(my_seq == target_sess.turn_seq)
             end
           end)
         end,
@@ -2212,6 +2437,7 @@ function M.send(question, opts)
       host.attach_chat_session(root, target_sess.acp_sid, target_sess.model_id, function(aerr, sid, mode)
         if aerr then
           finish_turn()
+          report_service_health(aerr)
           record_chat_telemetry({ err = aerr.message or tostring(aerr) })
           if target_sess.history[reply_idx] then
             target_sess.history[reply_idx].text = "Error: " .. tostring(aerr.message or aerr)
@@ -2229,6 +2455,7 @@ function M.send(question, opts)
     host.new_chat_session(root, target_sess.model_id, function(serr, sid)
       if serr then
         finish_turn()
+        report_service_health(serr)
         record_chat_telemetry({ err = serr.message or tostring(serr) })
         if target_sess.history[reply_idx] then
           target_sess.history[reply_idx].text = "Error: " .. tostring(serr.message or serr)
@@ -2360,10 +2587,10 @@ function M.open(opts)
 
   close_win_pair(false, { skip_stopinsert = opts.start_insert == true })
 
-  -- Clear any unread chat reply badge as soon as the user opens the chat panel (#102).
-  if state.unread_reply then
-    state.unread_reply = false
-    state.unread_session_id = nil
+  -- Clear unread badge for the active session as soon as the user opens the chat panel (#53 / #102).
+  if sess.unread_reply or state.unread_reply then
+    sess.unread_reply = false
+    sync_global_flags()
     notify_statusline()
   end
 
@@ -2384,6 +2611,7 @@ function M.open(opts)
     hints = {
       { "<CR>/gf", "跳源码" },
       { "i", "回输入" },
+      { "u", "撤回" },
       { "S", "会话" },
       { "F", "文件" },
       { "C", "上下文" },
@@ -2398,6 +2626,7 @@ function M.open(opts)
     label = "AI Chat",
     normal = {
       { "i", "输入" },
+      { "u", "撤回" },
       { "S", "会话" },
       { "N", "新建" },
       { "F", "文件" },
@@ -2409,6 +2638,8 @@ function M.open(opts)
     },
     insert = {
       { "<CR>", "发送" },
+      { "<M-CR>", "换行" },
+      { "<C-u>", "撤回" },
       { "<C-p>/<C-n>", "历史" },
       { "<C-x>", "@file" },
       { "<C-d>", "@dir" },
@@ -2420,7 +2651,10 @@ function M.open(opts)
     sess.draft = opts.prefill
   end
   if sess.draft and sess.draft ~= "" then
-    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { sess.draft })
+    local dlines = vim.split(sess.draft:gsub("\r\n", "\n"), "\n", { plain = true })
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, dlines)
+    input_h = math.max(1, math.min(6, #dlines))
+    transcript_h = math.max(6, total_h - input_h - 4)
   end
 
   transcript_win = vim.api.nvim_open_win(transcript_buf, false, {
@@ -2474,7 +2708,13 @@ function M.open(opts)
     ui.attach_panel_scroll(transcript_buf)
   end
   ui.lock_float_keys(input_buf, { mode = "strict" })
-  ui.attach_readline(input_buf)
+  ui.attach_readline(input_buf, {
+    skip = { ["<C-u>"] = true },
+    on_change = function()
+      sync_input_height()
+      save_draft()
+    end,
+  })
 
   local hist_idx = nil
   local hist_stash = ""
@@ -2498,7 +2738,7 @@ function M.open(opts)
     for _, s in ipairs(ordered) do
       for _, m in ipairs(s.history or {}) do
         if m.role == "user" and type(m.text) == "string" then
-          local txt = vim.trim((m.text:gsub("[\r\n]+", " ")))
+          local txt = vim.trim((m.text:gsub("\r\n", "\n")))
           if txt ~= "" then
             local prev = idx_by_text[txt]
             if prev then
@@ -2518,10 +2758,13 @@ function M.open(opts)
 
   local function apply_history_text(txt)
     if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then return end
-    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { txt })
+    local lines = (txt and txt ~= "") and vim.split(txt:gsub("\r\n", "\n"), "\n", { plain = true }) or { "" }
+    vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, lines)
     hist_applied_tick = vim.b[input_buf].changedtick
+    sync_input_height()
     if input_win and vim.api.nvim_win_is_valid(input_win) then
-      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, txt == "" and 0 or #txt })
+      local last = lines[#lines] or ""
+      pcall(vim.api.nvim_win_set_cursor, input_win, { #lines, #last })
     end
     ensure_current_session().draft = txt
   end
@@ -2532,7 +2775,7 @@ function M.open(opts)
     if delta < 0 then
       if #hist == 0 then return end
       if hist_idx == nil then
-        hist_stash = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+        hist_stash = table.concat(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), "\n")
         hist_idx = #hist
       else
         hist_idx = math.max(1, hist_idx - 1)
@@ -2554,7 +2797,8 @@ function M.open(opts)
     if not input_buf or not vim.api.nvim_buf_is_valid(input_buf) then
       return
     end
-    local text = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+    local lines = vim.api.nvim_buf_get_lines(input_buf, 0, -1, false)
+    local text = table.concat(lines, "\n")
     if vim.trim(text) == "" then
       return
     end
@@ -2563,6 +2807,7 @@ function M.open(opts)
     hist_applied_tick = nil
     ensure_current_session().draft = ""
     vim.api.nvim_buf_set_lines(input_buf, 0, -1, false, { "" })
+    sync_input_height()
     pcall(vim.api.nvim_win_set_cursor, input_win, { 1, 0 })
     M.send(text, { force_code_context = false })
   end
@@ -2592,11 +2837,17 @@ function M.open(opts)
 
   local function open_tray_action()
     local cur_sess = ensure_current_session()
+    cur_sess.context_tray = cur_sess.context_tray or {}
     close_win_pair(false)
     ai_context.open_tray({
       bufnr = cur_sess.active_context and cur_sess.active_context.bufnr or nil,
       root = root_for_ctx(cur_sess),
       diag_ns = host and host.diag_ns or nil,
+      tray = cur_sess.context_tray,
+      session_label = "Session #" .. tostring(cur_sess.id),
+      on_change = function()
+        save_workspace_sessions(loaded_cwd or cur_sess.cwd)
+      end,
       on_close = function()
         M.open({ focus = "input", keep_context = true, start_insert = false })
       end,
@@ -2621,18 +2872,27 @@ function M.open(opts)
         on_select = function(model)
           target_sess.model_id = model.id
           target_sess.model_custom = true
-          if target_sess.acp_sid then
+          if target_sess.acp_sid and target_sess.acp_attached == true then
             acp.set_model(target_sess.acp_sid, model.id, function(err)
               vim.schedule(function()
-                M.refresh_ui()
-                if err then
-                  vim.notify("Failed to switch session model: " .. tostring(err.message or err), vim.log.levels.ERROR)
+                local emsg = err and tostring(err.message or err) or ""
+                if err and emsg:lower():find("session not found", 1, true) then
+                  M.invalidate_acp_sid(target_sess.acp_sid)
+                  M.refresh_ui()
+                  vim.notify(string.format("Session #%d model set to: %s (%s)", target_sess.id, model.name, model.id), vim.log.levels.INFO)
+                elseif err then
+                  save_workspace_sessions(loaded_cwd or target_sess.cwd)
+                  M.refresh_ui()
+                  vim.notify("Failed to switch session model: " .. emsg, vim.log.levels.ERROR)
                 else
+                  save_workspace_sessions(loaded_cwd or target_sess.cwd)
+                  M.refresh_ui()
                   vim.notify(string.format("Session #%d model set to: %s (%s)", target_sess.id, model.name, model.id), vim.log.levels.INFO)
                 end
               end)
             end, { session_only = true })
           else
+            save_workspace_sessions(loaded_cwd or target_sess.cwd)
             vim.notify(string.format("Session #%d model set to: %s (%s)", target_sess.id, model.name, model.id), vim.log.levels.INFO)
           end
           reopen_chat()
@@ -2654,8 +2914,9 @@ function M.open(opts)
     vim.keymap.set("n", "q", M.hide, o)
     vim.keymap.set("n", "<Esc>", M.hide, o)
     vim.keymap.set("n", "<C-c>", function()
-      if streaming then
-        M.cancel()
+      local cur_s = ensure_current_session()
+      if cur_s and cur_s.streaming then
+        M.cancel(cur_s)
       else
         M.hide()
       end
@@ -2669,19 +2930,56 @@ function M.open(opts)
     vim.keymap.set("n", "F", open_files_action, o)
     vim.keymap.set("n", "M", switch_model_action, o)
     vim.keymap.set("n", "C", open_tray_action, o)
+    vim.keymap.set("n", "u", function() M.recall_last_message() end, o)
   end
 
   bind_common_normal(input_buf)
   bind_common_normal(transcript_buf)
 
   local io_opts = { buffer = input_buf, silent = true, nowait = true }
+  local function insert_input_newline()
+    if not input_buf or not vim.api.nvim_buf_is_valid(input_buf)
+      or not input_win or not vim.api.nvim_win_is_valid(input_win) then
+      return
+    end
+    local pos = vim.api.nvim_win_get_cursor(input_win)
+    local r, c = pos[1], pos[2]
+    local cur = vim.api.nvim_buf_get_lines(input_buf, r - 1, r, false)[1] or ""
+    local before = cur:sub(1, c)
+    local after = cur:sub(c + 1)
+    vim.api.nvim_buf_set_lines(input_buf, r - 1, r, false, { before, after })
+    sync_input_height()
+    pcall(vim.api.nvim_win_set_cursor, input_win, { r + 1, 0 })
+    save_draft()
+  end
+  local function move_or_step_history(delta)
+    if not input_buf or not vim.api.nvim_buf_is_valid(input_buf)
+      or not input_win or not vim.api.nvim_win_is_valid(input_win) then
+      return
+    end
+    local lcount = vim.api.nvim_buf_line_count(input_buf)
+    if lcount > 1 then
+      local cur = vim.api.nvim_win_get_cursor(input_win)
+      local target_row = math.max(1, math.min(lcount, cur[1] + delta))
+      local target_line = vim.api.nvim_buf_get_lines(input_buf, target_row - 1, target_row, false)[1] or ""
+      local is_ins = vim.fn.mode(1):sub(1, 1) == "i"
+      local max_col = is_ins and #target_line or math.max(0, #target_line - 1)
+      pcall(vim.api.nvim_win_set_cursor, input_win, { target_row, math.min(cur[2], max_col) })
+      return
+    end
+    step_input_history(delta)
+  end
+  vim.keymap.set("i", "<M-CR>", insert_input_newline, io_opts)
+  vim.keymap.set("i", "<A-CR>", insert_input_newline, io_opts)
+  vim.keymap.set("i", "<C-u>", function() M.recall_last_message() end, io_opts)
   vim.keymap.set({ "i", "n" }, "<CR>", submit_input, io_opts)
-  vim.keymap.set({ "i", "n" }, "<C-p>", function() step_input_history(-1) end, io_opts)
-  vim.keymap.set({ "i", "n" }, "<C-n>", function() step_input_history(1) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<C-p>", function() move_or_step_history(-1) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<C-n>", function() move_or_step_history(1) end, io_opts)
   vim.keymap.set("i", "<Esc>", "<C-\\><C-n>", io_opts)
   vim.keymap.set("i", "<C-c>", function()
-    if streaming then
-      M.cancel()
+    local cur_s = ensure_current_session()
+    if cur_s and cur_s.streaming then
+      M.cancel(cur_s)
     else
       M.hide()
     end
@@ -2802,19 +3100,82 @@ function M.setup(bridge)
 end
 
 function M.is_busy()
-  return streaming == true or in_flight_turns > 0 or state.streaming == true
+  return any_session_streaming() or in_flight_turns > 0 or state.streaming == true
 end
 
 function M.has_unread_reply()
-  return state.unread_reply == true and not is_open()
+  if is_open() then
+    return false
+  end
+  return state.unread_reply == true or any_session_unread()
 end
 
 function M.clear_unread_reply()
-  if state.unread_reply then
-    state.unread_reply = false
-    state.unread_session_id = nil
+  local changed = state.unread_reply == true
+  for _, s in ipairs(sessions) do
+    if s.unread_reply then
+      s.unread_reply = false
+      changed = true
+    end
+  end
+  state.unread_reply = false
+  state.unread_session_id = nil
+  if changed then
     notify_statusline()
   end
+end
+
+--- Recall the last sent user question back into the input box (#126).
+---@return string|nil recalled_text
+function M.recall_last_message()
+  local sess = ensure_current_session()
+  if not sess or #sess.history == 0 then
+    pcall(vim.api.nvim_echo, { { "[AI] 当前会话没有可撤回的提问", "Comment" } }, false, {})
+    return nil
+  end
+  local last_user_idx = nil
+  for i = #sess.history, 1, -1 do
+    if sess.history[i].role == "user" then
+      last_user_idx = i
+      break
+    end
+  end
+  if not last_user_idx then
+    return nil
+  end
+  local reply = sess.history[last_user_idx + 1]
+  if reply and reply.role == "assistant" then
+    local rtxt = vim.trim(reply.text or "")
+    if rtxt ~= "" and rtxt ~= "(已取消)" and not rtxt:match("^Error:") then
+      pcall(vim.api.nvim_echo, { { "[AI] 该请求已收到回复，无法撤回", "WarningMsg" } }, false, {})
+      return nil
+    end
+  end
+  if sess.streaming then
+    M.cancel(sess)
+  end
+  local recalled = sess.history[last_user_idx].text or ""
+  for i = #sess.history, last_user_idx, -1 do
+    table.remove(sess.history, i)
+  end
+  -- Detach ACP sid so the next turn rebuilds context from remaining local history without the recalled turn.
+  sess.acp_attached = false
+  sess.acp_sid = nil
+  sess.draft = recalled
+  sess.updated_at = os.time()
+  save_workspace_sessions(loaded_cwd or sess.cwd)
+  if is_open() then
+    sync_input_draft()
+    render_transcript(true)
+    if input_win and vim.api.nvim_win_is_valid(input_win) then
+      vim.api.nvim_set_current_win(input_win)
+      if #vim.api.nvim_list_uis() > 0 then
+        vim.cmd.startinsert({ bang = true })
+      end
+    end
+  end
+  pcall(vim.api.nvim_echo, { { "[AI] 已撤回上一条问题到输入框", "DiagnosticInfo" } }, false, {})
+  return recalled
 end
 
 function M.flush()
@@ -2858,8 +3219,12 @@ M.get_state = function()
       title = s.title,
       history_count = #s.history,
       acp_sid = s.acp_sid,
+      acp_attached = s.acp_attached == true,
       model_id = session_model_id(s),
       model_custom = s.model_custom == true,
+      streaming = s.streaming == true,
+      unread_reply = s.unread_reply == true,
+      context_tray = vim.deepcopy(s.context_tray or {}),
       draft = s.draft,
       active = (i == active_idx),
     }
@@ -2890,6 +3255,7 @@ M.get_state = function()
     history = vim.deepcopy(sess.history),
     injected_special = vim.deepcopy(sess.injected_special),
     injected_files = files_copy,
+    context_tray = vim.deepcopy(sess.context_tray or {}),
     active_context = sess.active_context and vim.deepcopy(sess.active_context) or nil,
     sessions = summaries,
   }

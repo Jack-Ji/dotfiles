@@ -152,7 +152,6 @@ local function cleanup_legacy_cursor_anim()
     end
     _G._inkstone_cursor_anim = nil
     pcall(vim.api.nvim_ui_send, "\x1b]112\x07")
-    pcall(vim.cmd, "set guicursor&")
   end
 end
 
@@ -188,9 +187,9 @@ function M._reload_impl(target)
   local reloaded = {}
   local failed = {}
   if is_full then
-    -- Idempotent core modules (augroups clear=true, keymaps overwrite) so keymap/autocmd
-    -- fixes such as coalesced <A-Left>/<A-Right> resize take effect without restarting.
-    for _, core_name in ipairs({ "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
+    -- Idempotent core modules (augroups clear=true, keymaps overwrite) so option/keymap/autocmd
+    -- fixes such as guicursor blink and coalesced <A-Left>/<A-Right> resize take effect immediately.
+    for _, core_name in ipairs({ "inkstone.core.options", "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
       package.loaded[core_name] = nil
       local cok, cerr = pcall(require, core_name)
       if cok then

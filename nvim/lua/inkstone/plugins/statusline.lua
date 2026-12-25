@@ -206,27 +206,34 @@ local function query_ai_activity()
   local ac = package.loaded["inkstone.plugins.ai_chat"]
   local ai_mod = package.loaded["inkstone.plugins.ai"]
   local org_mod = package.loaded["inkstone.plugins.org"]
+  local osync = package.loaded["inkstone.plugins.org_sync"]
   local tel = package.loaded["inkstone.plugins.telemetry"]
   local dev_busy = type(at) == "table" and type(at.is_busy) == "function" and at.is_busy() == true
   local chat_busy = type(ac) == "table" and type(ac.is_busy) == "function" and ac.is_busy() == true
   local analyse_busy = (type(ai_mod) == "table" and type(ai_mod.is_analyse_busy) == "function" and ai_mod.is_analyse_busy() == true)
     or (type(org_mod) == "table" and type(org_mod.is_ai_busy) == "function" and org_mod.is_ai_busy() == true)
   local fb_busy = type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
+  local org_sync_busy = type(osync) == "table" and type(osync.is_syncing) == "function" and osync.is_syncing() == true
   local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
   local chat_unread = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply() == true
+  local tel_panel_open = type(tel) == "table" and type(tel.is_panel_open) == "function" and tel.is_panel_open() == true
   local open_bugs, open_imps = 0, 0
-  if type(tel) == "table" and type(tel.open_insight_counts) == "function" then
-    local b, i = tel.open_insight_counts()
-    open_bugs = tonumber(b) or 0
-    open_imps = tonumber(i) or 0
+  local review_count = 0
+  if not tel_panel_open then
+    if type(tel) == "table" and type(tel.open_insight_counts) == "function" then
+      local b, i = tel.open_insight_counts()
+      open_bugs = tonumber(b) or 0
+      open_imps = tonumber(i) or 0
+    end
+    review_count = (type(tel) == "table" and type(tel.pending_review_count) == "function")
+      and (tonumber(tel.pending_review_count()) or 0) or 0
   end
-  local review_count = (type(tel) == "table" and type(tel.pending_review_count) == "function")
-    and (tonumber(tel.pending_review_count()) or 0) or 0
   return {
     dev_busy = dev_busy,
     chat_busy = chat_busy,
     analyse_busy = analyse_busy,
     fb_busy = fb_busy,
+    org_sync_busy = org_sync_busy,
     dev_unread = dev_unread,
     chat_unread = chat_unread,
     open_bugs = open_bugs,
@@ -236,7 +243,7 @@ local function query_ai_activity()
 end
 
 local function activity_has_spinner(q)
-  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy
+  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy or q.org_sync_busy
 end
 
 local function activity_has_blink(q)
@@ -325,6 +332,10 @@ local function ai_activity_pills()
     local idx = ((spinner_idx + 7) % #spinner_frames) + 1
     pills[#pills + 1] = { text = spinner_frames[idx] .. " Feedback", hl = "InkstoneFeedbackBusy" }
   end
+  if q.org_sync_busy then
+    local idx = ((spinner_idx + 4) % #spinner_frames) + 1
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " OrgSync", hl = "InkstoneOrgSyncBusy" }
+  end
   local show_dev_u = q.dev_unread and not q.dev_busy
   local show_chat_u = q.chat_unread and not q.chat_busy
   local notify_hl = notify_blink_on and "InkstoneAiNotify" or "InkstoneAiNotifyDim"
@@ -372,6 +383,10 @@ local function ai_activity_segment()
   return table.concat(parts, ""), total_w
 end
 
+local function escape_stl(s)
+  return (tostring(s or ""):gsub("%%", "%%%%"))
+end
+
 local function ai_segment(bufnr)
   local ok, ai = pcall(require, "inkstone.plugins.ai")
   if not ok or type(ai.status_badge) ~= "function" then
@@ -381,7 +396,14 @@ local function ai_segment(bufnr)
   if not badge then
     return ""
   end
-  return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
+  if type(badge.parts) == "table" and #badge.parts > 0 then
+    local segs = {}
+    for _, p in ipairs(badge.parts) do
+      segs[#segs + 1] = "%#" .. p.hl .. "#" .. escape_stl(p.text)
+    end
+    return "%#" .. badge.parts[1].hl .. "# " .. table.concat(segs) .. " %#StatusLine#"
+  end
+  return "%#" .. badge.hl .. "# " .. escape_stl(badge.text) .. " %#StatusLine#"
 end
 
 local context_providers = {
@@ -476,8 +498,8 @@ local context_providers = {
     hints = {
       { "<Space>/<CR>", "勾选" },
       { "A", "全选" },
-      { "b/d/s/r/D/t", "快选" },
-      { "c", "清空" },
+      { "b/g/s/r/w/t/o", "快选" },
+      { "C", "清空" },
       { "q", "返回" },
     },
   },
@@ -623,7 +645,6 @@ local cmd_hints = {
     subcommands = {
       { "(空)", "开关/续聊", default = true },
       { "new", "新建会话" },
-      { "sessions", "选历史会话" },
       { "send", "发文本或选区", usage = "send [text]" },
       { "<id>", "接管指定会话" },
       { "!", "强制重启" },
@@ -668,7 +689,6 @@ local cmd_hints = {
       { "restart", "重启ACP" },
       { "model", "切换模型", usage = "model [query]", key = "<leader>am" },
       { "chat", "多轮对话", usage = "chat [question]", key = "<leader>ac" },
-      { "context", "Context Tray" },
       { "review", "深度审查", usage = "review [focus]", key = "<leader>aA" },
       { "diff", "审查Git Diff", usage = "diff [focus]", key = "<leader>aD" },
     },
@@ -702,7 +722,7 @@ local cmd_hints = {
         "sync",
         "Git同步",
         sub = {
-          { "(空)", "立即双向同步", default = true, key = "<leader>ns" },
+          { "(空)", "立即双向同步", default = true, key = "<leader>nS" },
           { "init", "初始化远端 [url]" },
           { "status", "同步状态" },
         },

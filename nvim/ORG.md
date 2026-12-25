@@ -87,7 +87,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
    - 观察变化：`[ ]` → `[/]` → `[x]`（自动附加 `@done(YYYY-MM-DD)`）→ `[-]` → `[ ]`。
    - 切换到 `[x]` 时，注意上方标题 `[0/3]` 会自动刷新为 `[1/3]`！
 2. **标题状态与优先级**：光标移到 `## TODO [#A] ...`，按 `<leader>nt` 体验 `DOING/WAIT/DONE/CANCEL` 循环；按 `<leader>np` 循环 `[#A]` → `[#B]` → `[#C]` → 无。
-3. **日期设置**：按 `<leader>nd` 设置截止日期（试试输入 `today`、`tomorrow`、`+3d`、`+1w` 或空值清空）；`<leader>nS` 设置计划日期 `@sched(...)`。
+3. **日期设置**：按 `<leader>nd` 设置截止日期（试试输入 `today`、`tomorrow`、`+3d`、`+1w` 或空值清空）；`<leader>ns` 设置计划日期 `@sched(...)`。
 4. **大纲折叠**：Normal 模式按 `za` / `zA` 折叠或展开当前节（折叠行按 `<Right>` 展开并定位首行 col 0，`<Left>` 保持折叠）。
    按 `<S-Tab>` 在 `99 → 0 → 1` 全局层级间循环（非表格行 `<Tab>` 保留 `<C-i>` 前进跳转）。
 5. **子树操纵**：把光标放在 `## TODO` 上，按 `<M-l>` 降级为 `###`、`<M-h>` 升回 `##`；按 `<M-j>` / `<M-k>` 将整棵子树（连同正文）与相邻同级标题整体互换。
@@ -138,7 +138,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
    - 按 `<leader>nw`（或 `:Org report daily`）自动汇总近期 `DONE/DOING` 任务、计时记录与当前仓库 `git log`，生成中文周报/日报；浮窗内按 `s` 存至 `~/notes/reports/`，`y` 复制到剪贴板。
 3. **私有 Git 仓库双向同步**（推荐多端同步）：
    - 执行 `:Org sync init <你的私有仓库URL>`（如 `git@github.com:you/notes.git`）初始化并绑定远端。
-   - 之后随时按 `<leader>ns` 异步执行 `add → commit → pull --rebase --autostash → push`。
+   - 之后随时按 `<leader>nS` 异步执行 `add → commit → pull --rebase --autostash → push`（状态栏显示 `OrgSync` 动画，完成后输出含 diff 统计的结果）。
    - 执行 `:Org sync status` 查看分支、远端、最近 8 条提交与冲突状态。
 
 ---
@@ -165,7 +165,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 ### 日期快捷输入
 
-`<leader>nd` / `<leader>nS` / Agenda 中按 `d` 均支持：
+`<leader>nd` / `<leader>ns` / Agenda 中按 `d` 或 `s` 均支持：
 - `today`（或 `0`）、`tomorrow`（或 `tmr`）
 - `+Nd` / `+N`（N 天后，如 `+3d`）
 - `+Nw`（N 周后，如 `+2w`）
@@ -195,7 +195,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 1. 状态栏会显示 `ORG:conflict`；
 2. 执行 `:Org sync status` 查看冲突文件名；
 3. 手动编辑解决 `<<<<<<<` 冲突标记后，在终端或 `~/notes` 目录完成 `git add` 与 `git rebase --continue`（或 `git rebase --abort`）；
-4. 再次按 `<leader>ns` 恢复同步。
+4. 再次按 `<leader>nS` 恢复同步。
 
 ---
 
@@ -211,7 +211,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | `<leader>fn` | — | 模糊搜索全部笔记与标题 |
 | `<leader>nU` | — | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
 | `<leader>n?` | `:Org help` | 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
-| `<leader>ns` | `:Org sync` | 异步 Git 双向同步 |
+| `<leader>nS` | `:Org sync` | 异步 Git 双向同步 |
 | `<leader>nw` | `:Org report [daily\|weekly]` | 生成 AI 周报 / 日报 |
 | `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
 | `<leader>no`（全局） | `:Org clock out` | 停止计时（可选取消继续计时；`:Org clock report` 看统计） |
@@ -228,7 +228,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | `<leader>nt` | — | 循环 TODO / 复选框状态并刷新 `[x/y]` |
 | `<leader>np` | — | 循环优先级 `[#A/#B/#C]` |
 | `<leader>nd` | — | 设置 / 清除 `@due(...)` |
-| `<leader>nS` | — | 设置 / 清除 `@sched(...)` |
+| `<leader>ns` | — | 设置 / 清除 `@sched(...)` |
 | `<leader>nA` | — | 归档当前子树到 `archive.md`（带 `@src(...)`） |
 | `<leader>n=` | — | 中文宽字符安全表格对齐 |
 | `<leader>nb` | — | 查看引用当前笔记的反向链接 |
@@ -238,11 +238,17 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 
 | 浮窗 | 按键 |
 | --- | --- |
-| **Agenda** | `<CR>` 跳转 · `t` 状态 · `p` 优先级 · `d` 截止 · `a` 归档 · `<Tab>` 切已归档 · `f` 范围 · `/` 过滤 · `X` 清筛选 · `s` 同步 · `q` 关闭 |
+| **Agenda** | `<CR>` 跳转 · `t` 状态 · `p` 优先级 · `d` 截止 · `s` 计划 · `a` 归档 · `<Tab>` 切已归档 · `f` 范围 · `/` 过滤 · `X` 清筛选 · `<C-s>` 同步 · `q` 关闭 |
 | **Agenda（已归档）** | `<CR>` 跳转 · `u` 还原回原文件 · `D` 删除 · `<Tab>` 返回待办 · `f` 范围 · `/` 过滤 · `X` 清筛选 · `q` 关闭 |
 | **Capture** | `<C-t>` 切目标（Inbox / Journal / Project TODO）· `<C-p>` 切优先级 · `<CR>` 保存 · `<Esc>`/`q`/`<C-c>` 取消 |
 | **AI 报告** | `s` 保存到 `reports/` · `y` 复制到剪贴板 · `q` 关闭 |
 | **AI 拆解预览** | `<CR>` 或 `a` 插入子任务 · `q` 放弃 |
+
+### 与 AI 工程分析联动
+
+- **仓库级**：当前仓库 `TODO.md` / `NOTES.md`（自动跳过 `DONE`/`CANCEL`）与当前计时任务会自动注入 AI（L1 按会话哈希去重，L2 审查/重构/Chat 同步携带）。
+- **全局级（`~/notes`）**：标题或任务打 `:INKSTONE-AI:`（含 `journal/`）作为全局偏好注入；打 `:<repo>:`（排除 `journal/`）作为工程设计笔记注入；始终跳过 `archive/` 与 `reports/`。
+- **手动引用**：在 Chat / Review 中可用 `@org` 或 Chat 会话内按 `C` 打开 Context Tray 勾选 `o`；可设 `vim.g.inkstone_ai_org_context = false` 关闭自动注入。
 | **同步状态** | `s` 立即同步 · `q` 关闭 |
 
 其他辅助命令：`:Org sync init [remote_url]`、`:Org sync status`。
@@ -270,7 +276,7 @@ vim.g.inkstone_org_cursor_hint = true      -- 编辑时在底部显示光标行�
 
 - **早上**：`<leader>na` 看一眼逾期与今日任务，`<leader>nj` 记下今天 3 件重点。
 - **编码中**：冒出想法或发现技术债直接 `<leader>nc` 捕获（自动记下 `file:line`）；专注任务时 `<leader>ni` 计时。
-- **下班前**：`<leader>na` 里快速把完成项切 `DONE`、`a` 归档，`<leader>ns` 推送同步。
+- **下班前**：`<leader>na` 里快速把完成项切 `DONE`、`a` 归档，`<leader>nS` 推送同步。
 - **周末**：`<leader>nw` 生成周报并按 `s` 归档到 `reports/`。
 
 ### 常见疑问

@@ -55,6 +55,7 @@ local kind_specs = {
   { kind = "refs", key = "r", label = "@refs", desc = "光标处符号的 LSP 定义片段与引用调用点" },
   { kind = "diagnostics", key = "w", label = "@diagnostics", desc = "工作区非 AI 来源的 ERROR/WARN 诊断汇总" },
   { kind = "tree", key = "t", label = "@tree", desc = "项目目录骨架（Repo Map）与清单文件片段" },
+  { kind = "org", key = "o", label = "@org", desc = "工程 Org 计划、计时任务、:<repo>: 笔记与 :INKSTONE-AI: 偏好" },
 }
 
 local kind_desc_map = {}
@@ -764,6 +765,7 @@ local function make_item(kind, root, abs_path)
     refs = "@refs",
     diagnostics = "@diagnostics",
     tree = "@tree",
+    org = "@org",
   }
   local label = labels[kind]
   if not label then
@@ -776,66 +778,81 @@ local function make_item(kind, root, abs_path)
   }
 end
 
-function M.tray_items()
-  return vim.deepcopy(tray)
+local function resolve_tray(target)
+  if type(target) == "table" then
+    return target
+  end
+  return tray
 end
 
-function M.tray_add(item)
+function M.tray_items(target)
+  return vim.deepcopy(resolve_tray(target))
+end
+
+function M.tray_add(item, target)
   if type(item) ~= "table" or not item.key then
     return false
   end
-  for _, existing in ipairs(tray) do
+  local t = resolve_tray(target)
+  for _, existing in ipairs(t) do
     if existing.key == item.key then
       return false
     end
   end
-  tray[#tray + 1] = vim.deepcopy(item)
+  t[#t + 1] = vim.deepcopy(item)
   return true
 end
 
-function M.tray_remove(key_or_idx)
+function M.tray_remove(key_or_idx, target)
+  local t = resolve_tray(target)
   if type(key_or_idx) == "number" then
-    if key_or_idx >= 1 and key_or_idx <= #tray then
-      table.remove(tray, key_or_idx)
+    if key_or_idx >= 1 and key_or_idx <= #t then
+      table.remove(t, key_or_idx)
       return true
     end
     return false
   end
-  for i, item in ipairs(tray) do
+  for i, item in ipairs(t) do
     if item.key == key_or_idx then
-      table.remove(tray, i)
+      table.remove(t, i)
       return true
     end
   end
   return false
 end
 
-function M.tray_toggle(kind, root)
+function M.tray_toggle(kind, root, target)
   local item = make_item(kind, root)
   if not item then
     return false
   end
-  for i, existing in ipairs(tray) do
+  local t = resolve_tray(target)
+  for i, existing in ipairs(t) do
     if existing.key == item.key then
-      table.remove(tray, i)
+      table.remove(t, i)
       return false
     end
   end
-  tray[#tray + 1] = item
+  t[#t + 1] = item
   return true
 end
 
-function M.tray_clear()
-  tray = {}
+function M.tray_clear(target)
+  local t = resolve_tray(target)
+  for i = #t, 1, -1 do
+    t[i] = nil
+  end
 end
 
---- Toggle all 6 context kinds in the tray (`#37`): select all if any missing, else clear.
+--- Toggle all context kinds in the tray (`#37`): select all if any missing, else clear.
 ---@param root string|nil
+---@param target table|nil
 ---@return boolean selected_all
-function M.tray_select_all(root)
+function M.tray_select_all(root, target)
   root = platform.normalize(root or vim.fn.getcwd())
+  local t = resolve_tray(target)
   local present = {}
-  for _, it in ipairs(tray) do
+  for _, it in ipairs(t) do
     present[it.kind] = true
   end
   local all_on = true
@@ -845,15 +862,16 @@ function M.tray_select_all(root)
       break
     end
   end
+  for i = #t, 1, -1 do
+    t[i] = nil
+  end
   if all_on then
-    tray = {}
     return false
   end
-  tray = {}
   for _, spec in ipairs(kind_specs) do
     local item = make_item(spec.kind, root)
     if item then
-      tray[#tray + 1] = item
+      t[#t + 1] = item
     end
   end
   return true
@@ -992,6 +1010,8 @@ function M.parse_mentions(text, root)
         push(make_item("diagnostics", root))
       elseif low == "tree" or low == "repo" then
         push(make_item("tree", root))
+      elseif low == "org" then
+        push(make_item("org", root))
       elseif low:sub(1, 4) == "dir:" and #token > 4 then
         local raw_p = token:sub(5):gsub("[%,%;%.%)%]]+$", "")
         local abs = resolve_abs_path(raw_p, root)
@@ -1214,6 +1234,411 @@ end
 -- ---------------------------------------------------------------------------
 -- Unified Context Bundle Builder (Respects Token/Char Budget)
 -- ---------------------------------------------------------------------------
+local function normalize_tag_name(raw)
+  local s = tostring(raw or ""):lower():gsub("^:+", ""):gsub(":+$", "")
+  s = s:gsub("[^%w_%-]+", "-"):gsub("%-+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
+  return s
+end
+
+local function configured_org_dir()
+  local org_mod = package.loaded["inkstone.plugins.org"]
+  if type(org_mod) == "table" and type(org_mod.org_dir) == "function" then
+    local ok, d = pcall(org_mod.org_dir)
+    if ok and type(d) == "string" and d ~= "" then
+      return platform.normalize(d)
+    end
+  end
+  local raw = vim.g.inkstone_org_dir
+  if type(raw) == "string" and raw ~= "" then
+    return platform.normalize(vim.fn.expand(raw))
+  end
+  return platform.normalize(vim.fn.expand("~/notes"))
+end
+
+local function extract_subtree_lines(lines, headings, idx)
+  local h = headings[idx]
+  local end_lnum = #lines
+  for j = idx + 1, #headings do
+    if headings[j].level <= h.level then
+      end_lnum = headings[j].lnum - 1
+      break
+    end
+  end
+  local heading_by_lnum = {}
+  for j = idx + 1, #headings do
+    if headings[j].lnum > end_lnum then
+      break
+    end
+    heading_by_lnum[headings[j].lnum] = headings[j]
+  end
+  local out = {}
+  local skip_level = nil
+  for ln = h.lnum, end_lnum do
+    local sub_h = heading_by_lnum[ln]
+    if sub_h then
+      if skip_level and sub_h.level <= skip_level then
+        skip_level = nil
+      end
+      if not skip_level and (sub_h.state == "DONE" or sub_h.state == "CANCEL") then
+        skip_level = sub_h.level
+      end
+    end
+    if not skip_level then
+      local line = lines[ln] or ""
+      if not line:match("^%s*[-*+]%s+%[[xX%-]%]%s") then
+        out[#out + 1] = line
+      end
+    end
+  end
+  while #out > 0 and vim.trim(out[#out]) == "" do
+    table.remove(out)
+  end
+  return table.concat(out, "\n"), end_lnum
+end
+
+local function walk_org_md_files(dir, rel_prefix, out, limit)
+  if #out >= limit or vim.fn.isdirectory(dir) == 0 then
+    return
+  end
+  local entries = {}
+  for name, ftype in vim.fs.dir(dir) do
+    if name ~= "" and name:sub(1, 1) ~= "." then
+      entries[#entries + 1] = { name = name, ftype = ftype }
+    end
+  end
+  table.sort(entries, function(a, b) return a.name < b.name end)
+  for _, e in ipairs(entries) do
+    if #out >= limit then
+      break
+    end
+    local full = platform.join(dir, e.name)
+    local rel = rel_prefix ~= "" and (rel_prefix .. "/" .. e.name) or e.name
+    if e.ftype == "directory" then
+      local low = e.name:lower()
+      if low ~= "archive" and low ~= "reports" and low ~= "node_modules" then
+        walk_org_md_files(full, rel, out, limit)
+      end
+    elseif e.ftype == "file" and e.name:lower():match("%.md$") then
+      local in_journal = rel:lower():match("^journal/") ~= nil
+      out[#out + 1] = { path = platform.normalize(full), rel = rel, in_journal = in_journal }
+    end
+  end
+end
+
+local function task_sort_rank(t)
+  if t.state == "DOING" then return 1 end
+  if t.state == "WAIT" then return 2 end
+  if t.priority == "A" then return 3 end
+  if t.due then return 4 end
+  if t.priority == "B" then return 5 end
+  return 6
+end
+
+local function format_task_line(t, rel)
+  local parts = {}
+  if t.state then parts[#parts + 1] = "[" .. t.state .. "]" end
+  if t.priority then parts[#parts + 1] = "[#" .. t.priority .. "]" end
+  parts[#parts + 1] = t.title ~= "" and t.title or vim.trim(t.raw or "")
+  if t.due then parts[#parts + 1] = "@due(" .. t.due .. ")" end
+  if t.sched then parts[#parts + 1] = "@sched(" .. t.sched .. ")" end
+  if rel and rel ~= "" then
+    parts[#parts + 1] = "(" .. rel .. ":" .. tostring(t.lnum or 1) .. ")"
+  end
+  return "- " .. table.concat(parts, " ")
+end
+
+--- Collect project & global Org context for AI prompts (respecting privacy & tags).
+--- Global `~/notes` uses `:INKSTONE-AI:` (including `journal/`) for preferences and
+--- `:<repo>:` (excluding `journal/`) for project design notes. `archive/` & `reports/`
+--- are always skipped.
+---@param root string|nil
+---@param opts table|nil { max_chars = integer, force = boolean }
+---@return table { text = string|nil, hash = string|nil, badge = string|nil, summary = table }
+function M.org_context(root, opts)
+  opts = opts or {}
+  root = platform.normalize(root or vim.fn.getcwd())
+  local repo_tag = normalize_tag_name(vim.fn.fnamemodify(root, ":t"))
+  local empty_sum = { clock = false, doing = 0, todo = 0, prefs = 0, notes = 0, repo_tag = repo_tag }
+  if not opts.force and vim.g.inkstone_ai_org_context == false then
+    return { text = nil, hash = nil, badge = nil, summary = empty_sum }
+  end
+
+  local ok_p, org_parser = pcall(require, "inkstone.plugins.org_parser")
+  if not ok_p or type(org_parser.parse_lines) ~= "function" then
+    return { text = nil, hash = nil, badge = nil, summary = empty_sum }
+  end
+
+  local max_chars = tonumber(opts.max_chars) or tonumber(vim.g.inkstone_ai_org_max_chars) or 3000
+  local alias_set = {}
+  if repo_tag ~= "" then
+    alias_set[repo_tag] = true
+  end
+  local extra_tags = vim.g.inkstone_ai_org_tags
+  if type(extra_tags) == "string" then
+    for tok in extra_tags:gmatch("[^,%s]+") do
+      local nt = normalize_tag_name(tok)
+      if nt ~= "" then alias_set[nt] = true end
+    end
+  elseif type(extra_tags) == "table" then
+    for _, tok in ipairs(extra_tags) do
+      local nt = normalize_tag_name(tok)
+      if nt ~= "" then alias_set[nt] = true end
+    end
+  end
+
+  local sum = { clock = false, doing = 0, todo = 0, prefs = 0, notes = 0, repo_tag = repo_tag }
+  local task_items = {}
+  local clock_line = nil
+  local pref_chunks = {}
+  local note_chunks = {}
+
+  -- 1. Active clocked task (if org.lua is loaded)
+  local org_mod = package.loaded["inkstone.plugins.org"]
+  if type(org_mod) == "table" and type(org_mod.active_clock) == "function" then
+    local ok_c, act = pcall(org_mod.active_clock)
+    if ok_c and type(act) == "table" and act.title and act.title ~= "" then
+      sum.clock = true
+      local rel = act.file and resolve_rel_path(act.file, root) or ""
+      clock_line = string.format("- [CLOCKING] %s%s", act.title, rel ~= "" and (" (" .. rel .. ")") or "")
+    end
+  end
+
+  -- 2. Repo-local TODO.md / NOTES.md (skipping DONE / CANCEL)
+  local seen_files = {}
+  for _, fname in ipairs({ "TODO.md", "todo.md" }) do
+    local p = platform.join(root, fname)
+    local pk = platform.path_key(p)
+    if not seen_files[pk] then
+      local lines = read_file_lines_prefer_buf(p, 600)
+      if lines and #lines > 0 then
+        seen_files[pk] = true
+        local parsed = org_parser.parse_lines(lines, p)
+        for _, t in ipairs(parsed.tasks or {}) do
+          if t.state ~= "DONE" and t.state ~= "CANCEL" then
+            if t.state == "DOING" then
+              sum.doing = sum.doing + 1
+            else
+              sum.todo = sum.todo + 1
+            end
+            task_items[#task_items + 1] = { task = t, rel = fname }
+          end
+        end
+      end
+    end
+  end
+  table.sort(task_items, function(a, b)
+    local ra, rb = task_sort_rank(a.task), task_sort_rank(b.task)
+    if ra ~= rb then return ra < rb end
+    if (a.task.due or "9999-99-99") ~= (b.task.due or "9999-99-99") then
+      return (a.task.due or "9999-99-99") < (b.task.due or "9999-99-99")
+    end
+    return (a.task.lnum or 0) < (b.task.lnum or 0)
+  end)
+
+  for _, fname in ipairs({ "NOTES.md", "notes.md" }) do
+    local p = platform.join(root, fname)
+    local pk = platform.path_key(p)
+    if not seen_files[pk] then
+      local lines = read_file_lines_prefer_buf(p, 600)
+      if lines and #lines > 0 then
+        seen_files[pk] = true
+        local parsed = org_parser.parse_lines(lines, p)
+        local headings = parsed.headings or {}
+        if #headings > 0 then
+          local i = 1
+          while i <= #headings do
+            local h = headings[i]
+            if h.state == "DONE" or h.state == "CANCEL" then
+              local end_ln = #lines
+              for j = i + 1, #headings do
+                if headings[j].level <= h.level then
+                  end_ln = headings[j].lnum - 1
+                  break
+                end
+              end
+              while i <= #headings and headings[i].lnum <= end_ln do
+                i = i + 1
+              end
+            else
+              local text, end_ln = extract_subtree_lines(lines, headings, i)
+              if text ~= "" then
+                sum.notes = sum.notes + 1
+                note_chunks[#note_chunks + 1] = string.format("[%s]\n%s", fname, text)
+              end
+              i = i + 1
+              while i <= #headings and headings[i].lnum <= end_ln do
+                i = i + 1
+              end
+            end
+          end
+        else
+          local body = {}
+          for _, l in ipairs(lines) do
+            if not l:match("^%s*[-*+]%s+%[[xX%-]%]%s") then
+              body[#body + 1] = l
+            end
+          end
+          local txt = vim.trim(table.concat(body, "\n"))
+          if txt ~= "" then
+            sum.notes = sum.notes + 1
+            note_chunks[#note_chunks + 1] = string.format("[%s]\n%s", fname, txt)
+          end
+        end
+      end
+    end
+  end
+
+  -- 3. Global org_dir tagged with :INKSTONE-AI: (including journal/) or :<repo>: (excluding journal/)
+  local gdir = configured_org_dir()
+  local gfiles = {}
+  if vim.fn.isdirectory(gdir) == 1 then
+    walk_org_md_files(gdir, "", gfiles, 300)
+  end
+  for _, f in ipairs(gfiles) do
+    local fk = platform.path_key(f.path)
+    if not seen_files[fk] then
+      seen_files[fk] = true
+      local lines = read_file_lines_prefer_buf(f.path, 800)
+      if lines and #lines > 0 then
+        local parsed = org_parser.parse_lines(lines, f.path)
+        local headings = parsed.headings or {}
+        local covered_lines = {}
+        local i = 1
+        while i <= #headings do
+          local h = headings[i]
+          local has_ai = false
+          local has_repo = false
+          for _, tg in ipairs(h.tags or {}) do
+            local nt = normalize_tag_name(tg)
+            if nt == "inkstone-ai" then
+              has_ai = true
+            elseif alias_set[nt] then
+              has_repo = true
+            end
+          end
+          if h.state == "DONE" or h.state == "CANCEL" then
+            local end_ln = #lines
+            for j = i + 1, #headings do
+              if headings[j].level <= h.level then
+                end_ln = headings[j].lnum - 1
+                break
+              end
+            end
+            for ln = h.lnum, end_ln do
+              covered_lines[ln] = true
+            end
+            i = i + 1
+            while i <= #headings and headings[i].lnum <= end_ln do
+              i = i + 1
+            end
+          elseif has_ai or (not f.in_journal and has_repo) then
+            local text, end_ln = extract_subtree_lines(lines, headings, i)
+            for ln = h.lnum, end_ln do
+              covered_lines[ln] = true
+            end
+            if text ~= "" then
+              if has_ai then
+                sum.prefs = sum.prefs + 1
+                pref_chunks[#pref_chunks + 1] = string.format("[%s]\n%s", f.rel, text)
+              else
+                sum.notes = sum.notes + 1
+                note_chunks[#note_chunks + 1] = string.format("[%s]\n%s", f.rel, text)
+              end
+            end
+            i = i + 1
+            while i <= #headings and headings[i].lnum <= end_ln do
+              i = i + 1
+            end
+          else
+            i = i + 1
+          end
+        end
+        -- Also pick standalone tagged checkbox/task lines outside covered headings.
+        for _, t in ipairs(parsed.tasks or {}) do
+          if t.kind ~= "heading" and not covered_lines[t.lnum] and t.state ~= "DONE" and t.state ~= "CANCEL" then
+            local has_ai = false
+            local has_repo = false
+            for _, tg in ipairs(t.tags or {}) do
+              local nt = normalize_tag_name(tg)
+              if nt == "inkstone-ai" then
+                has_ai = true
+              elseif alias_set[nt] then
+                has_repo = true
+              end
+            end
+            if has_ai then
+              sum.prefs = sum.prefs + 1
+              pref_chunks[#pref_chunks + 1] = format_task_line(t, f.rel)
+            elseif not f.in_journal and has_repo then
+              sum.notes = sum.notes + 1
+              note_chunks[#note_chunks + 1] = format_task_line(t, f.rel)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local sections = {}
+  local used = 0
+  local function push_section(header, body)
+    if not body or body == "" then
+      return
+    end
+    local remain = max_chars - used
+    if remain <= 60 then
+      return
+    end
+    local block = M.clamp_text(header .. "\n" .. body, remain)
+    if block ~= "" then
+      sections[#sections + 1] = block
+      used = used + #block + 2
+    end
+  end
+
+  -- Priority 1: Active Clock & Repo Tasks
+  local task_lines = {}
+  if clock_line then
+    task_lines[#task_lines + 1] = clock_line
+  end
+  for _, entry in ipairs(task_items) do
+    task_lines[#task_lines + 1] = format_task_line(entry.task, entry.rel)
+  end
+  if #task_lines > 0 then
+    push_section("Active Clock & Repo Tasks:", table.concat(task_lines, "\n"))
+  end
+
+  -- Priority 2: Global Preferences (:INKSTONE-AI:)
+  if #pref_chunks > 0 then
+    push_section("Global Preferences (:INKSTONE-AI:):", table.concat(pref_chunks, "\n\n"))
+  end
+
+  -- Priority 3: Project Design Notes (:<repo>: & NOTES.md)
+  if #note_chunks > 0 then
+    local label = repo_tag ~= "" and ("Project Design Notes (:" .. repo_tag .. ": & NOTES.md):") or "Project Design Notes (NOTES.md):"
+    push_section(label, table.concat(note_chunks, "\n\n"))
+  end
+
+  if #sections == 0 then
+    return { text = nil, hash = nil, badge = nil, summary = sum }
+  end
+
+  local text = table.concat(sections, "\n\n")
+  local badge_parts = {}
+  if sum.clock then badge_parts[#badge_parts + 1] = "clock" end
+  if sum.doing > 0 then badge_parts[#badge_parts + 1] = sum.doing .. " doing" end
+  if sum.todo > 0 then badge_parts[#badge_parts + 1] = sum.todo .. " todo" end
+  if sum.prefs > 0 then badge_parts[#badge_parts + 1] = sum.prefs .. " pref" end
+  if sum.notes > 0 then badge_parts[#badge_parts + 1] = sum.notes .. " note" end
+  local badge = #badge_parts > 0 and ("Org(" .. table.concat(badge_parts, ", ") .. ")") or "Org"
+  return {
+    text = text,
+    hash = vim.fn.sha256(text),
+    badge = badge,
+    summary = sum,
+  }
+end
+
 local function estimate_item_chars(item, root, bufnr, diag_ns)
   if item.kind == "file" then
     local lines = read_file_lines_prefer_buf(item.path, 1500)
@@ -1235,6 +1660,9 @@ local function estimate_item_chars(item, root, bufnr, diag_ns)
     return t and #t or 0
   elseif item.kind == "refs" then
     return 600
+  elseif item.kind == "org" then
+    local oc = M.org_context(root, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
+    return oc.text and #oc.text or 0
   end
   return 0
 end
@@ -1276,6 +1704,9 @@ local function render_mention_item(item, root, bufnr, diag_ns, lsp_res, max_char
       return "Symbol references:\n" .. M.clamp_text(table.concat(lsp_res.references, "\n"), max_chars - 24)
     end
     return nil
+  elseif item.kind == "org" then
+    local oc = M.org_context(root, { max_chars = math.max(200, max_chars - 32), force = true })
+    return oc.text and ("Project Org Context (plans, active tasks, preferences):\n" .. oc.text) or nil
   end
   return nil
 end
@@ -1305,7 +1736,8 @@ function M.build_bundle(opts, cb)
     end
   end
   if opts.include_tray then
-    for _, it in ipairs(tray) do
+    local src_tray = type(opts.tray_items) == "table" and opts.tray_items or tray
+    for _, it in ipairs(src_tray) do
       push_item(it)
     end
   end
@@ -1326,6 +1758,7 @@ function M.build_bundle(opts, cb)
     local special_injected = {}
     local special_seen = {}
     local injected_files = {}
+    local org_hash = nil
     local used = 0
 
     local function push_special(tag)
@@ -1365,6 +1798,16 @@ function M.build_bundle(opts, cb)
       if rules.text then
         local rtag = "Rules(" .. table.concat(rules.files, ",") .. ")"
         add_section("rules:" .. table.concat(rules.files, ","), "Project Rules & Architecture:\n" .. rules.text, rcap, rtag)
+      end
+    end
+
+    -- 1b. Project & Global Org context (plans, active tasks, preferences)
+    if opts.include_org and not seen["org"] then
+      local ocap = math.min(math.floor(budget * 0.15), tonumber(vim.g.inkstone_ai_org_max_chars) or 6000)
+      local oc = M.org_context(root, { max_chars = ocap })
+      if oc.text then
+        org_hash = oc.hash
+        add_section("org", "Project Org Context (plans, active tasks, preferences):\n" .. oc.text, ocap, oc.badge or "Org")
       end
     end
 
@@ -1450,6 +1893,7 @@ function M.build_bundle(opts, cb)
       summary = summary,
       special_injected = special_injected,
       injected_files = injected_files,
+      org_hash = org_hash,
       total_chars = #joined,
       est_tokens = M.estimate_tokens(#joined),
     })
@@ -1494,8 +1938,9 @@ local function render_tray(st)
     return
   end
   local budget = M.budget_chars()
+  local cur_tray = resolve_tray(st.tray)
   local active_kinds = {}
-  for _, it in ipairs(tray) do
+  for _, it in ipairs(cur_tray) do
     active_kinds[it.kind] = true
   end
 
@@ -1512,14 +1957,15 @@ local function render_tray(st)
       tok_str = string.format("~%4d tok", M.estimate_tokens(sz))
     end
     local cur_mark = (i == st.cursor) and "▸" or " "
-    local chk_mark = is_on and "[✓]" or "[ ]"
-    rows[#rows + 1] = string.format("%s %s %s  %-12s %s  — %s", cur_mark, chk_mark, spec.key, spec.label, tok_str, spec.desc)
+    local chk_mark = is_on and "[x]" or "[ ]"
+    rows[#rows + 1] = string.format("%s %s %s  %-12s %s  - %s", cur_mark, chk_mark, spec.key, spec.label, tok_str, spec.desc)
   end
 
+  local hdr_label = st.session_label and ("AI Context Tray (" .. st.session_label .. ")") or "AI Context Tray"
   local lines = {
     string.format(
-      "AI Context Tray  (已勾选 %d/%d 项 · ~%d / %d tokens)",
-      checked_count, #kind_specs, M.estimate_tokens(total_chars), M.estimate_tokens(budget)
+      "%s  (已勾选 %d/%d 项  ~%d / %d tokens)",
+      hdr_label, checked_count, #kind_specs, M.estimate_tokens(total_chars), M.estimate_tokens(budget)
     ),
     string.rep("─", 80),
   }
@@ -1527,7 +1973,7 @@ local function render_tray(st)
     lines[#lines + 1] = r
   end
   lines[#lines + 1] = ""
-  lines[#lines + 1] = "<Space>/<CR>: 勾选/取消 · b/g/s/r/w/t: 快捷切换 · C: 清空 · q/<Esc>: 关闭"
+  lines[#lines + 1] = "<Space>/<CR>: 勾选/取消  b/g/s/r/w/t/o: 快捷切换  A: 全选  C: 清空  q/<Esc>: 关闭"
 
   vim.bo[st.buf].modifiable = true
   vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
@@ -1558,6 +2004,9 @@ function M.open_tray(opts)
 
   local width = math.min(92, math.max(66, vim.o.columns - 8))
   local height = #kind_specs + 4
+  local title = opts.session_label
+    and string.format(" AI Context Tray (%s) ", opts.session_label)
+    or " AI Context Tray (直接勾选注入项) "
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
     width = width,
@@ -1566,7 +2015,7 @@ function M.open_tray(opts)
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
     style = "minimal",
     border = "rounded",
-    title = " AI Context Tray (直接勾选注入项) ",
+    title = title,
     title_pos = "center",
   })
   vim.wo[win].winhighlight = ui.float_winhighlight(2)
@@ -1581,9 +2030,18 @@ function M.open_tray(opts)
     diag_ns = opts.diag_ns,
     origin_win = origin_win,
     cursor = 1,
+    tray = opts.tray,
+    session_label = opts.session_label,
+    on_change = opts.on_change,
     on_close = opts.on_close,
   }
   tray_ui = st
+
+  local function notify_changed()
+    if type(st.on_change) == "function" then
+      pcall(st.on_change, M.tray_items(st.tray))
+    end
+  end
 
   if type(ui.push_modal) == "function" then
     st.modal_id = ui.push_modal({ wins = { win }, primary_win = win })
@@ -1605,7 +2063,8 @@ function M.open_tray(opts)
   end
 
   local function toggle_kind(kind, row_idx)
-    M.tray_toggle(kind, root)
+    M.tray_toggle(kind, root, st.tray)
+    notify_changed()
     if row_idx then
       st.cursor = row_idx
     end
@@ -1640,11 +2099,13 @@ function M.open_tray(opts)
     end, o)
   end
   vim.keymap.set("n", "A", function()
-    M.tray_select_all(root)
+    M.tray_select_all(root, st.tray)
+    notify_changed()
     render_tray(st)
   end, o)
   vim.keymap.set("n", "C", function()
-    M.tray_clear()
+    M.tray_clear(st.tray)
+    notify_changed()
     render_tray(st)
   end, o)
 

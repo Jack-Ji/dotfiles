@@ -21,7 +21,7 @@ local config = {
   auto = true,
   debounce_ms = 3000,
   max_lines = 2500,
-  max_turns_per_session = 6,
+  max_turns_per_session = 8,
   default_model = "gemini-pro-orchestrator-neon",
 }
 
@@ -50,6 +50,7 @@ local analysis_session = { cwd = nil, sid = nil, turns = 0 }
 local review_session = { cwd = nil, sid = nil, turns = 0 }
 local chat_session = { cwd = nil, sid = nil }
 local rules_injected_sids = {} -- sid -> true
+local org_hash_injected_sids = {} -- sid -> sha256(org_context.text)
 local review_findings = { root = nil, mode = nil, items = {} } -- workspace multi-file review store
 local review_loaded_roots = {} -- path_key(root) -> true
 
@@ -67,6 +68,17 @@ local quota_cache = {
   raw_error = nil,
 }
 local QUOTA_TTL_SEC = 60
+local QUOTA_POLL_MS = 180000
+local OFFLINE_RETRY_MS = 30000
+local quota_consecutive_timeouts = 0
+local ai_module_gen = (_G._inkstone_ai_gen or 0) + 1
+_G._inkstone_ai_gen = ai_module_gen
+local service_health = {
+  state = "ok", -- "ok" | "offline"
+  reason = nil,
+  source = nil, -- "acp" | "quota_fetch" | nil
+  updated_at = 0,
+}
 
 local has_seen_ui = #vim.api.nvim_list_uis() > 0
 local is_suspended = false
@@ -170,6 +182,355 @@ local function refresh_statusline()
   vim.schedule(function()
     pcall(vim.cmd, "redrawstatus")
   end)
+end
+
+local refresh_status_popup
+local fetch_quota
+
+local function extract_error_text(err)
+  if type(err) == "string" then
+    return vim.trim(err)
+  end
+  if type(err) ~= "table" then
+    return vim.trim(tostring(err or ""))
+  end
+  local parts = {}
+  if err.code ~= nil then
+    parts[#parts + 1] = tostring(err.code)
+  end
+  if type(err.message) == "string" and err.message ~= "" then
+    parts[#parts + 1] = err.message
+  end
+  if type(err.data) == "string" and err.data ~= "" then
+    parts[#parts + 1] = err.data
+  elseif type(err.data) == "table" then
+    local ok_enc, enc = pcall(vim.json.encode, err.data)
+    if ok_enc and type(enc) == "string" and enc ~= "" then
+      parts[#parts + 1] = enc
+    end
+  end
+  return vim.trim(table.concat(parts, " "))
+end
+
+local function summarize_error_reason(raw)
+  local text = vim.trim(tostring(raw or ""))
+  if text == "" then
+    return ""
+  end
+  local last_meaningful = nil
+  for line in text:gmatch("[^\r\n]+") do
+    local t = vim.trim(line)
+    if t ~= ""
+      and not t:match("^I%d%d%d%d ")
+      and not t:match("^|")
+      and not t:match("^%-%- stack trace")
+      and not t:match("^Wraps:")
+      and not t:match("^Error types:")
+      and not t:match("^%(%d+%) attached stack trace")
+    then
+      last_meaningful = t
+    end
+  end
+  local chosen = last_meaningful or text
+  return chosen:gsub("%s+", " "):sub(1, 140)
+end
+
+local function filter_error_lines(raw)
+  local kept = {}
+  for line in tostring(raw or ""):gmatch("[^\r\n]+") do
+    local t = vim.trim(line)
+    if t ~= "" and not t:match("^[IW]%d%d%d%d ") then
+      kept[#kept + 1] = t
+    end
+  end
+  return table.concat(kept, "\n")
+end
+
+local function stop_offline_retry_timer()
+  local t = _G._inkstone_ai_offline_timer
+  if t then
+    pcall(t.stop, t)
+    pcall(t.close, t)
+    _G._inkstone_ai_offline_timer = nil
+  end
+end
+
+local function arm_offline_retry_timer()
+  if #vim.api.nvim_list_uis() == 0 or _G._inkstone_ai_offline_timer then
+    return
+  end
+  local t = vim.uv.new_timer()
+  if not t then
+    return
+  end
+  _G._inkstone_ai_offline_timer = t
+  t:start(OFFLINE_RETRY_MS, OFFLINE_RETRY_MS, vim.schedule_wrap(function()
+    if _G._inkstone_ai_gen ~= ai_module_gen then
+      stop_offline_retry_timer()
+      return
+    end
+    if service_health.state ~= "offline" then
+      stop_offline_retry_timer()
+      return
+    end
+    if config.auto and not is_suspended and #vim.api.nvim_list_uis() > 0 and acp.is_available() and fetch_quota then
+      fetch_quota(true)
+    end
+  end))
+end
+
+local OFFLINE_ERROR_PATTERNS = {
+  "offline",
+  "离线",
+  "no internet",
+  "network is unreachable",
+  "network unreachable",
+  "network error",
+  "network down",
+  "no network",
+  "网络不可用",
+  "网络错误",
+  "网络断开",
+  "无网络",
+  "dial tcp",
+  "dial udp",
+  "no such host",
+  "temporary failure in name resolution",
+  "name resolution",
+  "no route to host",
+  "host is down",
+  "econnrefused",
+  "econnreset",
+  "enotfound",
+  "etimedout",
+  "ehostunreach",
+  "enetunreach",
+  "eai_again",
+  "connection refused",
+  "connection reset",
+  "connection failed",
+  "connection timed out",
+  "socket hang up",
+  "fetch failed",
+  "unable to connect",
+  "failed to connect",
+  "cannot connect",
+  "could not resolve",
+  "%f[%w]dns%f[%W]",
+  "transport is closing",
+  "context deadline exceeded",
+  "i/o timeout",
+  "request timed out",
+  "tls handshake",
+  "service unavailable",
+  "backend unavailable",
+  "server unavailable",
+  "temporarily unavailable",
+  "code = unavailable",
+  "status:? unavailable",
+  "%f[%d]50[234]%f[%D]",
+  "unauthenticated",
+  "not logged in",
+  "login required",
+  "authentication failed",
+  "invalid.*token",
+  "auth.*expired",
+  "%f[%d]401%f[%D]",
+  "failed to start acp",
+  "acp process not running",
+}
+
+local QUOTA_ERROR_PATTERNS = {
+  "resource_exhausted",
+  "resource exhausted",
+  "rate[ _%-]?limit",
+  "too many requests",
+  "%f[%d]429%f[%D]",
+  "quota[ _%-]?exceeded",
+  "quota[ _%-]?exhausted",
+  "quota[ _%-]?depleted",
+  "quota[ _%-]?reached",
+  "quota[ _%-]?limit",
+  "insufficient[ _%-]?quota",
+  "out of quota",
+  "no quota left",
+  "no quota remaining",
+  "exceeded.*quota",
+  "exhausted.*quota",
+  "insufficient[ _%-]?credit",
+  "out of credits?",
+  "credits? exhausted",
+  "usage limit",
+  "limit exceeded",
+  "exceeded.*limit",
+  "capacity[ _%-]?exhausted",
+  "model_capacity_exhausted",
+  "balance.*insufficient",
+  "额度不足",
+  "额度耗尽",
+  "额度已用完",
+  "额度用尽",
+  "超出额度",
+  "配额不足",
+  "配额耗尽",
+  "配额已用完",
+}
+
+local function is_quota_error(raw)
+  local low = tostring(raw or ""):lower()
+  if low == "" then
+    return false
+  end
+  for _, pat in ipairs(QUOTA_ERROR_PATTERNS) do
+    if low:find(pat) then
+      return true
+    end
+  end
+  return false
+end
+
+--- Classify an ACP or usage CLI error into "offline" or nil.
+--- Ignores benign Go glog info/warning lines, cancellations, stops, and quota exhaustion errors.
+---@param err any
+---@return "offline"|nil
+function M.classify_service_error(err)
+  local raw = filter_error_lines(extract_error_text(err))
+  if raw == "" then
+    return nil
+  end
+  if type(err) == "table" and tonumber(err.code) == -32800 then
+    return nil
+  end
+  local low = raw:lower()
+  if low:find("acp server stopped", 1, true)
+    or low:find("cancelled", 1, true)
+    or low:find("canceled", 1, true)
+  then
+    return nil
+  end
+  for _, pat in ipairs(OFFLINE_ERROR_PATTERNS) do
+    if low:find(pat) then
+      return "offline"
+    end
+  end
+  return nil
+end
+
+local function quota_groups_for_model(groups, model_id)
+  local m = tostring(model_id or preferred_model or ""):lower()
+  local target = nil
+  if m:find("claude", 1, true) or m:find("gpt", 1, true) or m:find("openai", 1, true) or m:find("anthropic", 1, true) then
+    target = { "claude", "gpt", "openai", "anthropic" }
+  elseif m:find("gemini", 1, true) then
+    target = { "gemini" }
+  end
+  if not target then
+    return groups
+  end
+  local filtered = {}
+  for _, g in ipairs(groups) do
+    local gname = tostring(g.name or ""):lower()
+    for _, kw in ipairs(target) do
+      if gname:find(kw, 1, true) then
+        filtered[#filtered + 1] = g
+        break
+      end
+    end
+  end
+  return #filtered > 0 and filtered or groups
+end
+
+--- Minimum remaining quota percentage (0..100) for the active model group, or nil if unknown.
+---@return integer|nil
+function M.active_quota_pct()
+  if quota_cache.state ~= "ready" or #quota_cache.groups == 0 then
+    return nil
+  end
+  local cur_model = acp.models().current or preferred_model
+  local min_rem = nil
+  for _, g in ipairs(quota_groups_for_model(quota_cache.groups, cur_model)) do
+    for _, b in ipairs(g.buckets or {}) do
+      local rem = tonumber(b.remaining_pct)
+      if rem and (min_rem == nil or rem < min_rem) then
+        min_rem = rem
+      end
+    end
+  end
+  return min_rem
+end
+
+--- 5-tier green-to-red highlight group for remaining quota percentage.
+---@param pct integer
+---@return string
+function M.quota_pct_hl(pct)
+  local p = tonumber(pct) or 0
+  if p < 15 then
+    return "InkstoneAiQuotaLow"
+  elseif p < 30 then
+    return "InkstoneAiQuota30"
+  elseif p < 50 then
+    return "InkstoneAiQuota50"
+  elseif p < 70 then
+    return "InkstoneAiQuota70"
+  end
+  return "InkstoneAiQuota100"
+end
+
+--- Pure-memory AI service health resolver for statusline and :AI status.
+---@return table  { state = "ok"|"offline", reason = string|nil }
+function M.service_health()
+  local st = acp.status()
+  if st.state == "error" then
+    return { state = "offline", reason = tostring(st.last_error or "ACP process error") }
+  end
+  if service_health.state == "offline" then
+    return { state = "offline", reason = service_health.reason }
+  end
+  return { state = "ok" }
+end
+
+---@param err any
+---@param opts table|nil  { force_kind = "offline", source = string }
+---@return "offline"|nil
+function M.report_service_error(err, opts)
+  opts = opts or {}
+  local raw = extract_error_text(err)
+  local kind = opts.force_kind or M.classify_service_error(err)
+  if kind ~= "offline" then
+    if is_quota_error(filter_error_lines(raw)) and #vim.api.nvim_list_uis() > 0 and fetch_quota then
+      fetch_quota(true)
+    end
+    return nil
+  end
+  local reason = summarize_error_reason(raw)
+  service_health.state = "offline"
+  service_health.reason = reason ~= "" and reason or "offline"
+  service_health.source = opts.source or "acp"
+  service_health.updated_at = os.time()
+  arm_offline_retry_timer()
+  refresh_statusline()
+  if refresh_status_popup then
+    refresh_status_popup()
+  end
+  return "offline"
+end
+
+---@param opts table|nil
+function M.report_service_ok(opts)
+  local _ = opts
+  local changed = service_health.state == "offline"
+  quota_consecutive_timeouts = 0
+  if changed then
+    service_health.state = "ok"
+    service_health.reason = nil
+    service_health.source = nil
+    service_health.updated_at = os.time()
+    stop_offline_retry_timer()
+    refresh_statusline()
+    if refresh_status_popup then
+      refresh_status_popup()
+    end
+  end
 end
 
 local function sync_spinner()
@@ -308,9 +669,11 @@ local function ensure_session(slot, cwd, refresh_after, cb, opts)
   end
   acp.new_session(cwd, function(err, sid)
     if err then
+      M.report_service_error(err)
       cb(err, nil)
       return
     end
+    M.report_service_ok({ clear_quota = false })
     slot.cwd = cwd
     slot.sid = sid
     slot.turns = 0
@@ -1036,33 +1399,17 @@ local function ensure_finding_buffer(target)
   return nil
 end
 
-local function apply_finding_fix(bufnr, finding, idx)
-  bufnr = resolve_bufnr(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) or not finding or not finding.suggestion or finding.accepted then
-    return false
+local internal_buf_mutating = {}
+
+local function buf_undo_seq(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return 0
   end
-  local new_lines = normalize_suggestion_lines(finding.suggestion)
-  local old_start = finding.line
-  local old_end = finding.end_line
-  local old_lines = vim.api.nvim_buf_get_lines(bufnr, old_start - 1, old_end, false)
-  local delta = #new_lines - (old_end - old_start + 1)
-
-  vim.api.nvim_buf_set_lines(bufnr, old_start - 1, old_end, false, new_lines)
-
-  local s = get_state(bufnr)
-  finding.accepted = true
-  finding.orig_lines = old_lines
-  finding.applied_lines = vim.deepcopy(new_lines)
-  finding.end_line = old_start + math.max(1, #new_lines) - 1
-  local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
-  shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
-  s.last_hash = nil
-  persist_after_mutation(bufnr, find_root(bufnr))
-  telemetry_call("record_ai_feedback", "applied", finding, vim.bo[bufnr].filetype)
-  sync_diagnostics_for_buf(bufnr)
-  refresh_statusline()
-  vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
-  return true
+  local seq = 0
+  pcall(vim.api.nvim_buf_call, bufnr, function()
+    seq = vim.fn.undotree().seq_cur or 0
+  end)
+  return seq
 end
 
 local function lines_equal(a, b)
@@ -1074,6 +1421,43 @@ local function lines_equal(a, b)
       return false
     end
   end
+  return true
+end
+
+local function apply_finding_fix(bufnr, finding, idx)
+  bufnr = resolve_bufnr(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not finding or not finding.suggestion or finding.accepted then
+    return false
+  end
+  local new_lines = normalize_suggestion_lines(finding.suggestion)
+  local old_start = finding.line
+  local old_end = finding.end_line
+  local old_lines = vim.api.nvim_buf_get_lines(bufnr, old_start - 1, old_end, false)
+  local delta = #new_lines - (old_end - old_start + 1)
+  local seq_before = buf_undo_seq(bufnr)
+
+  internal_buf_mutating[bufnr] = true
+  vim.api.nvim_buf_set_lines(bufnr, old_start - 1, old_end, false, new_lines)
+  internal_buf_mutating[bufnr] = nil
+  local seq_after = buf_undo_seq(bufnr)
+
+  local s = get_state(bufnr)
+  finding.accepted = true
+  finding.orig_lines = old_lines
+  finding.applied_lines = vim.deepcopy(new_lines)
+  finding.orig_end_line = old_end
+  finding.applied_delta = delta
+  finding.undo_seq_before = seq_before
+  finding.undo_seq_after = seq_after
+  finding.end_line = old_start + math.max(1, #new_lines) - 1
+  local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
+  shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
+  s.last_hash = nil
+  persist_after_mutation(bufnr, find_root(bufnr))
+  telemetry_call("record_ai_feedback", "applied", finding, vim.bo[bufnr].filetype)
+  sync_diagnostics_for_buf(bufnr)
+  refresh_statusline()
+  vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
   return true
 end
 
@@ -1095,13 +1479,19 @@ local function revert_finding_fix(bufnr, finding)
 
   local orig_lines = vim.deepcopy(finding.orig_lines)
   local delta = #orig_lines - (old_end - old_start + 1)
+  internal_buf_mutating[bufnr] = true
   vim.api.nvim_buf_set_lines(bufnr, old_start - 1, old_end, false, orig_lines)
+  internal_buf_mutating[bufnr] = nil
 
   local s = get_state(bufnr)
   finding.accepted = false
   finding.end_line = old_start + math.max(1, #orig_lines) - 1
   finding.orig_lines = nil
   finding.applied_lines = nil
+  finding.orig_end_line = nil
+  finding.applied_delta = nil
+  finding.undo_seq_before = nil
+  finding.undo_seq_after = nil
   local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
   shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
@@ -1111,6 +1501,101 @@ local function revert_finding_fix(bufnr, finding)
   refresh_statusline()
   vim.notify("AI fix reverted.", vim.log.levels.INFO)
   return true
+end
+
+--- Detect editor `u` undo of applied AI fixes and sync finding status back to unapplied (#47).
+local function sync_undone_findings(bufnr)
+  bufnr = resolve_bufnr(bufnr)
+  if not bufnr or internal_buf_mutating[bufnr] or not vim.api.nvim_buf_is_valid(bufnr) then
+    return 0
+  end
+  if vim.bo[bufnr].buftype ~= "" then
+    return 0
+  end
+  local s = buf_state[bufnr]
+  local bname = platform.normalize(vim.api.nvim_buf_get_name(bufnr))
+  local bkey = bname ~= "" and platform.path_key(bname) or nil
+  local candidates = {}
+  local seen = {}
+  local function collect(list)
+    for _, f in ipairs(list or {}) do
+      if f and f.accepted and not seen[f] and type(f.orig_lines) == "table" then
+        seen[f] = true
+        candidates[#candidates + 1] = f
+      end
+    end
+  end
+  if s then
+    collect(s.suggestions)
+  end
+  if bkey and #review_findings.items > 0 then
+    local rev_list = {}
+    for _, f in ipairs(review_findings.items) do
+      if f.file and platform.path_key(f.file) == bkey then
+        rev_list[#rev_list + 1] = f
+      end
+    end
+    collect(rev_list)
+  end
+  if #candidates == 0 then
+    return 0
+  end
+
+  local cur_seq = buf_undo_seq(bufnr)
+  table.sort(candidates, function(a, b)
+    return (a.line or 0) > (b.line or 0)
+  end)
+
+  local reverted = 0
+  local total_lines = vim.api.nvim_buf_line_count(bufnr)
+  for _, f in ipairs(candidates) do
+    local start_l = f.line or 1
+    local orig_len = #f.orig_lines
+    local cur_end = f.end_line or start_l
+    local applied_len = type(f.applied_lines) == "table" and #f.applied_lines or (cur_end - start_l + 1)
+    local seq_undone = (f.undo_seq_before ~= nil) and (cur_seq <= f.undo_seq_before)
+    local applied_mismatch = false
+    if type(f.applied_lines) == "table" and start_l >= 1 and start_l + applied_len - 1 <= total_lines then
+      local cur_applied = vim.api.nvim_buf_get_lines(bufnr, start_l - 1, start_l + applied_len - 1, false)
+      applied_mismatch = not lines_equal(cur_applied, f.applied_lines)
+    elseif f.applied_lines then
+      applied_mismatch = true
+    end
+    if (seq_undone or (f.undo_seq_after == nil and applied_mismatch))
+      and start_l >= 1 and (orig_len == 0 or start_l + orig_len - 1 <= total_lines) then
+      local cur_orig = vim.api.nvim_buf_get_lines(bufnr, start_l - 1, start_l + orig_len - 1, false)
+      if lines_equal(cur_orig, f.orig_lines) then
+        local back_delta = orig_len - applied_len
+        local tfile = f.file or bname
+        f.accepted = false
+        f.end_line = start_l + math.max(1, orig_len) - 1
+        f.orig_lines = nil
+        f.applied_lines = nil
+        f.orig_end_line = nil
+        f.applied_delta = nil
+        f.undo_seq_before = nil
+        f.undo_seq_after = nil
+        if back_delta ~= 0 then
+          shift_sibling_findings(bufnr, tfile, f, cur_end, back_delta)
+        end
+        telemetry_call("record_ai_feedback", "reverted", f, vim.bo[bufnr].filetype)
+        reverted = reverted + 1
+      end
+    end
+  end
+
+  if reverted > 0 then
+    if s then
+      s.last_hash = nil
+    end
+    persist_after_mutation(bufnr, find_root(bufnr))
+    sync_diagnostics_for_buf(bufnr)
+    refresh_statusline()
+    pcall(vim.api.nvim_echo, {
+      { string.format("[AI] 已同步回退 %d 条 AI 建议应用状态", reverted), "DiagnosticInfo" },
+    }, false, {})
+  end
+  return reverted
 end
 
 local function dismiss_finding(bufnr, finding, idx)
@@ -1189,6 +1674,7 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
     diff_lines = { "(no textual diff)" }
   end
 
+  pcall(vim.cmd.stopinsert)
   local ui = require("inkstone.plugins.ui")
   local fbuf, fwin = ui.float_win(diff_lines, {
     title = title or "AI Diff (<CR>/a: apply, q: close)",
@@ -1196,7 +1682,39 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
     width = math.min(math.max(52, vim.o.columns - 12), 100),
     height = math.min(math.max(6, #diff_lines), math.floor(vim.o.lines * 0.65)),
     cursorline = true,
+    status_hints = {
+      label = "DIFF",
+      hints = {
+        { "<CR>/a", "应用" },
+        { "h/j/k/l", "移动" },
+        { "gg/G", "首/尾" },
+        { "<C-d/u>", "翻页" },
+        { "q/<Esc>", "关闭" },
+      },
+    },
   })
+  vim.bo[fbuf].readonly = true
+  vim.bo[fbuf].modifiable = false
+  vim.bo[fbuf].swapfile = false
+
+  ui.lock_float_keys(fbuf, {
+    mode = "strict",
+    allow = {
+      h = true, j = true, k = true, l = true,
+      ["0"] = true, ["^"] = true, ["$"] = true,
+      g = true, G = true,
+      ["<C-d>"] = true, ["<C-u>"] = true, ["<C-f>"] = true, ["<C-b>"] = true,
+      ["<C-e>"] = true, ["<C-y>"] = true,
+    },
+  })
+  local o = { buffer = fbuf, silent = true, nowait = true }
+  -- Keep bare `g`/`G` unbound for `gg`/`G` while blocking mutating/LSP `g*` combos.
+  for _, gkey in ipairs({ "gd", "gD", "gy", "gi", "gr", "gu", "gU", "g~", "gq", "gw", "gJ" }) do
+    vim.keymap.set("n", gkey, "<Nop>", o)
+  end
+  if type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(fbuf)
+  end
 
   local function apply()
     if vim.api.nvim_win_is_valid(fwin) then
@@ -1208,14 +1726,709 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
     if on_applied then
       on_applied()
     else
+      internal_buf_mutating[bufnr] = true
       vim.api.nvim_buf_set_lines(bufnr, start_line - 1, end_line, false, new_lines)
+      internal_buf_mutating[bufnr] = nil
       vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
     end
   end
 
-  local o = { buffer = fbuf, silent = true, nowait = true }
   vim.keymap.set("n", "<CR>", apply, o)
   vim.keymap.set("n", "a", apply, o)
+  vim.keymap.set("n", "q", function() ui.close_win_safe(fwin) end, o)
+  vim.keymap.set("n", "<Esc>", function() ui.close_win_safe(fwin) end, o)
+  return fbuf, fwin
+end
+
+--- Parse structured AI refactor output into optional reasoning bullets + replacement code (#62).
+---@param full_text string
+---@return table { reasoning = string[], code = string }
+function M._parse_refactor_output(full_text)
+  local text = tostring(full_text or ""):gsub("\r\n", "\n")
+  local reasoning = {}
+  local before_fence = text:match("^(.-)```")
+  if before_fence then
+    for line in before_fence:gmatch("[^\n]+") do
+      local t = vim.trim(line)
+      if t ~= "" and not t:match("^#+%s*重构思路") and not t:match("^#+%s*重构原因") and not t:match("^#+%s*Reasoning") then
+        reasoning[#reasoning + 1] = t
+      end
+    end
+  end
+  local code = M._extract_code_block(text)
+  return { reasoning = reasoning, code = code }
+end
+
+--- Spacious 2-column, 3-pane AI Refactor preview (#56 #F1 / #62 / #62 #F1 / #62 #F2 / #62 #F3):
+---   Top-left (>= 2/3 height, non-focusable, Up/Down): reasoning bullets with list highlights
+---   Bottom-left (focused): compact hunk selector list (j/k updates right diff live)
+---   Right (non-focusable, M-j/M-k): live code diff preview with rich buffer context
+local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts)
+  opts = opts or {}
+  local old_lines = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
+  local old_text = #old_lines > 0 and (table.concat(old_lines, "\n") .. "\n") or ""
+  local new_lines = normalize_suggestion_lines(new_text)
+  local new_joined = #new_lines > 0 and (table.concat(new_lines, "\n") .. "\n") or ""
+  local reasoning = type(opts.reasoning) == "table" and opts.reasoning or {}
+
+  local ok_idx, indices = pcall(vim.text.diff, old_text, new_joined, { result_type = "indices" })
+  local hunks = {}
+  if ok_idx and type(indices) == "table" then
+    for i, idx in ipairs(indices) do
+      local s_old, c_old, s_new, c_new = idx[1], idx[2], idx[3], idx[4]
+      local h_orig = {}
+      if c_old > 0 then
+        for k = 0, c_old - 1 do
+          h_orig[#h_orig + 1] = old_lines[s_old + k] or ""
+        end
+      end
+      local h_new = {}
+      if c_new > 0 then
+        for k = 0, c_new - 1 do
+          h_new[#h_new + 1] = new_lines[s_new + k] or ""
+        end
+      end
+      local orig_start = (c_old > 0) and (start_line + s_old - 1) or (start_line + s_old)
+      hunks[#hunks + 1] = {
+        id = i,
+        orig_lines = h_orig,
+        new_lines = h_new,
+        orig_count = c_old,
+        new_count = c_new,
+        cur_start = orig_start,
+        applied = false,
+      }
+    end
+  end
+  if #hunks == 0 then
+    hunks[1] = {
+      id = 1,
+      orig_lines = vim.deepcopy(old_lines),
+      new_lines = vim.deepcopy(new_lines),
+      orig_count = #old_lines,
+      new_count = #new_lines,
+      cur_start = start_line,
+      applied = false,
+    }
+  end
+
+  local cur_hunk = 1
+  local ref_ns = vim.api.nvim_create_namespace("InkstoneAiRefactorPreview")
+  local closing = false
+  local updating_list = false
+  local hunk_rows = {}
+  local hunk_row_to_idx = {}
+
+  pcall(vim.cmd.stopinsert)
+  local ui = require("inkstone.plugins.ui")
+
+  -- Geometry: spacious 2-column, 3-pane layout centered on screen (#62 #F3).
+  local total_w = math.min(math.max(64, vim.o.columns - 4), 196)
+  local max_fit_h = math.max(12, vim.o.lines - 4)
+  local total_h = math.min(max_fit_h, math.min(math.max(16, math.floor(vim.o.lines * 0.88)), 52))
+  local start_row = math.max(1, math.floor((vim.o.lines - total_h) / 2) - 1)
+  local start_col = math.max(0, math.floor((vim.o.columns - total_w) / 2))
+  local left_w = math.min(math.max(38, math.floor(total_w * 0.44)), 76)
+  left_w = math.min(left_w, math.max(30, total_w - 36))
+  local right_w = math.max(34, total_w - left_w - 2)
+  local avail_left_h = math.max(10, total_h - 2)
+  local reason_h = math.max(6, math.floor(avail_left_h * 0.70))
+  local list_h = math.max(4, avail_left_h - reason_h)
+
+  local layer = (type(ui.float_depth) == "function") and (ui.float_depth() + 1) or 1
+  local zbase = 50 + layer * 10
+  local whl = (type(ui.float_winhighlight) == "function")
+    and ui.float_winhighlight(layer)
+    or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+
+  local status_hints = {
+    label = "REFACTOR",
+    hints = {
+      { "j/k", "选块" },
+      { "y/<CR>", "批准" },
+      { "u", "回退" },
+      { "A/U", "全应用/回退" },
+      { "Up/Down", "滚思路" },
+      { "<M-j>/<M-k>", "滚Diff" },
+      { "q/<Esc>", "退出" },
+    },
+  }
+
+  local function make_ro_buf()
+    local b = vim.api.nvim_create_buf(false, true)
+    vim.bo[b].buftype = "nofile"
+    vim.bo[b].bufhidden = "wipe"
+    vim.bo[b].filetype = "inkstone_help"
+    vim.bo[b].swapfile = false
+    vim.bo[b].modifiable = false
+    vim.bo[b].readonly = true
+    vim.b[b].inkstone_status_hints = status_hints
+    return b
+  end
+
+  local reason_buf = make_ro_buf()
+  local list_buf = make_ro_buf()
+  local diff_buf = make_ro_buf()
+
+  local reason_win = vim.api.nvim_open_win(reason_buf, false, {
+    relative = "editor",
+    row = start_row,
+    col = start_col,
+    width = left_w,
+    height = reason_h,
+    style = "minimal",
+    border = "rounded",
+    focusable = false,
+    zindex = zbase,
+    title = " 重构思路 (Up/Down) ",
+    title_pos = "left",
+  })
+  vim.wo[reason_win].winhighlight = whl
+  vim.wo[reason_win].wrap = true
+  vim.wo[reason_win].linebreak = true
+  vim.wo[reason_win].breakindent = true
+  vim.w[reason_win].inkstone_scroll_hint = "Up/Down"
+
+  local list_win = vim.api.nvim_open_win(list_buf, true, {
+    relative = "editor",
+    row = start_row + reason_h + 2,
+    col = start_col,
+    width = left_w,
+    height = list_h,
+    style = "minimal",
+    border = "rounded",
+    zindex = zbase,
+    title = string.format(" 重构块 (已批准 0/%d) ", #hunks),
+    title_pos = "left",
+  })
+  vim.wo[list_win].winhighlight = whl
+  vim.wo[list_win].cursorline = true
+  vim.wo[list_win].wrap = false
+
+  local diff_win = vim.api.nvim_open_win(diff_buf, false, {
+    relative = "editor",
+    row = start_row,
+    col = start_col + left_w + 2,
+    width = right_w,
+    height = total_h,
+    style = "minimal",
+    border = "rounded",
+    focusable = false,
+    zindex = zbase,
+    title = " 代码 Diff 预览 ",
+    title_pos = "left",
+  })
+  vim.wo[diff_win].winhighlight = whl
+  vim.wo[diff_win].wrap = true
+  vim.wo[diff_win].linebreak = false
+  vim.wo[diff_win].breakindent = false
+  vim.w[diff_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+
+  local modal_id = (type(ui.push_modal) == "function")
+    and ui.push_modal({ wins = { list_win, reason_win, diff_win }, primary_win = list_win, restore_insert = false })
+    or nil
+
+  local function write_ro_buf(b, lines, hls)
+    if not vim.api.nvim_buf_is_valid(b) then
+      return
+    end
+    vim.bo[b].readonly = false
+    vim.bo[b].modifiable = true
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
+    vim.bo[b].modifiable = false
+    vim.bo[b].readonly = true
+    vim.api.nvim_buf_clear_namespace(b, ref_ns, 0, -1)
+    for _, hl in ipairs(hls or {}) do
+      ui.add_hl(b, ref_ns, hl[4], hl[1], hl[2], hl[3])
+    end
+  end
+
+  local function applied_count()
+    local c = 0
+    for _, h in ipairs(hunks) do
+      if h.applied then c = c + 1 end
+    end
+    return c
+  end
+
+  local STOP_TOKENS = {
+    ["local"] = true, ["end"] = true, ["if"] = true, ["then"] = true,
+    ["else"] = true, ["elseif"] = true, ["for"] = true, ["in"] = true,
+    ["do"] = true, ["while"] = true, ["return"] = true, ["function"] = true,
+    ["and"] = true, ["or"] = true, ["not"] = true, ["nil"] = true,
+    ["true"] = true, ["false"] = true, ["var"] = true, ["let"] = true,
+    ["const"] = true, ["int"] = true, ["void"] = true, ["pub"] = true,
+    ["fn"] = true, ["def"] = true, ["class"] = true, ["import"] = true,
+    ["from"] = true,
+  }
+
+  -- Match the active hunk against reasoning bullets by backtick symbols, line numbers, and identifiers (#62 #F4).
+  local function find_related_reasoning(hunk, hunk_idx)
+    if #reasoning == 0 then
+      return {}, nil
+    end
+    local combined = {}
+    if hunk then
+      for _, l in ipairs(hunk.orig_lines or {}) do combined[#combined + 1] = l end
+      for _, l in ipairs(hunk.new_lines or {}) do combined[#combined + 1] = l end
+    end
+    local hunk_text = table.concat(combined, "\n")
+    local hunk_low = hunk_text:lower()
+    local tokens = {}
+    for tok in hunk_low:gmatch("[a-z_][a-z0-9_]*") do
+      if #tok >= 2 and not STOP_TOKENS[tok] then
+        tokens[tok] = true
+      end
+    end
+    local range_s = hunk and (hunk.cur_start - 2) or -1
+    local range_e = hunk and (hunk.cur_start + math.max(hunk.orig_count or 0, #(hunk.new_lines or {})) + 2) or -1
+
+    local scores = {}
+    local max_score = 0
+    for i, r in ipairs(reasoning) do
+      local sc = 0
+      local r_low = r:lower()
+      for sym in r:gmatch("`([^`]+)`") do
+        local s_trim = vim.trim(sym)
+        if #s_trim >= 2 and (hunk_text:find(s_trim, 1, true) or hunk_low:find(s_trim:lower(), 1, true)) then
+          sc = sc + 6
+        end
+      end
+      if range_s >= 0 then
+        for ln in r:gmatch("[Ll](%d+)") do
+          local n = tonumber(ln)
+          if n and n >= range_s and n <= range_e then sc = sc + 5 end
+        end
+        for ln in r:gmatch("第%s*(%d+)%s*行") do
+          local n = tonumber(ln)
+          if n and n >= range_s and n <= range_e then sc = sc + 5 end
+        end
+        for ln in r_low:gmatch("line%s+(%d+)") do
+          local n = tonumber(ln)
+          if n and n >= range_s and n <= range_e then sc = sc + 5 end
+        end
+      end
+      for tok in pairs(tokens) do
+        if #tok >= 3 then
+          if r_low:find(tok, 1, true) then
+            sc = sc + 3
+          end
+        elseif r_low:find("%f[%w_]" .. tok .. "%f[^%w_]") then
+          sc = sc + 2
+        end
+      end
+      scores[i] = sc
+      if sc > max_score then max_score = sc end
+    end
+
+    local related = {}
+    local first_rel = nil
+    if max_score > 0 then
+      local threshold = math.max(1, math.ceil(max_score * 0.6))
+      for i = 1, #reasoning do
+        if scores[i] >= threshold then
+          related[i] = true
+          if not first_rel then first_rel = i end
+        end
+      end
+    else
+      local fb = math.min(#reasoning, math.max(1, math.ceil(hunk_idx * #reasoning / math.max(1, #hunks))))
+      related[fb] = true
+      first_rel = fb
+    end
+    return related, first_rel
+  end
+
+  local function render_reasoning()
+    local lines = {}
+    local hls = {}
+    local related_rows = {}
+    local first_hl_row = nil
+    if #reasoning > 0 then
+      local related, first_related = find_related_reasoning(hunks[cur_hunk], cur_hunk)
+      for idx, r in ipairs(reasoning) do
+        -- Separate multiple reasoning bullets with a blank line (#62 #F4).
+        if idx > 1 then
+          lines[#lines + 1] = ""
+        end
+        local r0 = #lines
+        lines[#lines + 1] = r
+        if related[idx] then
+          related_rows[#related_rows + 1] = r0
+          if idx == first_related then
+            first_hl_row = r0 + 1
+          end
+        end
+        hls[#hls + 1] = { r0, 0, -1, "NormalFloat" }
+        -- Highlight list markers, bold spans, and inline code for easier scanning (#62 #F3).
+        local ms, me = r:find("^%s*[%-%*%+]%s+")
+        if not ms then
+          ms, me = r:find("^%s*%d+[%.%)]%s+")
+        end
+        if ms and me then
+          hls[#hls + 1] = { r0, ms - 1, me, "Special" }
+        end
+        local bpos = 1
+        while true do
+          local bs, be = r:find("%*%*.-%*%*", bpos)
+          if not bs then break end
+          hls[#hls + 1] = { r0, bs - 1, be, "Title" }
+          bpos = be + 1
+        end
+        local cpos = 1
+        while true do
+          local cs, ce = r:find("`[^`]+`", cpos)
+          if not cs then break end
+          hls[#hls + 1] = { r0, cs - 1, ce, "String" }
+          cpos = ce + 1
+        end
+      end
+    else
+      lines[1] = "(无额外重构思路说明)"
+      hls[1] = { 0, 0, -1, "Comment" }
+    end
+    write_ro_buf(reason_buf, lines, hls)
+    -- Apply full-line background highlight onto reasoning items related to the active hunk (#62 #F4).
+    for _, rr in ipairs(related_rows) do
+      pcall(vim.api.nvim_buf_set_extmark, reason_buf, ref_ns, rr, 0, {
+        line_hl_group = "InkstoneAiTargetInfo",
+      })
+    end
+    if vim.api.nvim_win_is_valid(reason_win) then
+      if first_hl_row then
+        pcall(vim.api.nvim_win_call, reason_win, function()
+          local top = vim.fn.line("w0")
+          local bot = vim.fn.line("w$")
+          if first_hl_row < top or first_hl_row > bot then
+            local next_top = math.max(1, first_hl_row - 1)
+            vim.fn.winrestview({ topline = next_top, lnum = next_top, col = 0 })
+          end
+        end)
+      end
+      ui.update_scrollbar(reason_win)
+    end
+  end
+
+  local function render_list(jump_to_cur)
+    if not vim.api.nvim_buf_is_valid(list_buf) or not vim.api.nvim_win_is_valid(list_win) then
+      return
+    end
+    local lines = {}
+    local hls = {}
+    hunk_rows = {}
+    hunk_row_to_idx = {}
+    for i, h in ipairs(hunks) do
+      local is_cur = (i == cur_hunk)
+      local badge = h.applied and "[APPLIED]" or "[PENDING]"
+      local mark = is_cur and "> " or "  "
+      local row_txt = string.format("%s#%d L%d (+%d/-%d) %s", mark, i, h.cur_start, #h.new_lines, #h.orig_lines, badge)
+      local r0 = #lines
+      lines[#lines + 1] = row_txt
+      hunk_rows[i] = r0 + 1
+      hunk_row_to_idx[r0 + 1] = i
+      hls[#hls + 1] = { r0, 0, -1, h.applied and "InkstoneAiAcceptedCursor" or (is_cur and "CursorLine" or "Identifier") }
+      local bs, be = row_txt:find(badge, 1, true)
+      if bs then
+        hls[#hls + 1] = { r0, bs - 1, be, h.applied and "DiagnosticOk" or "WarningMsg" }
+      end
+    end
+    local cur_pos = vim.api.nvim_win_get_cursor(list_win)
+    updating_list = true
+    write_ro_buf(list_buf, lines, hls)
+    pcall(vim.api.nvim_win_set_config, list_win, {
+      title = string.format(" 重构块 (已批准 %d/%d) ", applied_count(), #hunks),
+      title_pos = "left",
+    })
+    if jump_to_cur and hunk_rows[cur_hunk] then
+      pcall(vim.api.nvim_win_set_cursor, list_win, { hunk_rows[cur_hunk], 0 })
+    else
+      local tr = math.max(1, math.min(#lines, cur_pos[1]))
+      pcall(vim.api.nvim_win_set_cursor, list_win, { tr, 0 })
+    end
+    ui.update_scrollbar(list_win)
+    updating_list = false
+  end
+
+  local function render_diff()
+    if not vim.api.nvim_buf_is_valid(diff_buf) or not vim.api.nvim_win_is_valid(diff_win) then
+      return
+    end
+    local h = hunks[cur_hunk]
+    if not h then
+      return
+    end
+    local badge = h.applied and "[APPLIED]" or "[PENDING]"
+    local lines = {}
+    local hls = {}
+    local hdr = string.format("Hunk #%d/%d | L%d (+%d / -%d) | %s", cur_hunk, #hunks, h.cur_start, #h.new_lines, #h.orig_lines, badge)
+    lines[1] = hdr
+    hls[#hls + 1] = { 0, 0, -1, "Title" }
+    local bs, be = hdr:find(badge, 1, true)
+    if bs then
+      hls[#hls + 1] = { 0, bs - 1, be, h.applied and "DiagnosticOk" or "WarningMsg" }
+    end
+    lines[2] = string.rep("-", math.max(12, right_w - 2))
+    hls[#hls + 1] = { 1, 0, -1, "FloatBorder" }
+
+    -- Pull up to 12 lines of live context directly from target buffer above & below hunk (#62 #F3).
+    local buf_total = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_line_count(bufnr) or 0
+    local ctx_before_s = math.max(1, h.cur_start - 12)
+    local ctx_before_e = math.max(0, h.cur_start - 1)
+    if buf_total > 0 and ctx_before_e >= ctx_before_s then
+      local before_lines = vim.api.nvim_buf_get_lines(bufnr, ctx_before_s - 1, ctx_before_e, false)
+      for idx_b, bl in ipairs(before_lines) do
+        local lr = #lines
+        lines[#lines + 1] = string.format("  %4d | %s", ctx_before_s + idx_b - 1, bl)
+        hls[#hls + 1] = { lr, 0, -1, "Comment" }
+      end
+    end
+    for idx_o, ol in ipairs(h.orig_lines) do
+      local lr = #lines
+      lines[#lines + 1] = string.format("- %4d | %s", h.cur_start + idx_o - 1, ol)
+      hls[#hls + 1] = { lr, 0, -1, "DiffDelete" }
+    end
+    for _, nl in ipairs(h.new_lines) do
+      local lr = #lines
+      lines[#lines + 1] = string.format("+      | %s", nl)
+      hls[#hls + 1] = { lr, 0, -1, "DiffAdd" }
+    end
+    local active_span = h.applied and #h.new_lines or h.orig_count
+    local ctx_after_s = h.cur_start + active_span
+    local ctx_after_e = math.min(buf_total, ctx_after_s + 11)
+    if buf_total > 0 and ctx_after_e >= ctx_after_s then
+      local after_lines = vim.api.nvim_buf_get_lines(bufnr, ctx_after_s - 1, ctx_after_e, false)
+      for idx_a, al in ipairs(after_lines) do
+        local lr = #lines
+        lines[#lines + 1] = string.format("  %4d | %s", ctx_after_s + idx_a - 1, al)
+        hls[#hls + 1] = { lr, 0, -1, "Comment" }
+      end
+    end
+
+    write_ro_buf(diff_buf, lines, hls)
+    pcall(vim.api.nvim_win_set_config, diff_win, {
+      title = string.format(" 代码 Diff 预览 | Hunk #%d/%d (L%d) %s ", cur_hunk, #hunks, h.cur_start, badge),
+      title_pos = "left",
+    })
+    pcall(vim.api.nvim_win_set_cursor, diff_win, { 1, 0 })
+    ui.update_scrollbar(diff_win)
+  end
+
+  local function render(jump_to_cur)
+    render_reasoning()
+    render_list(jump_to_cur)
+    render_diff()
+  end
+
+  local function select_hunk(idx, jump_list)
+    if #hunks == 0 then return end
+    local target = ((idx - 1) % #hunks) + 1
+    cur_hunk = target
+    render(jump_list ~= false)
+  end
+
+  local function close_all()
+    if closing then
+      return
+    end
+    closing = true
+    if modal_id and type(ui.pop_modal) == "function" then
+      pcall(ui.pop_modal, modal_id)
+      modal_id = nil
+    end
+    for _, w in ipairs({ list_win, reason_win, diff_win }) do
+      if w and vim.api.nvim_win_is_valid(w) then
+        if type(ui.close_scrollbar) == "function" then
+          pcall(ui.close_scrollbar, w)
+        end
+        pcall(vim.api.nvim_win_close, w, true)
+      end
+    end
+  end
+
+  local function shift_after(hunk_idx, delta)
+    if delta == 0 then return end
+    for j = hunk_idx + 1, #hunks do
+      hunks[j].cur_start = math.max(1, hunks[j].cur_start + delta)
+    end
+  end
+
+  local function apply_hunk(idx)
+    local h = hunks[idx]
+    if not h or h.applied or not vim.api.nvim_buf_is_valid(bufnr) then
+      return false
+    end
+    local s0 = math.max(0, h.cur_start - 1)
+    local e0 = s0 + h.orig_count
+    local cur = vim.api.nvim_buf_get_lines(bufnr, s0, e0, false)
+    if h.orig_count > 0 and not lines_equal(cur, h.orig_lines) then
+      vim.notify(string.format("Hunk #%d skipped: target lines changed.", idx), vim.log.levels.WARN)
+      return false
+    end
+    internal_buf_mutating[bufnr] = true
+    vim.api.nvim_buf_set_lines(bufnr, s0, e0, false, h.new_lines)
+    internal_buf_mutating[bufnr] = nil
+    h.applied = true
+    shift_after(idx, #h.new_lines - h.orig_count)
+    render(false)
+    return true
+  end
+
+  local function revert_hunk(idx)
+    local h = hunks[idx]
+    if not h or not h.applied or not vim.api.nvim_buf_is_valid(bufnr) then
+      return false
+    end
+    local s0 = math.max(0, h.cur_start - 1)
+    local e0 = s0 + #h.new_lines
+    local cur = vim.api.nvim_buf_get_lines(bufnr, s0, e0, false)
+    if #h.new_lines > 0 and not lines_equal(cur, h.new_lines) then
+      vim.notify(string.format("Hunk #%d unable to revert: lines changed.", idx), vim.log.levels.WARN)
+      return false
+    end
+    internal_buf_mutating[bufnr] = true
+    vim.api.nvim_buf_set_lines(bufnr, s0, e0, false, h.orig_lines)
+    internal_buf_mutating[bufnr] = nil
+    h.applied = false
+    shift_after(idx, h.orig_count - #h.new_lines)
+    render(false)
+    return true
+  end
+
+  local function apply_all()
+    local n = 0
+    for i = 1, #hunks do
+      if apply_hunk(i) then n = n + 1 end
+    end
+    if n > 0 then
+      vim.notify(string.format("AI refactor applied %d hunk(s).", n), vim.log.levels.INFO)
+    end
+  end
+
+  local function revert_all()
+    local n = 0
+    for i = #hunks, 1, -1 do
+      if revert_hunk(i) then n = n + 1 end
+    end
+    if n > 0 then
+      vim.notify(string.format("AI refactor reverted %d hunk(s).", n), vim.log.levels.INFO)
+    end
+  end
+
+  local function confirm_exit()
+    ui.confirm("退出重构预览？退出后本次重构计划将无法找回", {
+      confirm_label = "确认退出",
+      cancel_label = "取消（继续审阅）",
+      confirm_msg = "[AI] 已退出重构预览",
+      cancel_msg = "[AI] 已取消退出，继续审阅重构计划",
+    }, function(confirmed)
+      if confirmed then
+        close_all()
+      end
+    end)
+  end
+
+  local function scroll_win_lines(target_win, delta)
+    if not target_win or not vim.api.nvim_win_is_valid(target_win) then
+      return
+    end
+    pcall(vim.api.nvim_win_call, target_win, function()
+      local b = vim.api.nvim_win_get_buf(target_win)
+      local total = vim.api.nvim_buf_line_count(b)
+      local wh = vim.api.nvim_win_get_height(target_win)
+      local v = vim.fn.winsaveview()
+      local max_top = math.max(1, total - math.max(1, math.floor(wh / 2)) + 1)
+      local next_top = math.max(1, math.min(max_top, (v.topline or 1) + delta))
+      vim.fn.winrestview({ topline = next_top, lnum = next_top, col = 0 })
+    end)
+    ui.update_scrollbar(target_win)
+  end
+
+  local function scroll_diff(dir)
+    if not diff_win or not vim.api.nvim_win_is_valid(diff_win) then
+      return
+    end
+    if type(ui.page_scroll) == "function" then
+      ui.page_scroll(diff_win, dir, true)
+    end
+  end
+
+  ui.lock_float_keys(list_buf, {
+    mode = "strict",
+    allow = {
+      h = true, j = true, k = true, l = true,
+      ["0"] = true, ["^"] = true, ["$"] = true,
+      g = true, G = true,
+      ["<C-d>"] = true, ["<C-u>"] = true, ["<C-f>"] = true, ["<C-b>"] = true,
+      ["<C-e>"] = true, ["<C-y>"] = true,
+    },
+  })
+  local o = { buffer = list_buf, silent = true, nowait = true }
+  for _, gkey in ipairs({ "gd", "gD", "gy", "gi", "gr", "gu", "gU", "g~", "gq", "gw", "gJ" }) do
+    vim.keymap.set("n", gkey, "<Nop>", o)
+  end
+  if type(ui.attach_panel_scroll) == "function" then
+    ui.attach_panel_scroll(list_buf)
+  end
+  vim.keymap.set("n", "]h", function() select_hunk(cur_hunk + 1, true) end, o)
+  vim.keymap.set("n", "<C-n>", function() select_hunk(cur_hunk + 1, true) end, o)
+  vim.keymap.set("n", "n", function() select_hunk(cur_hunk + 1, true) end, o)
+  vim.keymap.set("n", "[h", function() select_hunk(cur_hunk - 1, true) end, o)
+  vim.keymap.set("n", "<C-p>", function() select_hunk(cur_hunk - 1, true) end, o)
+  vim.keymap.set("n", "p", function() select_hunk(cur_hunk - 1, true) end, o)
+  vim.keymap.set("n", "y", function() apply_hunk(cur_hunk) end, o)
+  vim.keymap.set("n", "<CR>", function() apply_hunk(cur_hunk) end, o)
+  vim.keymap.set("n", "u", function() revert_hunk(cur_hunk) end, o)
+  vim.keymap.set("n", "A", apply_all, o)
+  vim.keymap.set("n", "a", apply_all, o)
+  vim.keymap.set("n", "U", revert_all, o)
+  vim.keymap.set("n", "<Up>", function() scroll_win_lines(reason_win, -3) end, o)
+  vim.keymap.set("n", "<Down>", function() scroll_win_lines(reason_win, 3) end, o)
+  vim.keymap.set("n", "<M-j>", function() scroll_diff(1) end, o)
+  vim.keymap.set("n", "<A-j>", function() scroll_diff(1) end, o)
+  vim.keymap.set("n", "<M-k>", function() scroll_diff(-1) end, o)
+  vim.keymap.set("n", "<A-k>", function() scroll_diff(-1) end, o)
+  vim.keymap.set("n", "q", confirm_exit, o)
+  vim.keymap.set("n", "<Esc>", confirm_exit, o)
+
+  local grp = vim.api.nvim_create_augroup("InkstoneAiRefactor_" .. tostring(list_buf), { clear = true })
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = grp,
+    buffer = list_buf,
+    callback = function()
+      if updating_list or closing or not vim.api.nvim_win_is_valid(list_win) then
+        return
+      end
+      local row = vim.api.nvim_win_get_cursor(list_win)[1]
+      local idx = hunk_row_to_idx[row]
+      if idx and idx ~= cur_hunk then
+        cur_hunk = idx
+        render(false)
+      end
+    end,
+  })
+  for _, w in ipairs({ list_win, reason_win, diff_win }) do
+    vim.api.nvim_create_autocmd("WinClosed", {
+      group = grp,
+      pattern = tostring(w),
+      once = true,
+      callback = close_all,
+    })
+  end
+
+  render(true)
+  return list_buf, list_win, {
+    hunks = hunks,
+    apply_hunk = apply_hunk,
+    revert_hunk = revert_hunk,
+    apply_all = apply_all,
+    revert_all = revert_all,
+    reason_buf = reason_buf,
+    reason_win = reason_win,
+    diff_buf = diff_buf,
+    diff_win = diff_win,
+    select_hunk = select_hunk,
+    close_all = close_all,
+  }
 end
 
 local function build_analysis_prompt(bufnr, start_line, end_line, opts)
@@ -1247,9 +2460,10 @@ local function build_analysis_prompt(bufnr, start_line, end_line, opts)
   local parts = {
     "You are an inline code reviewer inside Neovim. Do NOT call any tools, do NOT read/edit files, do NOT run commands.",
     "Analyze the provided code for real bugs, edge cases, security/memory risks, performance issues, and high-value refactors.",
+    "If Project Org Context (plans, active tasks, preferences) is provided, respect the user's preferences and also flag proactive design/architecture risks that conflict with upcoming plans or active tasks.",
     "Do NOT duplicate existing LSP diagnostics unless adding deeper insight or a concrete fix.",
     "Return ONLY a raw JSON array starting with '[' and ending with ']' (no prose, no markdown fences). If there are no meaningful issues, output exact literal [] and nothing else. Escape all newlines inside JSON string values as \\n. Each item schema:",
-    '{"line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
+    '{"line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor|design","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
     "",
   }
   if opts.include_project_brief and opts.cwd then
@@ -1257,6 +2471,9 @@ local function build_analysis_prompt(bufnr, start_line, end_line, opts)
     if rules.text then
       parts[#parts + 1] = "Project rules (keep brief in mind):\n" .. rules.text .. "\n"
     end
+  end
+  if opts.org_context_text and opts.org_context_text ~= "" then
+    parts[#parts + 1] = "Project Org Context (plans, active tasks, preferences):\n" .. opts.org_context_text .. "\n"
   end
   parts[#parts + 1] = string.format("File: %s (filetype=%s, lines=%d..%d)", path, ft, start_line, end_line)
   if start_line > 1 then
@@ -1270,6 +2487,16 @@ local function build_analysis_prompt(bufnr, start_line, end_line, opts)
   end
   parts[#parts + 1] = "```" .. ft .. "\n" .. table.concat(numbered, "\n") .. "\n```"
   return table.concat(parts, "\n")
+end
+
+local function should_inject_l1_context(cwd, org_hash)
+  local will_rotate = not analysis_session.sid
+    or analysis_session.cwd ~= cwd
+    or analysis_session.turns >= config.max_turns_per_session
+  local need_brief = will_rotate or not rules_injected_sids[analysis_session.sid]
+  local need_org = org_hash ~= nil
+    and (will_rotate or org_hash_injected_sids[analysis_session.sid] ~= org_hash)
+  return will_rotate, need_brief, need_org
 end
 
 --- Trigger code analysis for buffer or line range.
@@ -1341,10 +2568,13 @@ function M.analyze(bufnr, opts)
   set_activity("analyzing")
 
   local cwd = find_root(bufnr)
-  local need_brief = not analysis_session.sid or analysis_session.cwd ~= cwd or not rules_injected_sids[analysis_session.sid]
+  local org_ctx = ai_context.org_context(cwd, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
+  local _, need_brief, need_org = should_inject_l1_context(cwd, org_ctx.hash)
+  local rotated_from_cap = (analysis_session.sid ~= nil and analysis_session.cwd == cwd and analysis_session.turns >= config.max_turns_per_session)
   local prompt = build_analysis_prompt(bufnr, start_line, end_line, {
     cwd = cwd,
     include_project_brief = need_brief,
+    org_context_text = need_org and org_ctx.text or nil,
   })
   ensure_session(analysis_session, cwd, config.max_turns_per_session, function(serr, sid)
     if s.req_seq ~= my_seq then
@@ -1372,8 +2602,14 @@ function M.analyze(bufnr, opts)
       end
       return
     end
-    rules_injected_sids[sid] = true
+    if need_brief then
+      rules_injected_sids[sid] = true
+    end
+    if need_org and org_ctx.hash then
+      org_hash_injected_sids[sid] = org_ctx.hash
+    end
     analysis_session.turns = analysis_session.turns + 1
+    local this_turn = analysis_session.turns
     acp.prompt(sid, prompt, {
       replace_queued = true,
       on_done = function(perr, full_text, res)
@@ -1404,12 +2640,17 @@ function M.analyze(bufnr, opts)
                 end)
               end
             else
+              M.report_service_error(perr)
               telemetry_call("record_ai_call", "analyze", elapsed_ms, { err = perr.message or tostring(perr) })
               if opts.manual then
                 notify_or_defer("AI analysis error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
               end
             end
             return
+          end
+          M.report_service_ok()
+          if #vim.api.nvim_list_uis() > 0 and config.auto and fetch_quota then
+            fetch_quota(false)
           end
           if not vim.api.nvim_buf_is_valid(bufnr) then
             return
@@ -1440,7 +2681,15 @@ function M.analyze(bufnr, opts)
             end
             return
           end
-          telemetry_call("record_ai_call", "analyze", elapsed_ms, {})
+          local u = (type(res) == "table" and type(res._meta) == "table" and type(res._meta.antigravity) == "table" and res._meta.antigravity.turnUsage)
+            or (type(res) == "table" and res.usage)
+            or nil
+          telemetry_call("record_ai_call", "analyze", elapsed_ms, {
+            session_turn = this_turn,
+            rotated = rotated_from_cap,
+            input_tokens = type(u) == "table" and tonumber(u.input_tokens) or nil,
+            cache_read_tokens = type(u) == "table" and tonumber(u.cache_read_tokens) or nil,
+          })
           local full_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
           local bname = vim.api.nvim_buf_get_name(bufnr)
           local abs_path = bname ~= "" and platform.normalize(bname) or nil
@@ -1482,6 +2731,7 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
     extra_mentions = parsed.items,
     include_tray = true,
     include_rules = true,
+    include_org = true,
     include_repo_map = true,
     include_lsp = mode == "review",
     include_header = false,
@@ -1493,8 +2743,9 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
       "You are a senior architecture & code reviewer inside Neovim.",
       "You may use read-only file/search tools (fs/read_text_file, read/search) to explore related files across the repository. Do NOT edit files, do NOT run mutating shell commands.",
       "Review for real cross-file bugs, edge cases, contract mismatches, security/concurrency issues, and high-value refactors.",
+      "If Project Org Context (plans, active tasks, :INKSTONE-AI: preferences) is included, respect the user's preferences and provide proactive design/plan-alignment guidance (e.g. missing requirements or future rework risks).",
       "Return ONLY a raw JSON array starting with '[' and ending with ']' (no prose, no markdown fences). If there are no meaningful issues, output exact literal [] and nothing else. Escape all newlines inside JSON string values as \\n. Each item schema:",
-      '{"file":"<repo-relative path>","line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
+      '{"file":"<repo-relative path>","line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor|design","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
       "",
     }
     if focus ~= "" then
@@ -1527,6 +2778,7 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
     ensure_session(review_session, root, 4, function(serr, sid)
       if serr then
         set_activity(nil)
+        M.report_service_error(serr)
         telemetry_call("record_ai_call", "review", (vim.uv.hrtime() - rev_start_hr) / 1e6, { err = serr.message or tostring(serr) })
         notify_or_defer("AI review failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
         return
@@ -1543,9 +2795,14 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
               return
             end
             if perr then
+              M.report_service_error(perr)
               telemetry_call("record_ai_call", "review", rev_elapsed, { err = perr.message or tostring(perr) })
               notify_or_defer("AI review error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
               return
+            end
+            M.report_service_ok()
+            if #vim.api.nvim_list_uis() > 0 and config.auto and fetch_quota then
+              fetch_quota(false)
             end
             local default_file = (cur_path ~= "" and platform.normalize(cur_path)) or nil
             local max_line = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_line_count(bufnr) or nil
@@ -2988,7 +4245,10 @@ function M.refactor(opts)
   end
 
   local function run_refactor(instruction)
-    if not instruction or vim.trim(instruction) == "" then
+    if instruction == nil then
+      return
+    end
+    if vim.trim(instruction) == "" then
       instruction = "优化重构、修复潜在 bug 并提升可读性"
     end
     local ft = vim.bo[bufnr].filetype
@@ -3006,6 +4266,7 @@ function M.refactor(opts)
       extra_mentions = parsed.items,
       include_tray = true,
       include_rules = true,
+      include_org = true,
       include_repo_map = false,
       include_lsp = true,
       include_header = true,
@@ -3014,7 +4275,9 @@ function M.refactor(opts)
       local parts = {
         "You are a refactoring assistant inside Neovim. Do NOT call any tools or modify files.",
         "Instruction: " .. instruction,
-        "Return ONLY the replacement code wrapped inside a single markdown code block (```" .. ft .. " ... ```), preserving indentation style.",
+        "Output format:",
+        "1) First, write 2-4 concise Chinese bullet points under `### 重构思路` explaining why and how to refactor.",
+        "2) Then return the complete replacement code wrapped inside a single markdown code block (```" .. ft .. " ... ```), preserving indentation style.",
         "",
       }
       if bundle and bundle.text ~= "" then
@@ -3032,6 +4295,7 @@ function M.refactor(opts)
       ensure_session(chat_session, cwd, nil, function(serr, sid)
         if serr then
           set_activity(nil)
+          M.report_service_error(serr)
           vim.notify("AI refactor failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
           return
         end
@@ -3040,17 +4304,23 @@ function M.refactor(opts)
             vim.schedule(function()
               set_activity(nil)
               if perr then
+                M.report_service_error(perr)
                 vim.notify("AI refactor error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
                 return
               end
-              local code = M._extract_code_block(full_text)
+              M.report_service_ok()
+              local parsed_ref = M._parse_refactor_output(full_text)
+              local code = parsed_ref.code
               if code == "" then
                 notify_or_defer("AI returned empty refactor output.", vim.log.levels.WARN)
                 return
               end
               run_ui_or_defer(function()
                 if vim.api.nvim_buf_is_valid(bufnr) then
-                  open_diff_preview(bufnr, start_line, end_line, code, "AI Refactor (<CR>/a: apply, q: close)")
+                  open_refactor_preview(bufnr, start_line, end_line, code, {
+                    title = "AI Refactor Plan",
+                    reasoning = parsed_ref.reasoning,
+                  })
                 end
               end)
             end)
@@ -3188,6 +4458,32 @@ function M.select_model(query_or_opts)
     return
   end
 
+  local function is_session_not_found(err)
+    local msg = err and tostring(err.message or err) or ""
+    return msg:lower():find("session not found", 1, true) ~= nil
+  end
+
+  local function invalidate_stale_sid(sid)
+    if not sid then
+      return
+    end
+    if analysis_session.sid == sid then
+      analysis_session.sid = nil
+      analysis_session.rules_injected = false
+      analysis_session.org_hash = nil
+    end
+    if review_session.sid == sid then
+      review_session.sid = nil
+      review_session.rules_injected = false
+    end
+    if chat_session.sid == sid then
+      chat_session.sid = nil
+    end
+    if type(ai_chat.invalidate_acp_sid) == "function" then
+      ai_chat.invalidate_acp_sid(sid)
+    end
+  end
+
   local function apply_model_choice(model)
     if on_select then
       pcall(on_select, model)
@@ -3218,8 +4514,12 @@ function M.select_model(query_or_opts)
     local first_err = nil
     for _, sid in ipairs(sids) do
       acp.set_model(sid, model.id, function(err)
-        if err and not first_err then
-          first_err = err
+        if err then
+          if is_session_not_found(err) then
+            invalidate_stale_sid(sid)
+          elseif not first_err then
+            first_err = err
+          end
         end
         remaining = remaining - 1
         if remaining == 0 then
@@ -3404,6 +4704,9 @@ local function parse_usage_json(stdout)
   if not ok or type(decoded) ~= "table" then
     return nil, "invalid usage JSON"
   end
+  if decoded.status == "ERROR" or decoded.error or decoded.error_message then
+    return nil, tostring(decoded.error or decoded.error_message or decoded.message or decoded.response or "usage command error")
+  end
   local groups_in = decoded.command and decoded.command.data and decoded.command.data.groups
   if type(groups_in) == "table" and #groups_in > 0 then
     local groups = {}
@@ -3411,7 +4714,7 @@ local function parse_usage_json(stdout)
       if type(g) == "table" then
         local buckets = {}
         for _, b in ipairs(g.buckets or {}) do
-          if type(b) == "table" then
+          if type(b) == "table" and not b.disabled then
             local rem = tonumber(b.remaining_fraction)
             if rem then
               rem = math.max(0, math.min(1, rem))
@@ -3504,11 +4807,19 @@ local function build_status_lines()
     or ((type(ai_chat.is_busy) == "function" and ai_chat.is_busy()) and "chat")
     or (is_telemetry_analyzing() and "feedback")
     or "idle"
+  local cur_root = find_root(resolve_bufnr(0))
+  local oc = ai_context.org_context(cur_root, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
+  local health = M.service_health()
+  local health_str = health.state
+  if health.reason and health.reason ~= "" then
+    health_str = health_str .. " (" .. tostring(health.reason) .. ")"
+  end
   local lines = {
     "AI (ACP) Status",
     string.rep("-", 60),
     "Available:      " .. tostring(st.available),
     "Process state:  " .. tostring(st.state),
+    "Service health: " .. health_str,
     "Busy:           " .. busy_label,
     "Command:        " .. table.concat(st.cmd, " "),
     "Model:          " .. cur_model_label,
@@ -3526,13 +4837,13 @@ local function build_status_lines()
       tostring(ai_chat.get_state().active_acp_sid or "none")
     ),
     string.format(
-      "Context Tray:   %d item(s) (budget=%d chars / ~%d tok)",
-      #ai_context.tray_items(),
+      "Context Budget: %d chars (~%d tok; per-session tray via Chat C)",
       ai_context.budget_chars(),
       ai_context.estimate_tokens(ai_context.budget_chars())
     ),
     "Review Store:   " .. tostring(#review_findings.items) .. " finding(s)",
-    "Dismissed:      " .. tostring(ai_store.dismissed_count(find_root(resolve_bufnr(0)))) .. " fingerprint(s)",
+    "Dismissed:      " .. tostring(ai_store.dismissed_count(cur_root)) .. " fingerprint(s)",
+    "Org Context:    " .. (oc.badge or "none") .. string.format(" (tags: :%s:, :INKSTONE-AI:)", tostring(oc.summary.repo_tag or "")),
   }
 
   local u = st.usage
@@ -3590,7 +4901,7 @@ local function build_status_lines()
   return lines
 end
 
-local function refresh_status_popup()
+refresh_status_popup = function()
   if not status_popup.buf or not vim.api.nvim_buf_is_valid(status_popup.buf) then
     return
   end
@@ -3606,7 +4917,7 @@ local function refresh_status_popup()
   end
 end
 
-local function fetch_quota(force)
+fetch_quota = function(force)
   local cmd = get_usage_cmd()
   if not cmd then
     return
@@ -3626,28 +4937,71 @@ local function fetch_quota(force)
     quota_job = nil
   end
   local this_job
-  this_job = vim.system(platform.resolve_cmd(cmd), { text = true }, function(res)
+  this_job = vim.system(platform.resolve_cmd(cmd), { text = true, timeout = 30000 }, function(res)
     vim.schedule(function()
-      if quota_job == this_job then
-        quota_job = nil
-      end
-      if res.code ~= 0 then
-        quota_cache.state = "error"
-        quota_cache.raw_error = vim.trim(res.stderr or ("exit code " .. tostring(res.code)))
-        refresh_status_popup()
+      -- Ignore stale/superseded callbacks (e.g. a killed previous quota_job).
+      if _G._inkstone_ai_gen ~= ai_module_gen or quota_job ~= this_job then
         return
       end
+      quota_job = nil
+      if res.code ~= 0 then
+        if res.code == 124 then
+          quota_consecutive_timeouts = quota_consecutive_timeouts + 1
+          quota_cache.state = "error"
+          quota_cache.raw_error = "quota check timed out"
+          if quota_consecutive_timeouts >= 2 then
+            M.report_service_error("quota check timed out", { force_kind = "offline", source = "quota_fetch" })
+          else
+            refresh_status_popup()
+            refresh_statusline()
+          end
+          return
+        end
+        quota_consecutive_timeouts = 0
+        local combined = vim.trim((res.stderr or "") .. "\n" .. (res.stdout or ""))
+        if combined == "" then
+          combined = "exit code " .. tostring(res.code)
+        end
+        local summary = summarize_error_reason(combined)
+        quota_cache.state = "error"
+        quota_cache.raw_error = summary
+        local kind = M.classify_service_error(combined)
+        if kind then
+          M.report_service_error(summary, { force_kind = kind, source = "quota_fetch" })
+        else
+          refresh_status_popup()
+          refresh_statusline()
+        end
+        return
+      end
+      quota_consecutive_timeouts = 0
       local groups, err = parse_usage_json(res.stdout or "")
       if err then
+        local summary = summarize_error_reason(err)
         quota_cache.state = "error"
-        quota_cache.raw_error = err
+        quota_cache.raw_error = summary
+        local kind = M.classify_service_error(err)
+        if kind then
+          M.report_service_error(summary, { force_kind = kind, source = "quota_fetch" })
+        else
+          refresh_status_popup()
+          refresh_statusline()
+        end
       else
         quota_cache.state = "ready"
         quota_cache.groups = groups
         quota_cache.fetched_at = os.time()
         quota_cache.updated_str = os.date("%H:%M:%S")
+        if service_health.state == "offline" and acp.status().state ~= "error" then
+          service_health.state = "ok"
+          service_health.reason = nil
+          service_health.source = nil
+          service_health.updated_at = os.time()
+          stop_offline_retry_timer()
+        end
+        refresh_status_popup()
+        refresh_statusline()
       end
-      refresh_status_popup()
     end)
   end)
   quota_job = this_job
@@ -3683,16 +5037,40 @@ function M.status_badge(bufnr)
   if not config.auto then
     return { text = "AI:off", hl = "InkstoneStatusMuted" }
   end
+  local health = M.service_health()
+  if health.state == "offline" then
+    return { text = "AI:offline", hl = "InkstoneAiOffline" }
+  end
   local short = short_model_label(acp.models().current)
   local prefix = short and ("AI(" .. short .. ")") or "AI"
   local local_n, total_n = pending_counts(bufnr)
+  local count_str = nil
   if total_n > local_n then
-    return { text = prefix .. ":" .. local_n .. "/" .. total_n, hl = "InkstoneAiBadge" }
+    count_str = ":" .. local_n .. "/" .. total_n
+  elseif local_n > 0 then
+    count_str = ":" .. local_n
   end
-  if local_n > 0 then
-    return { text = prefix .. ":" .. local_n, hl = "InkstoneAiBadge" }
+  local base_hl = count_str and "InkstoneAiBadge" or "InkstoneStatusMuted"
+  local pct = M.active_quota_pct()
+  if pct ~= nil then
+    local pct_str = tostring(pct) .. "%"
+    local q_hl = M.quota_pct_hl(pct)
+    local open_part = short and ("AI(" .. short .. ":") or "AI("
+    local close_part = ")" .. (count_str or "")
+    local parts = {
+      { text = open_part, hl = base_hl },
+      { text = pct_str, hl = q_hl },
+      { text = close_part, hl = base_hl },
+    }
+    return {
+      text = open_part .. pct_str .. close_part,
+      hl = base_hl,
+      quota_pct = pct,
+      quota_hl = q_hl,
+      parts = parts,
+    }
   end
-  return { text = prefix, hl = "InkstoneStatusMuted" }
+  return { text = prefix .. (count_str or ""), hl = base_hl }
 end
 
 local function schedule_auto(bufnr)
@@ -3717,6 +5095,9 @@ function M.setup()
   end
   if tonumber(vim.g.inkstone_ai_debounce_ms) then
     config.debounce_ms = tonumber(vim.g.inkstone_ai_debounce_ms)
+  end
+  if tonumber(vim.g.inkstone_ai_max_turns) then
+    config.max_turns_per_session = math.max(1, math.floor(tonumber(vim.g.inkstone_ai_max_turns)))
   end
   if type(vim.g.inkstone_ai_model) == "string" and vim.trim(vim.g.inkstone_ai_model) ~= "" then
     config.default_model = vim.trim(vim.g.inkstone_ai_model)
@@ -3805,11 +5186,15 @@ function M.setup()
     sync_spinner()
   end)
 
-  acp.on_exit(function()
+  acp.on_exit(function(_, code)
+    if _G._inkstone_ai_gen ~= ai_module_gen then
+      return
+    end
     analysis_session = { cwd = nil, sid = nil, turns = 0 }
     review_session = { cwd = nil, sid = nil, turns = 0 }
     chat_session = { cwd = nil, sid = nil }
     rules_injected_sids = {}
+    org_hash_injected_sids = {}
     ai_chat.on_acp_exit()
     local detached = is_suspended or (#vim.api.nvim_list_uis() == 0 and has_seen_ui)
     for _, s in pairs(buf_state) do
@@ -3826,8 +5211,41 @@ function M.setup()
       s.in_flight_opts = nil
       s.seen_suspend = false
     end
+    if not detached and code and code ~= 0 and code ~= 143 and code ~= 130 then
+      local st = acp.status()
+      local tail = st.stderr_tail and st.stderr_tail[#st.stderr_tail] or ""
+      local msg = vim.trim(tostring(st.last_error or ("ACP server exited with code " .. tostring(code))) .. (tail ~= "" and (": " .. tail) or ""))
+      M.report_service_error(msg)
+    end
     set_activity(nil)
+    refresh_statusline()
   end)
+
+  stop_offline_retry_timer()
+  if _G._inkstone_ai_quota_timer then
+    pcall(_G._inkstone_ai_quota_timer.stop, _G._inkstone_ai_quota_timer)
+    pcall(_G._inkstone_ai_quota_timer.close, _G._inkstone_ai_quota_timer)
+    _G._inkstone_ai_quota_timer = nil
+  end
+  if #vim.api.nvim_list_uis() > 0 then
+    vim.defer_fn(function()
+      if _G._inkstone_ai_gen == ai_module_gen and config.auto and not is_suspended and acp.is_available() then
+        fetch_quota(false)
+      end
+    end, 2500)
+    local qt = vim.uv.new_timer()
+    if qt then
+      _G._inkstone_ai_quota_timer = qt
+      qt:start(QUOTA_POLL_MS, QUOTA_POLL_MS, vim.schedule_wrap(function()
+        if _G._inkstone_ai_gen ~= ai_module_gen then
+          return
+        end
+        if config.auto and not is_suspended and #vim.api.nvim_list_uis() > 0 and acp.is_available() then
+          fetch_quota(false)
+        end
+      end))
+    end
+  end
 
   local group = vim.api.nvim_create_augroup("InkstoneAi", { clear = true })
   vim.api.nvim_create_autocmd({ "VimSuspend", "UILeave" }, {
@@ -3880,6 +5298,9 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave" }, {
     group = group,
     callback = function(ev)
+      if ev.event == "TextChanged" then
+        sync_undone_findings(ev.buf)
+      end
       schedule_auto(ev.buf)
     end,
   })
@@ -3943,11 +5364,17 @@ function M.setup()
         pcall(function() quota_job:kill("sigkill") end)
         quota_job = nil
       end
+      stop_offline_retry_timer()
+      if _G._inkstone_ai_quota_timer then
+        pcall(_G._inkstone_ai_quota_timer.stop, _G._inkstone_ai_quota_timer)
+        pcall(_G._inkstone_ai_quota_timer.close, _G._inkstone_ai_quota_timer)
+        _G._inkstone_ai_quota_timer = nil
+      end
     end,
   })
 
   -- Consolidated backend-agnostic command (:AI) — frequent actions live on <leader>a*
-  local ai_subcmds = { "status", "clear", "cancel", "restart", "model", "chat", "context", "review", "diff" }
+  local ai_subcmds = { "status", "clear", "cancel", "restart", "model", "chat", "review", "diff" }
   vim.api.nvim_create_user_command("AI", function(args)
     local raw = vim.trim(args.args or "")
     local sub, rest = raw:match("^(%S+)%s*(.*)$")
@@ -3962,8 +5389,10 @@ function M.setup()
     elseif sub == "restart" then
       acp.restart(function(err)
         if err then
+          M.report_service_error(err)
           vim.notify("ACP restart failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
         else
+          M.report_service_ok({ clear_quota = false })
           vim.notify("ACP restarted.", vim.log.levels.INFO)
         end
       end)
@@ -3979,15 +5408,12 @@ function M.setup()
         opts.question = rest
       end
       M.ask(opts)
-    elseif sub == "context" then
-      local b = resolve_bufnr(0)
-      ai_context.open_tray({ bufnr = b, root = find_root(b), diag_ns = diag_ns })
     elseif sub == "review" then
       M.review({ focus = rest ~= "" and rest or nil })
     elseif sub == "diff" then
       M.review_diff({ focus = rest ~= "" and rest or nil })
     else
-      vim.notify("Usage: :AI [status|clear|cancel|restart|model|chat|context|review|diff]", vim.log.levels.WARN)
+      vim.notify("Usage: :AI [status|clear|cancel|restart|model|chat|review|diff]", vim.log.levels.WARN)
     end
   end, {
     bang = true,
@@ -4002,7 +5428,7 @@ function M.setup()
       end
       return {}
     end,
-    desc = "AI (ACP) meta-command (:AI [status|clear|cancel|restart|model|chat|context|review|diff])",
+    desc = "AI (ACP) meta-command (:AI [status|clear|cancel|restart|model|chat|review|diff])",
   })
 
   -- Keymaps (<leader>a* namespace — verified conflict-free)
@@ -4038,6 +5464,10 @@ M._chat = ai_chat
 M._context = ai_context
 M._store = ai_store
 M._restore_buf = restore_buf_from_store
+M._open_diff_preview = open_diff_preview
+M._open_refactor_preview = open_refactor_preview
+M._apply_finding_fix = apply_finding_fix
+M._sync_undone_findings = sync_undone_findings
 M._get_buf_state = function(bufnr) return get_state(bufnr) end
 M._reset_runtime_for_test = function(bufnr, root)
   if bufnr then
@@ -4059,15 +5489,61 @@ M._reset_runtime_for_test = function(bufnr, root)
   end
   review_findings = { root = nil, mode = nil, items = {} }
   review_loaded_roots = {}
+  service_health = {
+    state = "ok",
+    reason = nil,
+    source = nil,
+    updated_at = 0,
+  }
+  quota_consecutive_timeouts = 0
+  stop_offline_retry_timer()
   if root then
     ai_store.load_workspace(root, { reload = true })
   end
 end
 M._close_suggestions_popup = close_suggestions_popup
 M._build_preview_data = build_preview_data
+M._build_analysis_prompt = build_analysis_prompt
+M._config = function() return vim.deepcopy(config) end
+M._should_inject_l1_context = should_inject_l1_context
+M._set_analysis_session_for_test = function(sid, cwd, turns, rules_ok, org_hash)
+  analysis_session = { sid = sid, cwd = cwd, turns = turns or 0 }
+  if sid then
+    rules_injected_sids[sid] = rules_ok and true or nil
+    org_hash_injected_sids[sid] = org_hash
+  end
+end
 M._short_model_label = short_model_label
 M._resolve_model_candidate = resolve_model_candidate
 M._parse_usage_json = parse_usage_json
+M._set_quota_cache_for_test = function(tbl)
+  quota_cache = vim.tbl_extend("force", {
+    state = "idle",
+    fetched_at = 0,
+    updated_str = nil,
+    groups = {},
+    raw_error = nil,
+  }, tbl or {})
+end
+M._reset_health_for_test = function()
+  service_health = {
+    state = "ok",
+    reason = nil,
+    source = nil,
+    updated_at = 0,
+  }
+  quota_consecutive_timeouts = 0
+  stop_offline_retry_timer()
+  quota_cache = {
+    state = "idle",
+    fetched_at = 0,
+    updated_str = nil,
+    groups = {},
+    raw_error = nil,
+  }
+end
+M._fetch_quota_for_test = function(force) return fetch_quota(force) end
+M._status_lines_for_test = build_status_lines
 M._status_buf = function() return (status_popup.buf and vim.api.nvim_buf_is_valid(status_popup.buf)) and status_popup.buf or nil end
 M._apply_popup_preview_now = function(p)
   if p and active_popup == p then

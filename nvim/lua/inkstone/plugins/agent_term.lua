@@ -136,26 +136,35 @@ local function is_job_alive()
   return ok and type(res) == "table" and res[1] == -1
 end
 
-local function is_win_open()
-  return term_state.win ~= nil and vim.api.nvim_win_is_valid(term_state.win)
-end
-
 local function is_buf_valid()
   return term_state.buf ~= nil and vim.api.nvim_buf_is_valid(term_state.buf)
 end
 
+local function is_focused()
+  return is_buf_valid() and vim.api.nvim_get_current_buf() == term_state.buf
+end
+
 local function resolve_term_win()
-  if term_state.win ~= nil and vim.api.nvim_win_is_valid(term_state.win) then
+  if not is_buf_valid() then
+    term_state.win = nil
+    return nil
+  end
+  if term_state.win ~= nil and vim.api.nvim_win_is_valid(term_state.win)
+    and vim.api.nvim_win_get_buf(term_state.win) == term_state.buf then
     return term_state.win
   end
-  if is_buf_valid() then
-    local bw = vim.fn.bufwinid(term_state.buf)
-    if bw and bw ~= -1 and vim.api.nvim_win_is_valid(bw) then
-      term_state.win = bw
-      return bw
-    end
+  local bw = vim.fn.bufwinid(term_state.buf)
+  if bw and bw ~= -1 and vim.api.nvim_win_is_valid(bw)
+    and vim.api.nvim_win_get_buf(bw) == term_state.buf then
+    term_state.win = bw
+    return bw
   end
+  term_state.win = nil
   return nil
+end
+
+local function is_win_open()
+  return resolve_term_win() ~= nil
 end
 
 local function buf_content_sig(buf)
@@ -231,7 +240,7 @@ local function schedule_activity_idle(buf)
       return
     end
     set_busy(false)
-    if not is_win_open() and is_buf_valid() then
+    if not is_focused() and not is_win_open() and is_buf_valid() then
       local sig = buf_content_sig(term_state.buf)
       if sig ~= "" and sig ~= term_state.hidden_sig then
         term_state.unread_reply = true
@@ -335,8 +344,14 @@ local function setup_term_buf(buf)
   -- Explicitly preserve native terminal escapes so t-mode <C-n> never intercepts <C-\><C-n>.
   vim.keymap.set("t", "<C-\\><C-n>", "<C-\\><C-n>", o)
   vim.keymap.set("t", "<C-\\><C-o>", "<C-\\><C-o>", o)
-  vim.keymap.set("t", "<C-h>", "<C-\\><C-n><Cmd>lua require('inkstone.plugins.agent_term')._leave_to_left()<CR>", o)
-  vim.keymap.set("t", "<M-q>", "<C-\\><C-n><Cmd>lua require('inkstone.plugins.agent_term').hide()<CR>", o)
+  vim.keymap.set("t", "<C-h>", function()
+    vim.cmd.stopinsert()
+    M._leave_to_left()
+  end, o)
+  vim.keymap.set("t", "<M-q>", function()
+    vim.cmd.stopinsert()
+    M.hide()
+  end, o)
   -- `#100`: Bash-style <C-p>/<C-n> via native arrow keys so libvterm translates DECCKM/Kitty modes.
   vim.keymap.set("t", "<C-p>", "<Up>", o)
   vim.keymap.set("t", "<C-n>", "<Down>", o)
@@ -415,11 +430,35 @@ local function setup_term_buf(buf)
     end,
   })
 
-  vim.api.nvim_create_autocmd("WinEnter", {
+  local function on_dev_visible()
+    local cur_win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(cur_win) and vim.api.nvim_win_get_buf(cur_win) == buf then
+      term_state.win = cur_win
+    end
+    clear_unread_reply()
+    if term_state.follow ~= false and not term_state.in_term_mode then
+      snap_to_bottom()
+      -- Re-snap on next tick in case <C-o> jump-list restoration adjusts topline afterwards (#54).
+      vim.schedule(function()
+        if is_buf_valid() and buf == term_state.buf and term_state.follow ~= false
+          and is_win_open() and vim.api.nvim_get_current_buf() == buf then
+          snap_to_bottom()
+        end
+      end)
+    end
+  end
+
+  vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter", "BufWinEnter" }, {
     group = fgrp,
     buffer = buf,
+    callback = on_dev_visible,
+  })
+  vim.api.nvim_create_autocmd("FocusGained", {
+    group = fgrp,
     callback = function()
-      clear_unread_reply()
+      if is_focused() then
+        clear_unread_reply()
+      end
     end,
   })
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -497,6 +536,8 @@ end
 
 local function open_right_split(buf, enter)
   local prev_win = vim.api.nvim_get_current_win()
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  local pre_snap = (ok_ui and type(ui.snapshot_fixed_widths) == "function") and ui.snapshot_fixed_widths() or nil
   vim.cmd("botright vsplit")
   local win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(win, buf)
@@ -504,6 +545,9 @@ local function open_right_split(buf, enter)
   term_state.win = win
   if enter == false and vim.api.nvim_win_is_valid(prev_win) then
     vim.api.nvim_set_current_win(prev_win)
+  end
+  if ok_ui and type(ui.register_sidebar_win) == "function" then
+    ui.register_sidebar_win(win, pre_snap, drawer_width())
   end
   return win
 end
@@ -550,7 +594,12 @@ function M.hide()
   end
   local win = resolve_term_win()
   if win then
-    pcall(vim.api.nvim_win_close, win, true)
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.close_sidebar_win) == "function" then
+      ui.close_sidebar_win(win)
+    else
+      pcall(vim.api.nvim_win_close, win, true)
+    end
   end
   term_state.win = nil
 end
@@ -604,6 +653,9 @@ function M.open(opts)
     clear_unread_reply()
     local cur_win = resolve_term_win()
     if cur_win then
+      if term_state.follow ~= false then
+        snap_to_bottom()
+      end
       if enter then
         vim.api.nvim_set_current_win(cur_win)
         if #vim.api.nvim_list_uis() > 0 then
@@ -784,79 +836,6 @@ function M.send_feedback_item(entry)
   return M.send_text(table.concat(parts, "\n"))
 end
 
-local UUID_PAT = "(%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x)"
-
-function M._parse_conversations_output(output)
-  local items = {}
-  local seen = {}
-  for raw in tostring(output or ""):gmatch("[^\r\n]+") do
-    local line = vim.trim(raw)
-    local id = line:match(UUID_PAT)
-    if id and not seen[id] then
-      seen[id] = true
-      local label = vim.trim(line:gsub(id:gsub("%-", "%%-"), "", 1))
-      items[#items + 1] = {
-        id = id,
-        label = label ~= "" and label or id,
-        display = string.format("%s  %s", id:sub(1, 8), label ~= "" and label or id),
-      }
-    end
-  end
-  return items
-end
-
-function M.pick_session()
-  local ok_picker, picker = pcall(require, "inkstone.plugins.picker")
-  if not ok_picker then
-    return
-  end
-
-  local function show(found)
-    local items = {
-      { display = "[Continue] Resume latest conversation (-c)", mode = "continue", conv_id = nil },
-      { display = "[New] Start a fresh agy conversation", mode = "new", conv_id = nil },
-    }
-    for _, c in ipairs(found or {}) do
-      items[#items + 1] = {
-        display = "[Resume] " .. c.display,
-        mode = "resume",
-        conv_id = c.id,
-      }
-    end
-    picker.open({
-      title = "Inkstone Dev Sessions (agy)",
-      items = items,
-      on_choice = function(choice)
-        if not choice then
-          return
-        end
-        M.open({
-          mode = choice.mode,
-          conv_id = choice.conv_id,
-          force_restart = true,
-          enter = true,
-        })
-      end,
-    })
-  end
-
-  local raw_base = get_base_cmd()
-  if vim.fn.executable(raw_base[1]) == 0 or not is_agy_binary(raw_base[1]) then
-    show({})
-    return
-  end
-  vim.system(
-    platform.resolve_cmd({ raw_base[1], "conversations", "list", "--sort", "age", "--limit", "30" }),
-    { text = true },
-    function(res)
-      local parsed = (res.code == 0 and res.stdout) and M._parse_conversations_output(res.stdout) or {}
-      vim.schedule(function()
-        show(parsed)
-      end)
-    end
-  )
-end
-
 function M.statusline_hints(mode)
   local label = "InkstoneDev"
   if term_state.conv_id and term_state.conv_id ~= "" then
@@ -887,7 +866,10 @@ end
 function M.setup()
   -- Re-attach buffer keymaps and follow hooks when hot-reloading over a live drawer.
   if is_buf_valid() then
-    resolve_term_win()
+    local live_win = resolve_term_win()
+    if live_win and vim.api.nvim_win_get_width(live_win) < vim.o.columns then
+      vim.wo[live_win].winfixwidth = true
+    end
     setup_term_buf(term_state.buf)
   end
 
@@ -914,8 +896,6 @@ function M.setup()
     rest = vim.trim(rest or "")
     if sub == "new" then
       M.open({ mode = "new", force_restart = true })
-    elseif sub == "sessions" then
-      M.pick_session()
     elseif sub == "send" then
       if rest ~= "" then
         if args.range > 0 then
@@ -945,11 +925,11 @@ function M.setup()
       if #words <= 1 or (#words == 2 and arg_lead ~= "") then
         return vim.tbl_filter(function(s)
           return s:sub(1, #arg_lead) == arg_lead
-        end, { "new", "sessions", "send" })
+        end, { "new", "send" })
       end
       return {}
     end,
-    desc = "Embedded agy dev drawer (:InkstoneDev [new|sessions|send|<conv-id>])",
+    desc = "Embedded agy dev drawer (:InkstoneDev [new|send|<conv-id>])",
   })
 end
 
@@ -958,7 +938,13 @@ function M.is_busy()
 end
 
 function M.has_unread_reply()
-  return term_state.unread_reply == true and not is_win_open()
+  if is_focused() or is_win_open() then
+    if term_state.unread_reply then
+      term_state.unread_reply = false
+    end
+    return false
+  end
+  return term_state.unread_reply == true
 end
 
 function M.clear_unread_reply()

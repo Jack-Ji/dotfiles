@@ -302,7 +302,7 @@ end
 assert_ok(vim.fn.exists(":AI") == 2 and vim.fn.exists(":Ai") == 0, ":AI command registered and legacy :Ai removed")
 assert_ok(cmds_joined:find("weekly(默认)", 1, true) ~= nil and cmds_joined:find("status (默认)", 1, true) ~= nil,
   "commands cheat sheet marks default subcommands")
-for _, k in ipairs({ "<leader>as", "<leader>ac", "<leader>na", "<leader>nw", "<leader>ns", "<leader>sl", "<leader>gg" }) do
+for _, k in ipairs({ "<leader>as", "<leader>ac", "<leader>na", "<leader>nw", "<leader>nS", "<leader>sl", "<leader>gg" }) do
   assert_ok(cmds_joined:find(k, 1, true) ~= nil, "commands cheat sheet shows paired keymap " .. k)
 end
 
@@ -858,6 +858,238 @@ do
   assert_ok(b_top == 19 and b_cur == 24 and b_end == 24,
     string.format("ui.scroll_to_bottom anchors to EOF (top=%d cur=%d w$=%d) (#95 #F3)", b_top, b_cur, b_end))
   pcall(vim.api.nvim_win_close, bw, true)
+end
+
+-- #121: native blinking cursor in insert mode
+assert_ok(vim.o.guicursor:find("i%-ci%-ve:.*blinkon%d+") ~= nil,
+  "guicursor enables native blinking cursor in insert mode (#121)")
+
+-- #57: lock_float_keys blocks <C-p>/<C-S-p> in readonly & strict floats and picker guards modal wins
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  local picker_mod = require("inkstone.plugins.picker")
+  local fb, fw = ui_mod.float_win({ "readonly line" }, { width = 36, height = 4, title = "LockTest" })
+  assert_ok(ui_mod.is_modal_win(fw) and ui_mod.has_active_modal(), "ui exposes modal window helpers (#57)")
+  local cp_map, vs_map = {}, {}
+  vim.api.nvim_buf_call(fb, function()
+    cp_map = vim.fn.maparg("<C-p>", "n", false, true)
+    vs_map = vim.fn.maparg("<Space>", "v", false, true)
+  end)
+  assert_ok(cp_map.buffer == 1 and cp_map.rhs == "<Nop>",
+    "readonly float blocks <C-p> (#57)")
+  assert_ok(vs_map.buffer == 1 and vs_map.rhs == "<Nop>",
+    "readonly float blocks Visual <Space> (#57)")
+  -- Trigger global <C-p> mapping inside modal float: must NOT open picker
+  local keys = vim.api.nvim_replace_termcodes("<C-p>", true, false, true)
+  vim.api.nvim_feedkeys(keys, "mx", false)
+  assert_ok(picker_mod._active() == nil, "pressing <C-p> inside modal float does not open picker (#57)")
+  pcall(vim.api.nvim_win_close, fw, true)
+end
+
+-- #48: attach_readline supports undo via <C-/> and <C-_>
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  local rbuf = vim.api.nvim_create_buf(false, true)
+  vim.bo[rbuf].buftype = "nofile"
+  local rwin = vim.api.nvim_open_win(rbuf, true, { relative = "editor", width = 40, height = 2, row = 1, col = 1, border = "rounded" })
+  vim.api.nvim_buf_set_lines(rbuf, 0, -1, false, { "hello world" })
+  vim.api.nvim_win_set_cursor(rwin, { 1, 11 })
+  ui_mod.lock_float_keys(rbuf, { mode = "strict" })
+  ui_mod.attach_readline(rbuf)
+  local cw_map, cu_map = {}, {}
+  vim.api.nvim_buf_call(rbuf, function()
+    cw_map = vim.fn.maparg("<C-w>", "i", false, true)
+    cu_map = vim.fn.maparg("<C-_>", "i", false, true)
+  end)
+  assert_ok(type(cw_map.callback) == "function" and type(cu_map.callback) == "function",
+    "attach_readline registers <C-w> and <C-_> undo callbacks (#48)")
+  -- In headless Normal mode set_cursor clamps col to last char ('d', byte 10), so <C-w> kills 'worl'.
+  vim.api.nvim_win_set_cursor(rwin, { 1, 11 })
+  cw_map.callback()
+  local after_kill = vim.api.nvim_buf_get_lines(rbuf, 0, 1, false)[1]
+  cu_map.callback()
+  local after_undo = vim.api.nvim_buf_get_lines(rbuf, 0, 1, false)[1]
+  assert_ok(after_kill == "hello d" and after_undo == "hello world",
+    string.format("attach_readline <C-_> restores killed text (kill=%q undo=%q) (#48)", tostring(after_kill), tostring(after_undo)))
+  pcall(vim.api.nvim_win_close, rwin, true)
+  pcall(vim.api.nvim_buf_delete, rbuf, { force = true })
+end
+
+-- #58: keymaps/commands help window preserves per-tab cursor across <Tab>
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  ui_mod.show_keymaps_help()
+  local hw = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(hw, { 12, 0 })
+  local tab_k = vim.api.nvim_replace_termcodes("<Tab>", true, false, true)
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> commands
+  local cmd_line = vim.api.nvim_win_get_cursor(hw)[1]
+  vim.api.nvim_win_set_cursor(hw, { 7, 0 })
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> keymaps
+  local back_km = vim.api.nvim_win_get_cursor(hw)[1]
+  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> commands
+  local back_cmd = vim.api.nvim_win_get_cursor(hw)[1]
+  assert_ok(cmd_line == 1 and back_km == 12 and back_cmd == 7,
+    string.format("help <Tab> restores per-tab cursor (cmd=%d km=%d back_cmd=%d) (#58)", cmd_line, back_km, back_cmd))
+  pcall(vim.api.nvim_win_close, hw, true)
+end
+
+-- #60: Command Palette staged root/subcommand matching with per-segment fuzzy match
+do
+  local picker_mod = require("inkstone.plugins.picker")
+  local all_cmds = picker_mod._build_command_palette_items()
+  local roots = picker_mod._filter_command_palette(all_cmds, "")
+  local all_root_depth = #roots > 0
+  for _, it in ipairs(roots) do
+    if it.depth ~= 1 then all_root_depth = false break end
+  end
+  assert_ok(all_root_depth, "Command Palette shows top-level commands (depth=1) without spaces (#60)")
+  local ai_no_sp = picker_mod._filter_command_palette(all_cmds, "ai")
+  assert_ok(#ai_no_sp == 1 and ai_no_sp[1].exec == "AI",
+    "Command Palette 'ai' prioritizes bare :AI root command (#60)")
+  local ai_sp = picker_mod._filter_command_palette(all_cmds, "ai ")
+  local has_chat, has_ctx = false, false
+  for _, it in ipairs(ai_sp) do
+    if it.exec == "AI chat" then has_chat = true end
+    if it.exec == "AI context" then has_ctx = true end
+  end
+  assert_ok(has_chat and not has_ctx,
+    "Command Palette 'ai ' expands subcommands and excludes removed :AI context (#60/#52)")
+  local osys = picker_mod._filter_command_palette(all_cmds, "o sy s")
+  local found_status = false
+  for _, it in ipairs(osys) do
+    if it.exec == "Org sync status" then found_status = true break end
+  end
+  assert_ok(found_status, "Command Palette 'o sy s' matches 'Org sync status' per-segment (#60)")
+end
+
+-- #121 #F1: guicursor blinkwait300-blinkoff450-blinkon450 persists across :InkstoneReload
+assert_ok(vim.o.guicursor:find("blinkwait300%-blinkoff450%-blinkon450", 1, false) ~= nil,
+  "guicursor uses visible blinkwait300-blinkoff450-blinkon450 (#121 #F1)")
+
+-- #63: static <Space>ad/<Space>nr + dynamic case-flip leader hint
+do
+  local km = require("inkstone.core.keymaps")
+  local h_ad = km._leader_hint("<Space>ad") or ""
+  local h_nr = km._leader_hint("<Space>nr") or ""
+  local h_flip = km._leader_hint("<Space>aS") or ""
+  assert_ok(h_ad:find("<leader>aD", 1, true) ~= nil
+    and h_nr:find("<leader>nw", 1, true) ~= nil
+    and h_flip:find("<leader>as", 1, true) ~= nil,
+    string.format("keymaps._leader_hint covers ad/nr and dynamic case flip (ad=%q nr=%q flip=%q) (#63)", h_ad, h_nr, h_flip))
+end
+
+-- #48 #F1 & #61: vim.ui.input multiline (<M-CR>) and on_cancel(draft)
+do
+  local cancelled_draft = nil
+  local submitted_val = nil
+  vim.ui.input({
+    prompt = "MultiTest: ",
+    default = "line1",
+    multiline = true,
+    on_cancel = function(d) cancelled_draft = d end,
+  }, function(v) submitted_val = v end)
+  local mb = vim.api.nvim_get_current_buf()
+  local mw = vim.api.nvim_get_current_win()
+  local mcr = {}
+  vim.api.nvim_buf_call(mb, function()
+    mcr = vim.fn.maparg("<M-CR>", "i", false, true)
+  end)
+  assert_ok(type(mcr.callback) == "function", "multiline vim.ui.input binds <M-CR> (#48 #F1)")
+  -- In headless Normal mode set_cursor clamps col to last char ('1', byte 4), splitting 'line1' -> 'line' / '1'.
+  vim.api.nvim_win_set_cursor(mw, { 1, 5 })
+  mcr.callback()
+  vim.api.nvim_buf_set_lines(mb, 1, 2, false, { "line2" })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "mx", false)
+  vim.wait(40, function() return cancelled_draft ~= nil end, 10)
+  assert_ok(cancelled_draft == "line\nline2" and submitted_val == nil,
+    string.format("multiline vim.ui.input cancels with draft (draft=%q val=%s) (#61/#48 #F1)", tostring(cancelled_draft), tostring(submitted_val)))
+end
+
+-- #48 #F2: multiline vim.ui.input <BS> and <Del> join adjacent lines
+do
+  local bs_draft = nil
+  vim.ui.input({
+    prompt = "JoinTest: ",
+    default = "alpha",
+    multiline = true,
+    on_cancel = function(d) bs_draft = d end,
+  }, function() end)
+  local jb = vim.api.nvim_get_current_buf()
+  local jw = vim.api.nvim_get_current_win()
+  vim.api.nvim_buf_set_lines(jb, 0, -1, false, { "alpha", "beta" })
+  local bs_map = {}
+  vim.api.nvim_buf_call(jb, function()
+    bs_map = vim.fn.maparg("<BS>", "i", false, true)
+  end)
+  vim.api.nvim_win_set_cursor(jw, { 2, 0 })
+  bs_map.callback()
+  local after_bs = vim.api.nvim_buf_get_lines(jb, 0, -1, false)
+  assert_ok(#after_bs == 1 and after_bs[1] == "alphabeta" and vim.api.nvim_win_get_cursor(jw)[1] == 1,
+    string.format("multiline <BS> at col 0 joins line 2 onto line 1 (got %s) (#48 #F2)", vim.inspect(after_bs)))
+  vim.api.nvim_buf_set_lines(jb, 0, -1, false, { "foo", "bar" })
+  vim.api.nvim_win_set_cursor(jw, { 1, 0 })
+  vim.api.nvim_feedkeys("a" .. vim.api.nvim_replace_termcodes("<Del><Esc>", true, false, true), "mx", false)
+  vim.wait(40, function() return bs_draft ~= nil end, 10)
+  assert_ok(bs_draft == "foobar",
+    string.format("multiline <Del> at EOL joins next line (got %q) (#48 #F2)", tostring(bs_draft)))
+end
+
+-- #48 #F3: <C-k> deletes empty lines in multiline vim.ui.input
+do
+  local ck_draft = nil
+  vim.ui.input({
+    prompt = "CKTest: ",
+    default = "alpha",
+    multiline = true,
+    on_cancel = function(d) ck_draft = d end,
+  }, function() end)
+  local cb = vim.api.nvim_get_current_buf()
+  local cw = vim.api.nvim_get_current_win()
+  local ck_map = {}
+  vim.api.nvim_buf_call(cb, function()
+    ck_map = vim.fn.maparg("<C-k>", "i", false, true)
+  end)
+  vim.api.nvim_buf_set_lines(cb, 0, -1, false, { "alpha", "", "beta" })
+  vim.api.nvim_win_set_cursor(cw, { 2, 0 })
+  ck_map.callback()
+  local after_mid = vim.api.nvim_buf_get_lines(cb, 0, -1, false)
+  assert_ok(#after_mid == 2 and after_mid[1] == "alpha" and after_mid[2] == "beta",
+    string.format("<C-k> deletes empty middle line (got %s) (#48 #F3)", vim.inspect(after_mid)))
+  vim.api.nvim_buf_set_lines(cb, 0, -1, false, { "alpha", "" })
+  vim.api.nvim_win_set_cursor(cw, { 2, 0 })
+  ck_map.callback()
+  local after_tail = vim.api.nvim_buf_get_lines(cb, 0, -1, false)
+  assert_ok(#after_tail == 1 and after_tail[1] == "alpha",
+    string.format("<C-k> deletes trailing empty last line (got %s) (#48 #F3)", vim.inspect(after_tail)))
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "mx", false)
+  vim.wait(40, function() return ck_draft ~= nil end, 10)
+end
+
+-- #130: unmapped <M-n> never closes float_win or ui.confirm dialogs
+do
+  local ui_mod = require("inkstone.plugins.ui")
+  vim.v.errmsg = ""
+  local fb, fw = ui_mod.float_win({ "row 1", "row 2" }, { title = "AltNFloatTest" })
+  local mn_n = vim.api.nvim_buf_call(fb, function()
+    return vim.fn.maparg("<M-n>", "n", false, true)
+  end)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<M-n>", true, false, true), "mx", false)
+  local float_alive = vim.api.nvim_win_is_valid(fw)
+  assert_ok(mn_n and mn_n.buffer == 1 and float_alive and vim.v.errmsg == "",
+    string.format("<M-n> blocked on float_win without closing or E486 (alive=%s err=%q) (#130)", tostring(float_alive), vim.v.errmsg))
+  if float_alive then pcall(vim.api.nvim_win_close, fw, true) end
+
+  local cstate = ui_mod.confirm("Alt-n confirm test?", { silent_cancel = true })
+  local mn_c = vim.api.nvim_buf_call(cstate.buf, function()
+    return vim.fn.maparg("<M-n>", "n", false, true)
+  end)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<M-n>", true, false, true), "mx", false)
+  local c_alive = vim.api.nvim_win_is_valid(cstate.win)
+  assert_ok(mn_c and mn_c.buffer == 1 and c_alive,
+    string.format("<M-n> blocked on ui.confirm without closing (alive=%s) (#130)", tostring(c_alive)))
+  if c_alive then pcall(vim.api.nvim_win_close, cstate.win, true) end
+  vim.wait(30, function() return false end)
 end
 
 -- Check vim.v.errmsg

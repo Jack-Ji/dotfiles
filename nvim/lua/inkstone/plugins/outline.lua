@@ -3,7 +3,8 @@ local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstoneOutline")
 
-local state = {
+-- Persist live handle and cache across :InkstoneReload.
+_G._inkstone_outline_state = _G._inkstone_outline_state or {
   buf = nil,
   win = nil,
   src_buf = nil,
@@ -14,6 +15,12 @@ local state = {
   width = 34,
   cursor_timer = nil,
 }
+local state = _G._inkstone_outline_state
+if state.cursor_timer then
+  pcall(state.cursor_timer.stop, state.cursor_timer)
+  pcall(state.cursor_timer.close, state.cursor_timer)
+  state.cursor_timer = nil
+end
 
 local kind_abbrev = {
   File = "File",
@@ -271,7 +278,12 @@ end
 
 function M.close()
   if state.win and vim.api.nvim_win_is_valid(state.win) then
-    vim.api.nvim_win_close(state.win, true)
+    local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+    if ok_ui and type(ui.close_sidebar_win) == "function" then
+      ui.close_sidebar_win(state.win)
+    else
+      pcall(vim.api.nvim_win_close, state.win, true)
+    end
   end
   state.win = nil
 end
@@ -308,6 +320,8 @@ function M.open(opts)
     end
   end
 
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  local pre_snap = (ok_ui and type(ui.snapshot_fixed_widths) == "function") and ui.snapshot_fixed_widths() or nil
   vim.cmd("botright vertical " .. state.width .. "split")
   state.win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(state.win, state.buf)
@@ -323,6 +337,9 @@ function M.open(opts)
   if not focus and vim.api.nvim_win_is_valid(prev_win) then
     vim.api.nvim_set_current_win(prev_win)
   end
+  if ok_ui and type(ui.register_sidebar_win) == "function" then
+    ui.register_sidebar_win(state.win, pre_snap, state.width)
+  end
 end
 
 function M.toggle()
@@ -334,6 +351,15 @@ function M.toggle()
 end
 
 function M.setup()
+  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+    setup_keymaps(state.buf)
+    if not M.is_open() then
+      local bw = vim.fn.bufwinid(state.buf)
+      if bw and bw ~= -1 and vim.api.nvim_win_is_valid(bw) then
+        state.win = bw
+      end
+    end
+  end
   local group = vim.api.nvim_create_augroup("InkstoneOutline", { clear = true })
   vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost" }, {
     group = group,
