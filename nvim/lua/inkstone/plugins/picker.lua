@@ -120,27 +120,47 @@ local function open_target(item, split_cmd)
 end
 
 local function read_preview(item)
+  local lnum = type(item) == "table" and tonumber(item.lnum) or nil
   if type(item) == "table" then
     if item.preview_lines then
-      return item.preview_lines, item.lnum, item.preview_ft
+      return item.preview_lines, lnum, item.preview_ft
     end
     if item.bufnr and vim.api.nvim_buf_is_valid(item.bufnr) then
       local total = vim.api.nvim_buf_line_count(item.bufnr)
+      if lnum and total > 5000 and lnum > 4800 then
+        local start_l = math.max(1, lnum - 200)
+        local end_l = math.min(total, start_l + 400)
+        local lines = vim.api.nvim_buf_get_lines(item.bufnr, start_l - 1, end_l, false)
+        return lines, lnum - start_l + 1, vim.bo[item.bufnr].filetype
+      end
       local end_l = math.min(total, 5000)
       local lines = vim.api.nvim_buf_get_lines(item.bufnr, 0, end_l, false)
-      return lines, item.lnum, vim.bo[item.bufnr].filetype
+      return lines, lnum, vim.bo[item.bufnr].filetype
     end
   end
   local path = type(item) == "string" and item or (item and item.path)
   if not path or path == "" or vim.fn.filereadable(path) == 0 then
     return { "(no preview)" }, nil, nil
   end
+  local ft = vim.filetype.match({ filename = path }) or nil
+  if lnum and lnum > 350 then
+    local ok, all = pcall(vim.fn.readfile, path, "", lnum + 200)
+    if not ok or type(all) ~= "table" then
+      return { "(unreadable file)" }, nil, nil
+    end
+    local start_l = math.max(1, lnum - 200)
+    local end_l = math.min(#all, lnum + 200)
+    local slice = {}
+    for i = start_l, end_l do
+      slice[#slice + 1] = all[i]
+    end
+    local disp_lnum = (lnum >= start_l and lnum <= end_l) and (lnum - start_l + 1) or nil
+    return slice, disp_lnum, ft
+  end
   local ok, lines = pcall(vim.fn.readfile, path, "", 400)
   if not ok or type(lines) ~= "table" then
     return { "(unreadable file)" }, nil, nil
   end
-  local ft = vim.filetype.match({ filename = path }) or nil
-  local lnum = type(item) == "table" and item.lnum or nil
   return lines, lnum, ft
 end
 
@@ -1265,15 +1285,18 @@ function M.lsp_workspace_symbols()
     vim.notify("No attached LSP supports workspace/symbol.", vim.log.levels.INFO)
     return
   end
+  local query_seq = 0
   M.open({
     title = "Workspace Symbols",
     items = {},
     dynamic_query = function(s, query)
+      query_seq = query_seq + 1
+      local my_seq = query_seq
       s.loading = true
       render_results(s)
       vim.lsp.buf_request(bufnr, "workspace/symbol", { query = query }, function(err, result)
         vim.schedule(function()
-          if active ~= s then return end
+          if active ~= s or my_seq ~= query_seq then return end
           s.loading = false
           local items = (not err and result) and flatten_symbols(result, bufnr) or {}
           s.items = items
@@ -1934,5 +1957,7 @@ function M.setup()
   map("n", "<leader>fh", guarded(M.help), { desc = "Picker: help tags" })
   map("n", "<leader>fp", guarded(M.resume), { desc = "Picker: resume last picker" })
 end
+
+M._read_preview = read_preview
 
 return M

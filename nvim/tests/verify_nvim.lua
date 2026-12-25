@@ -1092,6 +1092,60 @@ do
   vim.wait(30, function() return false end)
 end
 
+-- Picker windowed preview for large files, workspace-symbol request sequencing, and README command hygiene
+;(function()
+  local big_f = tmp_test_dir .. "/big_preview.lua"
+  local big_lines = {}
+  for i = 1, 1000 do
+    big_lines[i] = string.format("local line_%d = %d", i, i)
+  end
+  vim.fn.writefile(big_lines, big_f)
+  local prev_lines, prev_lnum = picker._read_preview({ path = big_f, lnum = 820 })
+  assert_ok(prev_lnum ~= nil and prev_lines[prev_lnum] == "local line_820 = 820",
+    "picker._read_preview windows large unloaded file around target line 820 (got idx=" .. tostring(prev_lnum) .. " line=" .. tostring(prev_lnum and prev_lines[prev_lnum]) .. ")")
+
+  -- Out-of-order LSP workspace/symbol responses: stale query 1 must NOT overwrite newer query 2
+  local orig_get_clients = vim.lsp.get_clients
+  local orig_buf_request = vim.lsp.buf_request
+  local captured_cbs = {}
+  vim.lsp.get_clients = function(opts)
+    if opts and opts.method == "workspace/symbol" then
+      return { { id = 1, name = "mock_lsp", attached_buffers = {} } }
+    end
+    return orig_get_clients(opts)
+  end
+  vim.lsp.buf_request = function(_, _, params, cb)
+    captured_cbs[params.query] = cb
+    return 1
+  end
+  picker.lsp_workspace_symbols()
+  local ps = picker._active()
+  assert_ok(ps ~= nil and type(ps.spec.dynamic_query) == "function", "workspace symbols picker opened with dynamic_query")
+  if ps then
+    ps.spec.dynamic_query(ps, "old_q")
+    ps.spec.dynamic_query(ps, "new_q")
+    captured_cbs["new_q"](nil, { { name = "NewSymbol", kind = 12, location = { uri = vim.uri_from_fname(big_f), range = { start = { line = 10, character = 0 } } } } })
+    vim.wait(100, function()
+      return ps.items and #ps.items == 1 and ps.items[1].display and ps.items[1].display:find("NewSymbol", 1, true) ~= nil
+    end, 10)
+    captured_cbs["old_q"](nil, { { name = "StaleSymbol", kind = 12, location = { uri = vim.uri_from_fname(big_f), range = { start = { line = 20, character = 0 } } } } })
+    vim.wait(80, function() return false end)
+    assert_ok(ps.items and #ps.items == 1 and ps.items[1].display and ps.items[1].display:find("NewSymbol", 1, true) ~= nil,
+      "workspace symbols picker ignores out-of-order stale LSP response")
+    picker.close()
+  end
+  vim.lsp.get_clients = orig_get_clients
+  vim.lsp.buf_request = orig_buf_request
+
+  -- README must not advertise removed commands
+  local readme_lines = vim.fn.readfile("/home/jack/dev/dotfiles/nvim/README.md")
+  local readme_txt = table.concat(readme_lines, "\n")
+  assert_ok(readme_txt:find(":AiReview", 1, true) == nil
+    and readme_txt:find(":OrgSync", 1, true) == nil
+    and readme_txt:find(":LspInfo", 1, true) == nil,
+    "README.md contains no stale :AiReview/:OrgSync/:LspInfo commands")
+end)()
+
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")
 

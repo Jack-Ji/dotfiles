@@ -2160,6 +2160,70 @@ end)()
   vim.g.inkstone_ai_usage_cmd = prev_usage_cmd
 end)()
 
+-- 11. ACP hardening: session-root read boundary, stop() drains queued prompts, and RPC request timeout
+;(function()
+  local sess_root = vim.fn.tempname() .. "_acp_root"
+  local other_root = vim.fn.tempname() .. "_acp_other"
+  vim.fn.mkdir(sess_root, "p", 0x1ed)
+  vim.fn.mkdir(other_root, "p", 0x1ed)
+  local inside_f = sess_root .. "/inside.txt"
+  local outside_f = other_root .. "/secret.txt"
+  vim.fn.writefile({ "hello inside" }, inside_f)
+  vim.fn.writefile({ "secret outside" }, outside_f)
+
+  acp._set_session_cwd_for_test("test-root-sid", sess_root)
+  local ok_in, err_in = acp._read_file_for_agent({ sessionId = "test-root-sid", path = inside_f })
+  local ok_out, err_out = acp._read_file_for_agent({ sessionId = "test-root-sid", path = outside_f })
+  local ok_unk, err_unk = acp._read_file_for_agent({ sessionId = "unknown-sid", path = inside_f })
+  check(err_in == nil and ok_in and ok_in.content == "hello inside",
+    "11: fs/read_text_file allows file inside session root")
+  check(ok_out == nil and tostring(err_out):find("outside session root", 1, true) ~= nil,
+    "11: fs/read_text_file blocks file outside session root (got " .. tostring(err_out) .. ")")
+  check(ok_unk == nil and tostring(err_unk):find("unknown session", 1, true) ~= nil,
+    "11: fs/read_text_file rejects unknown session id (got " .. tostring(err_unk) .. ")")
+  acp._set_session_cwd_for_test("test-root-sid", nil)
+  vim.fn.delete(sess_root, "rf")
+  vim.fn.delete(other_root, "rf")
+
+  -- stop() must drain queued pending_prompts callbacks instead of dropping them silently
+  local prev_to = vim.g.inkstone_acp_request_timeout_ms
+  vim.g.inkstone_acp_request_timeout_ms = 5000
+  local sid_q = nil
+  acp.new_session(tmp_repo, function(err, s)
+    if not err then sid_q = s end
+  end)
+  vim.wait(3000, function() return sid_q ~= nil end, 20)
+  check(sid_q ~= nil, "11: created session for queued prompt stop() test")
+  if sid_q then
+    local p1_err, p2_err = "pending", "pending"
+    acp.prompt(sid_q, "inline code reviewer\nSLOW_SPINNER_TEST", {
+      on_done = function(e) p1_err = e end,
+    })
+    acp.prompt(sid_q, "inline code reviewer\nQUEUED_SECOND", {
+      on_done = function(e) p2_err = e end,
+    })
+    acp.stop({ force = true })
+    vim.wait(500, function() return p1_err ~= "pending" and p2_err ~= "pending" end, 10)
+    check(type(p1_err) == "table" and type(p2_err) == "table"
+      and tostring(p2_err.message or ""):find("stopped", 1, true) ~= nil
+      and not acp.is_busy(),
+      "11: acp.stop() drains queued prompt callbacks with error and clears busy state")
+  end
+
+  -- RPC timeout fires -32001 when backend never responds
+  vim.g.inkstone_acp_request_timeout_ms = 80
+  local ready_err = "waiting"
+  acp.ensure_ready(function(e) ready_err = e end)
+  vim.wait(3000, function() return ready_err ~= "waiting" end, 20)
+  -- Temporarily replace stdin send to simulate a silent unresponsive backend
+  local to_err = "waiting"
+  acp.request("inkstone/test_never_replies", {}, function(e) to_err = e end)
+  local timed_out = vim.wait(1000, function() return to_err ~= "waiting" end, 20)
+  check(timed_out and type(to_err) == "table" and to_err.code == -32001,
+    "11: RPC request times out with -32001 when agent does not respond (got " .. vim.inspect(to_err) .. ")")
+  vim.g.inkstone_acp_request_timeout_ms = prev_to
+end)()
+
 -- :AI! clear clears all findings AND dismissed fingerprints
 vim.cmd("AI! clear")
 check(#ai._review_findings() == 0 and astore.dismissed_count(tmp_repo) == 0,

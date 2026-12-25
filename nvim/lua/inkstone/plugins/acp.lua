@@ -11,13 +11,14 @@ local last_error = nil
 local stdout_buf = ""
 local stderr_tail = {}
 local next_id = 0
-local pending = {} -- id -> cb(err, result)
+local pending = {} -- id -> { cb = fn, timer = uv_timer|nil, method = str }
 local ready_queue = {} -- list of cb(err)
 local active_turns = {} -- session_id -> { token = int, on_chunk = fn, text = {}, cancelled = bool }
 local next_turn_token = 0
 local cancelling_sessions = {} -- session_id -> bool
 local pending_prompts = {} -- session_id -> { { text = str, opts = tbl }, ... }
 local session_read_policy = {} -- session_id -> boolean (allow read/search tools only)
+local session_cwds = {} -- session_id -> normalized session root dir
 local exit_watchers = {}
 local busy_watchers = {}
 local last_busy = false
@@ -345,12 +346,87 @@ local function handle_update(params)
   end
 end
 
+local function stop_req_timer(t)
+  if t then
+    pcall(function()
+      if not t:is_closing() then
+        t:stop()
+        t:close()
+      end
+    end)
+  end
+end
+
+local function default_timeout_ms(method)
+  if method == "session/prompt" then
+    return tonumber(vim.g.inkstone_acp_prompt_timeout_ms) or 180000
+  end
+  return tonumber(vim.g.inkstone_acp_request_timeout_ms) or 30000
+end
+
+local function resolve_canonical_path(p)
+  if type(p) ~= "string" or p == "" or p:find("\0", 1, true) then
+    return nil
+  end
+  local abs = vim.fn.fnamemodify(p, ":p")
+  local real = vim.uv.fs_realpath(abs)
+  if real and real ~= "" then
+    return platform.normalize(real)
+  end
+  local parent = vim.fn.fnamemodify(abs, ":h")
+  local base = vim.fn.fnamemodify(abs, ":t")
+  local real_parent = (parent and parent ~= "") and vim.uv.fs_realpath(parent) or nil
+  if real_parent and real_parent ~= "" and base ~= "" then
+    return platform.normalize(platform.join(real_parent, base))
+  end
+  return platform.normalize(abs)
+end
+
+local function is_path_within_root(target_path, root_dir)
+  local rt = resolve_canonical_path(target_path)
+  local rr = resolve_canonical_path(root_dir)
+  if not rt or not rr then
+    return false
+  end
+  if platform.path_key(rt) == platform.path_key(rr) then
+    return true
+  end
+  return platform.relative_to(rt, rr) ~= nil
+end
+
 local function read_file_for_agent(params)
   local path = params and params.path
-  if type(path) ~= "string" or path == "" then
-    return nil, "missing path"
+  if type(path) ~= "string" or path == "" or path:find("\0", 1, true) then
+    return nil, "missing or invalid path"
   end
-  local target_key = platform.path_key(path)
+  if vim.fn.isdirectory(path) == 1 then
+    return nil, "path is a directory: " .. path
+  end
+  local sid = type(params) == "table" and (params.sessionId or params.session_id) or nil
+  if sid ~= nil and sid ~= "" then
+    local root = session_cwds[sid]
+    if not root then
+      return nil, "unknown session for fs/read_text_file"
+    end
+    if not is_path_within_root(path, root) then
+      return nil, "path outside session root: " .. path
+    end
+  else
+    if next(session_cwds) == nil then
+      return nil, "no active session for fs/read_text_file"
+    end
+    local allowed = false
+    for _, root in pairs(session_cwds) do
+      if is_path_within_root(path, root) then
+        allowed = true
+        break
+      end
+    end
+    if not allowed then
+      return nil, "path outside session root: " .. path
+    end
+  end
+  local target_key = platform.path_key(resolve_canonical_path(path) or path)
   local lines = nil
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(bufnr) then
@@ -470,10 +546,13 @@ local function handle_message(msg)
   end
   -- Response to our outgoing request
   if msg.id ~= nil and (msg.result ~= nil or msg.error ~= nil) then
-    local cb = pending[msg.id]
+    local entry = pending[msg.id]
     pending[msg.id] = nil
-    if cb then
-      cb(msg.error, msg.result)
+    if entry then
+      stop_req_timer(entry.timer)
+      if entry.cb then
+        entry.cb(msg.error, msg.result)
+      end
     end
     notify_busy()
     return
@@ -487,19 +566,22 @@ end
 local function fail_all_pending(err_msg)
   local err = { code = -32000, message = err_msg }
   local p = pending
-  pending = {}
-  for _, cb in pairs(p) do
-    pcall(cb, err, nil)
-  end
   local q = ready_queue
-  ready_queue = {}
-  for _, cb in ipairs(q) do
-    pcall(cb, err)
-  end
   local pq = pending_prompts
+  pending = {}
+  ready_queue = {}
   pending_prompts = {}
   cancelling_sessions = {}
   active_turns = {}
+  for _, entry in pairs(p) do
+    stop_req_timer(entry.timer)
+    if entry.cb then
+      pcall(entry.cb, err, nil)
+    end
+  end
+  for _, cb in ipairs(q) do
+    pcall(cb, err)
+  end
   for _, list in pairs(pq) do
     for _, item in ipairs(list) do
       if item.opts and item.opts.on_done then
@@ -582,6 +664,7 @@ local function start_process()
       agent_capabilities = nil
       session_models = {}
       session_read_policy = {}
+      session_cwds = {}
       reset_usage()
       if state ~= "stopped" then
         state = "stopped"
@@ -630,8 +713,26 @@ function M.request(method, params, cb)
   end
   next_id = next_id + 1
   local id = next_id
+  local timer = nil
   if cb then
-    pending[id] = cb
+    local timeout_ms = default_timeout_ms(method)
+    if timeout_ms and timeout_ms > 0 then
+      timer = vim.uv.new_timer()
+      if timer then
+        timer:start(timeout_ms, 0, vim.schedule_wrap(function()
+          local entry = pending[id]
+          if not entry then
+            stop_req_timer(timer)
+            return
+          end
+          pending[id] = nil
+          stop_req_timer(entry.timer)
+          pcall(entry.cb, { code = -32001, message = "ACP request timed out: " .. tostring(method) }, nil)
+          notify_busy()
+        end))
+      end
+    end
+    pending[id] = { cb = cb, timer = timer, method = method }
   end
   local ok, err = send_raw({
     jsonrpc = "2.0",
@@ -640,6 +741,7 @@ function M.request(method, params, cb)
     params = params or vim.empty_dict(),
   })
   if not ok then
+    stop_req_timer(timer)
     pending[id] = nil
     notify_busy()
     if cb then
@@ -687,8 +789,16 @@ function M.ensure_ready(cb)
     },
   }, function(ierr, res)
     if ierr then
+      local bad_id = job_id
+      job_id = nil
+      if bad_id and bad_id > 0 then
+        stopping_intentionally = true
+        pcall(vim.fn.chanclose, bad_id, "stdin")
+        pcall(vim.fn.jobstop, bad_id)
+      end
       state = "error"
       last_error = ierr.message or vim.inspect(ierr)
+      notify_busy()
       flush_ready(ierr)
       return
     end
@@ -734,6 +844,7 @@ function M.resume_session(session_id, cwd, cb)
         return
       end
       update_models_from_session(res, session_id)
+      session_cwds[session_id] = platform.normalize(cwd)
       cb(nil, session_id, res)
     end)
   end)
@@ -774,6 +885,7 @@ function M.load_session(session_id, cwd, opts)
         return
       end
       update_models_from_session(res, session_id)
+      session_cwds[session_id] = platform.normalize(cwd)
       on_done(nil, res)
     end)
   end)
@@ -837,6 +949,7 @@ function M.fork_session(session_id, cwd, cb)
         return
       end
       update_models_from_session(res, sid)
+      session_cwds[sid] = platform.normalize(cwd)
       if current_model_id and not session_models[sid] then
         session_models[sid] = current_model_id
       end
@@ -852,6 +965,7 @@ function M.close_session(session_id, cb)
   end
   session_models[session_id] = nil
   session_read_policy[session_id] = nil
+  session_cwds[session_id] = nil
   if state ~= "ready" or not job_id or job_id <= 0 then
     if cb then cb(nil) end
     return
@@ -882,6 +996,7 @@ function M.new_session(cwd, cb)
         return
       end
       update_models_from_session(res, sid)
+      session_cwds[sid] = platform.normalize(cwd)
       if current_model_id and not session_models[sid] then
         session_models[sid] = current_model_id
       end
@@ -966,7 +1081,14 @@ local function dispatch_prompt(session_id, text, opts)
   active_turns[session_id] = turn
   cancelling_sessions[session_id] = nil
   notify_busy()
-  return M.request("session/prompt", {
+  M._read_file_for_agent = read_file_for_agent
+M._set_session_cwd_for_test = function(sid, cwd)
+  if sid then
+    session_cwds[sid] = cwd and platform.normalize(cwd) or nil
+  end
+end
+
+return M.request("session/prompt", {
     sessionId = session_id,
     prompt = {
       { type = "text", text = text },
@@ -1059,9 +1181,7 @@ function M.stop(opts)
   agent_capabilities = nil
   session_models = {}
   session_read_policy = {}
-  cancelling_sessions = {}
-  pending_prompts = {}
-  active_turns = {}
+  session_cwds = {}
   reset_usage()
   if id and id > 0 then
     pcall(vim.fn.chanclose, id, "stdin")
@@ -1105,5 +1225,12 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
     M.stop({ force = true })
   end,
 })
+
+M._read_file_for_agent = read_file_for_agent
+M._set_session_cwd_for_test = function(sid, cwd)
+  if sid then
+    session_cwds[sid] = cwd and platform.normalize(cwd) or nil
+  end
+end
 
 return M

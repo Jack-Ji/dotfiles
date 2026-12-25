@@ -16,7 +16,7 @@
 - **集成效率面板**：模糊查找（`Picker`）、Git 状态文件树（`Explorer`）、符号大纲（`Outline`）、行内 Diff 与会话管理。
 - **标准 ACP AI 助手**（默认 `agy acp --stdio`，后端解耦）：
   - 上下文引擎：语义块扩展、轻量 Repo Map、项目规则自动注入、显式 `@` 引用与 Context Tray。
-  - 多层次审查：单文件实时分析（L1）、只读工具深度审查（`:AiReview` / `:AiReviewDiff`）与语义块重构。
+  - 多层次审查：单文件实时分析（L1）、只读工具深度审查（`:AI review` / `:AI diff`）与语义块重构。
   - 多会话持久对话：独立草稿/模型、多选 `@file`、在线恢复与本地快照双保险。
   - 跨文件建议弹窗：支持 Diff 预览、`Y/y` 应用、`U/u` 回退、`D/d` 忽略与范围切换（`S`）。
   - 分析结果持久化：单文件建议、回退快照、L2 审查进度与忽略指纹跨重启保留。
@@ -28,7 +28,7 @@
   - 任务与进度：`TODO/DOING/WAIT/DONE/CANCEL`、优先级、标签、`@due/@sched` 与 `[x/y]` 自动计数。
   - 写作增强：大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
   - 跟进与总结：多色 Agenda 仪表盘、带 `file:line` 溯源 Capture、每日日志、归档、计时与 AI 周报/拆解。
-  - 远程同步：异步 Git 私有仓库双向同步（`:OrgSync` / `:OrgSyncInit` / `:OrgSyncStatus`）。
+  - 远程同步：异步 Git 私有仓库双向同步（`:Org sync` / `:Org init` / `:Org status`）。
 - **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256 / 16 / 8 色终端。
 
 ## 快速安装
@@ -128,7 +128,7 @@
 
 ## 支持语言
 
-- **主力 LSP**（`PATH` 中存在自动挂载，`:LspInfo` 查看）：
+- **主力 LSP**（`PATH` 中存在自动挂载，`:Lsp info` 查看）：
   Go（`gopls`）、Templ（`templ`）、Rust（`rust-analyzer`）、C/C++/ObjC（`clangd`）、
   PHP（`phpactor`）、Zig/Zon（`zls`）、Odin（`ols`）、Dart（`dart`）、Goose（`goose`）。
 - **可选扩展 LSP**：

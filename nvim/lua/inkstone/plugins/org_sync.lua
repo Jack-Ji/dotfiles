@@ -35,6 +35,13 @@ local function has_git_dir(org_dir)
   return org_dir and org_dir ~= "" and vim.fn.isdirectory(platform.join(org_dir, ".git")) == 1
 end
 
+local function is_nothing_to_commit(res)
+  local combined = (tostring(res and res.stdout or "") .. "\n" .. tostring(res and res.stderr or "")):lower()
+  return combined:find("nothing to commit", 1, true) ~= nil
+    or combined:find("nothing added to commit", 1, true) ~= nil
+    or combined:find("no changes added to commit", 1, true) ~= nil
+end
+
 local function run_git(dir, args, cb)
   if vim.fn.executable("git") == 0 then
     vim.schedule(function()
@@ -50,6 +57,33 @@ local function run_git(dir, args, cb)
     vim.schedule(function()
       cb(res)
     end)
+  end)
+end
+
+local function check_unresolved_conflicts(org_dir, cb)
+  local git_dir = platform.join(org_dir, ".git")
+  local in_progress = vim.fn.isdirectory(platform.join(git_dir, "rebase-merge")) == 1
+    or vim.fn.isdirectory(platform.join(git_dir, "rebase-apply")) == 1
+    or vim.fn.filereadable(platform.join(git_dir, "MERGE_HEAD")) == 1
+    or vim.fn.filereadable(platform.join(git_dir, "CHERRY_PICK_HEAD")) == 1
+  run_git(org_dir, { "ls-files", "-u" }, function(ures)
+    local files, seen = {}, {}
+    if ures.code == 0 and ures.stdout then
+      for line in ures.stdout:gmatch("[^\r\n]+") do
+        local f = line:match("\t(.+)$")
+        if f and f ~= "" and not seen[f] then
+          seen[f] = true
+          files[#files + 1] = f
+        end
+      end
+    end
+    if #files > 0 then
+      cb(true, files)
+    elseif in_progress then
+      cb(true, { "(rebase/merge in progress)" })
+    else
+      cb(false, {})
+    end
   end)
 end
 
@@ -138,6 +172,40 @@ function M.init_repo(org_dir, remote_url, cb)
     end
   end
 
+  local function commit_initial(ok_status, ok_msg)
+    run_git(org_dir, { "add", "-A" }, function(ares)
+      if ares.code ~= 0 then
+        local err = vim.trim(ares.stderr or ares.stdout or "git add failed")
+        set_status("error", err)
+        done(false, err)
+        return
+      end
+      run_git(org_dir, { "status", "--porcelain" }, function(sres)
+        if sres.code ~= 0 then
+          local err = vim.trim(sres.stderr or sres.stdout or "git status failed")
+          set_status("error", err)
+          done(false, err)
+          return
+        end
+        if vim.trim(sres.stdout or "") == "" then
+          set_status("ok", ok_status)
+          done(true, ok_msg)
+          return
+        end
+        run_git(org_dir, { "commit", "-m", "org: initial notes" }, function(cres)
+          if cres.code ~= 0 and not is_nothing_to_commit(cres) then
+            local err = vim.trim(cres.stderr or cres.stdout or "git commit failed")
+            set_status("error", err)
+            done(false, "initial commit failed: " .. err)
+            return
+          end
+          set_status("ok", ok_status)
+          done(true, ok_msg)
+        end)
+      end)
+    end)
+  end
+
   local function configure_remote()
     local url = type(remote_url) == "string" and vim.trim(remote_url) or ""
     if url == "" then
@@ -147,12 +215,7 @@ function M.init_repo(org_dir, remote_url, cb)
           done(true, "Org git repo ready: " .. org_dir)
           return
         end
-        run_git(org_dir, { "add", "-A" }, function()
-          run_git(org_dir, { "commit", "-m", "org: initial notes" }, function()
-            set_status("ok", "repository initialized")
-            done(true, "Org git repo initialized: " .. org_dir)
-          end)
-        end)
+        commit_initial("repository initialized", "Org git repo initialized: " .. org_dir)
       end)
       return
     end
@@ -173,12 +236,7 @@ function M.init_repo(org_dir, remote_url, cb)
             done(true, "Org git remote configured: " .. url)
             return
           end
-          run_git(org_dir, { "add", "-A" }, function()
-            run_git(org_dir, { "commit", "-m", "org: initial notes" }, function()
-              set_status("ok", "initialized with remote")
-              done(true, "Org git repo initialized with remote: " .. url)
-            end)
-          end)
+          commit_initial("initialized with remote", "Org git repo initialized with remote: " .. url)
         end)
       end)
     end)
@@ -350,34 +408,48 @@ function M.sync(org_dir, opts, cb)
     end)
   end
 
-  run_git(org_dir, { "status", "--porcelain" }, function(sres)
-    if sres.code ~= 0 then
-      local err = vim.trim(sres.stderr or "git status failed")
-      set_status("error", err)
-      done(false, err)
+  check_unresolved_conflicts(org_dir, function(has_conflict, files)
+    if has_conflict then
+      sync_state.conflict_files = files
+      local msg = "unresolved conflict in: " .. table.concat(files, ", ")
+      set_status("conflict", msg)
+      done(false, msg)
       return
     end
-    if vim.trim(sres.stdout or "") == "" then
-      after_commit(nil)
-      return
-    end
-    run_git(org_dir, { "add", "-A" }, function(ares)
-      if ares.code ~= 0 then
-        local err = vim.trim(ares.stderr or "git add failed")
+    run_git(org_dir, { "status", "--porcelain" }, function(sres)
+      if sres.code ~= 0 then
+        local err = vim.trim(sres.stderr or "git status failed")
         set_status("error", err)
         done(false, err)
         return
       end
-      run_git(org_dir, { "diff", "--cached", "--shortstat" }, function(stres)
-        local local_stat = stres.code == 0 and M._parse_shortstat(stres.stdout) or nil
-        local msg = "org: sync " .. os.date("%Y-%m-%d %H:%M:%S")
-        run_git(org_dir, { "commit", "-m", msg }, function(cres)
-          if cres.code ~= 0 then
-            -- Could be "nothing to commit" race; continue gracefully.
-            after_commit(nil)
-            return
-          end
-          after_commit(local_stat)
+      if vim.trim(sres.stdout or "") == "" then
+        after_commit(nil)
+        return
+      end
+      run_git(org_dir, { "add", "-A" }, function(ares)
+        if ares.code ~= 0 then
+          local err = vim.trim(ares.stderr or "git add failed")
+          set_status("error", err)
+          done(false, err)
+          return
+        end
+        run_git(org_dir, { "diff", "--cached", "--shortstat" }, function(stres)
+          local local_stat = stres.code == 0 and M._parse_shortstat(stres.stdout) or nil
+          local msg = "org: sync " .. os.date("%Y-%m-%d %H:%M:%S")
+          run_git(org_dir, { "commit", "-m", msg }, function(cres)
+            if cres.code ~= 0 then
+              if is_nothing_to_commit(cres) then
+                after_commit(nil)
+                return
+              end
+              local err = vim.trim(cres.stderr or cres.stdout or "git commit failed")
+              set_status("error", err)
+              done(false, "commit failed: " .. err)
+              return
+            end
+            after_commit(local_stat)
+          end)
         end)
       end)
     end)

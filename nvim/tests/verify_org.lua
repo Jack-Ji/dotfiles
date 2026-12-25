@@ -1242,6 +1242,78 @@ do
   pcall(vim.api.nvim_win_close, aw, true)
 end
 
+-- Failure-injection: Org Sync commit hook rejection, unresolved conflict abort, init_repo failure, and Org archive write failure
+;(function()
+  local org_sync = require("inkstone.plugins.org_sync")
+  local sync_repo = base .. "/fail_sync_repo"
+  vim.fn.mkdir(sync_repo, "p", 0x1ed)
+  vim.fn.writefile({ "# Test note" }, sync_repo .. "/a.md")
+  vim.fn.system({ "git", "-C", sync_repo, "init", "-b", "main" })
+  vim.fn.system({ "git", "-C", sync_repo, "config", "user.name", "Test" })
+  vim.fn.system({ "git", "-C", sync_repo, "config", "user.email", "test@example.com" })
+  local hook_path = sync_repo .. "/.git/hooks/pre-commit"
+  vim.fn.writefile({ "#!/bin/sh", "echo 'hook rejected' >&2", "exit 1" }, hook_path)
+  vim.fn.setfperm(hook_path, "rwxr-xr-x")
+
+  -- 1) init_repo surfaces commit failure instead of reporting ok
+  local init_ok, init_msg = nil, nil
+  org_sync.init_repo(sync_repo, nil, function(ok, msg)
+    init_ok = ok
+    init_msg = msg
+  end)
+  vim.wait(3000, function() return init_ok ~= nil end, 20)
+  check(init_ok == false and org_sync.status().state == "error"
+    and tostring(init_msg):find("hook rejected", 1, true) ~= nil,
+    "org_sync.init_repo fails loudly when pre-commit hook rejects commit (got ok=" .. tostring(init_ok) .. " state=" .. tostring(org_sync.status().state) .. ")")
+
+  -- 2) sync() surfaces commit failure instead of treating it as nothing-to-commit
+  local s_ok, s_msg = nil, nil
+  org_sync.sync(sync_repo, { manual = false }, function(ok, msg)
+    s_ok = ok
+    s_msg = msg
+  end)
+  vim.wait(3000, function() return s_ok ~= nil end, 20)
+  check(s_ok == false and org_sync.status().state == "error"
+    and tostring(s_msg):find("commit failed", 1, true) ~= nil,
+    "org_sync.sync fails loudly when commit is rejected (got ok=" .. tostring(s_ok) .. " msg=" .. tostring(s_msg) .. ")")
+
+  -- 3) Remove hook, create initial commit, then simulate unresolved merge conflict (MERGE_HEAD)
+  vim.fn.delete(hook_path)
+  vim.fn.system({ "git", "-C", sync_repo, "add", "-A" })
+  vim.fn.system({ "git", "-C", sync_repo, "commit", "-m", "init" })
+  local head_sha = vim.trim(vim.fn.system({ "git", "-C", sync_repo, "rev-parse", "HEAD" }))
+  vim.fn.writefile({ "<<<<<<< HEAD", "conflict", "=======", "other", ">>>>>>> branch" }, sync_repo .. "/a.md")
+  vim.fn.writefile({ head_sha }, sync_repo .. "/.git/MERGE_HEAD")
+  local c_ok, c_msg = nil, nil
+  org_sync.sync(sync_repo, { manual = false }, function(ok, msg)
+    c_ok = ok
+    c_msg = msg
+  end)
+  vim.wait(3000, function() return c_ok ~= nil end, 20)
+  local head_after = vim.trim(vim.fn.system({ "git", "-C", sync_repo, "rev-parse", "HEAD" }))
+  check(c_ok == false and org_sync.status().state == "conflict" and head_after == head_sha,
+    "org_sync.sync refuses to add/commit when unresolved conflict state exists (state=" .. tostring(org_sync.status().state) .. " msg=" .. tostring(c_msg) .. ")")
+  vim.fn.delete(sync_repo .. "/.git/MERGE_HEAD")
+
+  -- 4) Org archive write failure must preserve source buffer subtree with zero data loss
+  local arch_fail_dir = base .. "/arch_fail_notes"
+  vim.fn.mkdir(arch_fail_dir, "p", 0x1ed)
+  -- Create a directory at archive.md so fs_rename / writefile fails cleanly
+  vim.fn.mkdir(arch_fail_dir .. "/archive.md", "p", 0x1ed)
+  local prev_org_dir = vim.g.inkstone_org_dir
+  vim.g.inkstone_org_dir = arch_fail_dir
+  local src_f = arch_fail_dir .. "/keep.md"
+  local src_orig = { "## TODO KeepMeOnFailure", "- [ ] Important child task" }
+  vim.fn.writefile(src_orig, src_f)
+  vim.cmd("edit! " .. vim.fn.fnameescape(src_f))
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local arch_res = org.archive_subtree()
+  local src_after = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  check(arch_res == false and #src_after == 2 and src_after[1] == "## TODO KeepMeOnFailure",
+    "org.archive_subtree preserves source content when archive.md write fails")
+  vim.g.inkstone_org_dir = prev_org_dir
+end)()
+
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")
 

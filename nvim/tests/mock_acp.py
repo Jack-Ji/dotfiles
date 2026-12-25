@@ -614,6 +614,8 @@ def main():
                         },
                     })
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif method == "inkstone/test_never_replies":
+            continue
         else:
             if mid is not None:
                 send({

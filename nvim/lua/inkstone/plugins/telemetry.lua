@@ -14,8 +14,7 @@ local function is_stale_gen()
 end
 
 local MAX_EVENTS = 400
-local MAX_NOTES = 100
-local MAX_INSIGHTS = 120
+local ARCHIVE_ROLL_LIMIT = 500
 local MAX_STARTUP_SAMPLES = 20
 local MAX_LATENCY_SAMPLES = 40
 local DEDUP_WINDOW_SEC = 5
@@ -224,6 +223,178 @@ end
 
 local function state_path()
   return platform.join(store_dir(), "state.json")
+end
+
+local function feedback_archive_path()
+  return platform.join(vim.fn.fnamemodify(feedback_path(), ":h"), "FEEDBACK_ARCHIVE.md")
+end
+
+local function atomic_writefile(lines, target)
+  local parent = vim.fn.fnamemodify(target, ":h")
+  if parent and parent ~= "" and vim.fn.isdirectory(parent) == 0 then
+    vim.fn.mkdir(parent, "p", 0x1ed)
+  end
+  local tmp = target .. ".tmp." .. tostring(vim.fn.getpid()) .. "." .. tostring(vim.uv.hrtime())
+  vim.fn.writefile(lines, tmp)
+  local rok = vim.uv.fs_rename(tmp, target)
+  if not rok then
+    pcall(vim.fn.delete, tmp)
+    vim.fn.writefile(lines, target)
+  end
+end
+
+local function is_resolved_status(st)
+  return st == "done" or st == "wontfix" or st == "dismissed" or st == "archived"
+end
+
+local function fmt_archive_ts(ts)
+  return os.date("%Y-%m-%d %H:%M", tonumber(ts) or os.time())
+end
+
+local function clean_archive_md(s)
+  return vim.trim(tostring(s or ""):gsub("\r\n", "\n"):gsub("\n", " / "))
+end
+
+-- Non-destructive rolling archive: persist oldest resolved entries into repo FEEDBACK_ARCHIVE.md
+-- (atomic write, ID-deduplicated) before removing them from active state. Open/review items never roll.
+local function roll_archived_entries(list, kind)
+  local limit = math.max(20, math.floor(tonumber(vim.g.inkstone_feedback_archive_roll_limit) or ARCHIVE_ROLL_LIMIT))
+  if #list <= limit then
+    return 0
+  end
+  local excess = #list - limit
+  local to_roll_idx = {}
+  local to_roll_items = {}
+  for i = 1, #list do
+    if #to_roll_idx >= excess then
+      break
+    end
+    local item = list[i]
+    if type(item) == "table" and is_resolved_status(item.status) then
+      to_roll_idx[#to_roll_idx + 1] = i
+      to_roll_items[#to_roll_items + 1] = item
+    end
+  end
+  if #to_roll_idx == 0 then
+    return 0
+  end
+
+  local arch_path = feedback_archive_path()
+  local arch_lines = {}
+  if vim.fn.filereadable(arch_path) == 1 then
+    local ok_r, read = pcall(vim.fn.readfile, arch_path)
+    if ok_r and type(read) == "table" then
+      arch_lines = read
+    end
+  end
+  if #arch_lines == 0 then
+    arch_lines = {
+      "# Inkstone 历史反馈归档",
+      "",
+      "> 本文件保存从 `FEEDBACK.md` 滚动归档的已结项 Bug、改进建议与体验笔记（永不自动删除）。",
+      "",
+      "## 已归档 Bug / 改进建议",
+      "",
+      "## 已归档体验笔记",
+      "",
+    }
+  end
+
+  local ins_hdr = "## 已归档 Bug / 改进建议"
+  local note_hdr = "## 已归档体验笔记"
+  local ins_idx, note_idx = nil, nil
+  local existing_ids = {}
+  for i, l in ipairs(arch_lines) do
+    if l == ins_hdr then
+      ins_idx = i
+    elseif l == note_hdr then
+      note_idx = i
+    end
+    if kind == "note" then
+      local nid = l:match("^%- %[[x%-]%] `#(%d+)`")
+      if nid then existing_ids[tonumber(nid)] = true end
+    else
+      local iid = l:match("^### %[[x%-]%] #(%d+) ")
+      if iid then existing_ids[tonumber(iid)] = true end
+    end
+  end
+  if not ins_idx then
+    arch_lines[#arch_lines + 1] = ins_hdr
+    arch_lines[#arch_lines + 1] = ""
+    ins_idx = #arch_lines - 1
+  end
+  if not note_idx then
+    arch_lines[#arch_lines + 1] = note_hdr
+    arch_lines[#arch_lines + 1] = ""
+    note_idx = #arch_lines - 1
+  end
+
+  local block = {}
+  for _, it in ipairs(to_roll_items) do
+    local id_num = tonumber(it.id)
+    if not (id_num and existing_ids[id_num]) then
+      local mark = it.status == "wontfix" and "-" or "x"
+      if kind == "note" then
+        block[#block + 1] = string.format("- [%s] `#%s` [%s] (`%s`, 更新于 %s, `ft=%s`): %s",
+          mark, tostring(it.id or "?"), fmt_archive_ts(it.ts), tostring(it.status or "done"),
+          fmt_archive_ts(it.updated_at or it.ts), tostring(it.ft or "none"), clean_archive_md(it.text))
+        if it.resolution and it.resolution ~= "" then
+          block[#block + 1] = "  - **处理说明**：" .. clean_archive_md(it.resolution)
+        end
+      else
+        block[#block + 1] = string.format("### [%s] #%s [%s] `%s` %s",
+          mark, tostring(it.id or "?"), tostring(it.priority or "P1"),
+          tostring(it.module or "core"), clean_archive_md(it.title))
+        if it.evidence and it.evidence ~= "" then
+          block[#block + 1] = "- **依据**：" .. clean_archive_md(it.evidence)
+        end
+        if it.detail and it.detail ~= "" then
+          block[#block + 1] = "- **原因分析**：" .. clean_archive_md(it.detail)
+        end
+        if it.suggestion and it.suggestion ~= "" then
+          block[#block + 1] = "- **建议方案**：" .. clean_archive_md(it.suggestion)
+        end
+        if it.resolution and it.resolution ~= "" then
+          block[#block + 1] = "- **处理说明**：" .. clean_archive_md(it.resolution)
+        end
+        block[#block + 1] = string.format("- **状态**：`%s` · 类型 `%s` · 出现 %d 次 · 更新于 %s",
+          tostring(it.status or "done"), tostring(it.kind or "improvement"),
+          tonumber(it.seen_count) or 1, fmt_archive_ts(it.updated_at or it.ts))
+        block[#block + 1] = ""
+      end
+      if id_num then existing_ids[id_num] = true end
+    end
+  end
+
+  if #block > 0 then
+    local insert_at
+    if kind == "note" then
+      insert_at = #arch_lines + 1
+      if ins_idx > note_idx then
+        insert_at = ins_idx
+      end
+    else
+      insert_at = #arch_lines + 1
+      if note_idx > ins_idx then
+        insert_at = note_idx
+      end
+    end
+    for i = #block, 1, -1 do
+      table.insert(arch_lines, insert_at, block[i])
+    end
+    if kind == "note" and arch_lines[#arch_lines] ~= "" then
+      arch_lines[#arch_lines + 1] = ""
+    end
+    local ok_w = pcall(atomic_writefile, arch_lines, arch_path)
+    if not ok_w then
+      return 0
+    end
+  end
+
+  for i = #to_roll_idx, 1, -1 do
+    table.remove(list, to_roll_idx[i])
+  end
+  return #to_roll_idx
 end
 
 local function ensure_dir(dir)
@@ -483,9 +654,9 @@ function M.flush()
       end
     end
     if #ev_lines > 0 then
-      vim.fn.writefile(ev_lines, events_path())
+      atomic_writefile(ev_lines, events_path())
     end
-    vim.fn.writefile({ vim.json.encode(state) }, state_path())
+    atomic_writefile({ vim.json.encode(state) }, state_path())
   end)
   if ok then
     dirty = false
@@ -864,7 +1035,8 @@ function M.add_note(text)
     recent_events = snap.recent_events,
   }
   state.next_note_id = state.next_note_id + 1
-  cap_append(state.notes, note, MAX_NOTES)
+  state.notes[#state.notes + 1] = note
+  roll_archived_entries(state.notes, "note")
   state.meta.new_notes_since = state.meta.new_notes_since + 1
   push_event("note", "user", "info", clean)
   M.flush()
@@ -1242,9 +1414,7 @@ local function merge_insights(new_items, opts)
       end
     end
   end
-  while #state.insights > MAX_INSIGHTS do
-    table.remove(state.insights, 1)
-  end
+  roll_archived_entries(state.insights, "insight")
   return added, updated
 end
 
@@ -1840,16 +2010,8 @@ function M.export_markdown(path_override)
     end
   end
 
-  local parent = vim.fn.fnamemodify(target, ":h")
   local ok = pcall(function()
-    ensure_dir(parent)
-    local tmp = target .. ".tmp." .. tostring(vim.fn.getpid()) .. "." .. tostring(vim.uv.hrtime())
-    vim.fn.writefile(lines, tmp)
-    local rok = vim.uv.fs_rename(tmp, target)
-    if not rok then
-      pcall(vim.fn.delete, tmp)
-      vim.fn.writefile(lines, target)
-    end
+    atomic_writefile(lines, target)
   end)
   if ok then
     local norm_target = platform.normalize(target)
@@ -5015,6 +5177,8 @@ M._parse_markdown_lines = parse_markdown_lines
 M._build_diagnostic_prompt = build_diagnostic_prompt
 M._merge_insights = merge_insights
 M._seen_msg_errors = function() return seen_msg_errors end
+M._feedback_archive_path = feedback_archive_path
+M._roll_archived_entries = roll_archived_entries
 M.sync_from_markdown = M.sync_from_markdown
 M._reset_for_test = function()
   stop_idle_timer()

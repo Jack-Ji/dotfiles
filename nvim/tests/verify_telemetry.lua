@@ -1363,6 +1363,92 @@ do
   acp.session_model = orig_sess_model
 end
 
+-- 8c. Non-destructive rolling archive (no silent deletion past 100 notes) & atomic JSON flush
+;(function()
+  vim.cmd("InkstoneFeedback! clear")
+  pcall(vim.fn.delete, fb_path)
+  tel._reset_for_test()
+  local prev_limit = vim.g.inkstone_feedback_archive_roll_limit
+  vim.g.inkstone_feedback_archive_roll_limit = nil
+
+  for i = 1, 105 do
+    tel.add_note("open note #" .. i)
+  end
+  local st1 = tel._state()
+  check(#st1.notes == 105 and st1.notes[1].text == "open note #1",
+    "open notes past 100 are NEVER silently dropped (got " .. #st1.notes .. ")")
+
+  -- Rolling archive moves ONLY oldest resolved entries to FEEDBACK_ARCHIVE.md (alongside FEEDBACK.md)
+  vim.g.inkstone_feedback_archive_roll_limit = 20
+  local st2 = tel._state()
+  st2.notes = {}
+  for i = 1, 25 do
+    st2.notes[#st2.notes + 1] = {
+      id = i, ts = os.time() - (100 - i), updated_at = os.time(),
+      status = "done", text = "resolved #" .. i, resolution = "fixed note " .. i,
+    }
+  end
+  for i = 26, 30 do
+    st2.notes[#st2.notes + 1] = {
+      id = i, ts = os.time(), updated_at = os.time(),
+      status = "open", text = "active #" .. i,
+    }
+  end
+  local arch_path = tel._feedback_archive_path()
+  local same_dir = vim.fn.fnamemodify(arch_path, ":h") == vim.fn.fnamemodify(fb_path, ":h")
+    and vim.fn.fnamemodify(arch_path, ":t") == "FEEDBACK_ARCHIVE.md"
+  check(same_dir, "rolling archive targets FEEDBACK_ARCHIVE.md alongside FEEDBACK.md (got " .. tostring(arch_path) .. ")")
+
+  local rolled = tel._roll_archived_entries(st2.notes, "note")
+  local arch_txt = vim.fn.filereadable(arch_path) == 1 and table.concat(vim.fn.readfile(arch_path), "\n") or ""
+  local open_kept = 0
+  for _, n in ipairs(st2.notes) do
+    if n.status == "open" then open_kept = open_kept + 1 end
+  end
+  check(rolled == 10 and #st2.notes == 20 and open_kept == 5
+    and arch_txt:find("## 已归档体验笔记", 1, true) ~= nil
+    and arch_txt:find("resolved #1", 1, true) ~= nil
+    and arch_txt:find("resolved #10", 1, true) ~= nil,
+    string.format("rolling archive moved 10 resolved notes to FEEDBACK_ARCHIVE.md without dropping open notes (rolled=%d mem=%d open=%d)",
+      rolled, #st2.notes, open_kept))
+
+  -- Rolling resolved insights appends under ## 已归档 Bug / 改进建议
+  st2.insights = {}
+  for i = 1, 22 do
+    st2.insights[#st2.insights + 1] = {
+      id = i, kind = "bug", priority = "P1", module = "core",
+      title = "archived insight #" .. i, status = "done",
+      evidence = "ev", detail = "dt", suggestion = "sg", resolution = "res",
+      created_at = os.time(), updated_at = os.time(), seen_count = 1,
+    }
+  end
+  for i = 23, 25 do
+    st2.insights[#st2.insights + 1] = {
+      id = i, kind = "improvement", priority = "P2", module = "ui",
+      title = "open insight #" .. i, status = "open",
+      evidence = "", detail = "", suggestion = "", resolution = "",
+      created_at = os.time(), updated_at = os.time(), seen_count = 1,
+    }
+  end
+  local rolled_ins = tel._roll_archived_entries(st2.insights, "insight")
+  local arch_txt2 = vim.fn.filereadable(arch_path) == 1 and table.concat(vim.fn.readfile(arch_path), "\n") or ""
+  check(rolled_ins == 5 and #st2.insights == 20
+    and arch_txt2:find("## 已归档 Bug / 改进建议", 1, true) ~= nil
+    and arch_txt2:find("archived insight #1", 1, true) ~= nil
+    and arch_txt2:find("archived insight #5", 1, true) ~= nil
+    and arch_txt2:find("open insight #23", 1, true) == nil,
+    "rolling archive moved 5 resolved insights to FEEDBACK_ARCHIVE.md while keeping open insights")
+
+  -- Atomic flush leaves no .tmp.* files behind
+  tel.flush()
+  local sdir = vim.fn.fnamemodify(vim.fn.stdpath("state") .. "/inkstone_telemetry/state.json", ":h")
+  local adir = vim.fn.fnamemodify(arch_path, ":h")
+  local leftover_tmp = vim.fn.glob(sdir .. "/*.tmp.*") .. vim.fn.glob(adir .. "/*.tmp.*")
+  check(leftover_tmp == "", "atomic writes leave no .tmp.* files (got '" .. leftover_tmp .. "')")
+
+  vim.g.inkstone_feedback_archive_roll_limit = prev_limit
+end)()
+
 -- 9. Full clear (:InkstoneFeedback! clear)
 vim.cmd("InkstoneFeedback! clear")
 check(#tel._state().insights == 0 and #tel._state().notes == 0 and #tel._events() == 0,

@@ -249,12 +249,25 @@ end
 local function write_file_lines(abs_path, lines)
   local b = find_loaded_buf(abs_path)
   if b then
-    vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
-    return true
+    local ok, err = pcall(vim.api.nvim_buf_set_lines, b, 0, -1, false, lines)
+    if not ok then
+      return false, tostring(err)
+    end
+    return true, nil
   end
   ensure_dir(vim.fn.fnamemodify(abs_path, ":h"))
-  local ok = pcall(vim.fn.writefile, lines, abs_path)
-  return ok
+  local tmp = abs_path .. ".tmp." .. tostring(vim.fn.getpid()) .. "." .. tostring(vim.uv.hrtime())
+  local ok_w, werr = pcall(vim.fn.writefile, lines, tmp)
+  if not ok_w then
+    pcall(vim.uv.fs_unlink, tmp)
+    return false, tostring(werr)
+  end
+  local ok_r, rerr = vim.uv.fs_rename(tmp, abs_path)
+  if not ok_r then
+    pcall(vim.uv.fs_unlink, tmp)
+    return false, tostring(rerr or "rename failed")
+  end
+  return true, nil
 end
 
 local function state_hl_for(st)
@@ -1097,12 +1110,17 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
   end
   block[#block + 1] = ""
 
-  local existing = read_file_lines(arch_path) or { "# Archive", "" }
+  local prev_existing = read_file_lines(arch_path)
+  local existing = prev_existing and vim.deepcopy(prev_existing) or { "# Archive", "" }
   local arch_start = #existing + 1
   for _, l in ipairs(block) do
     existing[#existing + 1] = l
   end
-  write_file_lines(arch_path, existing)
+  local ok_arch, aerr = write_file_lines(arch_path, existing)
+  if not ok_arch then
+    vim.notify("[Org] 归档写入失败，已保留原任务: " .. tostring(aerr or arch_path), vim.log.levels.ERROR)
+    return nil, aerr
+  end
 
   local undo_before, undo_after = nil, nil
   if src_bufnr and vim.api.nvim_buf_is_valid(src_bufnr) then
@@ -1120,6 +1138,20 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     end)
     refresh_buf_decorations(src_bufnr)
   else
+    local updated_src = vim.deepcopy(lines)
+    for i = e, s, -1 do
+      table.remove(updated_src, i)
+    end
+    local ok_src, serr = write_file_lines(src_path, updated_src)
+    if not ok_src then
+      if prev_existing then
+        pcall(write_file_lines, arch_path, prev_existing)
+      else
+        pcall(vim.uv.fs_unlink, arch_path)
+      end
+      vim.notify("[Org] 源文件更新失败，已回滚归档: " .. tostring(serr or src_path), vim.log.levels.ERROR)
+      return nil, serr
+    end
     for i = e, s, -1 do
       table.remove(lines, i)
     end
@@ -1139,7 +1171,7 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
   while #archive_undo_stack > MAX_ARCHIVE_UNDO do
     table.remove(archive_undo_stack, 1)
   end
-  return arch_path
+  return arch_path, nil
 end
 
 function M.archive_subtree()
@@ -1153,12 +1185,15 @@ function M.archive_subtree()
   end
   local bname = vim.api.nvim_buf_get_name(bufnr)
   local arch_path = archive_block_from_file(bname, lines, s, e, bufnr)
+  if not arch_path then
+    return false
+  end
   vim.notify("Archived subtree to " .. arch_path .. " (<leader>nU to revert both files)", vim.log.levels.INFO)
   return true
 end
 
 function M.unarchive_last()
-  local rec = table.remove(archive_undo_stack)
+  local rec = archive_undo_stack[#archive_undo_stack]
   if not rec then
     vim.notify("Nothing to unarchive in current session (use Agenda -> <Tab> to browse archive.md).", vim.log.levels.INFO)
     return false
@@ -1166,9 +1201,8 @@ function M.unarchive_last()
 
   -- `#10`: ONLY restore source buffer when the archived block was actually found & removed from archive.md.
   local arch_lines = read_file_lines(rec.arch_path)
-  local removed = false
+  local rem_s, rem_e = nil, nil
   if arch_lines then
-    local rem_s, rem_e = nil, nil
     if arch_lines[rec.arch_start] == rec.first_line then
       rem_s = rec.arch_start
       rem_e = math.min(#arch_lines, rec.arch_start + rec.arch_len - 1)
@@ -1182,34 +1216,57 @@ function M.unarchive_last()
         end
       end
     end
-    if rem_s and rem_e then
-      for i = rem_e, rem_s, -1 do
-        table.remove(arch_lines, i)
-      end
-      write_file_lines(rec.arch_path, arch_lines)
-      removed = true
-    end
   end
-  if not removed then
+  if not (arch_lines and rem_s and rem_e) then
+    table.remove(archive_undo_stack)
     vim.notify("[Org] 归档记录已不在 archive.md 中，已跳过重复回退。", vim.log.levels.WARN)
     return false
   end
 
+  local new_arch_lines = vim.deepcopy(arch_lines)
+  for i = rem_e, rem_s, -1 do
+    table.remove(new_arch_lines, i)
+  end
+
+  -- Transactional restore: commit destination first, then shrink archive.md (rollback destination on failure).
+  local restored_buf, restored_insert_at, prev_src_lines = nil, nil, nil
   if rec.src_path and rec.src_path ~= "" then
     local src_lines, src_buf = read_file_lines(rec.src_path)
     src_lines = src_lines or {}
     local insert_at = math.max(1, math.min(#src_lines + 1, rec.src_lnum or (#src_lines + 1)))
     if src_buf and vim.api.nvim_buf_is_valid(src_buf) then
+      restored_buf = src_buf
+      restored_insert_at = insert_at
       vim.api.nvim_buf_set_lines(src_buf, insert_at - 1, insert_at - 1, false, rec.orig_lines)
       update_cookies_in_buf(src_buf)
       refresh_buf_decorations(src_buf)
     else
+      prev_src_lines = vim.deepcopy(src_lines)
       for i = #rec.orig_lines, 1, -1 do
         table.insert(src_lines, insert_at, rec.orig_lines[i])
       end
-      write_file_lines(rec.src_path, src_lines)
+      local ok_src, serr = write_file_lines(rec.src_path, src_lines)
+      if not ok_src then
+        vim.notify("[Org] 回退恢复源文件失败，已保留归档记录: " .. tostring(serr or rec.src_path), vim.log.levels.ERROR)
+        return false
+      end
     end
   end
+
+  local ok_arch, aerr = write_file_lines(rec.arch_path, new_arch_lines)
+  if not ok_arch then
+    if restored_buf and vim.api.nvim_buf_is_valid(restored_buf) then
+      vim.api.nvim_buf_set_lines(restored_buf, restored_insert_at - 1, restored_insert_at - 1 + #rec.orig_lines, false, {})
+      update_cookies_in_buf(restored_buf)
+      refresh_buf_decorations(restored_buf)
+    elseif prev_src_lines and rec.src_path and rec.src_path ~= "" then
+      pcall(write_file_lines, rec.src_path, prev_src_lines)
+    end
+    vim.notify("[Org] 归档文件更新失败，已回滚回退操作: " .. tostring(aerr or rec.arch_path), vim.log.levels.ERROR)
+    return false
+  end
+
+  table.remove(archive_undo_stack)
   vim.notify("Restored archived subtree back to " .. vim.fn.fnamemodify(rec.src_path or "source", ":t"), vim.log.levels.INFO)
   return true
 end
@@ -2368,9 +2425,9 @@ function M.open_agenda(opts)
       if not lines or not lines[entry.task.lnum] then return end
       local s, e = org_parser.subtree_range(lines, entry.task.lnum)
       if not s then return end
-      archive_block_from_file(entry.file, lines, s, e, loaded_b)
-      if not loaded_b then
-        write_file_lines(entry.file, lines)
+      local arch_path = archive_block_from_file(entry.file, lines, s, e, loaded_b)
+      if not arch_path then
+        return
       end
       -- `#9`: ALWAYS refresh Agenda regardless of whether source file was open in a buffer!
       refresh_agenda()
@@ -2459,7 +2516,7 @@ function M.open_agenda(opts)
       end
     end
 
-    -- Remove archived block (plus any trailing blank separator line).
+    -- Prepare shrunken archive contents without writing until destination restore succeeds.
     local rem_e = e
     while rem_e < #arch_lines and vim.trim(arch_lines[rem_e + 1] or "") == "" do
       rem_e = rem_e + 1
@@ -2468,7 +2525,6 @@ function M.open_agenda(opts)
     for i = rem_e, s, -1 do
       table.remove(arch_lines, i)
     end
-    write_file_lines(entry.file, arch_lines)
 
     local dst = matched_rec and matched_rec.src_path or nil
     if (not dst or dst == "") and entry.src and entry.src ~= "" then
@@ -2483,6 +2539,7 @@ function M.open_agenda(opts)
       dst = platform.join(org_dir(), "inbox.md")
     end
     local dst_lines, dst_buf = read_file_lines(dst)
+    local prev_dst_lines = dst_lines and vim.deepcopy(dst_lines) or nil
     dst_lines = dst_lines or { "# Inbox", "" }
     local insert_at
     if src_line and src_line >= 1 then
@@ -2507,7 +2564,23 @@ function M.open_agenda(opts)
       for i = #restored, 1, -1 do
         table.insert(dst_lines, insert_at, restored[i])
       end
-      write_file_lines(dst, dst_lines)
+      local ok_dst, derr = write_file_lines(dst, dst_lines)
+      if not ok_dst then
+        vim.notify("[Org] 恢复目标文件写入失败，已保留归档记录: " .. tostring(derr or dst), vim.log.levels.ERROR)
+        return
+      end
+    end
+    local ok_arch, aerr = write_file_lines(entry.file, arch_lines)
+    if not ok_arch then
+      if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
+        vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1 + #restored, false, {})
+        update_cookies_in_buf(dst_buf)
+        refresh_buf_decorations(dst_buf)
+      elseif prev_dst_lines then
+        pcall(write_file_lines, dst, prev_dst_lines)
+      end
+      vim.notify("[Org] 归档文件更新失败，已回滚恢复操作: " .. tostring(aerr or entry.file), vim.log.levels.ERROR)
+      return
     end
     vim.notify("Restored to " .. vim.fn.fnamemodify(dst, ":t"), vim.log.levels.INFO)
     refresh_agenda()
