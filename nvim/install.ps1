@@ -73,7 +73,8 @@ function Show-LspStatus {
         @{ Bin = "lua-language-server";        Langs = "lua" },
         @{ Bin = "pyright-langserver";         Langs = "python" },
         @{ Bin = "typescript-language-server"; Langs = "js/ts" },
-        @{ Bin = "agy";                        Langs = "acp ai assistant" }
+        @{ Bin = "codex-acp";                  Langs = "acp ai assistant" }
+        @{ Bin = "codex";                      Langs = "InkstoneDev" }
     )
     foreach ($s in $servers) {
         $cmd = Get-Command $s.Bin -ErrorAction SilentlyContinue

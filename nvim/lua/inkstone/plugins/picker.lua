@@ -4,7 +4,7 @@ local platform = require("inkstone.core.platform")
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstonePicker")
-local last_state = nil
+local preview_ns = vim.api.nvim_create_namespace("InkstonePickerPreview")
 local active = nil
 
 local ignore_dirs = {
@@ -83,6 +83,13 @@ local function default_format(item)
   return item.display or item.text or item.path or tostring(item)
 end
 
+local function target_col(item)
+  local col = math.max(0, (item.col or 1) - 1)
+  if not item.encoding then return col end
+  local line = vim.api.nvim_buf_get_lines(0, item.lnum - 1, item.lnum, false)[1] or ""
+  return vim.str_byteindex(line, item.encoding, col, false)
+end
+
 local function open_target(item, split_cmd)
   if not item then
     return
@@ -96,7 +103,7 @@ local function open_target(item, split_cmd)
       vim.api.nvim_set_current_buf(item.bufnr)
     end
     if item.lnum then
-      pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), math.max(0, (item.col or 1) - 1) })
+      pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), target_col(item) })
       vim.cmd("normal! zz")
     end
     return
@@ -114,7 +121,7 @@ local function open_target(item, split_cmd)
     vim.cmd((split_cmd or "edit") .. " " .. vim.fn.fnameescape(path))
   end
   if type(item) == "table" and item.lnum then
-    pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), math.max(0, (item.col or 1) - 1) })
+    pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, item.lnum), target_col(item) })
     vim.cmd("normal! zz")
   end
 end
@@ -125,22 +132,34 @@ local function read_preview(item)
     if item.preview_lines then
       return item.preview_lines, lnum, item.preview_ft
     end
-    if item.bufnr and vim.api.nvim_buf_is_valid(item.bufnr) then
-      local total = vim.api.nvim_buf_line_count(item.bufnr)
+    local buf = item.bufnr
+    if not buf and item.path and item.path ~= "" then
+      local path = vim.fn.fnamemodify(item.path, ":p")
+      local candidate = vim.fn.bufnr(path)
+      if candidate > 0 and platform.path_key(vim.api.nvim_buf_get_name(candidate)) == platform.path_key(path) then
+        buf = candidate
+      end
+    end
+    if buf and buf > 0 and vim.api.nvim_buf_is_loaded(buf) then
+      local total = vim.api.nvim_buf_line_count(buf)
       if lnum and total > 5000 and lnum > 4800 then
         local start_l = math.max(1, lnum - 200)
         local end_l = math.min(total, start_l + 400)
-        local lines = vim.api.nvim_buf_get_lines(item.bufnr, start_l - 1, end_l, false)
-        return lines, lnum - start_l + 1, vim.bo[item.bufnr].filetype
+        local lines = vim.api.nvim_buf_get_lines(buf, start_l - 1, end_l, false)
+        return lines, lnum - start_l + 1, vim.bo[buf].filetype
       end
       local end_l = math.min(total, 5000)
-      local lines = vim.api.nvim_buf_get_lines(item.bufnr, 0, end_l, false)
-      return lines, lnum, vim.bo[item.bufnr].filetype
+      local lines = vim.api.nvim_buf_get_lines(buf, 0, end_l, false)
+      return lines, lnum, vim.bo[buf].filetype
     end
   end
   local path = type(item) == "string" and item or (item and item.path)
   if not path or path == "" or vim.fn.filereadable(path) == 0 then
     return { "(no preview)" }, nil, nil
+  end
+  local stat = vim.uv.fs_stat(path)
+  if not stat or stat.type ~= "file" or stat.size > 8 * 1024 * 1024 then
+    return { "(preview unavailable or over 8 MiB)" }
   end
   local ft = vim.filetype.match({ filename = path }) or nil
   if lnum and lnum > 350 then
@@ -164,66 +183,103 @@ local function read_preview(item)
   return lines, lnum, ft
 end
 
-local function update_preview(s)
-  if not s.preview_win or not vim.api.nvim_win_is_valid(s.preview_win) then
-    return
+local function safe_preview(lines, lnum, ft)
+  for _, line in ipairs(lines or {}) do
+    if line:find("\n", 1, true) or line:find("\0", 1, true) then return { "(binary file)" } end
   end
-  local item = s.filtered[s.cursor]
-  if not item then
-    s.last_preview_item = nil
-    vim.bo[s.preview_buf].modifiable = true
-    vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, { "" })
-    vim.bo[s.preview_buf].modifiable = false
-    return
-  end
-  if s.last_preview_item == item then
-    return
-  end
-  s.last_preview_item = item
-  if type(s.spec.preview_fn) == "function" then
-    local lines, lnum, ft = s.spec.preview_fn(item)
-    lines = lines or { "(no preview)" }
-    vim.bo[s.preview_buf].modifiable = true
-    vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, lines)
-    vim.bo[s.preview_buf].modifiable = false
-    local next_ft = ft or ""
-    if vim.bo[s.preview_buf].filetype ~= next_ft then
-      vim.bo[s.preview_buf].filetype = next_ft
-    end
-    vim.api.nvim_buf_clear_namespace(s.preview_buf, ns, 0, -1)
-    if lnum and lnum >= 1 and lnum <= #lines then
-      pcall(vim.api.nvim_win_set_cursor, s.preview_win, { lnum, 0 })
-    else
-      pcall(vim.api.nvim_win_set_cursor, s.preview_win, { 1, 0 })
-    end
-    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-    if ui_ok then ui.update_scrollbar(s.preview_win) end
-    return
-  end
-  local lines, lnum, ft = read_preview(item)
-  vim.bo[s.preview_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(s.preview_buf, 0, -1, false, lines)
-  vim.bo[s.preview_buf].modifiable = false
-  local next_ft = ft or ""
-  if vim.bo[s.preview_buf].filetype ~= next_ft then
-    vim.bo[s.preview_buf].filetype = next_ft
-  end
-  vim.api.nvim_buf_clear_namespace(s.preview_buf, ns, 0, -1)
+  return lines, lnum, ft
+end
 
+local function mark_target(buf, item, row, line)
+  vim.api.nvim_buf_set_extmark(buf, preview_ns, row, 0, {
+    line_hl_group = "InkstonePickerTarget", priority = 150,
+  })
+  if not item.col or not item.end_col or (item.end_lnum and item.end_lnum ~= item.lnum) then return end
+  -- Picker ranges are one-based and end-exclusive. LSP symbols retain their
+  -- client's encoding, while quickfix, diagnostics and grep use byte columns.
+  local first, last = item.col - 1, item.end_col - 1
+  if first < 0 or last <= first then return end
+  if item.encoding then
+    first = vim.str_byteindex(line, item.encoding, first, false)
+    last = vim.str_byteindex(line, item.encoding, last, false)
+  end
+  if first < last and last <= #line then
+    vim.api.nvim_buf_set_extmark(buf, preview_ns, row, first, {
+      end_col = last, hl_group = "InkstonePickerTargetRange", priority = 200,
+    })
+  end
+end
+
+-- Pan and draw the footer from the same visible lines and display columns.
+local function pan_preview(s, delta)
+  local win = s.preview_win
+  if not win or not vim.api.nvim_win_is_valid(win) then return end
+  vim.api.nvim_win_call(win, function()
+    local info = vim.fn.getwininfo(win)[1]
+    local width = math.max(1, info.width - info.textoff)
+    local longest = width
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(s.preview_buf, info.topline - 1, info.botline, false)) do
+      longest = math.max(longest, vim.fn.strdisplaywidth(line))
+    end
+    local limit = longest - width
+    local left = vim.fn.winsaveview().leftcol
+    local step = math.max(0, math.min(limit, left + (delta or 0))) - left
+    if step ~= 0 then
+      vim.cmd("normal! " .. math.abs(step) .. (step > 0 and "zl" or "zh"))
+      left = vim.fn.winsaveview().leftcol
+    end
+    if limit == 0 then
+      if s.pan_bar then vim.api.nvim_win_set_config(win, { footer = "" }) end
+      s.pan_bar = nil
+      return
+    end
+    local track = math.max(2, info.width - 2)
+    local thumb = math.max(1, math.floor(track * width / longest))
+    local start = math.floor((track - thumb) * math.min(left, limit) / limit + 0.5)
+    local sig = string.format("%d:%d:%d", track, thumb, start)
+    if s.pan_bar == sig then return end
+    local footer = {}
+    local function segment(char, count, hl)
+      if count > 0 then footer[#footer + 1] = { char:rep(count), hl } end
+    end
+    segment("-", start, "InkstoneFloatSbar")
+    segment("=", thumb, "InkstoneFloatThumb")
+    segment("-", track - start - thumb, "InkstoneFloatSbar")
+    vim.api.nvim_win_set_config(win, { footer = footer, footer_pos = "center" })
+    s.pan_bar = sig
+  end)
+end
+
+local function update_preview(s)
+  if not s.preview_win or not vim.api.nvim_win_is_valid(s.preview_win) then return end
+  local item = s.filtered[s.cursor]
+  if item and s.last_preview_item == item then return end
+  s.last_preview_item = item
+  local buf = s.preview_buf
+  vim.api.nvim_buf_clear_namespace(buf, preview_ns, 0, -1)
+  local lines, lnum, ft = { "" }, nil, nil
+  if item then
+    local read = s.spec.preview_fn or read_preview
+    local ok
+    ok, lines, lnum, ft = pcall(function() return safe_preview(read(item)) end)
+    if not ok then lines, lnum, ft = { "(preview unavailable)" }, nil, nil end
+    lines = lines or { "(no preview)" }
+  end
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  if vim.bo[buf].filetype ~= (ft or "") then vim.bo[buf].filetype = ft or "" end
   if lnum and lnum >= 1 and lnum <= #lines then
-    local ui = require("inkstone.plugins.ui")
-    ui.add_hl(s.preview_buf, ns, "CursorLine", lnum - 1, 0, -1)
-    pcall(vim.api.nvim_win_set_cursor, s.preview_win, { lnum, 0 })
-    vim.api.nvim_win_call(s.preview_win, function()
-      vim.cmd("normal! zz")
-    end)
+    if type(item) == "table" and item.lnum then mark_target(buf, item, lnum - 1, lines[lnum]) end
   else
-    pcall(vim.api.nvim_win_set_cursor, s.preview_win, { 1, 0 })
+    lnum = 1
   end
-  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-  if ui_ok then
-    ui.update_scrollbar(s.preview_win)
-  end
+  vim.api.nvim_win_call(s.preview_win, function()
+    vim.fn.winrestview({ lnum = lnum, col = 0, coladd = 0, leftcol = 0 })
+    vim.cmd("normal! zz")
+  end)
+  pan_preview(s)
+  require("inkstone.plugins.ui").update_scrollbar(s.preview_win)
 end
 
 local function render_results(s)
@@ -269,7 +325,9 @@ local function render_results(s)
       local pos = s.match_pos[i]
       if pos then
         for _, col in ipairs(pos) do
-          ui.add_hl(s.results_buf, ns, "InkstonePickerMatch", i - 1, col + col_off, col + col_off + 1)
+          local start = col + col_off
+          local char = vim.fn.strcharpart(lines[i]:sub(start + 1), 0, 1)
+          ui.add_hl(s.results_buf, ns, "InkstonePickerMatch", i - 1, start, start + #char)
         end
       end
     end
@@ -328,7 +386,11 @@ local function filter_items(s, items, query)
         local bucket = lookup[t]
         if bucket and bucket[u] then
           filtered[#filtered + 1] = bucket[u]
-          s.match_pos[#filtered] = positions[i]
+          local bytes = {}
+          for _, col in ipairs(positions[i] or {}) do
+            bytes[#bytes + 1] = vim.str_byteindex(t, "utf-32", col, false)
+          end
+          s.match_pos[#filtered] = bytes
         end
       end
       s.filtered = filtered
@@ -383,6 +445,7 @@ local function scroll_preview(s, delta)
     view.lnum = math.max(1, math.min(vim.api.nvim_buf_line_count(s.preview_buf), view.lnum + delta))
     vim.fn.winrestview(view)
   end)
+  pan_preview(s)
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.update_scrollbar(s.preview_win)
@@ -450,10 +513,6 @@ local function confirm(s, split_cmd)
     end
   end
   s.on_cancel = nil
-  last_state = {
-    spec = s.spec,
-    query = s.query,
-  }
   close_active()
   if is_multi then
     if #chosen_multi > 0 then
@@ -516,19 +575,23 @@ function M.open(spec)
 
   local prompt_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[prompt_buf].bufhidden = "wipe"
+  local preview_keys = "<M-h/j/k/l>"
+  local can_split = not spec.multi and not spec.on_choice and not spec.on_choices
   local picker_ins = { { "<C-n>/<C-p>", "选" } }
   local picker_norm = { { "j/k", "选" } }
   if spec.multi then
     picker_ins[#picker_ins + 1] = { "<Tab>", "多选" }
     picker_norm[#picker_norm + 1] = { "<Space>", "多选" }
   end
-  picker_ins[#picker_ins + 1] = { "<CR>", "确认" }
-  picker_ins[#picker_ins + 1] = { "<C-v>/<C-x>", "分屏" }
-  picker_ins[#picker_ins + 1] = { "<M-j>/<M-k>", "预览" }
-  picker_ins[#picker_ins + 1] = { "<Esc>", "关闭" }
-  picker_norm[#picker_norm + 1] = { "<CR>", "确认" }
-  picker_norm[#picker_norm + 1] = { "i", "输入" }
-  picker_norm[#picker_norm + 1] = { "q/<Esc>", "关闭" }
+  for _, hints in ipairs({ picker_ins, picker_norm }) do
+    hints[#hints + 1] = { "<CR>", "确认" }
+    if hints == picker_norm then hints[#hints + 1] = { "i", "输入" } end
+    if can_split then hints[#hints + 1] = { "<C-v>/<C-x>", "分屏" } end
+    if show_preview then
+      hints[#hints + 1] = { preview_keys, "滚动预览" }
+    end
+    hints[#hints + 1] = { hints == picker_ins and "<Esc>" or "q/<Esc>", "关闭" }
+  end
   vim.b[prompt_buf].inkstone_status_hints = {
     label = "Picker",
     insert = picker_ins,
@@ -540,6 +603,7 @@ function M.open(spec)
   vim.bo[results_buf].modifiable = false
 
   local results_win = vim.api.nvim_open_win(results_buf, false, {
+    focusable = false, mouse = false,
     relative = "editor",
     row = start_row + 3,
     col = start_col,
@@ -560,6 +624,7 @@ function M.open(spec)
     vim.bo[preview_buf].bufhidden = "wipe"
     vim.bo[preview_buf].modifiable = false
     preview_win = vim.api.nvim_open_win(preview_buf, false, {
+      focusable = false, mouse = false,
       relative = "editor",
       row = start_row,
       col = start_col + left_w + 2,
@@ -568,12 +633,17 @@ function M.open(spec)
       style = "minimal",
       border = "rounded",
       zindex = zindex,
-      title = " Preview ",
+      title = { { " Preview ", "FloatTitle" }, { preview_keys .. " ", "FloatFooter" } },
       title_pos = "center",
     })
     vim.wo[preview_win].winhighlight = wh_normal
     vim.wo[preview_win].number = true
-    vim.w[preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+    vim.wo[preview_win].wrap = false
+    vim.wo[preview_win].sidescrolloff = 0
+    -- Allow zl even when the cursor line is shorter than its neighbours.
+    vim.wo[preview_win].virtualedit = "all"
+    -- The title also covers horizontal scrolling without a vertical scrollbar.
+    vim.w[preview_win].inkstone_scroll_hint = false
   end
 
   local prompt_win = vim.api.nvim_open_win(prompt_buf, true, {
@@ -604,7 +674,7 @@ function M.open(spec)
     filtered = spec.items or {},
     match_pos = {},
     cursor = 1,
-    query = spec.initial_query or "",
+    query = "",
     format = spec.format or default_format,
     multi = spec.multi == true,
     selected = {},
@@ -617,10 +687,6 @@ function M.open(spec)
     loading = spec.loading == true,
   }
   active = s
-
-  if s.query ~= "" then
-    vim.api.nvim_buf_set_lines(prompt_buf, 0, -1, false, { s.query })
-  end
 
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
@@ -645,22 +711,19 @@ function M.open(spec)
     end
   end
 
+  local panes = { [results_win] = function(dir)
+    local n = math.min(200, #s.filtered)
+    if n > 0 then move_cursor(s, math.max(1, math.min(n, s.cursor + dir * 3)) - s.cursor) end
+  end }
+  if preview_win then panes[preview_win] = function(dir) scroll_preview(s, dir * 3) end end
+  ui.attach_pane_mouse(prompt_buf, panes)
   local map_opts = { buffer = prompt_buf, silent = true, nowait = true }
   vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
   vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
   vim.keymap.set("n", "/", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<Esc>", function()
-    last_state = { spec = s.spec, query = s.query }
-    close_active()
-  end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-c>", function()
-    last_state = { spec = s.spec, query = s.query }
-    close_active()
-  end, map_opts)
-  vim.keymap.set("n", "q", function()
-    last_state = { spec = s.spec, query = s.query }
-    close_active()
-  end, map_opts)
+  vim.keymap.set({ "i", "n" }, "<Esc>", close_active, map_opts)
+  vim.keymap.set({ "i", "n" }, "<C-c>", close_active, map_opts)
+  vim.keymap.set("n", "q", close_active, map_opts)
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set({ "i", "n" }, "<Down>", function() move_cursor(s, 1) end, map_opts)
   vim.keymap.set("n", "j", function() move_cursor(s, 1) end, map_opts)
@@ -684,20 +747,22 @@ function M.open(spec)
     end, map_opts)
     vim.keymap.set({ "i", "n" }, "<S-Tab>", function() move_cursor(s, -1) end, map_opts)
   end
-  vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_preview(s, 8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<A-j>", function() scroll_preview(s, 8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<PageDown>", function() scroll_preview(s, 8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-Down>", function() scroll_preview(s, 8) end, map_opts)
-  vim.keymap.set("n", "<C-d>", function() scroll_preview(s, 8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<M-k>", function() scroll_preview(s, -8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<A-k>", function() scroll_preview(s, -8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<PageUp>", function() scroll_preview(s, -8) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-Up>", function() scroll_preview(s, -8) end, map_opts)
-  vim.keymap.set("n", "<C-u>", function() scroll_preview(s, -8) end, map_opts)
+  if show_preview then
+    vim.keymap.set({ "i", "n" }, "<M-h>", function() pan_preview(s, -8) end, map_opts)
+    vim.keymap.set({ "i", "n" }, "<M-l>", function() pan_preview(s, 8) end, map_opts)
+    for _, lhs in ipairs({ "<M-j>", "<PageDown>", "<C-Down>" }) do
+      vim.keymap.set({ "i", "n" }, lhs, function() scroll_preview(s, 8) end, map_opts)
+    end
+    for _, lhs in ipairs({ "<M-k>", "<PageUp>", "<C-Up>" }) do
+      vim.keymap.set({ "i", "n" }, lhs, function() scroll_preview(s, -8) end, map_opts)
+    end
+    vim.keymap.set("n", "<C-d>", function() scroll_preview(s, 8) end, map_opts)
+    vim.keymap.set("n", "<C-u>", function() scroll_preview(s, -8) end, map_opts)
+  end
   vim.keymap.set({ "i", "n" }, "<CR>", function() confirm(s, nil) end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-s>", function() confirm(s, "split") end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-x>", function() confirm(s, "split") end, map_opts)
-  vim.keymap.set({ "i", "n" }, "<C-v>", function() confirm(s, "vsplit") end, map_opts)
+  for lhs, cmd in pairs({ ["<C-s>"] = "split", ["<C-x>"] = "split", ["<C-v>"] = "vsplit" }) do
+    vim.keymap.set({ "i", "n" }, lhs, can_split and function() confirm(s, cmd) end or "<Nop>", map_opts)
+  end
 
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
     buffer = prompt_buf,
@@ -1014,7 +1079,7 @@ function M.files(opts)
   end
 end
 
-local function parse_grep_lines(stdout)
+local function parse_grep_lines(stdout, query)
   local out = {}
   for line in (stdout or ""):gmatch("[^\r\n]+") do
     -- Handle Windows drive-letter paths (e.g. C:\dir\file.c:12:4:text) before POSIX paths.
@@ -1031,10 +1096,14 @@ local function parse_grep_lines(stdout)
       col = "1"
     end
     if path and lnum then
+      local start = tonumber(col) or 1
+      local first, last
+      if query then first, last = text:lower():find(query:lower(), start, true) end
+      if first and (first == start or start == 1) then start = first else last = nil end
       out[#out + 1] = {
         path = path,
         lnum = tonumber(lnum) or 1,
-        col = tonumber(col) or 1,
+        col = start, end_col = last and last + 1,
         display = string.format("%s:%s  %s", path, lnum, vim.trim(text or "")),
       }
       if #out >= 400 then
@@ -1072,7 +1141,7 @@ local function lua_live_grep(cwd, query, limit)
               out[#out + 1] = {
                 path = abs,
                 lnum = lnum,
-                col = col,
+                col = col, end_col = col + #needle,
                 display = string.format("%s:%d  %s", rel, lnum, vim.trim(clean)),
               }
               if #out >= limit then
@@ -1085,6 +1154,29 @@ local function lua_live_grep(cwd, query, limit)
     end
   end
   return out
+end
+
+-- rg reports byte offsets for each match, including variable-length regexes.
+local function parse_rg_matches(stdout)
+  local items = {}
+  for line in (stdout or ""):gmatch("[^\r\n]+") do
+    local ok, event = pcall(vim.json.decode, line)
+    if ok and event.type == "match" then
+      local data = event.data
+      local path, text = data.path.text, data.lines.text
+      if path and text and not path:find("[\r\n]") then
+        local label = string.format("%s:%d  %s", path, data.line_number, vim.trim(text))
+        for _, match in ipairs(data.submatches) do
+          items[#items + 1] = {
+            path = path, lnum = data.line_number, display = label,
+            col = match.start + 1, end_col = match["end"] + 1,
+          }
+          if #items >= 400 then return items end
+        end
+      end
+    end
+  end
+  return items
 end
 
 M._parse_grep_lines = parse_grep_lines
@@ -1107,6 +1199,7 @@ function M.live_grep()
         pcall(function() s.job:kill(15) end)
         s.job = nil
       end
+      req_id = req_id + 1
       if #query < 2 then
         s.items = {}
         s.filtered = {}
@@ -1117,7 +1210,6 @@ function M.live_grep()
 
       s.loading = true
       render_results(s)
-      req_id = req_id + 1
       local my_id = req_id
 
       s.timer = vim.uv.new_timer()
@@ -1132,7 +1224,7 @@ function M.live_grep()
         end
         local cmd
         if vim.fn.executable("rg") == 1 then
-          cmd = { "rg", "--vimgrep", "--smart-case", "--max-count", "50", "--glob", "!.git", query }
+          cmd = { "rg", "--json", "--smart-case", "--max-count", "50", "--glob", "!.git", "--", query }
         elseif vim.fn.executable("git") == 1 and platform.is_git_repo(cwd) then
           cmd = { "git", "grep", "-n", "--column", "-i", "-I", "-F", "--", query }
         elseif vim.fn.executable("grep") == 1 then
@@ -1156,7 +1248,7 @@ function M.live_grep()
             end
             s.job = nil
             s.loading = false
-            local items = parse_grep_lines(res.stdout)
+            local items = cmd[1] == "rg" and parse_rg_matches(res.stdout) or parse_grep_lines(res.stdout, query)
             s.items = items
             s.filtered = items
             s.cursor = 1
@@ -1214,26 +1306,31 @@ function M.diagnostics()
     [vim.diagnostic.severity.HINT] = "H",
   }
   local items = {}
+  local ai_ns = vim.api.nvim_get_namespaces().InkstoneAi
   for _, d in ipairs(vim.diagnostic.get(nil)) do
-    local name = vim.api.nvim_buf_get_name(d.bufnr)
-    local rel = name ~= "" and vim.fn.fnamemodify(name, ":.") or "[No Name]"
-    local sev = sev_labels[d.severity] or "?"
-    local msg = (d.message or ""):gsub("\n", " ")
-    items[#items + 1] = {
-      bufnr = d.bufnr,
-      path = name,
-      lnum = (d.lnum or 0) + 1,
-      col = (d.col or 0) + 1,
-      display = string.format("[%s] %s:%d  %s", sev, rel, (d.lnum or 0) + 1, msg),
-    }
+    if not ai_ns or d.namespace ~= ai_ns then
+      local name = vim.api.nvim_buf_get_name(d.bufnr)
+      local rel = name ~= "" and vim.fn.fnamemodify(name, ":.") or "[No Name]"
+      local sev = sev_labels[d.severity] or "?"
+      local msg = (d.message or ""):gsub("\n", " ")
+      items[#items + 1] = {
+        bufnr = d.bufnr,
+        path = name,
+        lnum = (d.lnum or 0) + 1,
+        col = (d.col or 0) + 1,
+        end_lnum = d.end_lnum and d.end_lnum + 1,
+        end_col = d.end_col and d.end_col + 1,
+        display = string.format("[%s] %s:%d  %s", sev, rel, (d.lnum or 0) + 1, msg),
+      }
+    end
   end
   M.open({
-    title = "Diagnostics",
+    title = "Diagnostics (non-AI)",
     items = items,
   })
 end
 
-local function flatten_symbols(symbols, bufnr, out, prefix)
+local function flatten_symbols(symbols, bufnr, out, prefix, encoding)
   out = out or {}
   prefix = prefix or ""
   for _, sym in ipairs(symbols or {}) do
@@ -1246,12 +1343,14 @@ local function flatten_symbols(symbols, bufnr, out, prefix)
     local col = range and (range.start.character + 1) or 1
     out[#out + 1] = {
       path = path,
-      lnum = lnum,
-      col = col,
+      lnum = range and lnum or nil,
+      end_lnum = range and range["end"] and range["end"].line + 1,
+      end_col = range and range["end"] and range["end"].character + 1,
+      col = col, encoding = encoding,
       display = string.format("[%-8s] %s  (%s:%d)", kind, name, vim.fn.fnamemodify(path, ":t"), lnum),
     }
     if sym.children then
-      flatten_symbols(sym.children, bufnr, out, name)
+      flatten_symbols(sym.children, bufnr, out, name, encoding)
     end
   end
   return out
@@ -1266,14 +1365,16 @@ function M.lsp_symbols()
   end
   local s = M.open({ title = "Document Symbols", items = {}, loading = true })
   local params = { textDocument = vim.lsp.util.make_text_document_params(bufnr) }
-  vim.lsp.buf_request(bufnr, "textDocument/documentSymbol", params, function(err, result)
+  vim.lsp.buf_request(bufnr, "textDocument/documentSymbol", params, function(err, result, ctx)
+      local client = ctx and vim.lsp.get_client_by_id(ctx.client_id)
+      local encoding = client and client.offset_encoding or "utf-16"
     vim.schedule(function()
       if active ~= s then return end
       if err or not result then
         M.set_items(s, {})
         return
       end
-      M.set_items(s, flatten_symbols(result, bufnr))
+      M.set_items(s, flatten_symbols(result, bufnr, nil, nil, encoding))
     end)
   end)
 end
@@ -1294,11 +1395,13 @@ function M.lsp_workspace_symbols()
       local my_seq = query_seq
       s.loading = true
       render_results(s)
-      vim.lsp.buf_request(bufnr, "workspace/symbol", { query = query }, function(err, result)
+      vim.lsp.buf_request(bufnr, "workspace/symbol", { query = query }, function(err, result, ctx)
+      local client = ctx and vim.lsp.get_client_by_id(ctx.client_id)
+      local encoding = client and client.offset_encoding or "utf-16"
         vim.schedule(function()
           if active ~= s or my_seq ~= query_seq then return end
           s.loading = false
-          local items = (not err and result) and flatten_symbols(result, bufnr) or {}
+          local items = (not err and result) and flatten_symbols(result, bufnr, nil, nil, encoding) or {}
           s.items = items
           s.filtered = items
           s.cursor = 1
@@ -1526,6 +1629,7 @@ function M._filter_command_palette(all_items, raw_query)
     local ok, res = pcall(vim.fn.matchfuzzypos, { text }, seg)
     if ok and type(res) == "table" and type(res[1]) == "table" and #res[1] > 0 then
       local positions = res[2] and res[2][1] or {}
+      for i, c in ipairs(positions) do positions[i] = vim.str_byteindex(text, "utf-32", c, false) end
       local score = (res[3] and res[3][1]) or 0
       if text:sub(1, #seg):lower() == seg then
         score = score + 200
@@ -1687,51 +1791,6 @@ function M.command_palette()
       end
     end,
   })
-end
-
-M.commands = M.command_palette
-
-function M.keymaps()
-  local items = {}
-  for _, mode in ipairs({ "n", "i", "v" }) do
-    for _, km in ipairs(vim.api.nvim_get_keymap(mode)) do
-      items[#items + 1] = {
-        display = string.format("[%s] %-16s %s", mode, km.lhs, km.desc or km.rhs or ""),
-      }
-    end
-  end
-  M.open({
-    title = "Keymaps",
-    items = items,
-    preview = false,
-    on_choice = function() end,
-  })
-end
-
-function M.help()
-  local tags = {}
-  local ok, res = pcall(vim.fn.getcompletion, "", "help")
-  if ok and type(res) == "table" then
-    tags = res
-  end
-  M.open({
-    title = "Help Tags",
-    items = tags,
-    preview = false,
-    on_choice = function(tag)
-      vim.cmd("help " .. tag)
-    end,
-  })
-end
-
-function M.resume()
-  if not last_state then
-    vim.notify("No previous picker session to resume.", vim.log.levels.INFO)
-    return
-  end
-  local spec = vim.deepcopy(last_state.spec)
-  spec.initial_query = last_state.query
-  M.open(spec)
 end
 
 --- vim.ui.select compatible backend.
@@ -1906,7 +1965,7 @@ function M.select(items, opts, on_choice)
 end
 
 --- Helper used by lsp.lua to pick among multiple locations cleanly.
-function M.locations(title, locations)
+function M.locations(title, locations, encoding)
   local items = {}
   for _, loc in ipairs(locations) do
     local uri = loc.targetUri or loc.uri
@@ -1917,8 +1976,10 @@ function M.locations(title, locations)
     local col = range and (range.start.character + 1) or 1
     items[#items + 1] = {
       path = path,
-      lnum = lnum,
-      col = col,
+      lnum = range and lnum or nil,
+      end_lnum = range and range["end"] and range["end"].line + 1,
+      end_col = range and range["end"] and range["end"].character + 1,
+      col = col, encoding = encoding or "utf-16",
       display = string.format("%s:%d:%d", rel, lnum, col),
     }
   end
@@ -1929,6 +1990,12 @@ function M.locations(title, locations)
 end
 
 function M.setup()
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = vim.api.nvim_create_augroup("InkstonePickerPreview", { clear = true }),
+    callback = function()
+      if active and active.preview_win then pan_preview(active) end
+    end,
+  })
   local function guarded(fn)
     return function()
       local cur_win = vim.api.nvim_get_current_win()
@@ -1943,19 +2010,14 @@ function M.setup()
   local map = vim.keymap.set
   map("n", "<C-p>", guarded(M.files), { desc = "Picker: find files" })
   map("n", "<C-S-p>", guarded(M.command_palette), { desc = "Picker: command palette" })
-  map("n", "<C-S-P>", guarded(M.command_palette), { desc = "Picker: command palette" })
   map("n", "<leader>:", guarded(M.command_palette), { desc = "Picker: command palette" })
   map("n", "<leader>ff", guarded(M.files), { desc = "Picker: find files" })
   map("n", "<leader>fg", guarded(M.live_grep), { desc = "Picker: live grep" })
   map("n", "<leader>fb", guarded(M.buffers), { desc = "Picker: buffers" })
   map("n", "<leader>fr", guarded(M.recent), { desc = "Picker: recent files" })
-  map("n", "<leader>fd", guarded(M.diagnostics), { desc = "Picker: diagnostics" })
+  map("n", "<leader>fd", guarded(M.diagnostics), { desc = "Picker: non-AI diagnostics" })
   map("n", "<leader>fs", guarded(M.lsp_symbols), { desc = "Picker: document symbols" })
   map("n", "<leader>fS", guarded(M.lsp_workspace_symbols), { desc = "Picker: workspace symbols" })
-  map("n", "<leader>fc", guarded(M.commands), { desc = "Picker: commands" })
-  map("n", "<leader>fk", guarded(M.keymaps), { desc = "Picker: keymaps" })
-  map("n", "<leader>fh", guarded(M.help), { desc = "Picker: help tags" })
-  map("n", "<leader>fp", guarded(M.resume), { desc = "Picker: resume last picker" })
 end
 
 M._read_preview = read_preview

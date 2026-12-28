@@ -325,7 +325,7 @@ local function bounce_to_modal()
     local buf = vim.api.nvim_win_get_buf(cur)
     if vim.b[buf].inkstone_modal_backdrop ~= true then
       local cfg = vim.api.nvim_win_get_config(cur)
-      if cfg and cfg.relative ~= "" and not in_lower_modal(cur) then
+      if cfg and cfg.relative ~= "" and cfg.focusable ~= false and not in_lower_modal(cur) then
         return
       end
     end
@@ -775,7 +775,7 @@ function M.lock_float_keys(buf, opts)
   local shared_nav_and_global_blocks = {
     "<Space>", "<BS>", "<Del>", "<Insert>",
     "<C-w>", "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-o>", "<C-i>", "<C-t>", "<C-^>",
-    "<C-a>", "<C-x>", "<C-r>", "<C-n>", "<C-p>", "<C-S-p>", "<C-S-P>",
+    "<C-a>", "<C-x>", "<C-r>", "<C-n>", "<C-p>", "<C-S-p>",
     "<A-Up>", "<A-Down>", "<A-Left>", "<A-Right>",
     "<M-Up>", "<M-Down>", "<M-Left>", "<M-Right>",
   }
@@ -783,7 +783,7 @@ function M.lock_float_keys(buf, opts)
   local visual_global_blocks = {
     "<Space>", "<Insert>",
     "<C-h>", "<C-j>", "<C-k>", "<C-l>", "<C-w>",
-    "<C-p>", "<C-S-p>", "<C-S-P>",
+    "<C-p>", "<C-S-p>",
     "<A-Up>", "<A-Down>", "<A-Left>", "<A-Right>",
     "<M-Up>", "<M-Down>", "<M-Left>", "<M-Right>",
   }
@@ -803,7 +803,9 @@ function M.lock_float_keys(buf, opts)
   if mode == "strict" then
     for code = 33, 126 do
       local ch = string.char(code)
-      if ch == "<" then
+      if ch == "g" or ch == "G" then
+        -- Preserve native gg and G.
+      elseif ch == "<" then
         block("<lt>", { "n", "v", "x", "s" })
       elseif ch == "|" then
         block("<Bar>", { "n", "v", "x", "s" })
@@ -1104,11 +1106,38 @@ function M.attach_panel_scroll(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
+  vim.b[buf].inkstone_panel_scroll = true
   local o = { buffer = buf, silent = true, nowait = true }
   vim.keymap.set("n", "<C-f>", function() M.page_scroll(0, 1, false, vim.v.count1) end, o)
   vim.keymap.set("n", "<C-b>", function() M.page_scroll(0, -1, false, vim.v.count1) end, o)
   vim.keymap.set("n", "<C-d>", function() M.page_scroll(0, 1, true, vim.v.count1) end, o)
   vim.keymap.set("n", "<C-u>", function() M.page_scroll(0, -1, true, vim.v.count1) end, o)
+end
+
+-- Passive panes have mouse=false. Route wheel input by screen position while
+-- keeping both the current window and its Insert/Normal mappings intact.
+function M.attach_pane_mouse(buf, panes)
+  for _, key in ipairs({ "<LeftMouse>", "<2-LeftMouse>", "<LeftDrag>", "<LeftRelease>",
+    "<RightMouse>", "<MiddleMouse>", "<ScrollWheelUp>", "<ScrollWheelDown>" }) do
+    local dir = key == "<ScrollWheelUp>" and -1 or key == "<ScrollWheelDown>" and 1 or 0
+    vim.keymap.set({ "i", "n" }, key, function()
+      local mouse = vim.fn.getmousepos()
+      for win, scroll in pairs(panes) do
+        if vim.api.nvim_win_is_valid(win) then
+          local pos = vim.api.nvim_win_get_position(win)
+          local y, x = mouse.screenrow - pos[1], mouse.screencol - pos[2]
+          if y >= 1 and y <= vim.api.nvim_win_get_height(win) + 2
+            and x >= 1 and x <= vim.api.nvim_win_get_width(win) + 2 then
+            if dir ~= 0 then vim.schedule(function()
+              if vim.api.nvim_win_is_valid(win) then scroll(dir) end
+            end) end
+            return ""
+          end
+        end
+      end
+      return key
+    end, { buffer = buf, silent = true, nowait = true, expr = true })
+  end
 end
 
 --- Attach unified Normal-mode <M-j>/<M-k> scrolling (and optional <Esc> dismiss-first)
@@ -1973,7 +2002,8 @@ M._active_confirm = function()
 end
 
 local function install_ui_select()
-  local fallback = vim.ui.select
+  _G._inkstone_original_select = _G._inkstone_original_select or vim.ui.select
+  local fallback = _G._inkstone_original_select
   vim.ui.select = function(items, opts, on_choice)
     local is_headless = #vim.api.nvim_list_uis() == 0
     if is_headless then
@@ -2028,7 +2058,7 @@ local function keymap_sections()
         { "<Esc> (normal)", "Clear search highlight" },
         { "<C-h/j/k/l>", "Move between splits" },
         { "<A-Arrows>", "Resize splits" },
-        { "<leader>bn / bp", "Next / previous buffer" },
+        { "]b / [b", "Next / previous buffer" },
         { "<leader>bd", "Delete buffer" },
         { "<leader>q", "Toggle quickfix list" },
         { "gcc / gc", "Toggle comment (built-in)" },
@@ -2043,12 +2073,10 @@ local function keymap_sections()
         { "<leader>fg", "Live grep" },
         { "<leader>fb", "Buffers" },
         { "<leader>fr", "Recent files" },
-        { "<leader>fd", "Workspace diagnostics" },
+        { "<leader>fd", "Non-AI diagnostics" },
         { "<leader>fn", "Org notes & headings" },
         { "<leader>fs / fS", "Doc / workspace symbols" },
-        { "<leader>fc / fk", "Commands / keymaps" },
-        { "<leader>fh / fp", "Help / resume picker" },
-        { note = "  <C-n/p> move · <M-j/k> preview · Bash RL · <CR> open" },
+        { note = "  <C-n/p> move · <M-h/j/k/l> scroll preview · <CR> open" },
       },
     },
     {
@@ -2092,7 +2120,7 @@ local function keymap_sections()
         { "<leader>af", "Preview Diff & apply fix" },
         { "<leader>al", "Suggestions (Y/U/D/S, /)" },
         { "<leader>ar (n/v)", "Refactor block / sel" },
-        { "<leader>am", "Switch model (Helium)" },
+        { "<leader>am", "Switch AI model" },
         { "<leader>at / ax", "Toggle auto / clear diag" },
         { "<leader>as", "ACP status, tokens, quota" },
         { note = "  :AI [status|clear|cancel|restart|model|chat|review|diff]" },
@@ -2103,17 +2131,17 @@ local function keymap_sections()
       title = "LSP & Completion",
       rows = {
         { "gd / gD", "Definition / declaration" },
-        { "gy / gi / gr", "Type def / impl / refs" },
+        { "grt / gri / grr", "Type def / impl / refs" },
         { "K", "Hover documentation" },
-        { "[d / ]d  [g / ]g", "Prev / next diagnostic" },
-        { "<leader>d", "Line diagnostic float" },
-        { "<leader>rn", "Rename symbol" },
-        { "<leader>ca (n/v)", "Code action" },
-        { "<leader>lf (n/v)", "Format buffer / selection" },
+        { "[d / ]d", "Prev / next diagnostic" },
+        { "<leader>d", "Line diagnostics (all)" },
+        { "grn", "Rename symbol" },
+        { "gra (n/x)", "Code action" },
+        { "<leader>lf (n/x)", "Format buffer / selection" },
         { "<leader>lo", "Organize imports" },
-        { "<leader>cl", "Run code lens" },
+        { "grx", "Run code lens" },
         { "<leader>th", "Toggle inlay hints" },
-        { "<C-k> (insert)", "Signature help" },
+        { "<C-s> (insert)", "Signature help" },
         { "<C-Space> (ins)", "Trigger completion" },
         { "<Tab> / <S-Tab>", "Next/prev or snippet jump" },
         { "<C-f> / <C-b>", "Scroll hover / LSP float" },
@@ -2642,6 +2670,82 @@ function M.close_sidebar_win(win)
   M.restore_fixed_widths(targets)
 end
 
+-- Keep native G unbound. Follow its physical jump with a buffer-local action
+-- before the next typed key (e.g. G<CR>), including on single-line prompts.
+function M.attach_item_edges(buf, jump)
+  local opts = { buffer = buf, silent = true, nowait = true }
+  local tail = "<Plug>(InkstoneLastItem)"
+  local keys = vim.keycode(tail)
+  vim.keymap.set("n", "gg", function() jump(false) end, opts)
+  vim.keymap.set("n", tail, function() jump(true) end, opts)
+  local ns = vim.on_key(function(key)
+    if key == "G" and vim.api.nvim_get_current_buf() == buf and vim.fn.mode(1) == "n" and vim.v.count == 0 then
+      vim.api.nvim_feedkeys(keys, "mi", false)
+    end
+  end)
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer = buf, once = true, callback = function() vim.on_key(nil, ns) end,
+  })
+end
+
+-- Rows may include detail lines. Keep their owner for movement after a mouse click or search.
+function M.attach_item_navigation(buf, win, key, on_move)
+  local starts, by_row, by_key = {}, {}, {}
+  local nav = {}
+  function nav.selected()
+    if not vim.api.nvim_win_is_valid(win) then return end
+    local index = by_row[vim.api.nvim_win_get_cursor(win)[1]]
+    return index and starts[index].id
+  end
+  function nav.refresh(rows, preferred, empty_sections)
+    starts, by_row, by_key = {}, {}, {}
+    local current = vim.api.nvim_win_get_cursor(win)[1]
+    local nearest = 1
+    for row = 1, vim.api.nvim_buf_line_count(buf) do
+      local entry = rows[row]
+      local id = entry and key(entry) or (empty_sections and empty_sections[row])
+      if id then
+        if not by_key[id] then
+          starts[#starts + 1] = { row = row, id = id }
+          by_key[id] = #starts
+          if math.abs(row - current) < math.abs(starts[nearest].row - current) then nearest = #starts end
+        end
+        by_row[row] = by_key[id]
+      end
+    end
+    local target = starts[by_key[preferred] or by_row[current] or nearest]
+    vim.api.nvim_win_set_cursor(win, { target and target.row or 1, 0 })
+  end
+  local function select_item(index)
+    local target = starts[index]
+    if not target then return end
+    vim.api.nvim_win_set_cursor(win, { target.row, 0 })
+    if on_move then on_move(target.id) end
+  end
+  M.attach_item_edges(buf, function(last) select_item(last and #starts or 1) end)
+  local function move(delta)
+    if #starts == 0 then return end
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    local index = by_row[row]
+    if not index then
+      index = 0
+      while starts[index + 1] and starts[index + 1].row < row do index = index + 1 end
+      if delta < 0 then index = index + 1 end
+    end
+    select_item(math.max(1, math.min(#starts, index + delta * vim.v.count1)))
+  end
+  local opts = { buffer = buf, silent = true, nowait = true }
+  for _, lhs in ipairs({ "j", "<Down>" }) do vim.keymap.set("n", lhs, function() move(1) end, opts) end
+  for _, lhs in ipairs({ "k", "<Up>" }) do vim.keymap.set("n", lhs, function() move(-1) end, opts) end
+  nav.move = move
+  return nav
+end
+
+function M.teardown()
+  while #modal_stack > 0 do M.pop_modal(modal_stack[#modal_stack].id) end
+  close_modal_backdrop()
+end
+
 function M.setup()
   install_ui_input()
   install_ui_select()
@@ -2669,24 +2773,32 @@ function M.setup()
     end,
   })
 
+  local function update_scrolled(win)
+    if not vim.api.nvim_win_is_valid(win) then return end
+    local buf = vim.api.nvim_win_get_buf(win)
+    if vim.b[buf].inkstone_panel_scroll then
+      local n, h = vim.api.nvim_buf_line_count(buf), vim.api.nvim_win_get_height(win)
+      local top = vim.fn.line("w0", win)
+      if top > math.max(1, n - h + 1) then
+        local last = compute_max_top(win, buf, n, h)
+        if top > last then
+          vim.api.nvim_win_call(win, function() vim.fn.winrestview({ topline = last, skipcol = 0 }) end)
+        end
+      end
+    end
+    M.update_scrollbar(win)
+  end
+
   vim.api.nvim_create_autocmd("WinScrolled", {
     group = group,
     callback = function()
       sweep_orphaned_scrollbars()
-      local seen = {}
-      if type(vim.v.event) == "table" then
-        for key in pairs(vim.v.event) do
-          local w = tonumber(key)
-          if w and not seen[w] then
-            seen[w] = true
-            M.update_scrollbar(w)
-          end
-        end
-      end
       local cur = vim.api.nvim_get_current_win()
-      if not seen[cur] then
-        M.update_scrollbar(cur)
+      for key in pairs(vim.v.event) do
+        local win = tonumber(key)
+        if win and win ~= cur then update_scrolled(win) end
       end
+      update_scrolled(cur)
     end,
   })
 

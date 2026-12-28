@@ -11,6 +11,7 @@ end
 
 local acp = require("inkstone.plugins.acp")
 local ai = require("inkstone.plugins.ai")
+local quota = require("inkstone.plugins.ai_quota")
 local lsp = require("inkstone.plugins.lsp")
 local statusline = require("inkstone.plugins.statusline")
 
@@ -48,6 +49,21 @@ check(wrap_ok and #wrap_arr == 1 and wrap_arr[1].title == "Wrap" and wrap_arr[1]
   "ai._parse_findings parses wrapper object with 'issues' key")
 
 -- 2. End-to-end mock ACP server test + spinner animation test
+check(vim.deep_equal(acp.status().cmd, { "codex-acp" }), "default ACP command is codex-acp")
+do
+  local models = acp.models
+  local medium = "gpt-6.3-astra[medium]"
+  acp.models = function()
+    return {
+      current = "gpt-6.3-astra[high]",
+      available = { { id = "gpt-6.3-astra[high]" }, { id = medium } },
+    }
+  end
+  local initial = require("inkstone.plugins.ai_chat").get_state().active_model
+  acp.models = models
+  check(vim.g.inkstone_ai_model == medium and initial == medium,
+    "new chat prefers the exact Astra medium default over the backend's current model")
+end
 vim.g.inkstone_acp_cmd = {
   "python3",
   tests_dir .. "/mock_acp.py",
@@ -67,6 +83,8 @@ vim.api.nvim_set_current_buf(buf)
 local an_hl = vim.api.nvim_get_hl(0, { name = "InkstoneAnalyseBusy", link = false })
 check(type(an_hl) == "table" and next(an_hl) ~= nil, "highlight group defined: InkstoneAnalyseBusy")
 
+vim.g.inkstone_telemetry_headless = true
+vim.g.inkstone_feedback_path = vim.fn.stdpath("state") .. "/ai_feedback.md"
 ai.analyze(0, { force = true, manual = true })
 -- Sample statusline animation frames while mock server sleeps 450ms
 local seen_spinner = {}
@@ -114,8 +132,8 @@ end
 check(fix_diag ~= nil and fix_diag.severity == vim.diagnostic.severity.WARN, "diagnostic line=2 & severity=WARN")
 check(fix_diag ~= nil and fix_diag.source == "ai", "diagnostic source is generic 'ai'")
 check(fix_diag ~= nil and fix_diag.message:find("unsaved=YES", 1, true) ~= nil, "fs/read_text_file served live unsaved buffer")
-check(acp.models().current == "gemini-pro-orchestrator-neon", "auto-switched to gemini-pro-orchestrator-neon (got " .. tostring(acp.models().current) .. ")")
-check(statusline.render():find("AI(orch-neon):2", 1, true) ~= nil, "statusline shows AI(orch-neon):2 (got " .. statusline.render() .. ")")
+check(acp.models().current == "gemini-4-neon-high", "kept backend default gemini-4-neon-high (got " .. tostring(acp.models().current) .. ")")
+check(statusline.render():find("AI(neon-h):2", 1, true) ~= nil, "statusline shows AI(neon-h):2 (got " .. statusline.render() .. ")")
 
 -- 2b. Model switcher popup & :AiModel direct switch tests
 check(ai._short_model_label("gemini-helium-medium") == "helium-m", "short_model_label helium-m")
@@ -128,9 +146,14 @@ local picker = require("inkstone.plugins.picker")
 local mp = picker._active()
 check(mp ~= nil and #mp.items == 5, "AiModel picker opened with 5 candidates")
 if mp then
+  local hints = vim.inspect(vim.b[mp.prompt_buf].inkstone_status_hints)
+  check(not hints:find("分屏") and not hints:find("<M-j>", 1, true) and not hints:find("<M-h", 1, true), "model picker hides unavailable split and preview actions (#145)")
+  vim.api.nvim_feedkeys(vim.keycode("<C-x><C-v><C-s>i<C-x><C-v><C-s>"), "mx", false)
+  check(picker._active() == mp, "split keys cannot confirm a model (#145)")
   local first_disp = mp.items[1] and mp.items[1].display or ""
-  check(first_disp:find("Helium", 1, true) ~= nil and first_disp:find("[Fast]", 1, true) ~= nil,
-    "AiModel sorts fast Helium first (first='" .. first_disp .. "')")
+  check(mp.title == "AI Models" and first_disp == "* Gemini Neon (High) (gemini-4-neon-high)"
+    and mp.items[2].model.id == "gemini-pro-orchestrator-neon",
+    "model picker preserves ACP order and marks the current model without inferred tiers")
   -- Verify universal Bash Readline in picker.open (shared by <C-p> & :AiModel)
   local function p_isend(keys)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("i" .. keys, true, false, true), "tx", false)
@@ -153,6 +176,24 @@ if mp then
   p_isend("<C-y>")
   check(p_line() == "helium" and #mp.filtered == 2, "picker readline <C-y> yanked filter and re-filtered")
   picker.close()
+end
+
+do
+  local models = acp.models
+  acp.models = function()
+    return { current = "local-proxy", available = {
+      { id = "gpt-5", name = "GPT-5" }, { id = "local-proxy", name = "local-proxy" },
+    } }
+  end
+  local picked
+  ai.select_model({ on_select = function(m) picked = m.id end })
+  local active = picker._active()
+  check(active and active.title == "AI Models" and active.items[1].display == "  GPT-5 (gpt-5)"
+    and active.items[2].display == "* local-proxy", "custom models have no invented tier or duplicate ID (#96)")
+  picker.close()
+  ai.select_model({ query = "local-proxy", on_select = function(m) picked = m.id end })
+  check(picked == "local-proxy", "custom model direct selection still resolves the actual ID")
+  acp.models = models
 end
 
 vim.cmd("AI model neon")
@@ -202,6 +243,15 @@ check(not (idle_badge and idle_badge.text:find("ACP:", 1, true)),
 picker.close()
 vim.wait(80, function() return false end)
 
+do
+  local samples = require("inkstone.plugins.telemetry")._state().stats.ai.l1_turn_latency
+  local sample = samples[#samples]
+  check(sample and sample.session and #sample.session == 16 and sample.turn == 1 and sample.input == 123
+    and sample.cache_read == 0 and sample.first_response_ms >= 400 and sample.generation_ms >= 0
+    and sample.queue_ms >= 0 and sample.outcome == "ok", "L1 end-to-end records hashed session, phases and explicit zero (#112)")
+  vim.g.inkstone_telemetry_headless = nil
+end
+
 -- 3. Long-output cursor hint tests
 local hint_short = ai._line_hint(buf, 3, 0)
 check(hint_short == nil, "short inline AI hint on short line returns nil (got " .. tostring(hint_short) .. ")")
@@ -226,8 +276,38 @@ vim.api.nvim_set_current_buf(long_buf)
 vim.api.nvim_set_current_buf(buf)
 vim.api.nvim_buf_delete(long_buf, { force = true })
 
-ai.list_suggestions()
+-- Same line, different providers. Picker filtering must not clear the AI namespace.
+do
+  local ns = vim.api.nvim_create_namespace("InkstoneTestOtherDiagnostics")
+  local pos = vim.api.nvim_win_get_cursor(0)
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.diagnostic.set(ns, buf, { { lnum = 1, col = 4, end_col = 6, message = "other-provider" } })
+  vim.api.nvim_feedkeys(vim.keycode("<Space>fd"), "mx", false)
+  local fd = picker._active()
+  local rows = fd and vim.tbl_filter(function(item) return item.bufnr == buf end, fd.items) or {}
+  check(#rows == 1 and rows[1].display:find("other-provider", 1, true) and rows[1].lnum == 2,
+    "fd excludes AI findings and keeps non-AI diagnostics on the same line (#142)")
+  check(#rows == 1 and rows[1].col == 5 and rows[1].end_col == 7, "fd preserves diagnostic range (#117)")
+  picker.close()
+  vim.api.nvim_feedkeys(vim.keycode("<Space>d"), "mx", false)
+  local both = false
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_config(win).relative ~= "" then
+      local text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false), "\n")
+      if text:find("other-provider", 1, true) and text:find("除零风险", 1, true) then
+        both = true
+        vim.api.nvim_win_close(win, true)
+        break
+      end
+    end
+  end
+  check(both, "leader d shows all sources on the current line (#142)")
+  vim.diagnostic.reset(ns, buf)
+  vim.api.nvim_win_set_cursor(0, pos)
+end
+vim.api.nvim_feedkeys(vim.keycode("<Space>al"), "mx", false)
 local pop = ai._suggestions_popup()
+check(pop and #pop.filtered == 2, "al keeps both AI suggestions after fd (#142)")
 check(pop ~= nil
   and pop.prompt_win and vim.api.nvim_win_is_valid(pop.prompt_win)
   and pop.list_win and vim.api.nvim_win_is_valid(pop.list_win)
@@ -236,6 +316,11 @@ check(pop ~= nil
   "AiList opened all 4 panes (prompt, list, detail, preview)")
 
 if pop then
+  local pw = vim.api.nvim_win_get_config(pop.preview_win)
+  check(pw.col + pw.width + 2 <= vim.o.columns and pw.row + pw.height + 2 <= vim.o.lines - 1
+    and pw.height + 2 > math.floor(vim.o.lines * 0.8)
+    and pw.width + vim.api.nvim_win_get_width(pop.list_win) + 4 > vim.o.columns * 0.9,
+    "suggestion panel uses more space within 120x36 (#144)")
   ai._apply_popup_preview_now(pop)
   -- Verify bottom-left detail pane shows full untruncated message and wraps
   local dlines = table.concat(vim.api.nvim_buf_get_lines(pop.detail_buf, 0, -1, false), "\n")
@@ -303,6 +388,8 @@ if pop then
   local jk_map = vim.fn.maparg("jk", "i", false, true)
   check(jk_map and jk_map.rhs == "jk" and jk_map.nowait == 1, "prompt_buf neutralizes jk with nowait")
 
+  isend("Ggg")
+  check(pline() == "Ggg", "AI search accepts literal G and gg (#111 F1)")
   -- Check cursor movements & deletions inside real insert mode
   vim.api.nvim_buf_set_lines(pop.prompt_buf, 0, 1, false, { "hello 世界" })
   local recorded = {}
@@ -365,6 +452,10 @@ if pop then
   -- Popup opens in Normal mode (action-first)
   check(vim.fn.mode(1) == "n", "AiList opened in Normal mode")
 
+  send("G")
+  check(pop.cursor == #pop.filtered, "AI G selects last suggestion (#111 F1)")
+  send("gg")
+  check(pop.cursor == 1, "AI gg selects first suggestion (#111 F1)")
   -- Verify non-fix item hides Y/y in footer & prompt title and ignores Y/y
   local nonfix_idx = nil
   for i, rec in ipairs(pop.filtered) do
@@ -591,9 +682,9 @@ local sample_usage = vim.json.encode({
     },
   },
 })
-local ug, uerr = ai._parse_usage_json(sample_usage)
+local ug, uerr = quota.parse_usage(sample_usage)
 check(uerr == nil and ug and #ug == 2 and ug[1].buckets[1].used_pct == 48 and ug[1].buckets[1].remaining_pct == 52,
-  "ai._parse_usage_json parses agy usage --json groups")
+  "quota.parse_usage parses agy usage --json groups")
 
 vim.g.inkstone_ai_usage_cmd = { "python3", "-c", "print(" .. string.format("%q", sample_usage) .. ")" }
 ai.show_status()
@@ -707,7 +798,7 @@ vim.api.nvim_buf_delete(hdr_buf, { force = true })
 
 -- 9b. Repo map & project rules discovery (using temp directory with 0755)
 local tmp_repo = vim.fn.tempname()
-vim.fn.mkdir(tmp_repo, "p", 0x1ed)
+vim.fn.mkdir(tmp_repo .. "/.git", "p", 0x1ed) -- Keep parent Git markers from taking precedence over go.mod.
 vim.fn.writefile({ "# Project Rules", "Always keep functions pure." }, tmp_repo .. "/.inkstone-ai.md")
 vim.fn.writefile({ "module example.com/demo", "go 1.22" }, tmp_repo .. "/go.mod")
 vim.fn.writefile({ "package main", "func main() {}" }, tmp_repo .. "/main.go")
@@ -735,8 +826,20 @@ ctx.tray_clear()
 ctx.tray_toggle("tree", tmp_repo)
 ctx.tray_toggle("buffers", tmp_repo)
 check(#ctx.tray_items() == 2, "Context Tray added 2 items")
+local hooks_before_tray = vim.on_key()
 local tst = ctx.open_tray({ root = tmp_repo })
 check(tst ~= nil and vim.api.nvim_win_is_valid(tst.win), "AiContext tray float opened")
+do
+  local function move(keys)
+    vim.api.nvim_feedkeys(vim.keycode(keys), "mx", false)
+    return vim.api.nvim_win_get_cursor(tst.win)[1]
+  end
+  local last = vim.api.nvim_buf_line_count(tst.buf) - 2
+  check(move("<Up>") == 3 and move("j") == 4 and move("k") == 3 and move("<Down>") == 4
+    and move("999j") == last and move("j") == last, "Context Tray clamps entry navigation (#111)")
+  check(move("gg") == 3 and move("G") == last and tst.cursor == last - 2 and move("k") == last - 1 and move("gg") == 3,
+    "Tray gg/G select first and last entries")
+end
 local tray_h0 = vim.api.nvim_win_get_height(tst.win)
 local tray_text = table.concat(vim.api.nvim_buf_get_lines(tst.buf, 0, -1, false), "\n")
 check(tray_text:find("@file", 1, true) == nil
@@ -760,6 +863,7 @@ vim.api.nvim_feedkeys("C", "tx", false)
 check(#ctx.tray_items() == 0, "AiContext tray 'C' cleared all items")
 vim.api.nvim_feedkeys("q", "tx", false)
 check(ctx._tray_state() == nil, "AiContext tray 'q' closed cleanly")
+check(vim.on_key() == hooks_before_tray, "closing Tray releases item navigation listener (#111 F1)")
 
 -- Token budget enforcement in build_bundle
 local bundle_done = false
@@ -945,6 +1049,7 @@ vim.api.nvim_feedkeys("M", "tx", false)
 local mp2 = vim.wait(2000, function() return picker._active() ~= nil end, 20)
 check(mp2, "Session #2 'M' opened model picker")
 if mp2 then
+  check(picker._active().title == "AI Model for Session #" .. st_s2.active_session_id, "chat model picker title only identifies the session")
   local neon_idx = nil
   for i, it in ipairs(picker._active().filtered) do
     if it.model and it.model.id == "gemini-4-neon-high" then neon_idx = i; break end
@@ -1176,7 +1281,10 @@ vim.system({ "git", "init", "-q" }, { cwd = git_repo }):wait()
 vim.system({ "git", "config", "user.email", "test@example.com" }, { cwd = git_repo }):wait()
 vim.system({ "git", "config", "user.name", "Test" }, { cwd = git_repo }):wait()
 vim.fn.writefile({ "int f() {", "    return 0;", "}" }, git_repo .. "/app.c")
-vim.system({ "git", "add", "app.c" }, { cwd = git_repo }):wait()
+for _, file in ipairs({ "mock_unsaved_test.c", "mock_other_file.c" }) do
+  vim.fn.writefile({ "int f() {", "    return 0;", "}" }, git_repo .. "/" .. file)
+end
+vim.system({ "git", "add", "app.c", "mock_unsaved_test.c", "mock_other_file.c" }, { cwd = git_repo }):wait()
 vim.system({ "git", "commit", "-qm", "init" }, { cwd = git_repo }):wait()
 vim.fn.writefile({ "int f() {", "    return 1 / 0;", "}" }, git_repo .. "/app.c")
 local gbuf = vim.api.nvim_create_buf(true, false)
@@ -2036,7 +2144,7 @@ end)()
       },
     },
   })
-  local pg, perr = ai._parse_usage_json(disabled_json)
+  local pg, perr = quota.parse_usage(disabled_json)
   check(perr == nil and pg and #pg == 1 and #pg[1].buckets == 1 and pg[1].buckets[1].remaining_pct == 52,
     "10: parse_usage_json skips disabled buckets")
 
@@ -2160,6 +2268,105 @@ end)()
   vim.g.inkstone_ai_usage_cmd = prev_usage_cmd
 end)()
 
+-- Codex quota lookup uses an independent stdio server, never a real account.
+;(function()
+  local groups = quota.parse_limits({ rateLimitsByLimitId = {
+    codex = { primary = vim.NIL, secondary = { usedPercent = 100, windowDurationMins = 15 } },
+  } })
+  check(groups and groups[1].buckets[1].remaining_pct == 0 and groups[1].buckets[1].label == "15m",
+    "Codex handles map-only limits, null primary and exhausted quota")
+  check(not quota.parse_limits({ rateLimits = { primary = vim.NIL } }), "Codex missing limits stay unavailable")
+
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local mock = dir .. "/codex"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import json, os, sys, time
+assert sys.argv[1:] == ["app-server"]
+if os.getenv("MOCK_CODEX_TIMEOUT"):
+    time.sleep(5)
+init = json.loads(input())
+assert init["method"] == "initialize" and init["params"]["clientInfo"]["name"] == "inkstone"
+print(json.dumps({"id":init["id"], "result":{}}), flush=True)
+assert json.loads(input())["method"] == "initialized"
+req = json.loads(input())
+assert req["method"] == "account/rateLimits/read"
+print('{"method":"account/updated"}\r')
+print('{"id":99,"result":{}}')
+if os.getenv("MOCK_CODEX_ERROR"):
+    reply = {"error":{"code":-1,"message":"ChatGPT login required"}}
+else:
+    main = {"primary":{"usedPercent":22,"windowDurationMins":300,"resetsAt":1798363068},
+            "secondary":{"usedPercent":41,"windowDurationMins":10080}}
+    reply = {"result":{"rateLimits":main, "rateLimitsByLimitId":{"codex":main,
+        "review":{"limitName":"Review","primary":{"usedPercent":99}}}}}
+data = json.dumps(dict(reply, id=req["id"]))
+print(data[:8], end="", flush=True)
+time.sleep(0.02)
+print(data[8:]+"\r", flush=True)
+assert sys.stdin.read() == ""
+]=], "\n"), mock)
+  vim.fn.setfperm(mock, "rwxr-xr-x")
+  local path, cmd, usage = vim.env.PATH, vim.g.inkstone_acp_cmd, vim.g.inkstone_ai_usage_cmd
+  vim.env.PATH = dir .. ":" .. path
+  vim.g.inkstone_acp_cmd = { "codex-acp.cmd" }
+  vim.g.inkstone_ai_usage_cmd = nil
+  check(not quota.resolve("custom-acp"), "unrecognized ACP backend does not borrow another agent's quota")
+  check(not quota.resolve("codex-acp.exe").tracks_health, "independent account errors do not determine ACP health")
+  local usage_bin = dir .. "/agy"
+  vim.fn.writefile({
+    "#!/usr/bin/env python3", "import json, sys", "assert sys.argv[1:] == ['usage', '--json']",
+    [[print(json.dumps({"error": None, "response":"test\t5h\t42%"}))]],
+  }, usage_bin)
+  vim.fn.setfperm(usage_bin, "rwxr-xr-x")
+  local usage_source = quota.resolve(usage_bin)
+  local remaining
+  usage_source.start(2000, function(_, data)
+    if data then remaining = quota.remaining_pct(data) end
+  end)
+  check(usage_source.tracks_health and vim.wait(3000, function() return remaining == 42 end),
+    "usage adapter queries the configured executable and normalizes its quota")
+  check(not quota.parse_usage('{"command":{"data":{"groups":[{"buckets":null}]}}}'),
+    "unexpected quota structures return a parse error")
+  ai._reset_health_for_test()
+  ai._fetch_quota_for_test(true)
+  ai._fetch_quota_for_test(true)
+  local ok = vim.wait(3000, function() return ai.active_quota_pct() == 59 end)
+  local lines = table.concat(ai._status_lines_for_test(), "\n")
+  check(ok and lines:find("5h", 1, true) and lines:find("Weekly", 1, true)
+      and lines:find(os.date("%Y-%m-%d %H:%M", 1798363068), 1, true) and lines:find("Review", 1, true)
+      and not lines:match("Weekly.*Weekly"),
+    "Codex RPC handshake, partial CRLF, reset time, deduplication and independent badge")
+  vim.env.MOCK_CODEX_ERROR = "1"
+  ai._fetch_quota_for_test(false)
+  check(ai.active_quota_pct() == 59, "Codex cached quota survives unforced refresh")
+  ai._fetch_quota_for_test(true)
+  check(vim.wait(3000, function()
+    return table.concat(ai._status_lines_for_test(), "\n"):find("ChatGPT login required", 1, true) ~= nil
+  end) and not ai.active_quota_pct() and ai.service_health().state == "ok",
+    "Codex RPC login error clears badge without marking ACP offline")
+  vim.env.MOCK_CODEX_ERROR = nil
+  local timed_out
+  vim.env.MOCK_CODEX_TIMEOUT = "1"
+  quota.resolve("codex-acp").start(100, function(res) timed_out = res.code end)
+  vim.env.MOCK_CODEX_TIMEOUT = nil
+  check(vim.wait(3000, function() return timed_out == 124 end), "Codex hung handshake times out and exits")
+  vim.g.inkstone_ai_usage_cmd = { "python3", "-c", "print(r'{\"response\":\"custom\\t5h\\t36%\"}')" }
+  ai._fetch_quota_for_test(true)
+  check(vim.wait(3000, function() return ai.active_quota_pct() == 36 end),
+    "Explicit usage command overrides Codex app-server")
+  vim.g.inkstone_ai_usage_cmd = nil
+  vim.g.inkstone_acp_cmd = { usage_bin }
+  ai._fetch_quota_for_test(false)
+  check(vim.wait(3000, function() return ai.active_quota_pct() == 42 end),
+    "switching agents bypasses another adapter's unexpired quota cache")
+  vim.g.inkstone_acp_cmd = { "custom-acp" }
+  ai._fetch_quota_for_test(false)
+  check(ai.active_quota_pct() == nil, "unsupported agent clears the previous quota badge")
+  vim.env.PATH, vim.g.inkstone_acp_cmd, vim.g.inkstone_ai_usage_cmd = path, cmd, usage
+  ai._reset_health_for_test()
+end)()
+
 -- 11. ACP hardening: session-root read boundary, stop() drains queued prompts, and RPC request timeout
 ;(function()
   local sess_root = vim.fn.tempname() .. "_acp_root"
@@ -2181,6 +2388,22 @@ end)()
     "11: fs/read_text_file blocks file outside session root (got " .. tostring(err_out) .. ")")
   check(ok_unk == nil and tostring(err_unk):find("unknown session", 1, true) ~= nil,
     "11: fs/read_text_file rejects unknown session id (got " .. tostring(err_unk) .. ")")
+  acp._set_session_cwd_for_test("other", other_root)
+  check(not acp._read_file_for_agent({ path = inside_f }), "ACP denies missing session")
+  check(not acp._read_file_for_agent({ sessionId = "other", path = inside_f }), "ACP isolates two roots")
+  local relative = acp._read_file_for_agent({ sessionId = "other", path = "secret.txt" })
+  check(relative and relative.content == "secret outside", "relative path uses session root")
+  local outside = ai._parse_findings(vim.json.encode({ { file = outside_f, line = 1, title = "invalid" } }), 1, { root = sess_root })
+  check(#outside == 0, "workspace review drops unrelated files")
+  local link = sess_root .. "/link.txt"
+  if vim.uv.fs_symlink(outside_f, link) then
+    check(not acp._read_file_for_agent({ sessionId = "test-root-sid", path = link }), "ACP rejects outgoing symlink")
+    local linked = ai._parse_findings(vim.json.encode({ { file = link, line = 1, title = "link" } }), 1, { root = sess_root })
+    check(#linked == 0, "review rejects outgoing symlink")
+  end
+  vim.fn.writefile({ string.rep("a", 2 * 1024 * 1024 + 1) }, inside_f)
+  check(not acp._read_file_for_agent({ sessionId = "test-root-sid", path = inside_f }), "ACP caps large single lines")
+  acp._set_session_cwd_for_test("other", nil)
   acp._set_session_cwd_for_test("test-root-sid", nil)
   vim.fn.delete(sess_root, "rf")
   vim.fn.delete(other_root, "rf")
@@ -2195,6 +2418,17 @@ end)()
   vim.wait(3000, function() return sid_q ~= nil end, 20)
   check(sid_q ~= nil, "11: created session for queued prompt stop() test")
   if sid_q then
+    local first, second
+    local before = acp.status().usage.input_tokens
+    acp.prompt(sid_q, "METRICS_TEST_FIRST", { on_done = function(_, _, _, m) first = m end })
+    acp.prompt(sid_q, "METRICS_TEST_SECOND", { on_done = function(_, _, _, m) second = m end })
+    vim.wait(2500, function() return second ~= nil end)
+    check(first and first.input_tokens == 102 and first.cache_read_tokens == 52 and first.output_tokens == 3
+      and first.first_response_ms >= 30 and first.generation_ms >= 10 and acp.status().usage.input_tokens == before + 102,
+      "ACP merges usage snapshots once per turn with final response precedence (#112)")
+    check(second and second.queue_ms >= 40 and second.input_tokens == nil and second.cache_read_tokens == nil
+      and second.first_response_ms == nil and second.generation_ms == nil and second.request_ms >= 0,
+      "queued turn isolates missing usage, window gauges and absent first response (#112)")
     local p1_err, p2_err = "pending", "pending"
     acp.prompt(sid_q, "inline code reviewer\nSLOW_SPINNER_TEST", {
       on_done = function(e) p1_err = e end,

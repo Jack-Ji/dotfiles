@@ -1,1 +1,1 @@
-vim.opt_local.cinoptions:append(":0,g0,N-s")
+dofile(vim.fs.joinpath(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)), "c.lua"))

@@ -17,7 +17,7 @@ local function buf_text(bufnr)
   if #lines == 0 then
     return ""
   end
-  return table.concat(lines, "\n") .. "\n"
+  return table.concat(lines, "\n") .. (vim.bo[bufnr].endofline and "\n" or "")
 end
 
 local function compute_hunks(old_text, new_text)
@@ -86,6 +86,7 @@ function M.update_hunks(bufnr)
     return
   end
   local hunks, summary = compute_hunks(info.index_text, buf_text(bufnr))
+  info.tick = vim.api.nvim_buf_get_changedtick(bufnr)
   info.hunks = hunks
   info.summary = summary
   render_signs(bufnr, hunks)
@@ -102,48 +103,39 @@ function M.status_summary(bufnr)
 end
 
 function M.refresh_index(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].buftype ~= "" then
-    return
-  end
+  if not vim.api.nvim_buf_is_loaded(bufnr) then return end
+  local old = cache[bufnr]
+  if old and old.timer then old.timer:stop(); old.timer:close(); old.timer = nil end
   local file = vim.api.nvim_buf_get_name(bufnr)
-  if file == "" or vim.fn.executable("git") == 0 then
-    return
+  local info = { file = file }
+  cache[bufnr] = info
+  vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+  if vim.bo[bufnr].buftype ~= "" or file == "" or vim.fn.executable("git") == 0 then return end
+  local function current()
+    return cache[bufnr] == info and vim.api.nvim_buf_is_loaded(bufnr) and vim.api.nvim_buf_get_name(bufnr) == file
   end
   local dir = vim.fn.fnamemodify(file, ":p:h")
-  vim.system({ "git", "-C", dir, "rev-parse", "--show-toplevel" }, { text = true }, function(res)
-    if res.code ~= 0 then
-      cache[bufnr] = nil
-      vim.schedule(function()
-        if vim.api.nvim_buf_is_valid(bufnr) then
-          vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
-        end
-      end)
-      return
-    end
-    local git_root = platform.normalize(vim.trim(res.stdout or ""))
-    local rel = platform.relative_to(file, git_root)
-    if not rel or rel == "" then
-      cache[bufnr] = nil
-      return
-    end
-    vim.system({ "git", "-C", git_root, "show", ":" .. rel }, { text = true }, function(res2)
-      local index_text = res2.code == 0 and normalize_eol(res2.stdout or "") or nil
-      if not cache[bufnr] then
-        cache[bufnr] = {}
-      end
-      cache[bufnr].git_root = git_root
-      cache[bufnr].rel_path = rel
-      cache[bufnr].index_text = index_text
-      vim.schedule(function()
-        M.update_hunks(bufnr)
-      end)
-    end)
-  end)
+  vim.system({ "git", "-C", dir, "rev-parse", "--show-toplevel" }, { text = true }, vim.schedule_wrap(function(res)
+    if not current() or res.code ~= 0 then return end
+    local root = platform.normalize((res.stdout or ""):gsub("\n$", ""))
+    local rel = platform.relative_to(file, root)
+    if not rel or rel == "" then return end
+    vim.system({ "git", "-C", root, "show", ":" .. rel }, {}, vim.schedule_wrap(function(index)
+      if not current() or index.code ~= 0 then return end
+      local raw = index.stdout or ""
+      if raw:find("\0", 1, true) then return end
+      info.git_root, info.rel_path = root, rel
+      info.raw, info.index_text = raw, normalize_eol(raw)
+      M.update_hunks(bufnr)
+    end))
+  end))
 end
 
 local function hunk_at_cursor(bufnr)
   local info = cache[bufnr]
-  if not info or not info.hunks then
+  if info and info.file ~= vim.api.nvim_buf_get_name(bufnr) then M.refresh_index(bufnr); return end
+  if info and info.index_text and info.tick ~= vim.api.nvim_buf_get_changedtick(bufnr) then M.update_hunks(bufnr) end
+  if not info or not info.index_text or not info.hunks then
     return nil
   end
   local line = vim.api.nvim_win_get_cursor(0)[1]
@@ -205,7 +197,6 @@ function M.preview_hunk()
     vim.notify("No hunk at cursor.", vim.log.levels.INFO)
     return
   end
-  local old_lines = split_lines(info.index_text)
   local new_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local diff_lines = {
     string.format("@@ -%d,%d +%d,%d @@", h.start_old, h.count_old, h.start_new, h.count_new),
@@ -247,7 +238,9 @@ function M.reset_hunk()
     s_row = math.max(0, h.start_new)
     e_row = s_row
   end
+  local at_end = e_row == vim.api.nvim_buf_line_count(bufnr)
   vim.api.nvim_buf_set_lines(bufnr, s_row, e_row, false, replacement)
+  if at_end then vim.bo[bufnr].endofline = info.index_text:sub(-1) == "\n" end
   M.update_hunks(bufnr)
 end
 
@@ -259,7 +252,6 @@ function M.stage_hunk()
     vim.notify("No hunk at cursor.", vim.log.levels.INFO)
     return
   end
-  local old_lines = split_lines(info.index_text)
   local new_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local patch = {
     "diff --git a/" .. info.rel_path .. " b/" .. info.rel_path,
@@ -267,17 +259,24 @@ function M.stage_hunk()
     "+++ b/" .. info.rel_path,
     string.format("@@ -%d,%d +%d,%d @@", h.start_old, h.count_old, h.start_new, h.count_new),
   }
+  local raw_lines = split_lines(info.raw)
+  local crlf = info.raw:find("\r\n", 1, true) ~= nil
+  local function append(sign, text, no_eol)
+    patch[#patch + 1] = sign .. text
+    if no_eol then patch[#patch + 1] = "\\ No newline at end of file" end
+  end
   for i = h.start_old, h.start_old + h.count_old - 1 do
-    patch[#patch + 1] = "-" .. (old_lines[i] or "")
+    append("-", raw_lines[i], i == #raw_lines and info.raw:sub(-1) ~= "\n")
   end
   for i = h.start_new, h.start_new + h.count_new - 1 do
-    patch[#patch + 1] = "+" .. (new_lines[i] or "")
+    local no_eol = i == #new_lines and not vim.bo[bufnr].endofline
+    append("+", new_lines[i] .. (crlf and not no_eol and "\r" or ""), no_eol)
   end
   local patch_text = table.concat(patch, "\n") .. "\n"
 
   vim.system(
     { "git", "-C", info.git_root, "apply", "--cached", "--unidiff-zero", "-" },
-    { stdin = patch_text, text = true },
+    { stdin = patch_text },
     function(res)
       vim.schedule(function()
         if res.code == 0 then
@@ -343,7 +342,9 @@ function M.diff_this()
   vim.bo[dbuf].filetype = ft
   vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, src_lines)
   vim.bo[dbuf].modifiable = false
-  vim.api.nvim_buf_set_name(dbuf, "index://" .. info.rel_path)
+  vim.b[dbuf].inkstone_status_hints = { label = "Git Index", hints = { { "]c/[c", "差异" }, { "q", "关闭" } } }
+  vim.keymap.set("n", "q", "<cmd>close<CR>", { buffer = dbuf })
+  vim.api.nvim_buf_set_name(dbuf, "index://" .. dbuf .. "/" .. info.rel_path)
   vim.cmd("diffthis")
 end
 
@@ -379,23 +380,22 @@ function M.status_panel()
       vim.wo[win].cursorline = true
 
       local entries = {}
+      local generation = 0
       local function reload()
-        vim.system({ "git", "-C", git_root, "status", "--short", "--branch" }, { text = true }, function(res2)
+        generation = generation + 1
+        local request = generation
+        vim.system({ "git", "-C", git_root, "status", "--porcelain", "--branch", "-z" }, {}, function(res2)
           vim.schedule(function()
-            if not vim.api.nvim_buf_is_valid(buf) then return end
+            if request ~= generation or not vim.api.nvim_buf_is_valid(buf) then return end
             entries = {}
             local lines = {
               "Git Status  (s:stage u:unstage d:diff c:commit R:refresh q:close)",
               string.rep("-", 64),
             }
             if res2.code == 0 and res2.stdout then
-              for line in res2.stdout:gmatch("[^\r\n]+") do
-                lines[#lines + 1] = line
-                if not line:match("^##") then
-                  local rel = line:sub(4)
-                  local renamed = rel:match(" %-%> (.+)$")
-                  entries[#lines] = (renamed or rel):gsub('^"(.*)"$', "%1")
-                end
+              for code, rel in platform.git_status_entries(res2.stdout) do
+                lines[#lines + 1] = code .. " " .. rel:gsub("\n", "\\n")
+                if code ~= "##" then entries[#lines] = rel end
               end
             end
             vim.bo[buf].modifiable = true
@@ -428,7 +428,7 @@ function M.status_panel()
           vim.schedule(function()
             local dlines = split_lines(dres.stdout)
             if #dlines == 0 then dlines = { "(no unstaged diff)" } end
-            require("inkstone.plugins.ui").float_win(dlines, { title = "Diff: " .. rel, filetype = "diff" })
+            require("inkstone.plugins.ui").float_win(dlines, { title = "Diff: " .. rel, filetype = "diff", status_hints = { label = "Git Diff", hints = { { "q", "关闭" }, { "<C-f/b>", "翻页" } } } })
           end)
         end)
       end, o)
@@ -461,7 +461,7 @@ end
 
 function M.setup()
   local group = vim.api.nvim_create_augroup("InkstoneGit", { clear = true })
-  vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost", "FocusGained" }, {
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost", "BufFilePost", "FocusGained" }, {
     group = group,
     callback = function(ev)
       M.refresh_index(ev.buf)
@@ -479,7 +479,9 @@ function M.setup()
         info.timer:close()
       end
       info.timer = vim.uv.new_timer()
-      info.timer:start(200, 0, vim.schedule_wrap(function()
+      local timer = info.timer
+      timer:start(200, 0, vim.schedule_wrap(function()
+        if info.timer ~= timer or cache[ev.buf] ~= info then return end
         if info.timer then
           info.timer:stop()
           info.timer:close()

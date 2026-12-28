@@ -466,6 +466,8 @@ hi("InkstoneGitDelete",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bo
 
 hi("InkstonePickerMatch",        "#ff9e64", "NONE",    215, "NONE", 3,  "NONE", "bold")
 hi("InkstonePickerPrompt",       "#7aa2f7", "#252936", 111, 236,    12, 0,      "bold")
+hi("InkstonePickerTarget",       "NONE",    "#33467c", "NONE", 24, "NONE", 4, "NONE")
+hi("InkstonePickerTargetRange",  "#16161e", "#ffcb6b", 234, 221, 0, 11, "bold")
 hi("InkstonePickerCursor",       "#ffffff", "#33467c", 231, 24,     15, 4,      "bold")
 hi("Cursor",                     "#1c1e26", "#7e92b8", 234, 103,    0,  12,     "bold")
 hi("TermCursor",                 "#1c1e26", "#4fd6be", 234, 79,     0,  14,     "bold")
@@ -538,6 +540,8 @@ hi("InkstoneFeedbackMetricsTitle", "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "
 hi("InkstoneFeedbackModule",       "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "NONE")
 hi("InkstoneFeedbackDetail",       "#828bb8", "NONE", 103, "NONE", 8,  "NONE", "NONE")
 hi("InkstoneFeedbackMuted",        "#6c7693", "NONE", 243, "NONE", 8,  "NONE", "NONE")
+hi("InkstoneFeedbackBracket",      "#4c566a", "NONE", 240, "NONE", 8,  "NONE", "NONE")
+hi("InkstonePanelActiveItem",      "NONE",    "#2f374f", "NONE", 238, "NONE", 8, "NONE")
 
 hi("InkstoneOrgTodo",              "#f7768e", "NONE",    211, "NONE", 9,  "NONE", "bold")
 hi("InkstoneOrgDoing",             "#e5c07b", "NONE",    222, "NONE", 11, "NONE", "bold")

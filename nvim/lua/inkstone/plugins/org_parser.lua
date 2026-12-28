@@ -52,7 +52,8 @@ function M.parse_date(str)
   if mn < 1 or mn > 12 or dn < 1 or dn > 31 then
     return nil
   end
-  return os.time({ year = yn, month = mn, day = dn, hour = 12, min = 0, sec = 0 })
+  local ok, stamp = pcall(os.time, { year = yn, month = mn, day = dn, hour = 12 })
+  if ok and stamp and os.date("%Y-%m-%d", stamp) == str then return stamp end
 end
 
 --- Resolve user date input: "today", "tomorrow", "+Nd", "+Nw", "YYYY-MM-DD", or "" (clear).
@@ -745,6 +746,10 @@ function M.normalize_checkbox_line(line, opts)
   local col0 = tonumber(opts.col0) or #line
   local is_ins = opts.insert_mode == true
 
+  if line:match("^%s*[%-%*%+]%s*%b[][%(%[]") or line:match("^%s*%d+%.%s*%b[][%(%[]") then
+    return line, false, 0
+  end
+
   -- 1) Leading `-[]` / `*[]` / `+[]` / `1.[]` -> `- [ ] `
   local indent, marker, rest = line:match("^(%s*)([%-%*%+])%[%](.*)$")
   if not indent then
@@ -964,29 +969,36 @@ local function is_pipe_candidate(line)
   return t ~= "" and t:find("|", 1, true) ~= nil
 end
 
+local function pipe_positions(line)
+  local pos, escaped, ticks = {}, false, 0
+  local i = 1
+  while i <= #line do
+    local ch = line:sub(i, i)
+    if escaped then
+      escaped = false
+    elseif ch == "\\" then
+      escaped = true
+    elseif ch == "`" then
+      local run = #line:match("^`+", i)
+      if ticks == run then ticks = 0
+      elseif ticks == 0 and line:find(string.rep("`", run), i + run, true) then ticks = run end
+      i = i + run - 1
+    elseif ch == "|" and ticks == 0 then
+      pos[#pos + 1] = i
+    end
+    i = i + 1
+  end
+  return pos
+end
+
 local function split_table_cells(line)
   local t = vim.trim(line)
-  if t:sub(1, 1) == "|" then t = t:sub(2) end
-  if t:sub(-1) == "|" and t:sub(-2) ~= "\\|" then t = t:sub(1, -2) end
-  local cells = {}
-  local buf = {}
-  local i = 1
-  local len = #t
-  while i <= len do
-    local ch = t:sub(i, i)
-    if ch == "\\" and i < len and t:sub(i + 1, i + 1) == "|" then
-      buf[#buf + 1] = "\\|"
-      i = i + 2
-    elseif ch == "|" then
-      cells[#cells + 1] = vim.trim(table.concat(buf))
-      buf = {}
-      i = i + 1
-    else
-      buf[#buf + 1] = ch
-      i = i + 1
-    end
+  local cells, start = {}, 1
+  for _, idx in ipairs(pipe_positions(t)) do
+    if idx > 1 then cells[#cells + 1] = vim.trim(t:sub(start, idx - 1)) end
+    start = idx + 1
   end
-  cells[#cells + 1] = vim.trim(table.concat(buf))
+  if start <= #t then cells[#cells + 1] = vim.trim(t:sub(start)) end
   return cells
 end
 
@@ -1246,6 +1258,7 @@ function M.set_state_on_line(line, target_state)
       return line, false
     end
     local out = string.format("%s%s [%s] %s", indent, bullet, nmark, rest)
+    out = update_done_stamp(out, target_state == "DONE")
     return out, out ~= line
   end
   local hashes, kw, hrest = line:match("^(#+)%s+([A-Z]+)%s+(.*)$")
@@ -1254,11 +1267,13 @@ function M.set_state_on_line(line, target_state)
       return line, false
     end
     local out = string.format("%s %s %s", hashes, target_state, hrest)
+    out = update_done_stamp(out, target_state == "DONE")
     return out, out ~= line
   end
   local h2, r2 = line:match("^(#+)%s+(.*)$")
   if h2 and r2 then
     local out = string.format("%s %s %s", h2, target_state, r2)
+    out = update_done_stamp(out, target_state == "DONE")
     return out, out ~= line
   end
   return line, false
@@ -1336,9 +1351,7 @@ function M.smart_newline_template(line)
     return nil
   end
   if M.is_table_line(line) then
-    local pipes = 0
-    for _ in line:gmatch("|") do pipes = pipes + 1 end
-    local cols = math.max(1, pipes - 1)
+    local cols = #split_table_cells(line)
     local cells = {}
     for _ = 1, cols do cells[#cells + 1] = "  " end
     return "|" .. table.concat(cells, "|") .. "|"
@@ -1348,8 +1361,8 @@ function M.smart_newline_template(line)
     if vim.trim(rest) == "" then return "" end
     return indent .. bullet .. " [ ] "
   end
-  local h = line:match("^(#+)%s+[A-Z]+%s+")
-  if h then
+  local h = line:match("^#+%s+([A-Z]+)%s+")
+  if CHECKBOX_BY_STATE[h] then
     -- `#16`: Under a task heading, create a concrete subtask checkbox instead of another heading.
     return "- [ ] "
   end
@@ -1402,20 +1415,7 @@ function M.table_cell_step(lines, lnum, col0, dir, opts)
   while e < #lines and M.is_table_line(lines[e + 1]) do e = e + 1 end
 
   local function count_cells(row)
-    local n = 0
-    for _ in vim.trim(row):gmatch("|") do n = n + 1 end
-    return math.max(1, n - 1)
-  end
-  local function pipe_positions(row)
-    local pos = {}
-    local p = 1
-    while true do
-      local i = row:find("|", p, true)
-      if not i then break end
-      pos[#pos + 1] = i
-      p = i + 1
-    end
-    return pos
+    return math.max(1, #split_table_cells(row))
   end
   local function step_data_row(from, step)
     local span = e - s + 1

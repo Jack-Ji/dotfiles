@@ -16,10 +16,12 @@ export XDG_CACHE_HOME="${TMP_XDG}/cache"
 
 SUITES=(
   verify_nvim.lua
+  verify_directory.lua
   verify_telemetry.lua
   verify_org.lua
-  verify_agy.lua
+  verify_ai.lua
   verify_agent_term.lua
+  verify_feedback.lua
 )
 
 if [[ -n "${NVIM_BIN:-}" ]]; then
@@ -38,7 +40,11 @@ for suite in "${SUITES[@]}"; do
   echo "=== Running ${suite} ==="
   export MOCK_ACP_STORE="${TMP_XDG}/${suite}.mock_acp_store.json"
   rm -f "${MOCK_ACP_STORE}"
-  if "${NVIM_BIN}" --headless -u "${NVIM_DIR}/init.lua" -c "luafile ${TESTS_DIR}/${suite}"; then
+  set -- --headless -u "${NVIM_DIR}/init.lua" -c "luafile ${TESTS_DIR}/${suite}"
+  if [[ "${suite}" == "verify_directory.lua" ]]; then
+    set -- "$@" "${NVIM_DIR}"
+  fi
+  if "${NVIM_BIN}" "$@"; then
     echo "=== PASS: ${suite} ==="
   else
     echo "=== FAIL: ${suite} ===" >&2

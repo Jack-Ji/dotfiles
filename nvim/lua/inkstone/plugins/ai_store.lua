@@ -224,58 +224,54 @@ function M.load_workspace(root, opts)
 
   local ws = empty_workspace(root)
   local path = M.store_path(root)
-  if vim.fn.filereadable(path) == 1 then
-    local ok, raw_lines = pcall(vim.fn.readfile, path)
-    if ok and type(raw_lines) == "table" then
-      local dok, decoded = pcall(vim.json.decode, table.concat(raw_lines, "\n"))
-      if dok and type(decoded) == "table" then
-        if type(decoded.files) == "table" then
-          for fk, rec in pairs(decoded.files) do
-            if type(rec) == "table" and type(rec.suggestions) == "table" then
-              local sugs = {}
-              for _, rf in ipairs(rec.suggestions) do
-                local hf = hydrate_finding(rf)
-                if hf then
-                  sugs[#sugs + 1] = hf
-                end
-              end
-              ws.files[fk] = {
-                path = type(rec.path) == "string" and rec.path or nil,
-                hash = type(rec.hash) == "string" and rec.hash or nil,
-                updated_at = tonumber(rec.updated_at) or 0,
-                suggestions = sugs,
-              }
-            end
-          end
-        end
-        if type(decoded.review) == "table" and type(decoded.review.items) == "table" then
-          local items = {}
-          for _, rf in ipairs(decoded.review.items) do
+  local decoded, save = require("inkstone.core.file").snapshot(path)
+  ws.save = save
+  if decoded then
+    if type(decoded.files) == "table" then
+      for fk, rec in pairs(decoded.files) do
+        if type(rec) == "table" and type(rec.suggestions) == "table" then
+          local sugs = {}
+          for _, rf in ipairs(rec.suggestions) do
             local hf = hydrate_finding(rf)
             if hf then
-              items[#items + 1] = hf
+              sugs[#sugs + 1] = hf
             end
           end
-          ws.review = {
-            mode = type(decoded.review.mode) == "string" and decoded.review.mode or nil,
-            updated_at = tonumber(decoded.review.updated_at) or 0,
-            items = items,
+          ws.files[fk] = {
+            path = type(rec.path) == "string" and rec.path or nil,
+            hash = type(rec.hash) == "string" and rec.hash or nil,
+            updated_at = tonumber(rec.updated_at) or 0,
+            suggestions = sugs,
           }
         end
-        if type(decoded.dismissed) == "table" then
-          for _, d in ipairs(decoded.dismissed) do
-            if type(d) == "table" and type(d.fp) == "string" and d.fp ~= "" then
-              ws.dismissed[#ws.dismissed + 1] = {
-                fp = d.fp,
-                rel = type(d.rel) == "string" and d.rel or "",
-                category = type(d.category) == "string" and d.category or "",
-                title = type(d.title) == "string" and d.title or "",
-                line = tonumber(d.line) or 1,
-                snippet_hash = type(d.snippet_hash) == "string" and d.snippet_hash or "",
-                ts = tonumber(d.ts) or 0,
-              }
-            end
-          end
+      end
+    end
+    if type(decoded.review) == "table" and type(decoded.review.items) == "table" then
+      local items = {}
+      for _, rf in ipairs(decoded.review.items) do
+        local hf = hydrate_finding(rf)
+        if hf then
+          items[#items + 1] = hf
+        end
+      end
+      ws.review = {
+        mode = type(decoded.review.mode) == "string" and decoded.review.mode or nil,
+        updated_at = tonumber(decoded.review.updated_at) or 0,
+        items = items,
+      }
+    end
+    if type(decoded.dismissed) == "table" then
+      for _, d in ipairs(decoded.dismissed) do
+        if type(d) == "table" and type(d.fp) == "string" and d.fp ~= "" then
+          ws.dismissed[#ws.dismissed + 1] = {
+            fp = d.fp,
+            rel = type(d.rel) == "string" and d.rel or "",
+            category = type(d.category) == "string" and d.category or "",
+            title = type(d.title) == "string" and d.title or "",
+            line = tonumber(d.line) or 1,
+            snippet_hash = type(d.snippet_hash) == "string" and d.snippet_hash or "",
+            ts = tonumber(d.ts) or 0,
+          }
         end
       end
     end
@@ -287,13 +283,7 @@ end
 
 function M.save_workspace(root)
   local ws = M.load_workspace(root)
-  local path = M.store_path(root)
-  if is_workspace_empty(ws) then
-    if vim.fn.filereadable(path) == 1 then
-      pcall(vim.fn.delete, path)
-    end
-    return true
-  end
+  if is_workspace_empty(ws) then return ws.save(nil) end
 
   prune_files(ws)
   prune_dismissed(ws)
@@ -340,8 +330,7 @@ function M.save_workspace(root)
     if vim.fn.isdirectory(dir) == 0 then
       vim.fn.mkdir(dir, "p", 0x1ed)
     end
-    local encoded = vim.json.encode(payload)
-    vim.fn.writefile({ encoded }, path)
+    assert(ws.save(payload))
   end)
   return ok
 end

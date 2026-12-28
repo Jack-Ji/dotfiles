@@ -285,6 +285,24 @@ def main():
             prompt_blocks = params.get("prompt") or []
             text = "".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
 
+            if text.startswith("METRICS_TEST_"):
+                if text.endswith("FIRST"):
+                    time.sleep(0.04)
+                    for session, counts in [(sid, {"inputTokens": 101, "cachedReadTokens": 52}),
+                                            ("unrelated", {"inputTokens": 999})]:
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": session, "update": {"sessionUpdate": "usage_update", "usage": counts}}})
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": "thinking"}}})
+                    time.sleep(0.02)
+                    result = {"usage": {"inputTokens": 102, "outputTokens": 3}}
+                else:
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 512, "size": 1024}}})
+                    result = {}
+                send({"jsonrpc": "2.0", "id": mid, "result": dict(result, stopReason="end_turn")})
+                continue
+
             # Exercise bidirectional fs/read_text_file and session/request_permission on analysis prompts.
             if "inline code reviewer" in text:
                 next_srv_id += 1
@@ -293,7 +311,7 @@ def main():
                     "jsonrpc": "2.0",
                     "id": read_id,
                     "method": "fs/read_text_file",
-                    "params": {"path": "/tmp/mock_unsaved_test.c", "line": 1, "limit": 10},
+                    "params": {"sessionId": sid, "path": "/tmp/mock_unsaved_test.c", "line": 1, "limit": 10},
                 })
                 read_resp = recv()
                 assert read_resp and read_resp.get("id") == read_id
@@ -307,6 +325,7 @@ def main():
                     "params": {
                         "sessionId": sid,
                         "options": [
+                            {"optionId": "always", "kind": "allow_always", "name": "Always"},
                             {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
                             {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
                         ],
@@ -338,6 +357,9 @@ def main():
                     "message": "ok",
                 }]
                 payload = "```json\n" + json.dumps(finding, ensure_ascii=False) + "\n```"
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "usage_update",
+                                                 "usage": {"inputTokens": 123, "cacheReadTokens": 0}}}})
                 # Send using standard params.update shape
                 send({
                     "jsonrpc": "2.0",
@@ -431,8 +453,9 @@ def main():
                     "method": "session/request_permission",
                     "params": {
                         "sessionId": sid,
-                        "toolCall": {"kind": "read", "title": "Read Inkstone lua source"},
+                        "toolCall": {"kind": "read", "locations": [{"path": "."}], "title": "Read Inkstone lua source"},
                         "options": [
+                            {"optionId": "always", "kind": "allow_always", "name": "Always"},
                             {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
                             {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
                         ],
@@ -454,6 +477,7 @@ def main():
                         "sessionId": sid,
                         "toolCall": {"kind": "edit", "title": "Modify FEEDBACK.md directly"},
                         "options": [
+                            {"optionId": "always", "kind": "allow_always", "name": "Always"},
                             {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
                             {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
                         ],
@@ -511,8 +535,9 @@ def main():
                     "method": "session/request_permission",
                     "params": {
                         "sessionId": sid,
-                        "toolCall": {"kind": "read", "title": "Read related file"},
+                        "toolCall": {"kind": "read", "locations": [{"path": "."}], "title": "Read related file"},
                         "options": [
+                            {"optionId": "always", "kind": "allow_always", "name": "Always"},
                             {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
                             {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
                         ],
@@ -534,6 +559,7 @@ def main():
                         "sessionId": sid,
                         "toolCall": {"kind": "edit", "title": "Edit file"},
                         "options": [
+                            {"optionId": "always", "kind": "allow_always", "name": "Always"},
                             {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
                             {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
                         ],

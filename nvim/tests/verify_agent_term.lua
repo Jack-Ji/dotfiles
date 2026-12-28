@@ -8,6 +8,7 @@ local function check(cond, msg)
   end
 end
 
+local platform = require("inkstone.core.platform")
 local agent_term = require("inkstone.plugins.agent_term")
 
 -- 1. Keymap discipline: <leader>at stays AI auto-analysis; NO global <leader> bindings for :Inkstone*
@@ -38,15 +39,158 @@ local dev_comp = vim.fn.getcompletion("InkstoneDev ", "cmdline")
 check(agent_term.pick_session == nil and not vim.tbl_contains(dev_comp, "sessions"),
   "InkstoneDev sessions subcommand and pick_session removed")
 
--- 4. Command builder respects agy flags only when appropriate
+-- 4. Codex session commands and custom launchers
 vim.g.inkstone_dev_cmd = nil
-local c_cont = agent_term._build_launch_cmd({ mode = "continue" })
-check(c_cont[#c_cont] == "-c", "default launch cmd passes -c for continue")
-local c_res = agent_term._build_launch_cmd({ mode = "resume", conv_id = "5464b017-d077-4402-ba3b-d9b6cb352c02" })
-check(c_res[#c_res - 1] == "-r" and c_res[#c_res] == "5464b017-d077-4402-ba3b-d9b6cb352c02",
-  "resume launch cmd passes -r <conv_id>")
-local c_new = agent_term._build_launch_cmd({ mode = "new" })
-check(#c_new == 1, "new launch cmd omits resume flags")
+local function check_launch(opts, expected)
+  check(vim.deep_equal(agent_term._build_launch_cmd(opts), platform.resolve_cmd(expected)),
+    "drawer launches " .. table.concat(expected, " "))
+end
+check_launch({}, { "codex", "--no-alt-screen" })
+check_launch({ mode = "new" }, { "codex", "--no-alt-screen" })
+local sid = "5464b017-d077-4402-ba3b-d9b6cb352c02"
+check_launch({ mode = "resume", conv_id = sid }, { "codex", "--no-alt-screen", "resume", sid })
+vim.g.inkstone_dev_cmd = { "codex", "--no-alt-screen" }
+check_launch({}, { "codex", "--no-alt-screen" })
+vim.g.inkstone_dev_cmd = { "sh", "-c", "cat" }
+check_launch({}, { "sh", "-c", "cat" })
+
+-- Both ACP and TUI are "vscode" here, just as in the local Codex thread index.
+do
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local mock = dir .. "/codex"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] != ["app-server"]:
+    assert sys.argv[1] == "--no-alt-screen"
+    print("LAUNCH " + " ".join(sys.argv[2:] or ["new"]), flush=True)
+    for line in sys.stdin:
+        print("RECEIVED " + line.strip(), flush=True)
+    sys.exit()
+def reply(req, result):
+    print(json.dumps({"id": req["id"], "result": result}), flush=True)
+reply(json.loads(input()), {})
+assert json.loads(input())["method"] == "initialized"
+req = json.loads(input())
+assert req["method"] == "thread/list"
+p = req["params"]
+assert p["currentAccountOnly"] and not p["archived"] and p["sortKey"] == "updated_at" and p["sortDirection"] == "desc"
+mode = os.getenv("INKSTONE_MOCK_LIST")
+if "includedThreadIds" in p:
+    assert "cwd" not in p
+    reply(req, {"data":[{"id":"5464b017-d077-4402-ba3b-d9b6cb352c02"}]})
+elif mode == "error":
+    print(json.dumps({"id":req["id"], "error":{"message":"lookup failed"}}), flush=True)
+elif mode == "empty":
+    reply(req, {"data":[], "nextCursor":None})
+else:
+    t = dict(id="11111111-1111-4111-8111-111111111111", originator="codex-tui", cwd=p["cwd"], source="vscode")
+    reply(req, {"data":[dict(t, originator="inkstone-nvim"), dict(t, cwd="/other"),
+                         dict(t, parentThreadId="parent"), dict(t, source="subAgent"), dict(t, id="--all")],
+                "nextCursor":"more"})
+    req = json.loads(input())
+    assert req["params"]["cursor"] == "more"
+    reply(req, {"data":[dict(t, id="5464b017-d077-4402-ba3b-d9b6cb352c02", parentThreadId=None), t]})
+]=], "\n"), mock)
+  vim.fn.setfperm(mock, "rwxr-xr-x")
+  vim.g.inkstone_dev_cmd = mock
+  local code_win, code_buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+  local function saw(text)
+    return vim.wait(3000, function()
+      local buf = agent_term._state().buf
+      return buf and table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"):find(text, 1, true) ~= nil
+    end, 15)
+  end
+  vim.o.columns = 180
+  agent_term.open({ enter = false })
+  agent_term.send_text("PENDING_TOKEN\nSECOND_TOKEN", { enter = false })
+  check(saw("LAUNCH resume " .. sid) and agent_term._state().conv_id == sid and saw("RECEIVED PENDING_TOKEN") and saw("RECEIVED SECOND_TOKEN"),
+    "cold drawer skips ACP, other roots, children and invalid IDs across pages, then delivers queued input")
+  local live = agent_term._state().job_id
+  for _, arg in ipairs({ "sned", "--all", "new extra", sid .. " extra" }) do
+    vim.cmd("InkstoneDev " .. arg)
+  end
+  check(live and agent_term._state().job_id == live, "invalid resume arguments keep the live drawer (#70)")
+  vim.cmd("InkstoneDev 22222222-2222-4222-8222-222222222222")
+  check(vim.wait(3000, function() return not _G._inkstone_agent_term_state.lookup end)
+    and agent_term._state().job_id == live, "unavailable UUID keeps the live drawer (#70)")
+  vim.env.INKSTONE_MOCK_LIST = "error"
+  vim.cmd("InkstoneDev!")
+  check(vim.wait(3000, function() return not _G._inkstone_agent_term_state.lookup end)
+    and agent_term._state().job_id == live, "failed lookup leaves the live PTY untouched")
+  vim.env.INKSTONE_MOCK_LIST = "empty"
+  agent_term.open({ force_restart = true, enter = false })
+  check(saw("LAUNCH new") and agent_term._state().conv_id == nil
+    and vim.api.nvim_get_current_win() == code_win and vim.api.nvim_get_current_buf() == code_buf
+    and vim.bo[code_buf].buftype ~= "terminal", "empty history starts fresh in drawer and preserves code focus (#70)")
+  vim.cmd("InkstoneDev " .. sid)
+  check(saw("LAUNCH resume " .. sid) and agent_term._state().conv_id == sid, "validated UUID replaces a live drawer")
+  agent_term.stop()
+  vim.env.INKSTONE_MOCK_LIST = nil
+  vim.cmd("InkstoneDev")
+  vim.cmd("InkstoneDev new")
+  check(saw("LAUNCH new") and not _G._inkstone_agent_term_state.lookup, "new supersedes pending resume")
+  agent_term.stop()
+  if vim.fn.has("unix") == 1 then
+    local pidfile = dir .. "/child.pid"
+    vim.g.inkstone_dev_cmd = { "sh", "-c", 'sleep 10 & echo $! > "$1"; wait', "sh", pidfile }
+    agent_term.open({ enter = false })
+    local pid
+    vim.wait(1500, function()
+      if vim.fn.filereadable(pidfile) == 1 then pid = tonumber(vim.fn.readfile(pidfile)[1]) end
+      return pid ~= nil
+    end)
+    agent_term.stop({ force = true })
+    check(pid and vim.wait(1500, function()
+      if not vim.uv.kill(pid, 0) then return true end
+      local stat = "/proc/" .. pid .. "/stat"
+      return vim.fn.filereadable(stat) == 1 and (vim.fn.readfile(stat)[1] or ""):find(") Z ", 1, true) ~= nil
+    end), "forced drawer shutdown stops the Unix PTY child")
+  end
+end
+
+-- Draw a full-width composer and footer at the actual PTY dimensions.
+if vim.fn.has("unix") == 1 then
+  local api = vim.api
+  local code = api.nvim_get_current_win()
+  local old_so, old_siso = vim.wo[code].scrolloff, vim.wo[code].sidescrolloff
+  vim.g.inkstone_dev_cmd = { "python3", "-u", "-c", [=[
+import os, signal, sys
+for i in range(100):
+    print("history", i)
+def draw():
+    w, h = os.get_terminal_size()
+    print(f"\x1b[{h-1};1H\x1b[2K" + "中" * ((w-1)//2) + "." * ((w-1)%2) + ">"
+          + f"\x1b[{h};1H\x1b[2Kfooter {w}x{h}\x1b[{h-1};{w}H", end="", flush=True)
+signal.signal(signal.SIGWINCH, lambda *_: draw())
+draw()
+for line in sys.stdin:
+    draw()
+]=] }
+  local b, w = agent_term.open({ enter = true })
+  local function aligned()
+    local width, height = api.nvim_win_get_width(w), api.nvim_win_get_height(w)
+    return vim.wait(1500, function()
+      local tail = api.nvim_buf_get_lines(b, -3, -1, false)
+      return tail[2] == ("footer %dx%d"):format(width, height) and vim.fn.strdisplaywidth(tail[1]) == width
+        and tail[1]:sub(-1) == ">" and vim.fn.line("w$") == api.nvim_buf_line_count(b)
+        and vim.fn.winsaveview().leftcol == 0
+    end, 20)
+  end
+  check(aligned(), "full-width CJK composer and footer align to Dev PTY")
+  api.nvim_win_set_width(w, api.nvim_win_get_width(w) - 7)
+  check(aligned(), "composer and footer align after Dev resize")
+  local resized = api.nvim_win_get_width(w)
+  agent_term.hide()
+  local reopened
+  reopened, w = agent_term.open({ enter = true })
+  check(reopened == b and api.nvim_win_get_width(w) == resized and aligned(),
+    "reopening the Dev PTY preserves the resized composer width")
+  check(vim.wo[w].scrolloff == 0 and vim.wo[w].sidescrolloff == 0 and not vim.wo[w].foldenable
+    and vim.wo[code].scrolloff == old_so and vim.wo[code].sidescrolloff == old_siso,
+    "Dev scroll margins are local to the terminal")
+  agent_term.stop()
+end
 
 -- 5. Persistent drawer open -> hide -> reopen keeps exact same buf & live job_id
 vim.o.columns = 160
@@ -104,6 +248,13 @@ local saw_subcmd = vim.wait(2000, function()
 end, 30)
 check(saw_subcmd, ":InkstoneDev send delivered payload to live PTY")
 
+do
+  local original, sent = agent_term.send_text
+  agent_term.send_text = function(msg) sent = msg; return true end
+  vim.cmd("1,2InkstoneDev send")
+  agent_term.send_text = original
+  check(sent and sent:find(":L1-L2 ", 1, true), "explicit range overrides stale visual marks")
+end
 local sent_fb = agent_term.send_feedback_item({
   kind = "note",
   item = { id = 42, text = "FEEDBACK_DISPATCH_CHECK" },
@@ -199,6 +350,24 @@ if code_win then
     and math.abs(cur_n - math.max(1, total_n - input_offset)) <= 1,
     string.format("Normal mode kept scrolling and cursor in input bar (cur=%d want=%d w$=%d total=%d)",
       cur_n, math.max(1, total_n - input_offset), bot_n, total_n))
+
+  -- Ctrl-Y can scroll without moving the cursor. A redraw must not undo it.
+  vim.api.nvim_feedkeys(vim.keycode("<C-y>"), "mx", false)
+  vim.api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(w2) })
+  local top = vim.fn.line("w0")
+  vim.fn.chansend(st1.job_id, "VIEWPORT_ONLY\n")
+  vim.wait(180)
+  check(top < total_n - vim.api.nvim_win_get_height(w2) + 1 and not agent_term._state().follow
+    and vim.fn.line("w0") == top and vim.fn.line(".") == cur_n and vim.fn.line("$") > total_n,
+    "Ctrl-Y keeps the history viewport fixed across new output")
+  vim.api.nvim_feedkeys("G", "mx", false)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b2 })
+  check(agent_term._state().follow, "native G resumes following Dev output")
+  vim.api.nvim_feedkeys(vim.keycode("<C-u>"), "mx", false)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b2 })
+  check(not agent_term._state().follow and vim.fn.line("w0") < top, "Ctrl-U pages back through Dev history")
+  vim.api.nvim_feedkeys("G", "mx", false)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b2 })
 
   -- Moving cursor upward in Normal mode pauses auto-follow immediately.
   local up_row = math.max(1, cur_n - 2)

@@ -14,7 +14,9 @@
 - **原生现代 LSP 与补全**：声明式多语言挂载、Inlay Hints、异步原生 PUM 补全、浮窗文档与 Snippet。
 - **统一浮窗交互体验**：圆角浮窗、自动右边框滚动条、头部翻页提示与智能防误滚。
 - **集成效率面板**：模糊查找（`Picker`）、Git 状态文件树（`Explorer`）、符号大纲（`Outline`）、行内 Diff 与会话管理。
-- **标准 ACP AI 助手**（默认 `agy acp --stdio`，后端解耦）：
+- **标准 ACP AI 助手**（默认使用 Codex，请确保 `codex-acp` 在 Neovim 的 PATH 中）：
+  - `:AI status`（`<leader>as`）按后端查询账户配额和本地重置时间。按 `R` 跳过 60 秒缓存刷新。可用 `vim.g.inkstone_ai_usage_cmd` 指定输出用量 JSON 的命令。
+  - 默认后端使用已登录 ChatGPT 的 `codex` 查询主额度，`agy` 使用 `usage --json`。状态栏显示当前额度各窗口中最低的剩余百分比。未适配配额的后端仍可使用 ACP。
   - 上下文引擎：语义块扩展、轻量 Repo Map、项目规则自动注入、显式 `@` 引用与 Context Tray。
   - 多层次审查：单文件实时分析（L1）、只读工具深度审查（`:AI review` / `:AI diff`）与语义块重构。
   - 多会话持久对话：独立草稿/模型、多选 `@file`、在线恢复与本地快照双保险。
@@ -28,7 +30,7 @@
   - 任务与进度：`TODO/DOING/WAIT/DONE/CANCEL`、优先级、标签、`@due/@sched` 与 `[x/y]` 自动计数。
   - 写作增强：大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
   - 跟进与总结：多色 Agenda 仪表盘、带 `file:line` 溯源 Capture、每日日志、归档、计时与 AI 周报/拆解。
-  - 远程同步：异步 Git 私有仓库双向同步（`:Org sync` / `:Org init` / `:Org status`）。
+  - 远程同步：异步 Git 私有仓库双向同步（`:Org sync` / `:Org sync init` / `:Org sync status`）。
 - **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256 / 16 / 8 色终端。
 
 ## 快速安装
@@ -36,7 +38,7 @@
 ### Linux / macOS
 
 ```bash
-./nvim/install.sh --dry-run   # 预览安装操作与本机 LSP / agy 检测结果
+./nvim/install.sh --dry-run   # 预览安装操作与本机 LSP / codex-acp / codex 检测结果
 ./nvim/install.sh             # 软链到 ~/.config/nvim（自动备份旧配置）
 ./nvim/install.sh --uninstall # 仅移除指向本仓库的软链
 ```
@@ -44,7 +46,7 @@
 ### Windows（PowerShell 5.1 / 7+）
 
 ```powershell
-.\nvim\install.ps1 -DryRun    # 预览安装操作与本机 LSP / agy 检测结果
+.\nvim\install.ps1 -DryRun    # 预览安装操作与本机 LSP / codex-acp / codex 检测结果
 .\nvim\install.ps1            # 以 Directory Junction 连接到 %LOCALAPPDATA%\nvim（免管理员）
 .\nvim\install.ps1 -Uninstall # 安全移除 Junction（不删除仓库源文件）
 ```
@@ -62,16 +64,26 @@
 | `<leader>aA` / `:AI review` | 深度代码审查（只读工具跨文件探索） |
 | `<leader>aD` / `:AI diff` | 审查当前未提交的 Git Diff |
 | `<leader>af` | 预览并应用光标处的 AI 修复 |
-| `<leader>al` | 多文件四窗格建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
+| `<leader>al` | 多文件四窗格 AI 建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
 | `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
-| `<leader>ac`（n/v） | 多会话持久对话（`S` 会话 · `N` 新建 · `F` 文件 · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
-| `<leader>am` / `:AI model` | 切换模型（默认 `gemini-pro-orchestrator-neon`） |
+| `<leader>ac`（n/v） | 多会话持久对话（`S` 会话 · `N` 新建 · `F` 文件 · `C` Tray（`d` 切换 diff） · `M` 模型 · `<C-x>` 多选 `@file`） |
+| `<leader>am` / `:AI model` | 切换模型（按 ACP 后端顺序列出，`*` 标记当前模型） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见（`<M-j/k>` 滚参考） · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
-| `:InkstoneDev [sub\|id]` | 右侧保活 `agy` 抽屉（子命令 `new` / `send` 或会话 ID） |
-| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
+| `:InkstoneDev[!] [sub\|UUID]` | 开关 Codex 抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
+| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `codex` 抽屉） |
+
+工作区建议仅可作用于当前项目内的文件。预览后原文有变动时，请核对刷新后的内容再确认。
+
+Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目移动，跳过标题和说明，首尾不循环。空节可停在 `(none)` 行。
+这三个面板和 AI 建议列表都支持在 Normal 模式按 `gg` / `G` 跳到首条 / 末条。AI 建议列表按当前筛选结果跳转。
+
+重开 Neovim 后运行 `:InkstoneDev`，默认续聊当前账号在 Dev 工作目录最近更新的 Codex 终端会话，跳过 ACP 自动审查和子任务。没有匹配时新建。
+在 Dev 中按 `<C-\><C-n>` 进入普通模式，用 `<C-u>/<C-d>` 翻半页，`<C-b>/<C-f>` 翻整页。上翻暂停跟随，`G` 回到最新输出，`i` 继续输入。
+隐藏再打开时，屏幕列数不变就沿用上次的分屏宽度。已有 Codex 进程需在任务结束后用 `:InkstoneDev!` 重启，才能启用保留终端历史的启动参数。
+若抽屉已接错会话，用 `:InkstoneDev!` 重新查找，或用 `:InkstoneDev <UUID>` 指定会话。查询失败会保留现有终端。
 
 ### Org 与写作（`:Org`，完整教程见 [ORG.md](ORG.md)）
 
@@ -96,24 +108,32 @@
 | --- | --- |
 | `jk` / `<Esc>` | 退出插入模式 / 清除搜索高亮 |
 | `<C-h/j/k/l>` / `<A-方向键>` | 切换分屏 / 调整分屏大小 |
-| `<leader>bn` / `bp` / `bd` | 下一个 / 上一个 / 删除 Buffer |
+| `]b` / `[b` / `<leader>bd` | 下一个 / 上一个 / 删除 Buffer |
 | `<leader>q` / `gcc` / `gc` | 开关 Quickfix / 注释当前行或选区 |
 | `<leader>:`（需 CSI-u/tmux `extended-keys`: `<C-S-p>`） | 命令面板（仅收录 Inkstone 自有命令） |
-| `<C-p>` / `<leader>ff` | 查找文件（含当前文件目录；支持 `~/`、`/`、`C:/` 绝对路径动态浏览） |
+| `<C-p>` / `<leader>ff` | 查找文件（含当前文件目录，支持 `./`、`../`、`~/`、`/` 和 `C:/` 路径浏览） |
 | `<leader>fg` / `fb` / `fr` | 全文搜索 / Buffer / 最近文件 |
-| `<leader>fd` / `fs` / `fS` | 诊断 / 当前文件符号 / 工作区符号 |
-| `<leader>fc` / `fk` / `fh` / `fp` | 命令 / 键位 / 帮助 / 恢复上次查找 |
+| `<leader>fd` / `fs` / `fS` | 所有缓冲区的非 AI 诊断（含 LSP） / 当前文件符号 / 工作区符号 |
 | `<leader>e` / `<leader>E` / `<leader>o` | 开关文件树 / 定位文件 / 开关符号大纲 |
+
+Picker 预览标题和状态栏中的 `<M-h/j/k/l>` 表示按住 Alt，用 `j/k` 向下或向上滚动，用 `h/l` 向左或向右滚动 8 列。普通和插入模式均可用。切换候选后回到预览行首。
+可见代码超宽时，预览窗底边显示横向滚动条。滑块表示当前可见范围，右侧滚动条表示纵向位置。
+
+左侧项目树和用 `nvim <dir>`、`:e <dir>`、`:vsplit <dir>` 打开的目录页都在路径下方显示 `../  返回上级目录  [-]`（文件系统根目录除外）。
+选中 `../` 按回车或在任意行按 `-` 返回上级。在子目录上按回车展开或收起，按 `g<CR>` 进入该目录。
+切换目录只影响当前文件树，不改变其他目录视图或 Neovim 的工作目录。
 
 ### LSP 与补全
 
 | 快捷键 / 命令 | 说明 |
 | --- | --- |
-| `gd` / `gD` / `gy` / `gi` / `gr` / `K` | 定义 / 声明 / 类型 / 实现 / 引用 / 文档 |
+| `gd` / `gD` / `grt` / `gri` / `grr` / `K` | 定义 / 声明 / 类型 / 实现 / 引用 / 文档 |
+| `grr` / `<leader>fd` / `<leader>fg` 的预览 | 高亮目标行，有精确范围时突出行内片段 |
 | `<C-o>` / `<C-i>` / `<C-t>` | 跳回 / 前进 / 弹出标签栈（自动居中） |
-| `[d` / `]d` · `[g` / `]g` · `<leader>d` | 上/下一个诊断 · 行诊断浮窗 |
-| `<leader>rn` / `ca` / `lf` / `lo` / `th` | 重命名 / 代码动作 / 格式化 / 整理导入 / 开关 Inlay Hints |
-| `<C-Space>` / `<C-k>` | 触发补全 / 函数签名帮助 |
+| `[d` / `]d` · `<leader>d` | 上/下一个诊断（支持次数，如 `2]d`） · 当前行全部诊断（含 AI） |
+| `grn` / `gra` / `grx` | 重命名 / 代码动作 / 执行 CodeLens |
+| `<leader>lf` / `lo` / `th` | 格式化文件或选区 / 整理导入 / 开关 Inlay Hints |
+| `<C-Space>` / `<C-s>` | 触发补全 / 函数签名帮助 |
 | `<Tab>` / `<S-Tab>` · `<C-f>` / `<C-b>` | 候选或 Snippet 跳转 · 滚动悬浮预览窗口 |
 
 ### Git、会话与语言
@@ -123,7 +143,7 @@
 | `]h` / `[h` | 跳转下 / 上一个 Git Hunk |
 | `<leader>gp` / `gs` / `gr` / `gb` / `gd` | 预览 / 暂存 / 重置 Hunk / Blame / 对比 Index |
 | `<leader>gg` / `:Git` | 交互式 Git 状态面板 |
-| `<leader>ss` / `sl` / `sr` / `sd` | 会话保存 / 加载 / 恢复 cwd / 删除 |
+| `<leader>ss` / `sl` / `sr` / `sd` | 会话保存 / 加载 / 恢复 cwd / 删除（默认名含目录摘要，加载前请保存修改） |
 | Go `<leader>r` / Dart 保存 | 底部终端运行 Go 文件 / LSP 自动格式化 Dart |
 
 ## 支持语言
@@ -144,12 +164,12 @@
 vim.g.inkstone_transparent = true                    -- 透明背景
 vim.g.inkstone_ai_auto = true                        -- 默认开启实时 AI 分析
 vim.g.inkstone_ai_debounce_ms = 3000                 -- 编辑停顿防抖毫秒数
-vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon" -- 默认 AI 模型（可随时 <leader>am 切换）
+-- vim.g.inkstone_ai_model = "gpt-6.3-astra[medium]" -- 默认模型，设为 "" 跟随后端，可用 <leader>am 切换
 vim.g.inkstone_ai_context_budget = 100000            -- AI 上下文预算（字符数）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_ai_org_context = true                 -- 自动注入工程 Org 与 :INKSTONE-AI: 偏好
 vim.g.inkstone_ai_org_max_chars = 3000               -- Org 上下文上限（字符数）
-vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
+vim.g.inkstone_acp_cmd = { "codex-acp" } -- 可替换为其他支持标准 ACP 的 Agent
 vim.g.inkstone_telemetry_enabled = true              -- 启用本地体验遥测与异常采集
 vim.g.inkstone_telemetry_auto_analyze = true         -- 达阈值后空闲自动分析并更新 FEEDBACK.md
 vim.g.inkstone_org_dir = "~/notes"                   -- 全局 Org Markdown 笔记目录

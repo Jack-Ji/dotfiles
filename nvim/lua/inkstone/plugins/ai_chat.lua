@@ -157,7 +157,7 @@ local function fit_width(str, max_w)
     return str
   end
   local total = vim.fn.strchars(str)
-  local target = max_w - 1
+  local target = math.max(0, max_w - 3)
   local lo, hi = 0, total
   while lo < hi do
     local mid = math.floor((lo + hi + 1) / 2)
@@ -167,7 +167,12 @@ local function fit_width(str, max_w)
       hi = mid - 1
     end
   end
-  return vim.fn.strcharpart(str, 0, lo) .. "…"
+  return vim.fn.strcharpart(str, 0, lo) .. string.rep(".", math.min(3, max_w))
+end
+
+local function padded(text, width)
+  local s = fit_width(text:gsub("\t", " "), width)
+  return s .. string.rep(" ", math.max(0, width - vim.fn.strdisplaywidth(s)))
 end
 
 local function fit_chars(str, max_chars)
@@ -400,6 +405,7 @@ local function hydrate_session(raw, fallback_cwd)
   }
 end
 
+local session_writers = {}
 local function save_workspace_sessions(cwd)
   local target_cwd = platform.normalize(cwd or loaded_cwd or vim.fn.getcwd())
   if #sessions == 0 then
@@ -441,14 +447,18 @@ local function save_workspace_sessions(cwd)
     if vim.fn.isdirectory(dir) == 0 then
       vim.fn.mkdir(dir, "p", 0x1ed)
     end
-    local payload = vim.json.encode({
+    local payload = {
       cwd = target_cwd,
       version = 1,
       active_idx = new_active_idx,
       next_session_id = next_session_id,
       sessions = list_to_save,
-    })
-    vim.fn.writefile({ payload }, path)
+    }
+    local writer = session_writers[path]
+    if writer then
+      local saved, err = writer(payload)
+      if not saved then vim.notify("AI chat: " .. tostring(err), vim.log.levels.ERROR) end
+    end
   end)
 end
 
@@ -468,20 +478,16 @@ local function load_workspace_sessions(cwd, opts)
   active_idx = 1
   next_session_id = 1
   local path = store_path_for(norm)
-  if vim.fn.filereadable(path) == 1 then
-    local ok, lines = pcall(vim.fn.readfile, path)
-    if ok and type(lines) == "table" and #lines > 0 then
-      local dok, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
-      if dok and type(decoded) == "table" and type(decoded.sessions) == "table" and #decoded.sessions > 0 then
-        next_session_id = math.max(1, tonumber(decoded.next_session_id) or 1)
-        for _, raw in ipairs(decoded.sessions) do
-          if type(raw) == "table" then
-            sessions[#sessions + 1] = hydrate_session(raw, norm)
-          end
-        end
-        active_idx = math.max(1, math.min(tonumber(decoded.active_idx) or 1, #sessions))
+  local decoded, writer = require("inkstone.core.file").snapshot(path)
+  session_writers[path] = writer
+  if decoded and type(decoded.sessions) == "table" and #decoded.sessions > 0 then
+    next_session_id = math.max(1, tonumber(decoded.next_session_id) or 1)
+    for _, raw in ipairs(decoded.sessions) do
+      if type(raw) == "table" then
+        sessions[#sessions + 1] = hydrate_session(raw, norm)
       end
     end
+    active_idx = math.max(1, math.min(tonumber(decoded.active_idx) or 1, #sessions))
   end
   if #sessions == 0 then
     sessions[1] = make_session(norm, nil)
@@ -1112,6 +1118,7 @@ function M.cancel(target_sess)
   end
   if had_active then
     sess.cancel_seq = math.max(tonumber(sess.cancel_seq) or 0, tonumber(sess.turn_seq) or 0)
+    in_flight_turns = math.max(0, in_flight_turns - (sess.in_flight_turns or 0))
     sess.in_flight_turns = 0
     sess.streaming = false
     sync_global_flags()
@@ -1887,7 +1894,7 @@ function M.open_sessions_manager(opts)
         for _, r in ipairs(list or {}) do
           items[#items + 1] = {
             remote = r,
-            display = string.format("%-32s  %s  (%s)", fit_width(r.title, 32), tostring(r.updated_at or ""), r.id:sub(1, 8)),
+            display = string.format("%s  %s  (%s)", padded(r.title, 32), tostring(r.updated_at or ""), r.id:sub(1, 8)),
           }
         end
         if picker._active() == pstate then
@@ -2014,8 +2021,8 @@ local function render_files_viewer(st)
       local src_label = string.format("[%s %s]", it.source or "@file", it.range or "full")
       local tok_label = string.format("~%d tok", ai_context.estimate_tokens(it.chars or 0))
       lines[#lines + 1] = string.format(
-        "%s %2d. %-30s %-18s %-8s %s",
-        cur_mark, i, fit_width(it.rel or it.path, 30), src_label, tok_label, turns_label
+        "%s %2d. %s %s %s %s",
+        cur_mark, i, padded(it.rel or it.path, 30), padded(src_label, 18), padded(tok_label, 8), turns_label
       )
     end
   end
@@ -2214,8 +2221,10 @@ function M.send(question, opts)
       return
     end
     turn_finished = true
-    in_flight_turns = math.max(0, in_flight_turns - 1)
-    target_sess.in_flight_turns = math.max(0, (tonumber(target_sess.in_flight_turns) or 0) - 1)
+    if my_seq > (target_sess.cancel_seq or 0) then
+      in_flight_turns = math.max(0, in_flight_turns - 1)
+      target_sess.in_flight_turns = math.max(0, (tonumber(target_sess.in_flight_turns) or 0) - 1)
+    end
     if target_sess.in_flight_turns == 0 then
       target_sess.streaming = false
     end
@@ -2273,6 +2282,14 @@ function M.send(question, opts)
     model = model_label,
   }
   local reply_idx = #sess.history
+  local reply = sess.history[reply_idx]
+  local function obsolete()
+    if target_sess.history[reply_idx] == reply and my_seq > (target_sess.cancel_seq or 0) then return false end
+    if reply.text == "" then reply.text = "(已取消)" end
+    finish_turn()
+    record_chat_telemetry({ cancelled = true })
+    return true
+  end
   local turn_num = math.floor(reply_idx / 2)
   render_transcript(true)
 
@@ -2295,20 +2312,8 @@ function M.send(question, opts)
     include_header = is_first_turn,
     diag_ns = host and host.diag_ns or nil,
   }, function(bundle)
-    if bundle and bundle.org_hash then
-      target_sess.org_hash = bundle.org_hash
-    end
-    if my_seq <= (tonumber(target_sess.cancel_seq) or 0) then
-      finish_turn()
-      record_chat_telemetry({ cancelled = true })
-      if target_sess.history[reply_idx] then
-        target_sess.history[reply_idx].text = "(已取消)"
-      end
-      if ensure_current_session() == target_sess then
-        render_transcript(false)
-      end
-      return
-    end
+    if obsolete() then return end
+    if bundle and bundle.org_hash then target_sess.org_hash = bundle.org_hash end
     if bundle and bundle.special_injected then
       record_special_context(target_sess, bundle.special_injected)
     end
@@ -2362,6 +2367,9 @@ function M.send(question, opts)
       active_sid = sid
       target_sess.acp_sid = sid
       target_sess.acp_attached = true
+      if not target_sess.model_custom then
+        target_sess.model_id = acp.session_model(sid) or target_sess.model_id
+      end
       target_sess.rules_injected = true
       target_sess.updated_at = os.time()
       acp.set_session_policy(sid, { allow_read_tools = true })
@@ -2369,6 +2377,7 @@ function M.send(question, opts)
       local acc = ""
       acp.prompt(sid, final_prompt, {
         on_chunk = function(chunk, kind)
+          if obsolete() then return end
           if kind ~= "agent_message_chunk" or chunk == "" then
             return
           end
@@ -2383,6 +2392,7 @@ function M.send(question, opts)
           end)
         end,
         on_done = function(perr, full_text, res)
+          if obsolete() then return end
           finish_turn()
           target_sess.updated_at = os.time()
           local is_cancelled = (my_seq <= (tonumber(target_sess.cancel_seq) or 0)) or (type(res) == "table" and res.stopReason == "cancelled")
@@ -2435,6 +2445,7 @@ function M.send(question, opts)
     end
     if target_sess.acp_sid and not target_sess.acp_attached and host.attach_chat_session then
       host.attach_chat_session(root, target_sess.acp_sid, target_sess.model_id, function(aerr, sid, mode)
+        if obsolete() then return end
         if aerr then
           finish_turn()
           report_service_health(aerr)
@@ -2453,6 +2464,7 @@ function M.send(question, opts)
       return
     end
     host.new_chat_session(root, target_sess.model_id, function(serr, sid)
+      if obsolete() then return end
       if serr then
         finish_turn()
         report_service_health(serr)
@@ -2868,7 +2880,7 @@ function M.open(opts)
     if host and host.select_model then
       host.select_model({
         current_model = session_model_id(target_sess),
-        title = string.format("AI Model for Session #%d (Fast: Helium / Expert: Neon·Opus)", target_sess.id),
+        title = string.format("AI Model for Session #%d", target_sess.id),
         on_select = function(model)
           target_sess.model_id = model.id
           target_sess.model_custom = true
@@ -2991,11 +3003,11 @@ function M.open(opts)
   vim.keymap.set({ "i", "n" }, "<A-k>", function() scroll_transcript(-8) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<PageUp>", function() scroll_transcript(-8) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<C-x>", function()
-    local line = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+    local line = table.concat(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), "\n")
     attach_file_inline(line)
   end, io_opts)
   vim.keymap.set({ "i", "n" }, "<C-d>", function()
-    local line = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
+    local line = table.concat(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), "\n")
     attach_dir_inline(line)
   end, io_opts)
   -- Normal mode: pressing k / <Up> in the input bar enters the transcript at its bottom line (#57).
@@ -3185,6 +3197,12 @@ function M.flush()
   end
 end
 
+function M.teardown()
+  for _, sess in ipairs(sessions) do M.cancel(sess) end
+  M.flush()
+  if is_open() then M.hide() end
+end
+
 function M.reload_workspace(cwd)
   load_workspace_sessions(cwd, { force = true, skip_save = true })
   if is_open() then
@@ -3196,7 +3214,8 @@ end
 function M.clear_persisted_store(cwd)
   local path = store_path_for(cwd or loaded_cwd or vim.fn.getcwd())
   if vim.fn.filereadable(path) == 1 then
-    pcall(vim.fn.delete, path)
+    local _, writer = require("inkstone.core.file").snapshot(path)
+    if writer(nil) then session_writers[path] = writer end
   end
 end
 

@@ -1,6 +1,11 @@
 -- Unified entrypoint for the Inkstone pure-Lua Neovim toolset (Neovim 0.13+).
 local M = {}
 
+-- Shared by AI sessions and feedback analysis. An empty string follows the backend.
+if vim.g.inkstone_ai_model == nil then
+  vim.g.inkstone_ai_model = "gpt-6.3-astra[medium]"
+end
+
 -- Persist per-module registered command names across :InkstoneReload.
 _G._inkstone_module_commands = _G._inkstone_module_commands or {}
 
@@ -42,6 +47,8 @@ local reloadable_modules = {
   "session",
   "ai_context",
   "ai_store",
+  "ai_app_server",
+  "ai_quota",
   "ai_chat",
   "ai",
   "org_parser",
@@ -159,6 +166,15 @@ function M._reload_impl(target)
   cleanup_legacy_cursor_anim()
   local is_full = not (type(target) == "string" and vim.trim(target) ~= "")
   local list = is_full and reloadable_modules or { vim.trim(target) }
+  local configs = _G._inkstone_plugin_options or {}
+  if not is_full and list[1]:match("^ai_") then
+    if list[1] == "ai_app_server" then list[#list + 1] = "ai_quota" end
+    if list[1] == "ai_context" then list[#list + 1] = "ai_chat" end
+    list[#list + 1] = "ai"
+  elseif not is_full and (list[1] == "org_parser" or list[1] == "org_sync") then
+    list[#list + 1] = "org"
+  end
+  list = vim.tbl_filter(function(name) return configs[name] ~= false end, list)
   local removed = {}
 
   if is_full then
@@ -181,7 +197,7 @@ function M._reload_impl(target)
       end
     end
   else
-    clear_module_commands(list[1])
+    for _, name in ipairs(list) do clear_module_commands(name) end
   end
 
   local reloaded = {}
@@ -189,7 +205,7 @@ function M._reload_impl(target)
   if is_full then
     -- Idempotent core modules (augroups clear=true, keymaps overwrite) so option/keymap/autocmd
     -- fixes such as guicursor blink and coalesced <A-Left>/<A-Right> resize take effect immediately.
-    for _, core_name in ipairs({ "inkstone.core.options", "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
+    for _, core_name in ipairs({ "inkstone.core.platform", "inkstone.core.options", "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
       package.loaded[core_name] = nil
       local cok, cerr = pcall(require, core_name)
       if cok then
@@ -201,13 +217,16 @@ function M._reload_impl(target)
   end
   for _, short_name in ipairs(list) do
     local full_name = "inkstone.plugins." .. short_name
+    if short_name == "org_sync" and package.loaded[full_name] then package.loaded[full_name].stop_timers() end
+    local old = package.loaded[full_name]
+    if type(old) == "table" and old.teardown then old.teardown() end
     package.loaded[full_name] = nil
     local ok, mod = pcall(require, full_name)
     if not ok then
       failed[#failed + 1] = short_name .. ": " .. tostring(mod)
     else
       if type(mod) == "table" and type(mod.setup) == "function" then
-        local sok, err = setup_plugin_tracked(short_name, mod, {})
+        local sok, err = setup_plugin_tracked(short_name, mod, type(configs[short_name]) == "table" and configs[short_name] or {})
         if not sok then
           failed[#failed + 1] = short_name .. ".setup: " .. tostring(err)
         end
@@ -290,6 +309,7 @@ function M.setup(opts)
   end
 
   local plugin_opts = opts.plugins or {}
+  _G._inkstone_plugin_options = vim.deepcopy(plugin_opts)
   for _, short_name in ipairs(plugin_modules) do
     local full_name = "inkstone.plugins." .. short_name
     local cfg = plugin_opts[short_name]

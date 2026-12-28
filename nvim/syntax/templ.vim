@@ -3,13 +3,12 @@
 
 " syn region templCss start=/{% css .* %}/ keepend end=/{% endcss %}/ contains=cssTagName,cssAttributeSelector,cssClassName,cssIdentifier,cssAtRule,cssAttrRegion,css.*Prop,cssComment,cssValue.*,cssColor,cssURL,cssImportant,cssCustomProp,cssError,cssStringQ,cssStringQQ,cssFunction,cssUnicodeEscape,cssVendor,cssDefinition,cssHacks,cssNoise
 
-if version < 600
-  syn clear
-elseif exists("b:current_syntax")
+if exists("b:current_syntax")
   finish
 endif
 
-if !exists("main_syntax")
+let s:owns_main = !exists("main_syntax")
+if s:owns_main
   let main_syntax = 'templ'
 endif
 
@@ -53,3 +52,8 @@ hi def link templSwitchKeyword Keyword
 hi def link templCall Special
 
 let b:current_syntax = "templ"
+
+if s:owns_main
+  unlet! main_syntax
+endif
+unlet s:owns_main

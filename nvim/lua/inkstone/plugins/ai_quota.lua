@@ -1,0 +1,253 @@
+-- Quota adapters produce { name, buckets, primary? } groups for the status UI.
+-- A bucket carries label, used_pct, remaining_pct and the local reset time.
+local platform = require("inkstone.core.platform")
+local M = {}
+
+local function format_reset_time(iso)
+  if type(iso) ~= "string" or iso == "" then
+    return ""
+  end
+  local y, m, d, H, M, S = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
+  if not y then
+    return iso
+  end
+  local now = os.time()
+  local local_t = os.date("*t", now)
+  local utc_t = os.date("!*t", now)
+  utc_t.isdst = local_t.isdst
+  local offset = os.difftime(os.time(local_t), os.time(utc_t))
+  local utc_epoch = os.time({
+    year = tonumber(y),
+    month = tonumber(m),
+    day = tonumber(d),
+    hour = tonumber(H),
+    min = tonumber(M),
+    sec = tonumber(S),
+  })
+  if not utc_epoch then
+    return iso
+  end
+  return os.date("%Y-%m-%d %H:%M", utc_epoch + offset)
+end
+
+function M.parse_usage(stdout)
+  if type(stdout) ~= "string" or vim.trim(stdout) == "" then
+    return nil, "empty usage output"
+  end
+  local ok, decoded = pcall(vim.json.decode, stdout, { luanil = { object = true } })
+  if not ok or type(decoded) ~= "table" then
+    return nil, "invalid usage JSON"
+  end
+  if decoded.status == "ERROR" or decoded.error or decoded.error_message then
+    return nil, tostring(decoded.error or decoded.error_message or decoded.message or decoded.response or "usage command error")
+  end
+  local data = type(decoded.command) == "table" and decoded.command.data
+  local groups_in = type(data) == "table" and data.groups
+  if type(groups_in) == "table" and #groups_in > 0 then
+    local groups = {}
+    for _, g in ipairs(groups_in) do
+      if type(g) == "table" and type(g.buckets) == "table" then
+        local buckets = {}
+        for _, b in ipairs(g.buckets) do
+          if type(b) == "table" and not b.disabled then
+            local rem = tonumber(b.remaining_fraction)
+            if rem then
+              rem = math.max(0, math.min(1, rem))
+              local rem_pct = math.floor(rem * 100 + 0.5)
+              local used_pct = 100 - rem_pct
+              local win_label = tostring(b.window or b.name or b.id or "?")
+              if win_label == "weekly" then
+                win_label = "Weekly"
+              elseif win_label == "5h" then
+                win_label = "5-Hour"
+              end
+              buckets[#buckets + 1] = {
+                label = win_label,
+                used_pct = used_pct,
+                remaining_pct = rem_pct,
+                reset = format_reset_time(b.reset_time),
+              }
+            end
+          end
+        end
+        if #buckets > 0 then
+          groups[#groups + 1] = { name = tostring(g.name or "Quota"), buckets = buckets }
+        end
+      end
+    end
+    if #groups > 0 then return groups end
+  end
+  if type(decoded.response) == "string" and decoded.response ~= "" then
+    local by_name = {}
+    local order = {}
+    for line in decoded.response:gmatch("[^\r\n]+") do
+      local gname, bname, pct_str, reset_iso = line:match("^([^\t]+)\t([^\t]+)\t(%d+)%%\t?(.*)$")
+      if gname and pct_str then
+        if not by_name[gname] then
+          by_name[gname] = { name = gname, buckets = {} }
+          order[#order + 1] = by_name[gname]
+        end
+        local rem_pct = math.max(0, math.min(100, tonumber(pct_str) or 0))
+        by_name[gname].buckets[#by_name[gname].buckets + 1] = {
+          label = bname,
+          used_pct = 100 - rem_pct,
+          remaining_pct = rem_pct,
+          reset = format_reset_time(reset_iso),
+        }
+      end
+    end
+    if #order > 0 then
+      return order, nil
+    end
+  end
+  return nil, "no quota groups found"
+end
+
+local function window_label(minutes, fallback)
+  if type(minutes) ~= "number" or minutes <= 0 then
+    return fallback
+  elseif minutes == 10080 then
+    return "Weekly"
+  elseif minutes % 60 == 0 then
+    return ("%dh"):format(minutes / 60)
+  end
+  return ("%dm"):format(minutes)
+end
+
+function M.parse_limits(result)
+  local groups = {}
+  local function add(snapshot, id)
+    if type(snapshot) ~= "table" then
+      return
+    end
+    local buckets = {}
+    for _, key in ipairs({ "primary", "secondary" }) do
+      local w = snapshot[key]
+      if type(w) == "table" and type(w.usedPercent) == "number" then
+        local used = math.max(0, math.min(100, math.floor(w.usedPercent + 0.5)))
+        buckets[#buckets + 1] = {
+          label = window_label(w.windowDurationMins, key),
+          used_pct = used,
+          remaining_pct = 100 - used,
+          reset = type(w.resetsAt) == "number" and os.date("%Y-%m-%d %H:%M", w.resetsAt) or "",
+        }
+      end
+    end
+    if #buckets > 0 then
+      local name = id == "codex" and "Codex" or id
+      if type(snapshot.limitName) == "string" and snapshot.limitName ~= "" then
+        name = snapshot.limitName
+      end
+      groups[#groups + 1] = { name = name, buckets = buckets, primary = id == "codex" }
+    end
+  end
+
+  local by_id = type(result.rateLimitsByLimitId) == "table" and result.rateLimitsByLimitId or {}
+  local main = result.rateLimits
+  local id = type(main) == "table" and type(main.limitId) == "string" and main.limitId or "codex"
+  add(main, id)
+  local seen = groups[1] and id
+  for key, snapshot in vim.spairs(by_id) do
+    if key ~= seen then
+      add(snapshot, key)
+    end
+  end
+  if #groups == 0 then
+    return nil, "Codex returned no quota windows (check ChatGPT login)"
+  end
+  return groups
+end
+
+local function quota_groups_for_model(groups, model_id)
+  if groups[1] and groups[1].primary ~= nil then
+    -- Other limit IDs (e.g. code review) have independent budgets.
+    for _, group in ipairs(groups) do
+      if group.primary then return { group } end
+    end
+    return {}
+  end
+  local m = tostring(model_id or ""):lower()
+  local target = nil
+  if m:find("claude", 1, true) or m:find("gpt", 1, true) or m:find("openai", 1, true) or m:find("anthropic", 1, true) then
+    target = { "claude", "gpt", "openai", "anthropic" }
+  elseif m:find("gemini", 1, true) then
+    target = { "gemini" }
+  end
+  if not target then
+    return groups
+  end
+  local filtered = {}
+  for _, g in ipairs(groups) do
+    local gname = tostring(g.name or ""):lower()
+    for _, kw in ipairs(target) do
+      if gname:find(kw, 1, true) then
+        filtered[#filtered + 1] = g
+        break
+      end
+    end
+  end
+  return #filtered > 0 and filtered or groups
+end
+
+function M.remaining_pct(groups, model_id)
+  local min_rem = nil
+  for _, g in ipairs(quota_groups_for_model(groups, model_id)) do
+    for _, b in ipairs(g.buckets or {}) do
+      local rem = tonumber(b.remaining_pct)
+      if rem and (min_rem == nil or rem < min_rem) then
+        min_rem = rem
+      end
+    end
+  end
+  return min_rem
+end
+
+local function query_usage(cmd, timeout, done)
+  return vim.system(cmd, { text = true, timeout = timeout }, vim.schedule_wrap(function(res)
+    if res.code ~= 0 then return done(res) end
+    local ok, groups, err = pcall(M.parse_usage, res.stdout)
+    if not ok then return done(res, nil, tostring(groups)) end
+    done(res, groups, err)
+  end))
+end
+
+local function query_limits(cmd, timeout, done)
+  return require("inkstone.plugins.ai_app_server").request(cmd, timeout, "account/rateLimits/read", nil, M.parse_limits, done)
+end
+
+-- An independent account query can fail even when ACP is healthy.
+local adapters = {
+  ["codex-acp"] = function()
+    return { "codex", "app-server" }, query_limits, false
+  end,
+  agy = function(bin)
+    return { bin, "usage", "--json" }, query_usage, true
+  end,
+}
+
+function M.resolve(bin)
+  local override = vim.g.inkstone_ai_usage_cmd
+  local cmd, query, tracks_health
+  if type(override) == "string" and override ~= "" then
+    cmd, query, tracks_health = { override }, query_usage, true
+  elseif type(override) == "table" and #override > 0 then
+    cmd, query, tracks_health = override, query_usage, true
+  else
+    local base = vim.fn.fnamemodify(bin or "", ":t"):lower():gsub("%.exe$", ""):gsub("%.cmd$", ""):gsub("%.bat$", "")
+    local adapter = adapters[base]
+    if not adapter then return nil end
+    cmd, query, tracks_health = adapter(bin)
+  end
+  if type(cmd[1]) ~= "string" or vim.fn.executable(cmd[1]) ~= 1 then
+    return nil, tostring(cmd[1]) .. " CLI not found in PATH"
+  end
+  return {
+    key = { backend = bin, command = cmd, query = query },
+    tracks_health = tracks_health,
+    start = function(timeout, done)
+      return query(platform.resolve_cmd(cmd), timeout, done)
+    end,
+  }
+end
+
+return M

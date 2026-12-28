@@ -44,6 +44,17 @@ function M.path_key(path, force_win)
   return p
 end
 
+--- Parent of an absolute directory, stopping at filesystem and UNC share roots.
+function M.parent_dir(dir, force_win)
+  local path = M.normalize(dir, force_win)
+  if path == "" or path == "/" then return nil end
+  if (M.is_win or force_win) and (path:match("^%a:/$") or path:match("^//[^/]+/[^/]+$")) then
+    return nil
+  end
+  local parent = M.normalize(vim.fs.dirname(path), force_win)
+  if parent ~= "" and parent ~= path then return parent end
+end
+
 --- Join path segments cleanly using forward slashes without duplicate separators.
 ---@param ... string
 ---@return string
@@ -195,6 +206,18 @@ end
 function M.is_git_repo(dir)
   dir = dir or vim.fn.getcwd()
   return vim.fs.find(".git", { path = dir, upward = true })[1] ~= nil
+end
+
+-- Porcelain v1 -z gives the destination first and a second field for renames.
+function M.git_status_entries(data)
+  local fields = data:gmatch("[^%z]+")
+  return function()
+    local field = fields()
+    if not field then return end
+    local code = field:sub(1, 2)
+    if code:find("[RC]") then fields() end
+    return code, field:sub(4)
+  end
 end
 
 return M

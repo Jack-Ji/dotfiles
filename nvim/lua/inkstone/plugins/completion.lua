@@ -70,7 +70,7 @@ local function close_doc()
   end
   close_win_safe(w)
   -- Sweep any tagged completion doc floats so none can ever be orphaned.
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     local cfg = vim.api.nvim_win_get_config(win)
     if cfg.relative ~= "" then
       local buf = vim.api.nvim_win_get_buf(win)
@@ -117,12 +117,11 @@ local function collect_buffer_words(prefix, bufnr)
   return items
 end
 
-local function collect_path_items()
+local function collect_path_items(manual)
   local col = vim.api.nvim_win_get_cursor(0)[2]
   local before = vim.api.nvim_get_current_line():sub(1, col)
-  local pat = platform.is_win and "([%a:%./\\~][%w_%-%./\\]*)$" or "([%./~][%w_%-%./]*)$"
-  local path_frag = before:match(pat)
-  if not path_frag then
+  local path_frag = before:match("([^%s\"'<>%(%)%[%]{}]+)$")
+  if not path_frag or (not manual and path_frag:match("^%w+[/\\]%w+$")) then
     return nil, nil
   end
   if not path_frag:find("/", 1, true) and not (platform.is_win and path_frag:find("\\", 1, true)) then
@@ -130,7 +129,9 @@ local function collect_path_items()
   end
   local dir_part = (platform.is_win and path_frag:match("^(.*)[/\\]")) or path_frag:match("^(.*)/") or "."
   local base_part = (platform.is_win and path_frag:match("[^/\\]*$")) or path_frag:match("[^/]*$") or ""
-  local expanded_dir = vim.fn.expand(dir_part)
+  if dir_part == "" then dir_part = "/" end
+  if platform.is_win and dir_part:match("^%a:$") then dir_part = dir_part .. "/" end
+  local expanded_dir = platform.normalize(dir_part)
   if vim.fn.isdirectory(expanded_dir) == 0 then
     return nil, nil
   end
@@ -185,7 +186,7 @@ function M.trigger(manual)
     return
   end
 
-  local path_col, path_items = collect_path_items()
+  local path_col, path_items = collect_path_items(manual)
   if path_items and #path_items > 0 then
     if not manual and #path_items == 1 and path_items[1].word == "" then
       return
@@ -282,7 +283,7 @@ local function scroll_doc(direction)
   if vim.fn.pumvisible() == 1 then
     -- Scroll native vim.lsp.completion popup preview float if present.
     local cur_win = vim.api.nvim_get_current_win()
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
       if win ~= cur_win and vim.api.nvim_win_is_valid(win) then
         local cfg = vim.api.nvim_win_get_config(win)
         if cfg.relative ~= "" and not cfg.hide then
@@ -291,8 +292,7 @@ local function scroll_doc(direction)
             and vim.b[buf].inkstone_no_scrollbar ~= true
             and vim.b[buf].inkstone_modal_backdrop ~= true
           then
-            local ft = vim.bo[buf].filetype
-            if vim.bo[buf].buftype == "nofile" or ft == "markdown" or ft == "" then
+            if vim.wo[win].previewwindow or vim.b[buf].inkstone_completion_doc then
               scroll_float_win(win, direction)
               return true
             end

@@ -1,3 +1,6 @@
+local function escape_stl(s)
+  return (tostring(s or ""):gsub("%%", "%%%%"))
+end
 -- Native zero-dependency Lua statusline (replaces vim-airline).
 -- Never spawns subprocesses inside render(); git branch is cached asynchronously.
 local M = {}
@@ -85,7 +88,7 @@ local function git_segment(bufnr)
   if not branch then
     return ""
   end
-  local parts = { " git:" .. branch }
+  local parts = { " git:" .. escape_stl(branch) }
   local ok, git_mod = pcall(require, "inkstone.plugins.git")
   if ok and type(git_mod.status_summary) == "function" then
     local sum = git_mod.status_summary(bufnr)
@@ -150,7 +153,7 @@ local function lsp_segment(bufnr)
   end
   local names = {}
   for _, c in ipairs(clients) do
-    names[#names + 1] = c.name
+    names[#names + 1] = escape_stl(c.name)
   end
   return "%#InkstoneStatusMuted# LSP:" .. table.concat(names, ",") .. " %#StatusLine#"
 end
@@ -164,7 +167,7 @@ local function org_segment(bufnr)
   if not badge then
     return ""
   end
-  return "%#" .. badge.hl .. "# " .. badge.text .. " %#StatusLine#"
+  return "%#" .. badge.hl .. "# " .. escape_stl(badge.text) .. " %#StatusLine#"
 end
 
 local platform = require("inkstone.core.platform")
@@ -383,9 +386,7 @@ local function ai_activity_segment()
   return table.concat(parts, ""), total_w
 end
 
-local function escape_stl(s)
-  return (tostring(s or ""):gsub("%%", "%%%%"))
-end
+
 
 local function ai_segment(bufnr)
   local ok, ai = pcall(require, "inkstone.plugins.ai")
@@ -417,7 +418,9 @@ local context_providers = {
   inkstone_explorer = {
     label = "Explorer",
     hints = {
-      { "<CR>/l", "打开" },
+      { "<CR>/l", "展开/打开" },
+      { "-", "上级" },
+      { "g<CR>", "进目录" },
       { "h", "收起" },
       { "v/s", "分屏" },
       { "a", "新建" },
@@ -496,9 +499,11 @@ local context_providers = {
   inkstone_ai_context = {
     label = "AI Context",
     hints = {
+      { "j/k", "条目" },
+      { "gg/G", "首尾" },
       { "<Space>/<CR>", "勾选" },
       { "A", "全选" },
-      { "b/g/s/r/w/t/o", "快选" },
+      { "b/d/s/r/w/t/o", "快选" },
       { "C", "清空" },
       { "q", "返回" },
     },
@@ -616,7 +621,7 @@ local function render_context_statusline(info, spec, mode)
     nseg,
   })
   local right_hints = #hint_parts > 0
-    and (" " .. table.concat(hint_parts, "%#InkstoneStatusMuted# · ") .. " ")
+    and (" " .. table.concat(hint_parts, "%#InkstoneStatusMuted# | ") .. " ")
     or ""
   local right = table.concat({
     right_hints,
@@ -641,7 +646,7 @@ local cmd_hints = {
   InkstoneDev = {
     category = "Inkstone 元命令",
     sig = ":InkstoneDev[!] [sub|<id>]",
-    desc = "右侧保活 agy 开发抽屉（支持选区范围）",
+    desc = "右侧保活 AI 开发抽屉（支持选区范围）",
     subcommands = {
       { "(空)", "开关/续聊", default = true },
       { "new", "新建会话" },
@@ -672,7 +677,7 @@ local cmd_hints = {
   InkstoneReload = {
     category = "Inkstone 元命令",
     sig = ":InkstoneReload [module]",
-    desc = "热重载模块与主题（保活 agy 抽屉）",
+    desc = "热重载模块与主题（保活开发抽屉）",
     subcommands = {
       { "(空)", "热重载全部模块与主题", default = true },
       { "[module]", "重载指定模块" },

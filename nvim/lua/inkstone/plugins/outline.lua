@@ -53,7 +53,7 @@ local local_hidden_parents = { Function = true, Method = true, Constructor = tru
 local local_kinds = { Variable = true, Constant = true, Object = true, Array = true,
   String = true, Number = true, Boolean = true, Key = true, Null = true }
 
-local function normalize_lsp_tree(items, out, depth, parent_id, parent_kind)
+local function normalize_lsp_tree(items, out, depth, parent_id, parent_kind, encoding)
   out = out or {}
   depth = depth or 0
   for _, sym in ipairs(items or {}) do
@@ -73,12 +73,12 @@ local function normalize_lsp_tree(items, out, depth, parent_id, parent_kind)
       kind = kind_abbrev[kind_name] or kind_name,
       lnum = lnum,
       end_lnum = end_lnum,
-      col = col,
+      col = col, encoding = encoding,
       depth = depth,
       children = {},
     }
     if sym.children and #sym.children > 0 then
-      normalize_lsp_tree(sym.children, node.children, depth + 1, id, kind_name)
+      normalize_lsp_tree(sym.children, node.children, depth + 1, id, kind_name, encoding)
     end
     out[#out + 1] = node
     ::continue::
@@ -219,7 +219,8 @@ function M.refresh(src_buf)
     return
   end
   local params = { textDocument = vim.lsp.util.make_text_document_params(src_buf) }
-  vim.lsp.buf_request(src_buf, "textDocument/documentSymbol", params, function(err, result)
+  vim.lsp.buf_request(src_buf, "textDocument/documentSymbol", params, function(err, result, ctx)
+    local client = ctx and vim.lsp.get_client_by_id(ctx.client_id)
     vim.schedule(function()
       if state.src_buf ~= src_buf then
         return
@@ -227,7 +228,7 @@ function M.refresh(src_buf)
       if err or not result then
         state.symbols = {}
       else
-        state.symbols = normalize_lsp_tree(result)
+        state.symbols = normalize_lsp_tree(result, nil, nil, nil, nil, client and client.offset_encoding or "utf-16")
       end
       render()
     end)
@@ -243,7 +244,13 @@ local function jump(keep_focus)
   if not node or not state.src_win or not vim.api.nvim_win_is_valid(state.src_win) then
     return
   end
-  pcall(vim.api.nvim_win_set_cursor, state.src_win, { node.lnum, math.max(0, node.col - 1) })
+  if vim.api.nvim_win_get_buf(state.src_win) ~= state.src_buf then return end
+  local col = math.max(0, node.col - 1)
+  if node.encoding then
+    local text = vim.api.nvim_buf_get_lines(state.src_buf, node.lnum - 1, node.lnum, false)[1] or ""
+    col = vim.str_byteindex(text, node.encoding, col, false)
+  end
+  pcall(vim.api.nvim_win_set_cursor, state.src_win, { node.lnum, col })
   vim.api.nvim_win_call(state.src_win, function()
     vim.cmd("normal! zz")
   end)

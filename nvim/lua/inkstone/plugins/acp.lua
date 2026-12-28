@@ -1,4 +1,4 @@
--- Pure-Lua NDJSON JSON-RPC 2.0 client for Agent Client Protocol (default backend: agy acp --stdio).
+-- Pure-Lua NDJSON JSON-RPC 2.0 client for Agent Client Protocol (default backend: codex-acp).
 -- Zero external dependencies; lazy-starts on first request and works across Linux/macOS/Windows.
 local platform = require("inkstone.core.platform")
 local M = {}
@@ -48,22 +48,33 @@ local function reset_usage()
   }
 end
 
-local function accumulate_usage(res)
-  session_usage.turns = session_usage.turns + 1
-  if type(res) ~= "table" then
-    return
-  end
-  local u = (type(res._meta) == "table" and type(res._meta.antigravity) == "table" and res._meta.antigravity.turnUsage)
-    or res.usage
-  if type(u) ~= "table" then
-    return
-  end
-  for _, key in ipairs({ "input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens" }) do
-    local v = tonumber(u[key])
-    if v and v > 0 then
-      session_usage[key] = session_usage[key] + v
+-- Merge snapshots, never sum repeated stream updates. Context-window used/size
+-- are gauges, not token counts for this request.
+local usage_keys = {
+  input_tokens = { "input_tokens", "inputTokens" },
+  output_tokens = { "output_tokens", "outputTokens" },
+  thinking_tokens = { "thinking_tokens", "thinkingTokens", "thoughtTokens", "reasoningOutputTokens" },
+  cache_read_tokens = { "cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cachedInputTokens", "cached_input_tokens", "cache_read_input_tokens" },
+  total_tokens = { "total_tokens", "totalTokens" },
+}
+
+local function merge_usage(out, msg)
+  if type(msg) ~= "table" then return end
+  local function merge(src)
+    if type(src) ~= "table" then return end
+    for key, names in pairs(usage_keys) do
+      for _, name in ipairs(names) do
+        local n = tonumber(src[name])
+        if n and n >= 0 and n % 1 == 0 then out[key] = n; break end
+      end
     end
   end
+  local meta = type(msg._meta) == "table" and msg._meta or {}
+  if type(meta.antigravity) == "table" then merge(meta.antigravity.turnUsage) end
+  merge(meta.turnUsage)
+  merge(meta.usage)
+  if msg.sessionUpdate == "usage_update" or msg.type == "usage_update" then merge(msg) end
+  merge(msg.usage)
 end
 
 function M.is_busy()
@@ -83,6 +94,11 @@ end
 
 function M.on_busy_change(fn)
   busy_watchers[#busy_watchers + 1] = fn
+  return function()
+    for i, cb in ipairs(busy_watchers) do
+      if cb == fn then table.remove(busy_watchers, i); break end
+    end
+  end
 end
 
 local function get_cmd()
@@ -93,7 +109,7 @@ local function get_cmd()
   if type(cfg) == "string" and cfg ~= "" then
     return { cfg, "acp", "--stdio" }
   end
-  return { "agy", "acp", "--stdio" }
+  return { "codex-acp" }
 end
 
 local function push_stderr(line)
@@ -202,7 +218,7 @@ local function save_model_cache(list)
       vim.fn.mkdir(dir, "p", 0x1ed)
     end
     local encoded = vim.json.encode(map)
-    vim.fn.writefile({ encoded }, path)
+    assert(require("inkstone.core.file").replace(path, encoded .. "\n"))
   end)
 end
 
@@ -221,7 +237,7 @@ function M.clear_model_cache()
   local path = model_cache_path()
   pcall(function()
     if vim.fn.filereadable(path) == 1 then
-      vim.fn.writefile({ vim.json.encode(map) }, path)
+      assert(require("inkstone.core.file").replace(path, vim.json.encode(map) .. "\n"))
     end
   end)
 end
@@ -337,6 +353,12 @@ local function handle_update(params)
     return
   end
 
+  if turn.metrics then
+    merge_usage(turn.metrics, upd)
+    if not turn.first and (kind == "agent_message_chunk" or kind == "agent_thought_chunk" or kind == "tool_call") then
+      turn.first = vim.uv.hrtime()
+    end
+  end
   local chunk = extract_text_from_content(upd.content)
   if kind == "agent_message_chunk" and chunk and chunk ~= "" then
     turn.text[#turn.text + 1] = chunk
@@ -379,7 +401,7 @@ local function resolve_canonical_path(p)
   if real_parent and real_parent ~= "" and base ~= "" then
     return platform.normalize(platform.join(real_parent, base))
   end
-  return platform.normalize(abs)
+  return nil
 end
 
 local function is_path_within_root(target_path, root_dir)
@@ -394,74 +416,39 @@ local function is_path_within_root(target_path, root_dir)
   return platform.relative_to(rt, rr) ~= nil
 end
 
-local function read_file_for_agent(params)
-  local path = params and params.path
-  if type(path) ~= "string" or path == "" or path:find("\0", 1, true) then
-    return nil, "missing or invalid path"
-  end
-  if vim.fn.isdirectory(path) == 1 then
-    return nil, "path is a directory: " .. path
-  end
-  local sid = type(params) == "table" and (params.sessionId or params.session_id) or nil
-  if sid ~= nil and sid ~= "" then
-    local root = session_cwds[sid]
-    if not root then
-      return nil, "unknown session for fs/read_text_file"
-    end
-    if not is_path_within_root(path, root) then
-      return nil, "path outside session root: " .. path
-    end
-  else
-    if next(session_cwds) == nil then
-      return nil, "no active session for fs/read_text_file"
-    end
-    local allowed = false
-    for _, root in pairs(session_cwds) do
-      if is_path_within_root(path, root) then
-        allowed = true
-        break
-      end
-    end
-    if not allowed then
-      return nil, "path outside session root: " .. path
-    end
-  end
-  local target_key = platform.path_key(resolve_canonical_path(path) or path)
-  local lines = nil
-  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(bufnr) then
-      local name = vim.api.nvim_buf_get_name(bufnr)
-      if name ~= "" and platform.path_key(name) == target_key then
-        lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-        break
-      end
-    end
-  end
-  if not lines then
-    if vim.fn.filereadable(path) == 0 then
-      return nil, "file not readable: " .. path
-    end
-    local ok, read = pcall(vim.fn.readfile, path)
-    if not ok then
-      return nil, tostring(read)
-    end
-    lines = read
-  end
+local function session_path(sid, path)
+  local root = session_cwds[sid]
+  if not root or type(path) ~= "string" or path == "" or path:find("\0", 1, true) then return end
+  if not path:match("^/") and not (platform.is_win and (path:match("^%a:") or path:sub(1, 1) == "\\")) then path = platform.join(root, path) end
+  if is_path_within_root(path, root) then return resolve_canonical_path(path) end
+end
 
-  local start_line = tonumber(params.line) or 1
-  if start_line < 1 then
-    start_line = 1
+local function read_file_for_agent(params)
+  params = params or {}
+  local sid = params.sessionId or params.session_id
+  if not session_cwds[sid] then return nil, "unknown session for fs/read_text_file" end
+  local path = session_path(sid, params.path)
+  if not path then return nil, "path outside session root" end
+  local first = math.max(1, math.floor(tonumber(params.line) or 1))
+  local count = math.max(0, math.min(2000, math.floor(tonumber(params.limit) or 2000)))
+  local max_bytes = 2 * 1024 * 1024
+  local key = platform.path_key(path)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and platform.path_key(vim.api.nvim_buf_get_name(b)) == key then
+      local n = vim.api.nvim_buf_line_count(b)
+      if first > n then return { content = "" } end
+      local last = math.min(first + count - 1, n)
+      if vim.api.nvim_buf_get_offset(b, last) - vim.api.nvim_buf_get_offset(b, first - 1) > max_bytes then
+        return nil, "requested text too large"
+      end
+      return { content = table.concat(vim.api.nvim_buf_get_lines(b, first - 1, last, false), "\n") }
+    end
   end
-  local limit = tonumber(params.limit)
-  if not limit and #lines > 2000 then
-    limit = 2000
-  end
-  local end_line = limit and math.min(#lines, start_line + limit - 1) or #lines
-  local slice = {}
-  for i = start_line, end_line do
-    slice[#slice + 1] = lines[i]
-  end
-  return { content = table.concat(slice, "\n") }, nil
+  local stat = vim.uv.fs_stat(path)
+  if not stat or stat.type ~= "file" or stat.size > max_bytes then return nil, "unreadable or oversized file" end
+  local ok, lines = pcall(vim.fn.readfile, path, "", math.min(first + count - 1, max_bytes))
+  if not ok then return nil, tostring(lines) end
+  return { content = first <= #lines and table.concat(lines, "\n", first) or "" }
 end
 
 local function handle_permission_request(params)
@@ -473,7 +460,13 @@ local function handle_permission_request(params)
   if sid and session_read_policy[sid] == true and type(params.toolCall) == "table" then
     local tc_kind = tostring(params.toolCall.kind or ""):lower()
     if tc_kind == "read" or tc_kind == "search" then
-      allow_read = true
+      local locations = params.toolCall.locations
+      allow_read = type(locations) == "table" and vim.islist(locations) and #locations > 0
+      if allow_read then
+        for _, loc in ipairs(locations) do
+          if type(loc) ~= "table" or not session_path(sid, loc.path) then allow_read = false; break end
+        end
+      end
     end
   end
 
@@ -484,7 +477,7 @@ local function handle_permission_request(params)
         if type(opt) == "table" then
           local kind = tostring(opt.kind or ""):lower()
           local oid = opt.optionId or opt.option_id or opt.id
-          if oid and kind:find("allow", 1, true) then
+          if oid and kind == "allow_once" then
             return {
               outcome = {
                 outcome = "selected",
@@ -551,7 +544,8 @@ local function handle_message(msg)
     if entry then
       stop_req_timer(entry.timer)
       if entry.cb then
-        entry.cb(msg.error, msg.result)
+        local ok, why = pcall(entry.cb, msg.error, msg.result)
+        if not ok then vim.notify(tostring(why), vim.log.levels.ERROR) end
       end
     end
     notify_busy()
@@ -1069,26 +1063,22 @@ function M.models()
   }
 end
 
-local function dispatch_prompt(session_id, text, opts)
-  opts = opts or {}
+local function dispatch_prompt(session_id, text, opts, queued_at)
+  local started = vim.uv.hrtime()
+  local metrics = { queue_ms = (started - queued_at) / 1e6 }
+  if opts.on_dispatch then pcall(opts.on_dispatch) end
   next_turn_token = next_turn_token + 1
   local turn = {
     token = next_turn_token,
     on_chunk = opts.on_chunk,
     text = {},
+    metrics = metrics,
     cancelled = false,
   }
   active_turns[session_id] = turn
   cancelling_sessions[session_id] = nil
   notify_busy()
-  M._read_file_for_agent = read_file_for_agent
-M._set_session_cwd_for_test = function(sid, cwd)
-  if sid then
-    session_cwds[sid] = cwd and platform.normalize(cwd) or nil
-  end
-end
-
-return M.request("session/prompt", {
+  return M.request("session/prompt", {
     sessionId = session_id,
     prompt = {
       { type = "text", text = text },
@@ -1100,15 +1090,24 @@ return M.request("session/prompt", {
     if active_turns[session_id] == nil then
       cancelling_sessions[session_id] = nil
     end
+    local finished = vim.uv.hrtime()
+    metrics.request_ms = (finished - started) / 1e6
+    if turn.first then
+      metrics.first_response_ms = (turn.first - started) / 1e6
+      metrics.generation_ms = (finished - turn.first) / 1e6
+    end
+    merge_usage(metrics, res)
     if not err then
-      accumulate_usage(res)
+      session_usage.turns = session_usage.turns + 1
+      for key in pairs(usage_keys) do session_usage[key] = session_usage[key] + (metrics[key] or 0) end
     end
     if turn.cancelled and not err and type(res) ~= "table" then
       res = { stopReason = "cancelled" }
     end
     local full_text = table.concat(turn.text, "")
     if opts.on_done then
-      opts.on_done(err, full_text, res)
+      local ok, why = pcall(opts.on_done, err, full_text, res, metrics)
+      if not ok then vim.notify(tostring(why), vim.log.levels.ERROR) end
     end
     local q = pending_prompts[session_id]
     if not active_turns[session_id] and not cancelling_sessions[session_id] and q and #q > 0 then
@@ -1116,7 +1115,7 @@ return M.request("session/prompt", {
       if #q == 0 then
         pending_prompts[session_id] = nil
       end
-      dispatch_prompt(session_id, nxt.text, nxt.opts)
+      dispatch_prompt(session_id, nxt.text, nxt.opts, nxt.queued_at)
       return
     end
     notify_busy()
@@ -1124,6 +1123,7 @@ return M.request("session/prompt", {
 end
 
 function M.prompt(session_id, text, opts)
+  local queued_at = vim.uv.hrtime()
   opts = opts or {}
   if active_turns[session_id] or cancelling_sessions[session_id] then
     local q = pending_prompts[session_id] or {}
@@ -1135,12 +1135,12 @@ function M.prompt(session_id, text, opts)
       end
       q = {}
     end
-    q[#q + 1] = { text = text, opts = opts }
+    q[#q + 1] = { text = text, opts = opts, queued_at = queued_at }
     pending_prompts[session_id] = q
     notify_busy()
     return nil
   end
-  return dispatch_prompt(session_id, text, opts)
+  return dispatch_prompt(session_id, text, opts, queued_at)
 end
 
 function M.cancel(session_id, opts)
@@ -1168,6 +1168,11 @@ end
 
 function M.on_exit(fn)
   exit_watchers[#exit_watchers + 1] = fn
+  return function()
+    for i, cb in ipairs(exit_watchers) do
+      if cb == fn then table.remove(exit_watchers, i); break end
+    end
+  end
 end
 
 function M.stop(opts)

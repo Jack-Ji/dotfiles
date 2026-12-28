@@ -110,16 +110,17 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
    - `★ Active / High Priority`（金）：`DOING` / `WAIT` 或 `[#A]`
    - `○ Backlog`（珊瑚）：其余待办
 2. 在 Agenda 浮窗内直接操作：
+   - 用 `j` / `k` 或上下方向键切换任务，自动跳过分组标题和空行。`gg` / `G` 跳到首条 / 末条。空分组的 `(none)` 行可停留，任务操作在该行无效。
    - 按 `f` 在 `ALL` → `GLOBAL [G]` → `PROJECT [P]` 之间切换范围。
    - 按 `/` 过滤（统一规则：`空格=OR`、`逗号=AND`；`:tag` 匹配标签并自动补全，普通词匹配全文，如 `:work,deploy :urgent`）。
    - 光标移到任务行按 `t` 改状态、`p` 改优先级、`d` 改截止日期、`a` 归档子树（原地刷新无需切文件）。
-   - 按 `A` 在「正常待办」与「已归档视图」之间切换（已归档视图支持 `u` 还原回原文件、`D` 删除）。
+   - 按 `<Tab>` 在「正常待办」与「已归档视图」之间切换（已归档视图支持 `u` 还原回原文件、`D` 删除）。
    - 当前筛选生效时，标题与顶部状态行会醒目高亮显示 `[Filter: ...]`，按 `X` 一键清空筛选。
    - 按 `<CR>` 居中跳转到任务所在文件与行号。
 
 ### 实验 6：体验写作增强（表格 / 大纲 / 双链 / 归档）
 
-1. **表格对齐**：光标停在演示文档的 Markdown 表格任意一行，按 `<leader>n=`，中文与英文列会按真实显示宽度自动对齐并保留左右/居中对齐符。
+1. **表格对齐**：光标停在演示文档的 Markdown 表格任意一行，在 Normal 模式按 `<Tab>` 切换单元格，中文与英文列会按真实显示宽度自动对齐并保留左右/居中对齐符。
 2. **原生标题 Outline**：按 `<leader>o` 打开右侧大纲栏，写 Markdown 时无需 LSP 即可展示 `H1/H2/H3` 标题树，与光标实时联动。
 3. **双链跳转与反链**：
    - 光标停在 `[[架构笔记#核心思路]]` 上按 `gd`：若文件不存在会自动创建 `~/notes/架构笔记.md` 并跳转；再切回演示文档，把光标停在 `nvim/lua/inkstone/plugins/org.lua:1` 按 `gd`，会直接居中跳到源码行。
@@ -127,6 +128,10 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
    - 按 `<leader>fn` 可模糊搜索全部笔记文件与标题。
 4. **子树归档与撤销**：光标停在已完成的标题上按 `<leader>nA`，整棵子树会自动追加
    `@archived(YYYY-MM-DD) @src(...)` 并移入 `archive.md`；按 `<leader>nU` 可同时回滚原文件与 `archive.md`。
+
+Capture 读取或写入失败时可保留草稿重试。目标缓冲区已有未保存修改时，改动仅写入缓冲区，请手动保存后同步。
+
+整篇归档只接受已保存的普通全局笔记，目标重名时中止。普通 Agenda 排除 `archive.md` 与 `archive/`，搜索包含两者。报告按完成或归档日期筛选近期 DONE。
 
 ### 实验 7：计时、AI 联动与 Git 双向同步
 
@@ -209,18 +214,16 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | `<leader>nc` | `:Org capture [text]` | 快速捕获（自动附带 `file:line`） |
 | `<leader>nj` | `:Org journal [offset]` | 打开工作日志（可传 `-1` 看昨天） |
 | `<leader>fn` | — | 模糊搜索全部笔记与标题 |
-| `<leader>nU` | — | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
 | `<leader>n?` | `:Org help` | 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
 | `<leader>nS` | `:Org sync` | 异步 Git 双向同步 |
 | `<leader>nw` | `:Org report [daily\|weekly]` | 生成 AI 周报 / 日报 |
-| `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
 | `<leader>no`（全局） | `:Org clock out` | 停止计时（可选取消继续计时；`:Org clock report` 看统计） |
 
 ### Markdown 文档内快捷键（buffer-local）
 
 | 快捷键 | 命令 | 功能 |
 | --- | --- | --- |
-| `<Tab>`（Normal） | — | 折叠/展开当前标题节 |
+| `za` / `zA` / `<Right>` | — | 切换折叠 / 递归切换 / 展开 |
 | `<S-Tab>`（Normal） | — | 循环全局折叠概览（99 / 0 / 1） |
 | `gd` | — | 跳转 `[[双链]]` 或 `file:line`（未命中则回退 LSP） |
 | `<M-h>` / `<M-l>` | — | 提升 / 降低当前子树标题层级 |
@@ -230,7 +233,9 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | `<leader>nd` | — | 设置 / 清除 `@due(...)` |
 | `<leader>ns` | — | 设置 / 清除 `@sched(...)` |
 | `<leader>nA` | — | 归档当前子树到 `archive.md`（带 `@src(...)`） |
-| `<leader>n=` | — | 中文宽字符安全表格对齐 |
+| `<leader>nU` | — | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
+| `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
+| `<Tab>`（Normal） | — | 对齐表格并切换单元格，非表格行保留前进跳转 |
 | `<leader>nb` | — | 查看引用当前笔记的反向链接 |
 | `<leader>nB` | — | AI 拆解子任务（Diff 预览后插入） |
 
@@ -243,13 +248,13 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 | **Capture** | `<C-t>` 切目标（Inbox / Journal / Project TODO）· `<C-p>` 切优先级 · `<CR>` 保存 · `<Esc>`/`q`/`<C-c>` 取消 |
 | **AI 报告** | `s` 保存到 `reports/` · `y` 复制到剪贴板 · `q` 关闭 |
 | **AI 拆解预览** | `<CR>` 或 `a` 插入子任务 · `q` 放弃 |
+| **同步状态** | `s` 立即同步 · `q` 关闭 |
 
 ### 与 AI 工程分析联动
 
-- **仓库级**：当前仓库 `TODO.md` / `NOTES.md`（自动跳过 `DONE`/`CANCEL`）与当前计时任务会自动注入 AI（L1 按会话哈希去重，L2 审查/重构/Chat 同步携带）。
-- **全局级（`~/notes`）**：标题或任务打 `:INKSTONE-AI:`（含 `journal/`）作为全局偏好注入；打 `:<repo>:`（排除 `journal/`）作为工程设计笔记注入；始终跳过 `archive/` 与 `reports/`。
+- **仓库级**：当前仓库 `TODO.md` / `NOTES.md`（自动跳过 `DONE`/`CANCEL`）与当前项目内的计时任务会自动注入 AI（L1 按会话哈希去重，L2 审查/重构/Chat 同步携带）。
+- **全局级（`~/notes`）**：标题或任务打 `:INKSTONE-AI:`（含 `journal/`）作为全局偏好注入；打 `:<repo>:`（排除 `journal/`）作为工程设计笔记注入；始终跳过 `archive.md`、`archive/` 与 `reports/`。
 - **手动引用**：在 Chat / Review 中可用 `@org` 或 Chat 会话内按 `C` 打开 Context Tray 勾选 `o`；可设 `vim.g.inkstone_ai_org_context = false` 关闭自动注入。
-| **同步状态** | `s` 立即同步 · `q` 关闭 |
 
 其他辅助命令：`:Org sync init [remote_url]`、`:Org sync status`。
 
@@ -284,7 +289,7 @@ vim.g.inkstone_org_cursor_hint = true      -- 编辑时在底部显示光标行�
 - **打开 `.md` 时按 `<Tab>` 会不会影响跳转或补全？**
   不会。非表格行 `<Tab>` 保留 `<C-i>` 前进跳转，折叠统一使用 `za`/`zA`/`<Right>`，Insert 模式下 `<Tab>` 用于表格切列与 `:tag` 标签补全。
 - **刚打开 `.md` 文档会不会全部折叠成一团？**
-  不会。默认 `foldlevel = 99`（全部展开），只有主动按 `<Tab>` 或 `<S-Tab>` 才会折叠。
+  不会。默认 `foldlevel = 99`（全部展开），可用 `za`、`zA` 或 `<S-Tab>` 折叠。
 - **为什么 `archive.md` 里的任务没有出现在 Agenda？**
   `collect_source_files()` 在扫描 Agenda 时会自动跳过 `archive.md`，避免历史任务干扰当下视线；但 `<leader>fn` 和 `<leader>nb` 仍可检索到它。
 - **Windows 上 `~/notes` 路径是否可用？**

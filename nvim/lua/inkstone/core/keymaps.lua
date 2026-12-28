@@ -22,7 +22,7 @@ map("n", "<C-l>", "<C-w>l", { desc = "Focus right window" })
 
 map("n", "<A-Up>", "<cmd>resize +2<CR>", { desc = "Increase window height" })
 map("n", "<A-Down>", "<cmd>resize -2<CR>", { desc = "Decrease window height" })
--- Width resize: when a terminal split (e.g. :InkstoneDev agy TUI) is visible, every
+-- Width resize: when a terminal split (e.g. :InkstoneDev Codex TUI) is visible, every
 -- `vertical resize` sends SIGWINCH and forces a full TUI re-render. Coalesce rapid
 -- <A-Left>/<A-Right> presses behind a floating guide and apply ONE resize on idle.
 local prev_rs = _G._inkstone_resize_state
@@ -167,8 +167,6 @@ map("n", "<A-Left>", function() M.resize_width(-2) end, { desc = "Decrease windo
 map("n", "<A-Right>", function() M.resize_width(2) end, { desc = "Increase window width" })
 
 -- Buffers.
-map("n", "<leader>bn", "<cmd>bnext<CR>", { desc = "Next buffer" })
-map("n", "<leader>bp", "<cmd>bprevious<CR>", { desc = "Previous buffer" })
 map("n", "<leader>bd", "<cmd>bdelete<CR>", { desc = "Delete buffer" })
 
 -- Toggle quickfix window.

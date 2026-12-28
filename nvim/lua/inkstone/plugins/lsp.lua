@@ -94,10 +94,6 @@ local function build_capabilities()
   return caps
 end
 
-local function diag_jump(dir)
-  vim.diagnostic.jump({ count = dir })
-end
-
 local function smart_list_handler(title)
   return {
     on_list = function(options)
@@ -133,8 +129,11 @@ local function smart_list_handler(title)
           local rel = path ~= "" and vim.fn.fnamemodify(path, ":.") or ""
           list[#list + 1] = {
             path = path,
+            bufnr = it.bufnr and it.bufnr > 0 and it.bufnr or nil,
             lnum = it.lnum or 1,
             col = it.col or 1,
+            end_lnum = it.end_lnum,
+            end_col = it.end_col,
             display = string.format("%s:%d  %s", rel, it.lnum or 1, vim.trim(it.text or "")),
           }
         end
@@ -157,12 +156,21 @@ local function organize_imports(bufnr)
       params.context = { only = { "source.organizeImports" }, diagnostics = {} }
       local resp = client:request_sync("textDocument/codeAction", params, 2000, bufnr)
       for _, action in ipairs((resp and resp.result) or {}) do
+        if action.disabled then goto continue end
+        if not action.edit and not action.command and client:supports_method("codeAction/resolve") then
+          local resolved = client:request_sync("codeAction/resolve", action, 2000, bufnr)
+          if not resolved or type(resolved.result) ~= "table" or resolved.result.disabled then goto continue end
+          action = resolved.result
+        end
         if action.edit then
           vim.lsp.util.apply_workspace_edit(action.edit, client.offset_encoding)
         end
         if type(action.command) == "table" then
           client:exec_cmd(action.command, { bufnr = bufnr })
+        elseif type(action.command) == "string" then
+          client:exec_cmd(action, { bufnr = bufnr })
         end
+        ::continue::
       end
     end
   end
@@ -170,7 +178,7 @@ end
 
 local function scroll_lsp_float(direction)
   local cur_win = vim.api.nvim_get_current_win()
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     if win ~= cur_win and vim.api.nvim_win_is_valid(win) then
       local cfg = vim.api.nvim_win_get_config(win)
       if cfg.relative ~= "" and not cfg.hide then
@@ -272,6 +280,61 @@ function M.show_info()
   })
 end
 
+-- Keep native grn/gra/grx/K and signature help. Only enhance location results.
+local bindings = {
+  { "n", "gd", "definition", "Definitions" },
+  { "n", "gD", "declaration", "Declarations" },
+  { "n", "grt", "typeDefinition", "Type Definitions", "type_definition" },
+  { "n", "gri", "implementation", "Implementations" },
+  { "n", "grr", "references", "References", function()
+    vim.lsp.buf.references(nil, smart_list_handler("References"))
+  end },
+  { "n", "<leader>lf", "formatting", "Format buffer", function() vim.lsp.buf.format({ async = true }) end },
+  { "x", "<leader>lf", "rangeFormatting", "Format selection", function() vim.lsp.buf.format({ async = true }) end },
+  { "n", "<leader>lo", "codeAction", "Organize imports", function() organize_imports(0) end },
+  { "n", "<leader>th", "inlayHint", "Toggle inlay hints", function()
+    local opts = { bufnr = vim.api.nvim_get_current_buf() }
+    vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled(opts), opts)
+  end },
+}
+
+local owned = {}
+local function sync_bindings(buf, clients)
+  if not vim.api.nvim_buf_is_valid(buf) then owned[buf] = nil; return end
+  local installed = owned[buf] or {}
+  local current = {}
+  for _, mode in ipairs({ "n", "x" }) do
+    for _, km in ipairs(vim.api.nvim_buf_get_keymap(buf, mode)) do
+      current[mode .. vim.keycode(km.lhs)] = km
+    end
+  end
+  for _, spec in ipairs(bindings) do
+    local mode, lhs, method, label, action = unpack(spec)
+    local key = mode .. vim.keycode(lhs)
+    local existing = current[key]
+    local supported = false
+    for _, client in ipairs(clients) do
+      if client:supports_method("textDocument/" .. method, buf) then supported = true; break end
+    end
+    if installed[key] and (not existing or existing.callback ~= installed[key]) then installed[key] = nil end
+    if supported and not existing then
+      local callback = type(action) == "function" and action or function()
+        vim.lsp.buf[action or method](smart_list_handler(label))
+      end
+      vim.keymap.set(mode, lhs, callback, { buf = buf, silent = true, desc = "LSP: " .. label })
+      installed[key] = callback
+    elseif not supported and installed[key] then
+      vim.keymap.del(mode, lhs, { buf = buf })
+      installed[key] = nil
+    end
+  end
+  owned[buf] = next(installed) and installed or nil
+end
+
+function M.teardown()
+  for buf in pairs(owned) do sync_bindings(buf, {}) end
+end
+
 function M.setup()
   -- Diagnostics UI matching inkstone palette without requiring Nerd Fonts.
   vim.diagnostic.config({
@@ -297,12 +360,9 @@ function M.setup()
   local group = vim.api.nvim_create_augroup("InkstoneLsp", { clear = true })
 
   -- Global diagnostic & float scroll bindings.
-  vim.keymap.set("n", "[d", function() diag_jump(-1) end, { desc = "Diagnostic: previous" })
-  vim.keymap.set("n", "]d", function() diag_jump(1) end, { desc = "Diagnostic: next" })
-  vim.keymap.set("n", "[g", function() diag_jump(-1) end, { desc = "Diagnostic: previous" })
-  vim.keymap.set("n", "]g", function() diag_jump(1) end, { desc = "Diagnostic: next" })
   vim.keymap.set("n", "<leader>d", function()
-    vim.diagnostic.open_float(nil, {
+    vim.diagnostic.open_float({
+      scope = "line",
       focus = false,
       border = "rounded",
       max_width = math.min(80, math.max(30, vim.o.columns - 8)),
@@ -368,41 +428,31 @@ function M.setup()
         })
       end
 
-      local map = function(mode, lhs, rhs, desc)
-        vim.keymap.set(mode, lhs, rhs, { buf = bufnr, silent = true, desc = desc })
-      end
-
-      -- Core navigation (preserving gd/gD/gy/gi/gr/K muscle memory + 0.11 gr* aliases).
-      map("n", "gd", function() vim.lsp.buf.definition(smart_list_handler("Definitions")) end, "LSP: definition")
-      map("n", "gD", function() vim.lsp.buf.declaration(smart_list_handler("Declarations")) end, "LSP: declaration")
-      map("n", "gy", function() vim.lsp.buf.type_definition(smart_list_handler("Type Definitions")) end, "LSP: type definition")
-      map("n", "grt", function() vim.lsp.buf.type_definition(smart_list_handler("Type Definitions")) end, "LSP: type definition")
-      map("n", "gi", function() vim.lsp.buf.implementation(smart_list_handler("Implementations")) end, "LSP: implementation")
-      map("n", "gri", function() vim.lsp.buf.implementation(smart_list_handler("Implementations")) end, "LSP: implementation")
-      map("n", "gr", function() vim.lsp.buf.references(nil, smart_list_handler("References")) end, "LSP: references")
-      map("n", "grr", function() vim.lsp.buf.references(nil, smart_list_handler("References")) end, "LSP: references")
-      map("n", "K", vim.lsp.buf.hover, "LSP: hover docs")
-
-      -- Refactor, actions, formatting.
-      map("n", "<leader>rn", vim.lsp.buf.rename, "LSP: rename")
-      map("n", "grn", vim.lsp.buf.rename, "LSP: rename")
-      map({ "n", "v" }, "<leader>ca", vim.lsp.buf.code_action, "LSP: code action")
-      map({ "n", "v" }, "gra", vim.lsp.buf.code_action, "LSP: code action")
-      map({ "n", "v" }, "<leader>lf", function() vim.lsp.buf.format({ async = true }) end, "LSP: format")
-      map("n", "<leader>lo", function() organize_imports(bufnr) end, "LSP: organize imports")
-      map("n", "<leader>cl", vim.lsp.codelens.run, "LSP: run code lens")
-      map("n", "grx", vim.lsp.codelens.run, "LSP: run code lens")
-      map("n", "<leader>th", function()
-        if vim.lsp.inlay_hint then
-          local enabled = vim.lsp.inlay_hint.is_enabled({ bufnr = bufnr })
-          vim.lsp.inlay_hint.enable(not enabled, { bufnr = bufnr })
-        end
-      end, "LSP: toggle inlay hints")
-      map("i", "<C-k>", vim.lsp.buf.signature_help, "LSP: signature help")
+      sync_bindings(bufnr, vim.lsp.get_clients({ bufnr = bufnr }))
     end,
   })
+  vim.api.nvim_create_autocmd("LspDetach", {
+    group = group,
+    callback = function(ev)
+      local remaining = vim.tbl_filter(function(c) return c.id ~= ev.data.client_id end,
+        vim.lsp.get_clients({ bufnr = ev.buf }))
+      sync_bindings(ev.buf, remaining)
+      for _, c in ipairs(remaining) do
+        if c:supports_method("textDocument/documentHighlight", ev.buf) then return end
+      end
+      pcall(vim.api.nvim_del_augroup_by_name, "InkstoneLspHighlight_" .. ev.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    callback = function(ev) owned[ev.buf] = nil end,
+  })
+  -- Attached clients do not emit another LspAttach on :InkstoneReload.
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local clients = vim.lsp.get_clients({ bufnr = buf })
+    if #clients > 0 then sync_bindings(buf, clients) end
+  end
 
-  -- Consolidated LSP command (:Lsp) — frequent actions live on <leader>l* / gd / <leader>rn / <leader>ca.
   vim.api.nvim_create_user_command("Lsp", function(args)
     local sub = vim.trim(args.args or "")
     if sub == "" or sub == "info" then
@@ -410,13 +460,18 @@ function M.setup()
     elseif sub == "restart" then
       local bufnr = vim.api.nvim_get_current_buf()
       local names = {}
-      for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
-        names[#names + 1] = client.name
-        client:stop(500)
-        vim.lsp.enable(client.name, false)
+      for name, cfg in pairs(M.servers) do
+        if vim.tbl_contains(cfg.filetypes or {}, vim.bo[bufnr].filetype) and vim.fn.executable(cfg.cmd[1]) == 1 then
+          names[name] = true
+        end
       end
+      for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
+        names[client.name] = true
+        client:stop()
+      end
+      for name in pairs(names) do vim.lsp.enable(name, false) end
       vim.defer_fn(function()
-        for _, name in ipairs(names) do
+        for name in pairs(names) do
           vim.lsp.enable(name, true)
         end
       end, 200)

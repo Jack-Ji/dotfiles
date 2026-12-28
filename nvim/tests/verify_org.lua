@@ -609,6 +609,14 @@ if ag_row then
     if l:find("TODO", 1, true) and l:find("Disappear Now", 1, true) then still_has_task = true end
   end
   check(not still_has_task, "agenda 'a' refreshed and removed archived open-buffer task (#9)")
+  vim.api.nvim_feedkeys(vim.keycode("j<Down>k<Up>"), "mx", false)
+  check(vim.api.nvim_get_current_line() == "  (none)", "empty Agenda sections are selectable (#111 F1)")
+  vim.api.nvim_feedkeys(vim.keycode("ta<CR>"), "mx", false)
+  check(org._agenda_win() == vim.api.nvim_get_current_win() and vim.api.nvim_get_current_line() == "  (none)",
+    "empty section ignores task mutations and open (#111 F1)")
+  vim.api.nvim_feedkeys("X", "mx", false)
+  check(vim.api.nvim_get_current_line():match("^  %[[GP]%] ") or vim.api.nvim_get_current_line() == "  (none)",
+    "clearing filter restores an Agenda item (#111)")
 end
 if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
 
@@ -1044,15 +1052,29 @@ do
   local ajoined2 = table.concat(alines2, "\n")
   check(ajoined2:find("@due(", 1, true) ~= nil and ajoined2:find("@sched(", 1, true) ~= nil,
     "Agenda renders both @due and @sched when both exist (#55)")
-  local pick = math.min(#alines2, 4)
-  vim.api.nvim_win_set_cursor(awin2, { pick, 0 })
-  local tab_k = vim.api.nvim_replace_termcodes("<Tab>", true, false, true)
-  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> archived
-  local arch_c = vim.api.nvim_win_get_cursor(awin2)[1]
-  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> active
-  local back_c = vim.api.nvim_win_get_cursor(awin2)[1]
-  check(arch_c == 1 and back_c == pick,
-    string.format("Agenda <Tab> preserves per-view cursor (arch=%d back=%d want=%d) (#58)", arch_c, back_c, pick))
+  local function entries()
+    local rows = {}
+    for i, text in ipairs(vim.api.nvim_buf_get_lines(abuf2, 0, -1, false)) do
+      if text:match("^  %[[GP]%] ") or text:match("^  %(none") or text:match("^  %(no archived items") then rows[#rows + 1] = i end
+    end
+    return rows
+  end
+  local function jump(keys)
+    vim.api.nvim_feedkeys(vim.keycode(keys), "mx", false)
+    return vim.api.nvim_win_get_cursor(awin2)[1]
+  end
+  local rows = entries()
+  check(#rows >= 2 and vim.api.nvim_win_get_cursor(awin2)[1] == rows[1]
+    and jump("k") == rows[1] and jump("<Down>") == rows[2] and jump("<Up>") == rows[1]
+    and jump("999j") == rows[#rows] and jump("j") == rows[#rows], "org navigation skips non-item rows and clamps (#111)")
+  check(jump("gg") == rows[1] and jump("G") == rows[#rows] and jump("Gk") == rows[#rows - 1],
+    "gg/G target logical entries before the next key (#111 F1)")
+  local pick = jump("ggj")
+  local archived = jump("<Tab>")
+  local first_archive = entries()[1] or 1
+  local back = jump("<Tab>")
+  check(pick == rows[2] and archived == first_archive and back == pick,
+    string.format("org <Tab> restores selected item (arch=%d back=%d want=%d) (#58)", archived, back, pick))
   pcall(vim.api.nvim_win_close, awin2, true)
 end
 
@@ -1313,6 +1335,61 @@ end
     "org.archive_subtree preserves source content when archive.md write fails")
   vim.g.inkstone_org_dir = prev_org_dir
 end)()
+
+-- Active item background highlight in Agenda panel
+do
+  local active_hl = vim.api.nvim_get_hl(0, { name = "InkstonePanelActiveItem", link = false })
+  check(type(active_hl) == "table" and active_hl.bg ~= nil,
+    "InkstonePanelActiveItem highlight group defined with bg")
+  local hl_dir = base .. "/active_hl_notes"
+  vim.fn.mkdir(hl_dir, "p", 0x1ed)
+  vim.fn.writefile({
+    "# Tasks",
+    "## TODO AlphaTask",
+    "## TODO BetaTask",
+  }, hl_dir .. "/tasks.md")
+  local prev_dir = vim.g.inkstone_org_dir
+  vim.g.inkstone_org_dir = hl_dir
+  org.open_agenda({ mode = "active", scope = "global", filter = "" })
+  local abuf = org._agenda_buf()
+  local awin = org._agenda_win()
+  local ans = org._agenda_active_ns
+  check(abuf ~= nil and awin ~= nil and vim.wo[awin].cursorline == false,
+    "agenda panel disables dark cursorline in favor of active item highlight")
+  vim.api.nvim_win_set_cursor(awin, { 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = abuf })
+  local em_hdr = vim.api.nvim_buf_get_extmarks(abuf, ans, 0, -1, { details = true })
+  check(#em_hdr == 0, "agenda active highlight cleared on non-item header row")
+  local lines = vim.api.nvim_buf_get_lines(abuf, 0, -1, false)
+  local alpha_row, beta_row = nil, nil
+  for i, l in ipairs(lines) do
+    if l:find("AlphaTask", 1, true) then alpha_row = i end
+    if l:find("BetaTask", 1, true) then beta_row = i end
+  end
+  check(alpha_row ~= nil and beta_row ~= nil, "found AlphaTask and BetaTask rows in agenda")
+  if alpha_row and beta_row then
+    vim.api.nvim_win_set_cursor(awin, { alpha_row, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = abuf })
+    local em_a = vim.api.nvim_buf_get_extmarks(abuf, ans, 0, -1, { details = true })
+    check(#em_a == 1 and em_a[1][2] == alpha_row - 1
+      and em_a[1][4] and em_a[1][4].line_hl_group == "InkstonePanelActiveItem",
+      "agenda highlights AlphaTask row with InkstonePanelActiveItem")
+    vim.api.nvim_win_set_cursor(awin, { beta_row, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = abuf })
+    local em_b = vim.api.nvim_buf_get_extmarks(abuf, ans, 0, -1, { details = true })
+    check(#em_b == 1 and em_b[1][2] == beta_row - 1
+      and em_b[1][4] and em_b[1][4].line_hl_group == "InkstonePanelActiveItem",
+      "agenda moves active highlight to BetaTask row on CursorMoved")
+    vim.api.nvim_win_set_cursor(awin, { 1, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = abuf })
+    local em_clear = vim.api.nvim_buf_get_extmarks(abuf, ans, 0, -1, { details = true })
+    check(#em_clear == 0, "agenda clears active highlight when returning to non-item row")
+  end
+  if awin and vim.api.nvim_win_is_valid(awin) then
+    vim.api.nvim_win_close(awin, true)
+  end
+  vim.g.inkstone_org_dir = prev_dir
+end
 
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")

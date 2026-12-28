@@ -2,7 +2,7 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local sync_state = {
+local sync_state = _G._inkstone_org_sync_state or {
   state = "idle", -- idle | syncing | ok | conflict | error | no_repo
   last_sync_at = 0,
   last_msg = "",
@@ -12,7 +12,7 @@ local sync_state = {
 }
 
 local sync_timer = nil
-local in_flight = false
+_G._inkstone_org_sync_state = sync_state
 
 local function refresh_statusline()
   local stl = package.loaded["inkstone.plugins.statusline"]
@@ -53,7 +53,7 @@ local function run_git(dir, args, cb)
   for _, a in ipairs(args) do
     cmd[#cmd + 1] = a
   end
-  vim.system(platform.resolve_cmd(cmd), { text = true }, function(res)
+  vim.system(platform.resolve_cmd(cmd), { text = true, timeout = 30000, env = { GIT_TERMINAL_PROMPT = "0", LC_ALL = "C" } }, function(res)
     vim.schedule(function()
       cb(res)
     end)
@@ -67,6 +67,7 @@ local function check_unresolved_conflicts(org_dir, cb)
     or vim.fn.filereadable(platform.join(git_dir, "MERGE_HEAD")) == 1
     or vim.fn.filereadable(platform.join(git_dir, "CHERRY_PICK_HEAD")) == 1
   run_git(org_dir, { "ls-files", "-u" }, function(ures)
+    if ures.code ~= 0 then cb(nil, {}, "git ls-files -u failed"); return end
     local files, seen = {}, {}
     if ures.code == 0 and ures.stdout then
       for line in ures.stdout:gmatch("[^\r\n]+") do
@@ -98,7 +99,7 @@ function M.status()
 end
 
 function M.is_syncing()
-  return in_flight == true or sync_state.state == "syncing"
+  return sync_state.in_flight == true or sync_state.state == "syncing"
 end
 
 function M.status_badge()
@@ -285,7 +286,7 @@ end
 function M.sync(org_dir, opts, cb)
   opts = opts or {}
   local function done(ok, msg)
-    in_flight = false
+    sync_state.in_flight = false
     refresh_statusline()
     if opts.manual then
       vim.notify("[Org Sync] " .. tostring(msg), ok and vim.log.levels.INFO or vim.log.levels.WARN)
@@ -297,7 +298,7 @@ function M.sync(org_dir, opts, cb)
     end
   end
 
-  if in_flight then
+  if sync_state.in_flight then
     if opts.manual then
       vim.notify("[Org Sync] sync already in progress.", vim.log.levels.INFO)
     end
@@ -314,7 +315,7 @@ function M.sync(org_dir, opts, cb)
     return
   end
 
-  in_flight = true
+  sync_state.in_flight = true
   sync_state.conflict_files = {}
   set_status("syncing", "syncing...")
 
@@ -388,6 +389,7 @@ function M.sync(org_dir, opts, cb)
     end)
   end
 
+  local branch
   local function after_commit(local_stat)
     run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
       if rres.code ~= 0 then
@@ -400,15 +402,16 @@ function M.sync(org_dir, opts, cb)
         return
       end
       sync_state.remote = vim.trim(rres.stdout or "")
-      run_git(org_dir, { "symbolic-ref", "--short", "HEAD" }, function(bres)
-        local branch = (bres.code == 0 and vim.trim(bres.stdout or "") ~= "") and vim.trim(bres.stdout) or "main"
-        sync_state.branch = branch
-        do_pull_then_push(branch, local_stat)
-      end)
+      do_pull_then_push(branch, local_stat)
     end)
   end
 
-  check_unresolved_conflicts(org_dir, function(has_conflict, files)
+  local function checked(has_conflict, files, err)
+    if err then
+      set_status("error", err)
+      done(false, err)
+      return
+    end
     if has_conflict then
       sync_state.conflict_files = files
       local msg = "unresolved conflict in: " .. table.concat(files, ", ")
@@ -453,6 +456,16 @@ function M.sync(org_dir, opts, cb)
         end)
       end)
     end)
+  end
+  run_git(org_dir, { "symbolic-ref", "--short", "HEAD" }, function(res)
+    branch = vim.trim(res.stdout or "")
+    if res.code ~= 0 or branch == "" then
+      set_status("error", "Org sync requires a checked-out branch")
+      done(false, sync_state.last_msg)
+      return
+    end
+    sync_state.branch = branch
+    check_unresolved_conflicts(org_dir, checked)
   end)
 end
 
@@ -501,6 +514,7 @@ function M.show_status(org_dir)
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     if ok_ui then
       local buf = ui.float_win(lines, {
+        status_hints = { label = "Org Sync", hints = { { "s", "同步" }, { "q", "关闭" } } },
         title = "Org Sync Status (s: sync now, q: close)",
         filetype = "inkstone_help",
         width = math.min(math.max(64, vim.o.columns - 10), 96),

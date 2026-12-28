@@ -341,6 +341,23 @@ assert_ok(ui.float_winhighlight(2):find("InkstoneFloatLayer2", 1, true) ~= nil
 -- Command palette (#32) & fuzzy file absolute-path / current-file-dir (#48)
 assert_ok(vim.fn.maparg("<C-S-p>", "n") ~= "" or vim.fn.maparg("<C-S-P>", "n") ~= "", "command palette mapped on <C-S-p>")
 assert_ok(vim.fn.maparg("<Space>:", "n") ~= "", "command palette mapped on <leader>:")
+do
+  local help = table.concat(ui._build_keymaps_help(160).lines, "\n")
+  for _, suffix in ipairs({ "fc", "fk", "fh", "fp" }) do
+    assert_ok(vim.fn.maparg("<Space>" .. suffix, "n") == "" and not help:find("<leader>" .. suffix, 1, true),
+      "removed Picker mapping and help entry: " .. suffix .. " (#142)")
+  end
+  local ns = vim.api.nvim_create_namespace("InkstoneDiagnosticPickerTest")
+  local b = vim.api.nvim_get_current_buf()
+  vim.diagnostic.set(ns, b, { { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, message = "non-AI diagnostic" } })
+  vim.api.nvim_feedkeys(vim.keycode("<Space>fd"), "mx", false)
+  local diagnostic_picker = picker._active()
+  assert_ok(diagnostic_picker and vim.iter(diagnostic_picker.items):any(function(item)
+    return item.bufnr == b and item.display:find("non-AI diagnostic", 1, true) ~= nil
+  end), "fd still lists diagnostics outside AI suggestions (#142)")
+  picker.close()
+  vim.diagnostic.reset(ns, b)
+end
 local cp_items = picker._build_command_palette_items()
 local has_ai_cp, has_org_cp, has_generic_ex = false, false, false
 for _, it in ipairs(cp_items) do
@@ -395,6 +412,11 @@ assert_ok(pq_tilde ~= nil and pq_tilde.filter == "bar" and pq_abs ~= nil and pq_
   "picker._parse_path_query parses ~/, /, C:\\, ./, and ../ queries while ignoring plain relative queries")
 local dir_entries = picker._list_dir_entries(nvim_root .. "/lua/inkstone")
 assert_ok(#dir_entries >= 2 and dir_entries[1].is_dir == true, "picker._list_dir_entries lists directories first")
+assert_ok(platform.parent_dir("/") == nil and platform.parent_dir("/tmp") == "/"
+  and platform.parent_dir("C:/", true) == nil and platform.parent_dir("C:/dev", true) == "C:/"
+  and platform.parent_dir("//server/share", true) == nil
+  and platform.parent_dir("//server/share/sub", true) == "//server/share",
+  "directory navigation stops at POSIX, drive and UNC share roots")
 
 -- 14. In-window directory tree (:vsplit <dir>) opens inside that split without forcing left sidebar
 local exp = require("inkstone.plugins.explorer")
@@ -403,6 +425,64 @@ vim.fn.mkdir(tmp_dir .. "/sub", "p", 0x1ed)
 local sample_file = tmp_dir .. "/hello.txt"
 vim.fn.writefile({ "hello from dir" }, sample_file)
 vim.fn.writefile({ "nested" }, tmp_dir .. "/sub/nested.txt")
+
+do
+  local function press(key)
+    vim.api.nvim_feedkeys(vim.keycode(key), "mx", false)
+  end
+  local empty = tmp_dir .. "/sub/empty"
+  vim.fn.mkdir(empty, "p", 0x1ed)
+  local initial_cwd = vim.fn.getcwd()
+  local code_win = vim.api.nvim_get_current_win()
+  local function visible_parent(win)
+    vim.cmd("redraw!")
+    local pos = vim.fn.screenpos(win, 2, 2)
+    if pos.row == 0 then return false end
+    local visible = ""
+    for col = pos.col, pos.col + 2 do
+      visible = visible .. vim.fn.screenstring(pos.row, col)
+    end
+    return visible == "../"
+  end
+  exp.open(nvim_root, { focus = true })
+  local tree = exp._state()
+  assert_ok(tree.entries[1].is_parent and visible_parent(tree.win)
+    and vim.fn.getline(2):find("返回上级目录", 1, true),
+    "left Explorer displays ../ directly below the nvim directory path")
+  vim.api.nvim_win_set_cursor(tree.win, { 2, 0 })
+  press("<CR>")
+  assert_ok(tree.root == platform.parent_dir(nvim_root) and vim.api.nvim_get_current_win() == tree.win
+    and vim.fn.getcwd() == initial_cwd, "sidebar Enter on ../ goes up without changing focus or cwd")
+  exp.open(tmp_dir, { focus = true })
+  vim.api.nvim_win_set_cursor(tree.win, { 3, 0 })
+  press("<CR>")
+  assert_ok(tree.root == tmp_dir and tree.expanded[tmp_dir .. "/sub"], "project tree expands in place")
+  press("g<CR>")
+  assert_ok(tree.root == tmp_dir .. "/sub" and visible_parent(tree.win), "sidebar g<CR> enters a child directory")
+  vim.api.nvim_win_set_cursor(tree.win, { 3, 0 })
+  press("-")
+  assert_ok(tree.root == tmp_dir and vim.fn.getcwd() == initial_cwd, "sidebar - goes up from any row")
+  vim.api.nvim_set_current_win(code_win)
+  vim.cmd("edit " .. vim.fn.fnameescape(empty .. "/"))
+  local view
+  vim.wait(500, function()
+    view = exp._dir_view()
+    return view ~= nil
+  end)
+  assert_ok(view and #view.entries == 1 and view.entries[1].is_parent and visible_parent(code_win)
+    and vim.fn.getline(2):find("返回上级目录", 1, true),
+    ":e <empty-dir>/ displays ../ and a parent label even while the project tree is open")
+  if view then
+    press("<CR>")
+    assert_ok(view.root == tmp_dir .. "/sub" and view.entries[1].is_parent, ":e <dir> Enter on ../ moves up one level")
+    press("-")
+    assert_ok(view.root == tmp_dir and vim.fn.getcwd() == initial_cwd and tree.root == tmp_dir
+      and vim.api.nvim_get_current_win() == code_win and vim.api.nvim_win_get_buf(tree.win) == tree.buf,
+      ":e <dir> - moves up again without changing cwd, focus or the sidebar")
+  end
+  exp.close()
+  vim.cmd("enew")
+end
 
 local origin_win = vim.api.nvim_get_current_win()
 vim.cmd("rightbelow vsplit " .. vim.fn.fnameescape(tmp_dir))
@@ -426,6 +506,14 @@ for i, l in ipairs(dir_lines) do
 end
 assert_ok(parent_row ~= nil and sub_row ~= nil and hello_row ~= nil,
   "inline dir view lists ../, sub/, and hello.txt")
+
+if sub_row then
+  vim.api.nvim_win_set_cursor(dir_win, { sub_row, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("g<CR>"), "mx", false)
+  assert_ok(dview.root == tmp_dir .. "/sub" and dview.entries[1].is_parent, "inline g<CR> enters sub/ with ../ visible")
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+  assert_ok(dview.root == tmp_dir and vim.api.nvim_get_current_win() == dir_win, "inline ../ returns in the same split")
+end
 
 -- Expand sub/ inline with <CR>
 if sub_row then
@@ -459,6 +547,8 @@ end
 if vim.api.nvim_win_is_valid(dir_win) and #vim.api.nvim_tabpage_list_wins(0) > 1 then
   vim.api.nvim_win_close(dir_win, true)
 end
+local sample_buf = vim.fn.bufnr(sample_file)
+if sample_buf > 0 then vim.api.nvim_buf_delete(sample_buf, { force = true }) end
 vim.fn.delete(tmp_dir, "rf")
 
 -- 15. Unified contextual statusline shortcut hints across panels & narrow-width trimming

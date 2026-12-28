@@ -842,6 +842,8 @@ do
   check(type(r_hl) == "table" and next(r_hl) ~= nil, "highlight group defined: InkstoneFeedbackReviewNotify")
   check(type(rd_hl) == "table" and next(rd_hl) ~= nil, "highlight group defined: InkstoneFeedbackReviewNotifyDim")
 
+  local saved_auto_az = vim.g.inkstone_telemetry_auto_analyze
+  vim.g.inkstone_telemetry_auto_analyze = false
   local saved_blink_ms = vim.g.inkstone_notify_blink_ms
   vim.g.inkstone_notify_blink_ms = 60
   tel._reset_for_test()
@@ -946,8 +948,6 @@ do
     and not statusline._spinner_running(),
     "Feedback spinner stops cleanly and clears reload-persisted flag")
 
-  local saved_auto_az = vim.g.inkstone_telemetry_auto_analyze
-  vim.g.inkstone_telemetry_auto_analyze = false
   local open_md = {
     "# Inkstone 体验反馈与改进清单",
     "",
@@ -1022,6 +1022,12 @@ do
     and st_ctx.stats.ai.chat_ctx_crit_hits >= 1
     and st_ctx.meta.new_frictions_since > fric_pre,
     "telemetry records chat context utilization and emits friction at >= 90%")
+  tel.record_ai_call("analyze", 1500, { session_turn = 1, input_tokens = 0, cache_read_tokens = 0 })
+  tel.record_ai_call("analyze", 1500, { session_turn = 2 })
+  local samples = vim.json.decode(vim.json.encode(st_ctx.stats.ai.l1_turn_latency))
+  check(samples[#samples - 1].input == 0 and samples[#samples - 1].cache_read == 0
+    and samples[#samples].input == nil and samples[#samples].cache_read == nil,
+    "L1 JSON distinguishes reported zero and unavailable usage (#112)")
   local dp = tel._build_diagnostic_prompt()
   check(dp:find("runtime_config", 1, true) ~= nil
     and dp:find("l1_max_turns", 1, true) ~= nil
@@ -1045,16 +1051,31 @@ do
     and open_stl:find("? 待确认:", 1, true) == nil
     and open_stl:find("! Bug:", 1, true) == nil,
     "open Feedback panel suppresses redundant statusline review/open pills (#120)")
-  local line_cnt = vim.api.nvim_buf_line_count(fb)
-  local pick_row = math.min(line_cnt, 6)
-  vim.api.nvim_win_set_cursor(fw, { pick_row, 0 })
-  local tab_k = vim.api.nvim_replace_termcodes("<Tab>", true, false, true)
-  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> archived
-  local arch_row = vim.api.nvim_win_get_cursor(fw)[1]
-  vim.api.nvim_feedkeys(tab_k, "mx", false) -- -> active
-  local back_row = vim.api.nvim_win_get_cursor(fw)[1]
-  check(arch_row == 1 and back_row == pick_row,
-    string.format("Feedback <Tab> preserves per-view cursor (arch=%d back=%d want=%d) (#58)", arch_row, back_row, pick_row))
+  local function entries()
+    local rows = {}
+    for i, text in ipairs(vim.api.nvim_buf_get_lines(fb, 0, -1, false)) do
+      if text:match("^  %[.-%] #%d+") or text:match("^  %(none") or text:match("^  %(no archived items") then rows[#rows + 1] = i end
+    end
+    return rows
+  end
+  local function jump(keys)
+    vim.api.nvim_feedkeys(vim.keycode(keys), "mx", false)
+    return vim.api.nvim_win_get_cursor(fw)[1]
+  end
+  local rows = entries()
+  check(#rows >= 2 and vim.api.nvim_win_get_cursor(fw)[1] == rows[1]
+    and jump("k") == rows[1] and jump("<Down>") == rows[2] and jump("<Up>") == rows[1]
+    and jump("999j") == rows[#rows] and jump("j") == rows[#rows], "telemetry navigation skips non-item rows and clamps (#111)")
+  check(jump("gg") == rows[1] and jump("G") == rows[#rows] and jump("Gk") == rows[#rows - 1],
+    "gg/G target logical entries before the next key (#111 F1)")
+  local pick = jump("ggj")
+  local archived = jump("<Tab>")
+  local first_archive = entries()[1] or 1
+  check(vim.api.nvim_get_current_line():match("^  %(no archived items") and jump("x<CR>") == first_archive,
+    "empty Feedback archive supports navigation without toggling status (#111 F1)")
+  local back = jump("<Tab>")
+  check(pick == rows[2] and archived == first_archive and back == pick,
+    string.format("telemetry <Tab> restores selected item (arch=%d back=%d want=%d) (#58)", archived, back, pick))
   pcall(vim.api.nvim_win_close, fw, true)
   vim.wait(30, function() return false end)
   check(not tel.is_panel_open(), "closing Feedback panel updates is_panel_open() (#120)")
@@ -1448,6 +1469,85 @@ end
 
   vim.g.inkstone_feedback_archive_roll_limit = prev_limit
 end)()
+
+-- 8b. Multi-line active item background highlight in Feedback panel
+do
+  local active_hl = vim.api.nvim_get_hl(0, { name = "InkstonePanelActiveItem", link = false })
+  local bracket_hl = vim.api.nvim_get_hl(0, { name = "InkstoneFeedbackBracket", link = false })
+  check(type(active_hl) == "table" and active_hl.bg ~= nil,
+    "InkstonePanelActiveItem highlight group defined with bg")
+  check(type(bracket_hl) == "table" and bracket_hl.bg == nil,
+    "InkstoneFeedbackBracket highlight group defined with transparent bg")
+
+  local st = tel._state()
+  st.insights[#st.insights + 1] = {
+    id = 9001, kind = "bug", priority = "P1", module = "ui",
+    title = "MultiLineHighlightProbe", status = "open",
+    evidence = "probe evidence line", detail = "", suggestion = "probe fix line",
+    resolution = "", created_at = os.time(), updated_at = os.time(), seen_count = 1,
+  }
+  tel.flush()
+  tel.export_markdown()
+  tel.open_panel()
+  local pbuf = tel._panel_buf()
+  local pwin = tel._panel_win()
+  local ans = tel._panel_active_ns
+  local pns = vim.api.nvim_get_namespaces().InkstoneTelemetryPanel
+  check(pbuf ~= nil and pwin ~= nil and vim.wo[pwin].cursorline == false,
+    "feedback panel disables dark cursorline in favor of active item highlight")
+
+  local lines = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
+  local title_row, fix_row = nil, nil
+  for i, l in ipairs(lines) do
+    if l:find("MultiLineHighlightProbe", 1, true) then title_row = i end
+    if l:find("probe fix line", 1, true) then fix_row = i end
+  end
+  check(title_row ~= nil and fix_row ~= nil, "found multi-line insight title and fix rows in feedback panel")
+  if title_row and fix_row then
+    vim.api.nvim_win_set_cursor(pwin, { title_row, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = pbuf })
+    local em_t = vim.api.nvim_buf_get_extmarks(pbuf, ans, 0, -1, { details = true })
+    check(#em_t >= 3, "feedback active highlight covers all rows of multi-line item from title (got " .. #em_t .. ")")
+    local all_ok = true
+    for _, em in ipairs(em_t) do
+      if not (em[4] and em[4].line_hl_group == "InkstonePanelActiveItem") then
+        all_ok = false
+      end
+    end
+    check(all_ok, "feedback active extmarks all use InkstonePanelActiveItem")
+
+    vim.api.nvim_win_set_cursor(pwin, { fix_row, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = pbuf })
+    local em_f = vim.api.nvim_buf_get_extmarks(pbuf, ans, 0, -1, { details = true })
+    check(#em_f == #em_t, "feedback active highlight covers same block when cursor is on fix sub-row")
+
+    vim.api.nvim_feedkeys("j", "mx", false)
+    local next_row = vim.api.nvim_win_get_cursor(pwin)[1]
+    vim.api.nvim_feedkeys(vim.keycode("<Up>"), "mx", false)
+    check(next_row > fix_row and lines[next_row]:match("^  %[.-%] #%d+")
+      and vim.api.nvim_win_get_cursor(pwin)[1] == title_row, "Feedback moves by owner from detail rows (#111)")
+
+    local bad_bg_hl = false
+    for r = title_row - 1, fix_row - 1 do
+      local row_em = vim.api.nvim_buf_get_extmarks(pbuf, pns, { r, 0 }, { r, -1 }, { details = true })
+      for _, em in ipairs(row_em) do
+        local g = em[4] and em[4].hl_group
+        if g == "NormalFloat" or g == "FloatBorder" then
+          bad_bg_hl = true
+        end
+      end
+    end
+    check(not bad_bg_hl, "feedback item rows contain no opaque NormalFloat/FloatBorder extmarks")
+
+    vim.api.nvim_win_set_cursor(pwin, { 1, 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = pbuf })
+    local em_clear = vim.api.nvim_buf_get_extmarks(pbuf, ans, 0, -1, { details = true })
+    check(#em_clear == 0, "feedback active highlight cleared on non-item header row")
+  end
+  if pwin and vim.api.nvim_win_is_valid(pwin) then
+    vim.api.nvim_win_close(pwin, true)
+  end
+end
 
 -- 9. Full clear (:InkstoneFeedback! clear)
 vim.cmd("InkstoneFeedback! clear")

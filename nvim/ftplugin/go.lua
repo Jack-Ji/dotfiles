@@ -15,7 +15,7 @@ vim.keymap.set("n", "<leader>r", function()
   vim.cmd("silent update")
   local dir = vim.fn.fnamemodify(file, ":h")
 
-  if runner_win and vim.api.nvim_win_is_valid(runner_win) then
+  if runner_win and vim.api.nvim_win_is_valid(runner_win) and vim.api.nvim_win_get_buf(runner_win) == runner_buf then
     vim.api.nvim_win_close(runner_win, true)
   end
   if runner_buf and vim.api.nvim_buf_is_valid(runner_buf) then

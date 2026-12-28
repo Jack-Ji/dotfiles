@@ -50,7 +50,7 @@ local rule_filenames = {
 
 local kind_specs = {
   { kind = "buffers", key = "b", label = "@buffers", desc = "已打开的其他代码缓冲区列表与修改状态" },
-  { kind = "diff", key = "g", label = "@diff", desc = "工作区未暂存的 git diff 改动" },
+  { kind = "diff", key = "d", label = "@diff", desc = "工作区未暂存的 git diff 改动" },
   { kind = "staged", key = "s", label = "@staged", desc = "暂存区 git diff --cached 改动" },
   { kind = "refs", key = "r", label = "@refs", desc = "光标处符号的 LSP 定义片段与引用调用点" },
   { kind = "diagnostics", key = "w", label = "@diagnostics", desc = "工作区非 AI 来源的 ERROR/WARN 诊断汇总" },
@@ -90,8 +90,12 @@ function M.clamp_text(text, max_chars)
     return text
   end
   local suffix = "\n... [truncated]"
+  local function prefix(n)
+    while n > 0 and (text:byte(n + 1) or 0) >= 128 and text:byte(n + 1) < 192 do n = n - 1 end
+    return text:sub(1, n)
+  end
   if max_chars <= #suffix + 16 then
-    return text:sub(1, max_chars)
+    return prefix(max_chars)
   end
   local cut = max_chars - #suffix
   local nl = nil
@@ -101,7 +105,7 @@ function M.clamp_text(text, max_chars)
       break
     end
   end
-  return text:sub(1, nl or cut) .. suffix
+  return prefix(nl or cut) .. suffix
 end
 
 local function read_file_lines_prefer_buf(abs_path, max_lines)
@@ -654,7 +658,7 @@ function M.project_rules(root, bufnr, max_chars)
   local cur = buf_dir
   for _ = 1, 6 do
     local ck = platform.path_key(cur)
-    if ck == root_key or ck:sub(1, #root_key) ~= root_key then
+    if ck == root_key or not platform.relative_to(cur, root) then
       break
     end
     push_dir(cur)
@@ -678,7 +682,8 @@ function M.project_rules(root, bufnr, max_chars)
       end
       local abs = platform.join(dir, fname)
       local fk = platform.path_key(abs)
-      if not seen_files[fk] and vim.fn.filereadable(abs) == 1 then
+      if not seen_files[fk] and vim.fn.filereadable(abs) == 1
+        and platform.relative_to(vim.uv.fs_realpath(abs), vim.uv.fs_realpath(root)) then
         seen_files[fk] = true
         local ok, lines = pcall(vim.fn.readfile, abs, "", 500)
         if ok and type(lines) == "table" and #lines > 0 then
@@ -906,13 +911,16 @@ local function walk_dir_for_mention(dir_abs, limit)
   limit = limit or 50
   local out = {}
   local stack = { dir_abs }
-  while #stack > 0 and #out < limit do
+  local budget = 2000
+  while #stack > 0 and #out < limit and budget > 0 do
     local cur = table.remove(stack)
     local iter = vim.fs.dir(cur)
     if iter then
       local names = {}
       for name, ftype in iter do
-        names[#names + 1] = { name, ftype }
+        if name:sub(1, 1) ~= "." then names[#names + 1] = { name, ftype } end
+        budget = budget - 1
+        if budget <= 0 then break end
       end
       table.sort(names, function(a, b) return a[1] < b[1] end)
       for _, pair in ipairs(names) do
@@ -988,6 +996,13 @@ function M.parse_mentions(text, root)
     end
   end
 
+  local function directory_target(raw)
+    if raw == "" then return end
+    local abs = resolve_abs_path(raw, root)
+    if abs and platform.parent_dir(abs) and platform.path_key(abs) ~= platform.path_key(vim.fn.expand("~")) then
+      return abs
+    end
+  end
   local pos = 1
   local len = #text
   while pos <= len do
@@ -1013,8 +1028,8 @@ function M.parse_mentions(text, root)
       elseif low == "org" then
         push(make_item("org", root))
       elseif low:sub(1, 4) == "dir:" and #token > 4 then
-        local raw_p = token:sub(5):gsub("[%,%;%.%)%]]+$", "")
-        local abs = resolve_abs_path(raw_p, root)
+        local raw_p = token == "dir:." and "." or token:sub(5):gsub("[%,%;%.%)%]]+$", "")
+        local abs = directory_target(raw_p)
         if abs and vim.fn.isdirectory(abs) == 1 then
           for _, fpath in ipairs(walk_dir_for_mention(abs, 50)) do
             push(make_item("file", root, fpath))
@@ -1028,7 +1043,7 @@ function M.parse_mentions(text, root)
         end
       else
         local raw_p = token:gsub("[%,%;%.%)%]]+$", "")
-        local abs = resolve_abs_path(raw_p, root)
+        local abs = directory_target(raw_p)
         if abs and vim.fn.isdirectory(abs) == 1 then
           for _, fpath in ipairs(walk_dir_for_mention(abs, 50)) do
             push(make_item("file", root, fpath))
@@ -1142,18 +1157,21 @@ function M.gather_lsp_context(bufnr, root, opts, cb)
   end
 
   local clients = vim.lsp.get_clients({ bufnr = bufnr })
-  local can_def, can_ref = false, false
-  for _, c in ipairs(clients) do
-    local caps = c.server_capabilities or {}
-    if caps.definitionProvider then can_def = true end
-    if caps.referencesProvider then can_ref = true end
+  local win = vim.fn.bufwinid(bufnr)
+  local requests = {}
+  if win ~= -1 then
+    for _, c in ipairs(clients) do
+      for _, kind in ipairs({ "definition", "references" }) do
+        local method = "textDocument/" .. kind
+        if c:supports_method(method, bufnr) then
+          local params = vim.lsp.util.make_position_params(win, c.offset_encoding or "utf-16")
+          if kind == "references" then params.context = { includeDeclaration = false } end
+          requests[#requests + 1] = { client = c, method = method, params = params, definition = kind == "definition" }
+        end
+      end
+    end
   end
-  if not can_def and not can_ref then
-    cb({ definitions = {}, references = {}, diagnostics = ws_diag })
-    return
-  end
-
-  local pending = (can_def and 1 or 0) + (can_ref and 1 or 0)
+  local pending = #requests
   local done = false
   local defs = {}
   local refs = {}
@@ -1172,62 +1190,36 @@ function M.gather_lsp_context(bufnr, root, opts, cb)
     cb({ definitions = defs, references = refs, diagnostics = ws_diag })
   end
 
+  if pending == 0 then return finish() end
   timer = vim.uv.new_timer()
   timer:start(opts.timeout_ms or 600, 0, vim.schedule_wrap(finish))
-
-  local enc = (clients[1] and clients[1].offset_encoding) or "utf-16"
-  local ok_p, pos_params = pcall(vim.lsp.util.make_position_params, 0, enc)
-  if not ok_p or not pos_params then
-    finish()
-    return
-  end
-
-  local function handle_one()
-    pending = pending - 1
-    if pending <= 0 then
-      finish()
+  local seen = { [defs] = {}, [refs] = {} }
+  for _, req in ipairs(requests) do
+    local out = req.definition and defs or refs
+    local handled = false
+    local function handle(err, result)
+      if done or handled then return end
+      handled = true
+      if not err and type(result) == "table" then
+        for _, loc in ipairs(vim.islist(result) and result or { result }) do
+          if #out >= (req.definition and 3 or 8) then break end
+          if type(loc) == "table" then
+            local sn = location_snippet(loc, root, req.definition and 2 or 0, req.definition and 10 or 0)
+            if sn then
+              local key = sn.rel .. ":" .. sn.line
+              if not seen[out][key] then
+                seen[out][key] = true
+                out[#out + 1] = req.definition and sn or sn.one_line
+              end
+            end
+          end
+        end
+      end
+      pending = pending - 1
+      if pending == 0 then finish() end
     end
-  end
-
-  if can_def then
-    vim.lsp.buf_request(bufnr, "textDocument/definition", pos_params, function(err, result)
-      if not done and not err and result then
-        local list = vim.islist and vim.islist(result) and result or { result }
-        local seen = {}
-        for _, loc in ipairs(list) do
-          if #defs >= 3 then break end
-          if type(loc) == "table" then
-            local sn = location_snippet(loc, root, 2, 10)
-            if sn and not seen[sn.rel .. ":" .. sn.line] then
-              seen[sn.rel .. ":" .. sn.line] = true
-              defs[#defs + 1] = sn
-            end
-          end
-        end
-      end
-      handle_one()
-    end)
-  end
-
-  if can_ref then
-    local ref_params = vim.deepcopy(pos_params)
-    ref_params.context = { includeDeclaration = false }
-    vim.lsp.buf_request(bufnr, "textDocument/references", ref_params, function(err, result)
-      if not done and not err and type(result) == "table" then
-        local seen = {}
-        for _, loc in ipairs(result) do
-          if #refs >= 8 then break end
-          if type(loc) == "table" then
-            local sn = location_snippet(loc, root, 0, 0)
-            if sn and not seen[sn.rel .. ":" .. sn.line] then
-              seen[sn.rel .. ":" .. sn.line] = true
-              refs[#refs + 1] = sn.one_line
-            end
-          end
-        end
-      end
-      handle_one()
-    end)
+    local ok, sent = pcall(req.client.request, req.client, req.method, req.params, handle, bufnr)
+    if not ok or not sent then handle(true) end
   end
 end
 
@@ -1396,7 +1388,7 @@ function M.org_context(root, opts)
   local org_mod = package.loaded["inkstone.plugins.org"]
   if type(org_mod) == "table" and type(org_mod.active_clock) == "function" then
     local ok_c, act = pcall(org_mod.active_clock)
-    if ok_c and type(act) == "table" and act.title and act.title ~= "" then
+    if ok_c and type(act) == "table" and act.title and act.title ~= "" and platform.relative_to(act.file, root) then
       sum.clock = true
       local rel = act.file and resolve_rel_path(act.file, root) or ""
       clock_line = string.format("- [CLOCKING] %s%s", act.title, rel ~= "" and (" (" .. rel .. ")") or "")
@@ -1973,7 +1965,7 @@ local function render_tray(st)
     lines[#lines + 1] = r
   end
   lines[#lines + 1] = ""
-  lines[#lines + 1] = "<Space>/<CR>: 勾选/取消  b/g/s/r/w/t/o: 快捷切换  A: 全选  C: 清空  q/<Esc>: 关闭"
+  lines[#lines + 1] = "<Space>/<CR>: 勾选/取消  b/d/s/r/w/t/o: 快捷切换  A: 全选  C: 清空  q/<Esc>: 关闭"
 
   vim.bo[st.buf].modifiable = true
   vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
@@ -2046,7 +2038,9 @@ function M.open_tray(opts)
   if type(ui.push_modal) == "function" then
     st.modal_id = ui.push_modal({ wins = { win }, primary_win = win })
   end
-  ui.lock_float_keys(buf, { mode = "strict" })
+  local counts = {}
+  for n = 0, 9 do counts[tostring(n)] = true end
+  ui.lock_float_keys(buf, { mode = "strict", allow = counts })
 
   local function finish_close()
     local cb = close_tray()
@@ -2055,12 +2049,15 @@ function M.open_tray(opts)
     end
   end
 
-  local function move(delta)
-    st.cursor = st.cursor + delta
-    if st.cursor < 1 then st.cursor = #kind_specs end
-    if st.cursor > #kind_specs then st.cursor = 1 end
-    render_tray(st)
-  end
+  -- Moving the marker must not recompute Git or workspace token estimates.
+  local nav = ui.attach_item_navigation(buf, win, function(index) return index end, function(index)
+    if index == st.cursor then return end
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_text(buf, st.cursor + 1, 0, st.cursor + 1, #"▸", { " " })
+    vim.api.nvim_buf_set_text(buf, index + 1, 0, index + 1, 1, { "▸" })
+    vim.bo[buf].modifiable = false
+    st.cursor = index
+  end)
 
   local function toggle_kind(kind, row_idx)
     M.tray_toggle(kind, root, st.tray)
@@ -2075,24 +2072,15 @@ function M.open_tray(opts)
   vim.keymap.set("n", "q", finish_close, o)
   vim.keymap.set("n", "<Esc>", finish_close, o)
   vim.keymap.set("n", "<C-c>", finish_close, o)
-  vim.keymap.set("n", "j", function() move(1) end, o)
-  vim.keymap.set("n", "<Down>", function() move(1) end, o)
-  vim.keymap.set("n", "<C-n>", function() move(1) end, o)
-  vim.keymap.set("n", "k", function() move(-1) end, o)
-  vim.keymap.set("n", "<Up>", function() move(-1) end, o)
-  vim.keymap.set("n", "<C-p>", function() move(-1) end, o)
-  vim.keymap.set("n", "<Space>", function()
-    local spec = kind_specs[st.cursor]
-    if spec then toggle_kind(spec.kind, st.cursor) end
-  end, o)
-  vim.keymap.set("n", "<CR>", function()
-    local spec = kind_specs[st.cursor]
-    if spec then toggle_kind(spec.kind, st.cursor) end
-  end, o)
-  vim.keymap.set("n", "x", function()
-    local spec = kind_specs[st.cursor]
-    if spec then toggle_kind(spec.kind, st.cursor) end
-  end, o)
+  vim.keymap.set("n", "<C-n>", function() nav.move(1) end, o)
+  vim.keymap.set("n", "<C-p>", function() nav.move(-1) end, o)
+  local function toggle_current()
+    local index = nav.selected()
+    if index then toggle_kind(kind_specs[index].kind, index) end
+  end
+  for _, lhs in ipairs({ "<Space>", "<CR>", "x" }) do
+    vim.keymap.set("n", lhs, toggle_current, o)
+  end
   for idx, spec in ipairs(kind_specs) do
     vim.keymap.set("n", spec.key, function()
       toggle_kind(spec.kind, idx)
@@ -2124,6 +2112,9 @@ function M.open_tray(opts)
   })
 
   render_tray(st)
+  local rows = {}
+  for i = 1, #kind_specs do rows[i + 2] = i end
+  nav.refresh(rows)
   return st
 end
 

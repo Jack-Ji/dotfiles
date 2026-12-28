@@ -29,6 +29,7 @@ local function view_win(view)
     return sidebar_state.win
   end
   if view.buf and vim.api.nvim_buf_is_valid(view.buf) then
+    if vim.api.nvim_get_current_buf() == view.buf then return vim.api.nvim_get_current_win() end
     local w = vim.fn.bufwinid(view.buf)
     if w ~= -1 and vim.api.nvim_win_is_valid(w) then
       return w
@@ -46,6 +47,7 @@ local function fetch_git_status(view, cb)
     return
   end
   vim.system({ "git", "-C", root, "rev-parse", "--show-toplevel" }, { text = true }, function(res)
+    if view.root ~= root then return end
     if res.code ~= 0 then
       view.git_status = {}
       view.git_root = nil
@@ -54,15 +56,11 @@ local function fetch_git_status(view, cb)
     end
     local git_root = platform.normalize(vim.trim(res.stdout or ""))
     view.git_root = git_root
-    vim.system({ "git", "-C", git_root, "status", "--porcelain" }, { text = true }, function(res2)
+    vim.system({ "git", "-C", git_root, "status", "--porcelain", "-z" }, {}, function(res2)
+      if view.root ~= root then return end
       local map = {}
       if res2.code == 0 and res2.stdout then
-        for line in res2.stdout:gmatch("[^\r\n]+") do
-          local code = line:sub(1, 2)
-          local rel = line:sub(4)
-          local renamed = rel:match(" %-%> (.+)$")
-          if renamed then rel = renamed end
-          rel = rel:gsub('^"(.*)"$', "%1")
+        for code, rel in platform.git_status_entries(res2.stdout) do
           local full = platform.path_key(platform.join(git_root, rel))
           local badge = "M"
           if code:find("?", 1, true) then
@@ -116,18 +114,9 @@ local function render_view(view)
   end
   local entries = {}
   if view.root then
-    if view.is_inline then
-      local parent = platform.normalize(vim.fn.fnamemodify(view.root, ":h"))
-      if parent ~= "" and parent ~= view.root then
-        entries[#entries + 1] = {
-          name = "..",
-          path = parent,
-          is_dir = true,
-          is_parent = true,
-          depth = 0,
-          parent = parent,
-        }
-      end
+    local parent = platform.parent_dir(view.root)
+    if parent then
+      entries[1] = { name = "..", path = parent, is_dir = true, is_parent = true, depth = 0 }
     end
     collect_dir(view, view.root, 0, entries)
   end
@@ -141,8 +130,9 @@ local function render_view(view)
     local line
     local lidx = #lines
     if e.is_parent then
-      line = "   ../"
-      highlights[#highlights + 1] = { lidx, "InkstoneExplorerDir", 0, #line }
+      line = " ../  返回上级目录  [-]"
+      highlights[#highlights + 1] = { lidx, "InkstoneExplorerDir", 1, 4 }
+      highlights[#highlights + 1] = { lidx, "Comment", 6, #line }
     else
       local indent = string.rep("  ", e.depth)
       local icon = e.is_dir and (view.expanded[e.path] and "▾ " or "▸ ") or "  "
@@ -205,7 +195,7 @@ local function find_target_win()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     local buf = vim.api.nvim_win_get_buf(win)
     local ft = vim.bo[buf].filetype
-    if win ~= sidebar_state.win and ft ~= "inkstone_outline" then
+    if win ~= sidebar_state.win and ft ~= "inkstone_outline" and vim.bo[buf].buftype == "" then
       local cfg = vim.api.nvim_win_get_config(win)
       if cfg.relative == "" then
         return win
@@ -215,6 +205,17 @@ local function find_target_win()
   return nil
 end
 
+local function change_root(view, root)
+  if not root or root == view.root then return end
+  view.root = root
+  view.git_status, view.git_root = {}, nil
+  refresh_view(view)
+  local win = view_win(view)
+  if win and vim.api.nvim_win_is_valid(win) then
+    vim.api.nvim_win_set_cursor(win, { math.min(2, #view.entries + 1), 0 })
+  end
+end
+
 local function open_entry(view, split_cmd)
   local e = current_entry(view)
   if not e then
@@ -222,11 +223,7 @@ local function open_entry(view, split_cmd)
   end
   local win = view_win(view)
   if e.is_parent then
-    view.root = platform.normalize(e.path)
-    refresh_view(view)
-    if win and vim.api.nvim_win_is_valid(win) then
-      pcall(vim.api.nvim_win_set_cursor, win, { math.min(2, #view.entries + 1), 0 })
-    end
+    change_root(view, e.path)
     return
   end
   if e.is_dir then
@@ -323,6 +320,10 @@ local function rename_item(view)
       return
     end
     local dst = platform.join(e.parent, new_name)
+    if vim.uv.fs_lstat(dst) or vim.fn.bufnr(dst) >= 0 then
+      vim.notify("Destination exists: " .. dst, vim.log.levels.WARN)
+      return
+    end
     local ok, err = os.rename(e.path, dst)
     if not ok then
       vim.notify("Rename failed: " .. tostring(err), vim.log.levels.ERROR)
@@ -334,12 +335,11 @@ end
 local function delete_item(view)
   local e = current_entry(view)
   if not e or e.is_parent then return end
-  local choice = vim.fn.confirm("Delete " .. e.name .. "?", "&Yes\n&No", 2)
-  if choice ~= 1 then
-    return
-  end
-  vim.fn.delete(e.path, "rf")
-  refresh_view(view)
+  require("inkstone.plugins.ui").confirm("Delete " .. e.name .. "?", {}, function(confirmed)
+    if not confirmed then return end
+    if vim.fn.delete(e.path, "rf") ~= 0 then vim.notify("Delete failed: " .. e.path, vim.log.levels.ERROR) end
+    refresh_view(view)
+  end)
 end
 
 local function close_view(view)
@@ -370,32 +370,11 @@ local function setup_keymaps(buf, view)
   map("n", "v", function() open_entry(view, "vsplit") end, o)
   map("n", "h", function() collapse_or_parent(view) end, o)
   map("n", "<BS>", function() collapse_or_parent(view) end, o)
-  map("n", "-", function()
-    if view.root then
-      local parent = platform.normalize(vim.fn.fnamemodify(view.root, ":h"))
-      if parent ~= view.root then
-        view.root = parent
-        refresh_view(view)
-        local win = view_win(view)
-        if win and vim.api.nvim_win_is_valid(win) then
-          pcall(vim.api.nvim_win_set_cursor, win, { math.min(2, #view.entries + 1), 0 })
-        end
-      end
-    end
+  map("n", "-", function() change_root(view, platform.parent_dir(view.root)) end, o)
+  map("n", "g<CR>", function()
+    local e = current_entry(view)
+    if e and e.is_dir then change_root(view, e.path) end
   end, o)
-  if view.is_inline then
-    map("n", "g<CR>", function()
-      local e = current_entry(view)
-      if e and e.is_dir then
-        view.root = platform.normalize(e.path)
-        refresh_view(view)
-        local win = view_win(view)
-        if win and vim.api.nvim_win_is_valid(win) then
-          pcall(vim.api.nvim_win_set_cursor, win, { math.min(2, #view.entries + 1), 0 })
-        end
-      end
-    end, o)
-  end
   map("n", ".", function()
     view.show_hidden = not view.show_hidden
     render_view(view)
@@ -443,7 +422,7 @@ function M.open(root, opts)
   local root_changed = false
 
   if root then
-    local norm_root = platform.normalize(root)
+    local norm_root = platform.normalize(vim.fn.fnamemodify(root, ":p"))
     if norm_root ~= sidebar_state.root then
       root_changed = true
     end
@@ -519,8 +498,7 @@ function M.reveal()
   end
   local cwd = platform.normalize(vim.fn.getcwd())
   local file_key = platform.path_key(file)
-  local cwd_key = platform.path_key(cwd)
-  if file_key:sub(1, #cwd_key) == cwd_key then
+  if platform.relative_to(file, cwd) then
     sidebar_state.root = cwd
   else
     sidebar_state.root = platform.normalize(vim.fn.fnamemodify(file, ":h"))
@@ -591,8 +569,8 @@ function M.open_dir_in_win(dir, target_win, raw_buf)
   vim.wo[target_win].cursorline = true
   vim.wo[target_win].wrap = false
 
-  if raw_buf and raw_buf ~= buf and vim.api.nvim_buf_is_valid(raw_buf) then
-    pcall(vim.api.nvim_buf_delete, raw_buf, { force = true })
+  if raw_buf and vim.api.nvim_buf_is_valid(raw_buf) and #vim.fn.win_findbuf(raw_buf) == 0 then
+    pcall(vim.api.nvim_buf_delete, raw_buf, {})
   end
 
   refresh_view(view)
@@ -600,34 +578,42 @@ function M.open_dir_in_win(dir, target_win, raw_buf)
   return buf
 end
 
-local function hijack_directory(bufnr)
-  if hijacking or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
-    return
-  end
-  if vim.bo[bufnr].buftype ~= "" then
-    return
-  end
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  if name == "" or vim.fn.isdirectory(name) ~= 1 then
-    return
-  end
-
-  hijacking = true
-  local dir = platform.normalize(vim.fn.fnamemodify(name, ":p"))
-  local ok = pcall(function()
-    local target_win = vim.fn.bufwinid(bufnr)
-    if target_win == -1 or not vim.api.nvim_win_is_valid(target_win) then
-      target_win = vim.api.nvim_get_current_win()
+local function queue_directory(win)
+  if hijacking or not vim.api.nvim_win_is_valid(win) then return end
+  local buf = vim.api.nvim_win_get_buf(win)
+  local bt = vim.bo[buf].buftype
+  -- A running Neovim may already have a native listing when Inkstone is reloaded.
+  if bt ~= "" and not (bt == "nowrite" and vim.b[buf].nvim_dir) then return end
+  local name = vim.api.nvim_buf_get_name(buf)
+  if name == "" or vim.fn.isdirectory(name) ~= 1 then return end
+  vim.schedule(function()
+    if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf
+      or vim.api.nvim_buf_get_name(buf) ~= name or vim.bo[buf].modified then
+      return
     end
-    M.open_dir_in_win(dir, target_win, bufnr)
+    hijacking = true
+    local ok, err = pcall(M.open_dir_in_win, name, win, buf)
+    hijacking = false
+    if not ok then
+      vim.notify("Explorer failed to open directory: " .. tostring(err), vim.log.levels.ERROR)
+    end
   end)
-  hijacking = false
-  if not ok then
-    vim.notify("Explorer failed to open directory: " .. dir, vim.log.levels.ERROR)
+end
+
+local function open_visible_directories()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    queue_directory(win)
   end
 end
 
 function M.setup()
+  -- Neovim 0.13's dir.lua runs independently of netrw and claims directories
+  -- synchronously, before the scheduled Inkstone view can replace the buffer.
+  vim.g.loaded_nvim_dir_plugin = true
+  if vim.v.vim_did_enter == 1 then
+    pcall(vim.api.nvim_clear_autocmds, { group = "nvim.dir" })
+    open_visible_directories()
+  end
   if sidebar_state.buf and vim.api.nvim_buf_is_valid(sidebar_state.buf) then
     setup_keymaps(sidebar_state.buf, sidebar_state)
     if not M.is_open() then
@@ -636,33 +622,19 @@ function M.setup()
         sidebar_state.win = bw
       end
     end
+    if M.is_open() then render_view(sidebar_state) end
   end
   local group = vim.api.nvim_create_augroup("InkstoneExplorer", { clear = true })
   vim.api.nvim_create_autocmd("BufEnter", {
     group = group,
-    callback = function(ev)
-      if hijacking or not vim.api.nvim_buf_is_valid(ev.buf) then
-        return
-      end
-      local name = vim.api.nvim_buf_get_name(ev.buf)
-      if name ~= "" and vim.fn.isdirectory(name) == 1 then
-        vim.schedule(function()
-          hijack_directory(ev.buf)
-        end)
-      end
+    callback = function()
+      queue_directory(vim.api.nvim_get_current_win())
     end,
   })
   vim.api.nvim_create_autocmd("VimEnter", {
     group = group,
-    callback = function()
-      local b = vim.api.nvim_get_current_buf()
-      local name = vim.api.nvim_buf_get_name(b)
-      if name ~= "" and vim.fn.isdirectory(name) == 1 then
-        vim.schedule(function()
-          hijack_directory(b)
-        end)
-      end
-    end,
+    once = true,
+    callback = open_visible_directories,
   })
 
   vim.keymap.set("n", "<leader>e", M.toggle, { desc = "Explorer: toggle project sidebar" })

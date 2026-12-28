@@ -1,4 +1,4 @@
--- Embedded persistent agy CLI dev drawer (:InkstoneDev*) for editing & testing Inkstone
+-- Embedded persistent Codex CLI dev drawer (:InkstoneDev*) for editing & testing Inkstone
 -- inside a single Neovim instance. Command-only (no global <leader> bindings).
 local platform = require("inkstone.core.platform")
 local M = {}
@@ -86,34 +86,80 @@ end
 local function get_base_cmd()
   local cfg = vim.g.inkstone_dev_cmd
   if type(cfg) == "table" and #cfg > 0 then
-    return vim.deepcopy(cfg), true
+    return vim.deepcopy(cfg)
   end
   if type(cfg) == "string" and vim.trim(cfg) ~= "" then
-    return { vim.trim(cfg) }, true
+    return { vim.trim(cfg) }
   end
-  return { "agy" }, false
+  return { "codex" }
 end
 
-local function is_agy_binary(bin)
-  local base = vim.fn.fnamemodify(tostring(bin or ""), ":t"):lower()
-  return base == "agy" or base == "agy.exe" or base == "agy.cmd"
+local function is_codex(bin)
+  local base = vim.fn.fnamemodify(bin, ":t"):lower()
+  return base == "codex" or base == "codex.exe" or base == "codex.cmd" or base == "codex.bat"
 end
 
-local function build_launch_cmd(opts)
-  opts = opts or {}
-  local raw, is_custom = get_base_cmd()
-  local should_pass_flags = opts.pass_flags == true or (not is_custom) or is_agy_binary(raw[1])
-  if should_pass_flags then
-    if opts.conv_id and opts.conv_id ~= "" then
-      raw[#raw + 1] = "-r"
+local function valid_id(id)
+  return type(id) == "string" and id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
+local function build_launch_cmd(opts, raw)
+  raw = raw or get_base_cmd()
+  if is_codex(raw[1]) then
+    -- Only the interactive CLI needs inline output. Keep app-server argv clean.
+    if not vim.tbl_contains(raw, "--no-alt-screen") then raw[#raw + 1] = "--no-alt-screen" end
+    if opts and opts.conv_id then
+      raw[#raw + 1] = "resume"
       raw[#raw + 1] = opts.conv_id
-    elseif opts.mode == "new" then
-      -- no resume flag
-    elseif opts.mode == "continue" or opts.mode == nil then
-      raw[#raw + 1] = "-c"
     end
   end
   return platform.resolve_cmd(raw)
+end
+
+-- Both Codex TUI and Inkstone ACP can report source=vscode. --last can
+-- therefore attach the drawer to an inline review instead of the user's TUI.
+local function lookup_thread(cmd, cwd, target, done)
+  cmd = vim.tbl_filter(function(arg) return arg ~= "--no-alt-screen" end, cmd)
+  cmd[#cmd + 1] = "app-server"
+  local root = platform.path_key(cwd)
+  local params = {
+    sortKey = "updated_at", sortDirection = "desc", limit = 50,
+    currentAccountOnly = true, useStateDbOnly = true, archived = false,
+    sourceKinds = { "cli", "vscode" },
+  }
+  -- The server's exact string filter cannot fold Windows case and separators.
+  if target then
+    params.includedThreadIds = { target }
+  elseif not platform.is_win then
+    params.cwd = cwd
+  end
+  local function parse(page)
+    if type(page.data) ~= "table" or not vim.islist(page.data) then return nil, "Invalid Codex thread list" end
+    for _, thread in ipairs(page.data) do
+      if target then
+        if type(thread) == "table" and thread.id == target then return target end
+      elseif type(thread) == "table" and thread.originator == "codex-tui"
+        and (thread.source == "cli" or thread.source == "vscode")
+        and (thread.parentThreadId == nil or thread.parentThreadId == vim.NIL)
+        and type(thread.cwd) == "string" and platform.path_key(thread.cwd) == root
+        and valid_id(thread.id) then
+        return thread.id
+      end
+    end
+    if type(page.nextCursor) == "string" and page.nextCursor ~= "" then
+      if page.nextCursor == params.cursor then return nil, "Repeated Codex cursor" end
+      params.cursor = page.nextCursor
+      return nil, nil, params
+    end
+    if target then return nil, "找不到指定的会话" end
+  end
+  return require("inkstone.plugins.ai_app_server").request(platform.resolve_cmd(cmd), 5000, "thread/list", params, parse, done)
+end
+
+local function cancel_lookup()
+  local pending = term_state.lookup
+  term_state.lookup = nil
+  if pending and pending.job then pcall(pending.job.kill, pending.job, 15) end
 end
 
 local function drawer_width()
@@ -269,12 +315,23 @@ local function snap_to_bottom()
       vim.fn.winrestview({
         lnum = target_lnum,
         col = target_col,
+        leftcol = 0,
         topline = next_top,
       })
+      term_state.last_line_count = last
       term_state.last_topline = vim.fn.line("w0")
     end)
   end)
   internal_snap = false
+end
+
+-- CursorMoved can arrive after the output timer, and Ctrl-Y can move only
+-- the viewport. Compare to the last anchored view, not the growing line count.
+local function moved_up()
+  local win = term_state.win
+  if not term_state.anchor_lnum then return false end
+  return vim.api.nvim_win_get_cursor(win)[1] < term_state.anchor_lnum
+    or vim.fn.line("w0", win) < term_state.last_topline
 end
 
 local function can_auto_snap()
@@ -284,7 +341,12 @@ local function can_auto_snap()
   if vim.api.nvim_get_current_win() ~= term_state.win then
     return true
   end
-  return (not term_state.in_term_mode) and vim.fn.mode(1):sub(1, 1) == "n"
+  if term_state.in_term_mode or vim.fn.mode(1):sub(1, 1) ~= "n" then return false end
+  if moved_up() and vim.api.nvim_buf_line_count(term_state.buf) >= (term_state.last_line_count or 0) then
+    term_state.follow = false
+    return false
+  end
+  return true
 end
 
 local function schedule_snap_to_bottom()
@@ -330,10 +392,19 @@ local function record_input_anchor(buf)
     term_state.anchor_col = pos[2]
     term_state.anchor_lnum = pos[1]
     pcall(vim.api.nvim_win_call, term_state.win, function()
+      term_state.last_line_count = last
       term_state.last_topline = vim.fn.line("w0")
     end)
     term_state.follow = true
   end
+end
+
+local function configure_view(win)
+  local wo = vim.wo[win][0]
+  wo.number, wo.relativenumber = false, false
+  wo.signcolumn, wo.foldcolumn = "no", "0"
+  wo.wrap, wo.foldenable, wo.cursorline = false, false, false
+  wo.scrolloff, wo.sidescrolloff = 0, 0
 end
 
 local function setup_term_buf(buf)
@@ -379,7 +450,7 @@ local function setup_term_buf(buf)
       record_input_anchor(buf)
     end,
   })
-  vim.api.nvim_create_autocmd("CursorMoved", {
+  vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
     group = fgrp,
     buffer = buf,
     callback = function()
@@ -391,27 +462,17 @@ local function setup_term_buf(buf)
       end
       local last = math.max(1, vim.api.nvim_buf_line_count(buf))
       local pos = vim.api.nvim_win_get_cursor(term_state.win)
-      local cur_top = 1
-      pcall(vim.api.nvim_win_call, term_state.win, function()
-        cur_top = vim.fn.line("w0")
-      end)
-      local anchor_row = math.max(1, last - (tonumber(term_state.anchor_offset) or 0))
-      local prev_lnum = term_state.anchor_lnum or anchor_row
-      local prev_top = term_state.last_topline or cur_top
+      local cur_top = vim.fn.line("w0", term_state.win)
       local shrank = last < (term_state.last_line_count or last)
       term_state.last_line_count = last
-      if shrank and is_viewport_at_bottom(term_state.win, buf) then
-        -- Buffer reflowed shorter (e.g. widened drawer): keep following.
-        term_state.follow = true
-        term_state.anchor_lnum = pos[1]
-        term_state.last_topline = cur_top
-      elseif pos[1] < prev_lnum or cur_top < prev_top then
-        term_state.follow = false
-      elseif pos[1] >= anchor_row or is_viewport_at_bottom(term_state.win, buf) then
+      local bottom = cur_top + vim.api.nvim_win_get_height(term_state.win) > last
+      if pos[1] == last or (term_state.follow and bottom and (shrank or not moved_up())) then
         term_state.follow = true
         term_state.anchor_lnum = pos[1]
         term_state.anchor_col = pos[2]
         term_state.last_topline = cur_top
+      elseif moved_up() then
+        term_state.follow = false
       end
     end,
   })
@@ -434,14 +495,14 @@ local function setup_term_buf(buf)
     local cur_win = vim.api.nvim_get_current_win()
     if vim.api.nvim_win_is_valid(cur_win) and vim.api.nvim_win_get_buf(cur_win) == buf then
       term_state.win = cur_win
+      configure_view(cur_win)
     end
     clear_unread_reply()
     if term_state.follow ~= false and not term_state.in_term_mode then
       snap_to_bottom()
       -- Re-snap on next tick in case <C-o> jump-list restoration adjusts topline afterwards (#54).
       vim.schedule(function()
-        if is_buf_valid() and buf == term_state.buf and term_state.follow ~= false
-          and is_win_open() and vim.api.nvim_get_current_buf() == buf then
+        if buf == term_state.buf and vim.api.nvim_get_current_buf() == buf and can_auto_snap() then
           snap_to_bottom()
         end
       end)
@@ -526,28 +587,24 @@ local function apply_win_opts(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].foldcolumn = "0"
+  configure_view(win)
   vim.wo[win].winfixwidth = true
-  pcall(vim.api.nvim_win_resize, win, drawer_width(), -1, { anchor = "right" })
 end
 
 local function open_right_split(buf, enter)
-  local prev_win = vim.api.nvim_get_current_win()
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
   local pre_snap = (ok_ui and type(ui.snapshot_fixed_widths) == "function") and ui.snapshot_fixed_widths() or nil
-  vim.cmd("botright vsplit")
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  -- Attach the PTY at its final width. A temporary half-width split can
+  -- reflow the old composer into history before the TUI redraws it.
+  local width = drawer_width()
+  if buf == term_state.buf and term_state.hidden_columns == vim.o.columns and term_state.hidden_width then
+    width = term_state.hidden_width
+  end
+  local win = vim.api.nvim_open_win(buf, enter ~= false, { split = "right", win = -1, width = width })
   apply_win_opts(win)
   term_state.win = win
-  if enter == false and vim.api.nvim_win_is_valid(prev_win) then
-    vim.api.nvim_set_current_win(prev_win)
-  end
   if ok_ui and type(ui.register_sidebar_win) == "function" then
-    ui.register_sidebar_win(win, pre_snap, drawer_width())
+    ui.register_sidebar_win(win, pre_snap, width)
   end
   return win
 end
@@ -559,6 +616,7 @@ local function start_term_in_buf(buf, cmd, cwd)
       if ev_id == term_state.job_id then
         term_state.job_id = nil
         vim.schedule(function()
+          if term_state.buf ~= buf then return end
           stop_activity_timers()
           if not is_win_open() and is_buf_valid() and buf == term_state.buf then
             local sig = buf_content_sig(term_state.buf)
@@ -572,7 +630,9 @@ local function start_term_in_buf(buf, cmd, cwd)
     end,
   }
   job_opts.term = true
-  return vim.fn.jobstart(cmd, job_opts)
+  return vim.api.nvim_buf_call(buf, function()
+    return vim.fn.jobstart(cmd, job_opts)
+  end)
 end
 
 function M._leave_to_left()
@@ -586,6 +646,7 @@ function M._leave_to_left()
 end
 
 function M.hide()
+  cancel_lookup()
   if is_buf_valid() then
     term_state.hidden_sig = buf_content_sig(term_state.buf)
   end
@@ -594,6 +655,9 @@ function M.hide()
   end
   local win = resolve_term_win()
   if win then
+    local width = vim.api.nvim_win_get_width(win)
+    term_state.hidden_width = width < vim.o.columns and width or nil
+    term_state.hidden_columns = vim.o.columns
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     if ok_ui and type(ui.close_sidebar_win) == "function" then
       ui.close_sidebar_win(win)
@@ -606,6 +670,7 @@ end
 
 function M.stop(opts)
   opts = opts or {}
+  cancel_lookup()
   local jid = term_state.job_id
   term_state.job_id = nil
   stop_activity_timers()
@@ -640,48 +705,8 @@ function M.stop(opts)
   term_state.cwd = nil
 end
 
-function M.open(opts)
-  opts = opts or {}
-  local enter = opts.enter ~= false
-  local want_conv = (type(opts.conv_id) == "string" and vim.trim(opts.conv_id) ~= "") and vim.trim(opts.conv_id) or nil
-  local need_restart = opts.force_restart == true
-    or (want_conv ~= nil and want_conv ~= term_state.conv_id)
-    or not is_job_alive()
-    or not is_buf_valid()
-
-  if not need_restart then
-    clear_unread_reply()
-    local cur_win = resolve_term_win()
-    if cur_win then
-      if term_state.follow ~= false then
-        snap_to_bottom()
-      end
-      if enter then
-        vim.api.nvim_set_current_win(cur_win)
-        if #vim.api.nvim_list_uis() > 0 then
-          pcall(vim.cmd, "startinsert")
-        end
-      end
-    else
-      open_right_split(term_state.buf, enter)
-      if term_state.follow ~= false then
-        snap_to_bottom()
-      end
-      if enter and #vim.api.nvim_list_uis() > 0 then
-        pcall(vim.cmd, "startinsert")
-      end
-    end
-    return term_state.buf, term_state.win
-  end
-
+local function launch(raw_base, cwd, want_conv, enter)
   clear_unread_reply()
-
-  local raw_base = get_base_cmd()
-  if vim.fn.executable(raw_base[1]) == 0 then
-    vim.notify("[InkstoneDev] Executable not found: " .. tostring(raw_base[1]), vim.log.levels.WARN)
-    return nil, nil
-  end
-
   if is_job_alive() then
     pcall(vim.fn.jobstop, term_state.job_id)
     pcall(vim.fn.jobwait, { term_state.job_id }, 200)
@@ -689,18 +714,15 @@ function M.open(opts)
   end
   local old_buf = term_state.buf
 
-  local cwd = opts.cwd or default_cwd()
-  local cmd = build_launch_cmd({
-    conv_id = want_conv,
-    mode = opts.mode,
-    pass_flags = opts.pass_flags,
-  })
+  local cmd = build_launch_cmd({ conv_id = want_conv }, raw_base)
   local buf = vim.api.nvim_create_buf(false, true)
   term_state.follow = true
   term_state.in_term_mode = false
+  term_state.hidden_width = nil
   term_state.anchor_offset = 0
   term_state.anchor_col = 0
   term_state.anchor_lnum = nil
+  term_state.last_line_count = nil
   term_state.last_topline = 1
 
   local prev_win = vim.api.nvim_get_current_win()
@@ -747,7 +769,98 @@ function M.open(opts)
   return buf, win
 end
 
+local function resume_thread(cmd, cwd, target, enter)
+  local origin = vim.api.nvim_get_current_win()
+  local pending = { messages = {} }
+  term_state.lookup = pending
+  local function finish(res, id, err)
+    if term_state.lookup ~= pending then return end
+    term_state.lookup = nil
+    if err or res.code ~= 0 then
+      local reason = err or (res.code == 124 and "timeout" or "exit " .. tostring(res.code))
+      vim.notify("[InkstoneDev] 查询会话失败 (" .. reason .. ")，可用 :InkstoneDev new 或指定会话 ID", vim.log.levels.WARN)
+      return
+    end
+    local focus = enter and vim.api.nvim_get_current_win() == origin
+    local buf = launch(cmd, cwd, id, focus)
+    if not buf then return end
+    for _, msg in ipairs(pending.messages) do
+      M.send_text(msg.text, { enter = false, no_newline = msg.no_newline })
+    end
+  end
+  local ok, job = pcall(lookup_thread, cmd, cwd, target, finish)
+  if ok then
+    pending.job = job
+  else
+    finish({ code = 1 }, nil, tostring(job))
+  end
+end
+
+function M.open(opts)
+  opts = opts or {}
+  local enter = opts.enter ~= false
+  local want_conv = (type(opts.conv_id) == "string" and vim.trim(opts.conv_id) ~= "") and vim.trim(opts.conv_id):lower() or nil
+  if want_conv and not valid_id(want_conv) then
+    vim.notify("[InkstoneDev] 请输入有效的 Codex 会话 UUID", vim.log.levels.WARN)
+    return
+  end
+  if opts.force_restart or want_conv or opts.mode == "new" then
+    cancel_lookup()
+  elseif term_state.lookup then
+    return
+  end
+  local need_restart = opts.force_restart == true
+    or (want_conv ~= nil and want_conv ~= term_state.conv_id)
+    or not is_job_alive()
+    or not is_buf_valid()
+
+  if not need_restart then
+    clear_unread_reply()
+    local cur_win = resolve_term_win()
+    if cur_win then
+      if term_state.follow ~= false then
+        snap_to_bottom()
+      end
+      if enter then
+        vim.api.nvim_set_current_win(cur_win)
+        if #vim.api.nvim_list_uis() > 0 then
+          pcall(vim.cmd, "startinsert")
+        end
+      end
+    else
+      open_right_split(term_state.buf, enter)
+      if term_state.follow ~= false then
+        snap_to_bottom()
+      end
+      if enter and #vim.api.nvim_list_uis() > 0 then
+        pcall(vim.cmd, "startinsert")
+      end
+    end
+    return term_state.buf, term_state.win
+  end
+
+  local raw_base = get_base_cmd()
+  if vim.fn.executable(raw_base[1]) == 0 then
+    vim.notify("[InkstoneDev] Executable not found: " .. tostring(raw_base[1]), vim.log.levels.WARN)
+    return nil, nil
+  end
+
+  local cwd = opts.cwd or default_cwd()
+  -- Check a replacement UUID before stopping a live PTY. Cold explicit
+  -- resumes can go straight to Codex even if the list RPC is unavailable.
+  if is_codex(raw_base[1]) and opts.mode ~= "new" and (not want_conv or is_job_alive()) then
+    resume_thread(raw_base, cwd, want_conv, enter)
+    return
+  end
+
+  return launch(raw_base, cwd, want_conv, enter)
+end
+
 function M.toggle(opts)
+  if term_state.lookup then
+    cancel_lookup()
+    return
+  end
   if is_win_open() and vim.api.nvim_get_current_win() == term_state.win then
     M.hide()
     return
@@ -760,8 +873,13 @@ function M.send_text(text, opts)
   if type(text) ~= "string" or text == "" then
     return false
   end
-  if not is_job_alive() or not is_win_open() then
+  if not term_state.lookup and (not is_job_alive() or not is_win_open()) then
     M.open({ enter = opts.enter ~= false })
+  end
+  if term_state.lookup then
+    local messages = term_state.lookup.messages
+    messages[#messages + 1] = { text = text, no_newline = opts.no_newline }
+    return true
   end
   if not is_job_alive() then
     return false
@@ -784,7 +902,7 @@ function M.send_text(text, opts)
   return false
 end
 
-function M.send_selection(use_visual, extra_text)
+function M.send_selection(range, extra_text)
   local bufnr = vim.api.nvim_get_current_buf()
   local path = vim.api.nvim_buf_get_name(bufnr)
   local cwd = term_state.cwd or default_cwd()
@@ -792,10 +910,8 @@ function M.send_selection(use_visual, extra_text)
   if path ~= "" then
     local rel = platform.relative_to(path, cwd) or vim.fn.fnamemodify(path, ":t")
     local s, e
-    if use_visual then
-      local l1 = vim.fn.line("'<")
-      local l2 = vim.fn.line("'>")
-      s, e = math.min(l1, l2), math.max(l1, l2)
+    if range then
+      s, e = range.line1, range.line2
     else
       local cur = vim.api.nvim_win_get_cursor(0)[1]
       s, e = cur, cur
@@ -832,7 +948,7 @@ function M.send_feedback_item(entry)
       tostring(it.id or "?"), it.text or ""
     )
   end
-  parts[#parts + 1] = "完成后请直接更新 nvim/FEEDBACK.md 中对应条目的状态为 [x]，并提醒我执行 :InkstoneReload。"
+  parts[#parts + 1] = "完成后把对应条目移入 nvim/FEEDBACK.md 的待确认验收，标为 [?]，补充缩进的处理说明和验证结果。由用户确认归档，并提醒运行 :InkstoneReload。"
   return M.send_text(table.concat(parts, "\n"))
 end
 
@@ -853,6 +969,8 @@ function M.statusline_hints(mode)
   else
     hints = {
       { "i", "输入" },
+      { "<C-u>/<C-d>", "翻页" },
+      { "G", "跟随" },
       { "<C-h>", "回代码" },
       { "q/<M-q>", "隐藏" },
     }
@@ -864,9 +982,11 @@ function M.statusline_hints(mode)
 end
 
 function M.setup()
+  cancel_lookup()
   -- Re-attach buffer keymaps and follow hooks when hot-reloading over a live drawer.
   if is_buf_valid() then
     local live_win = resolve_term_win()
+    if live_win then configure_view(live_win) end
     if live_win and vim.api.nvim_win_get_width(live_win) < vim.o.columns then
       vim.wo[live_win].winfixwidth = true
     end
@@ -894,7 +1014,9 @@ function M.setup()
     end
     local sub, rest = raw:match("^(%S+)%s*(.*)$")
     rest = vim.trim(rest or "")
-    if sub == "new" then
+    if sub ~= "send" and rest ~= "" then
+      vim.notify("[InkstoneDev] 用法 :InkstoneDev [new|send [text]|<UUID>]", vim.log.levels.WARN)
+    elseif sub == "new" then
       M.open({ mode = "new", force_restart = true })
     elseif sub == "send" then
       if rest ~= "" then
@@ -911,7 +1033,7 @@ function M.setup()
           M.send_text(rest)
         end
       else
-        M.send_selection(args.range > 0)
+        M.send_selection(args.range > 0 and args or nil)
       end
     else
       M.open({ conv_id = sub, mode = "resume", force_restart = args.bang or (sub ~= term_state.conv_id) })
@@ -929,7 +1051,7 @@ function M.setup()
       end
       return {}
     end,
-    desc = "Embedded agy dev drawer (:InkstoneDev [new|send|<conv-id>])",
+    desc = "Embedded Codex dev drawer (:InkstoneDev [new|send|<conv-id>])",
   })
 end
 

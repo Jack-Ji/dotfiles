@@ -19,12 +19,12 @@ local function session_dir()
 end
 
 local function sanitize(name)
-  return (name:gsub("[^%w%._%-]", "_"))
+  return (name:gsub("[^%w%._%-]", function(c) return ("%%%02X"):format(c:byte()) end))
 end
 
 function M.cwd_session_name(cwd_override)
-  local cwd = cwd_override or vim.fn.getcwd()
-  return sanitize(cwd:gsub("[/\\:]+", "__"))
+  local cwd = platform.path_key(cwd_override or vim.fn.getcwd())
+  return (vim.fs.basename(cwd):gsub("[^%w%._%-]", "_"):sub(1, 60)) .. "-" .. vim.fn.sha256(cwd):sub(1, 20)
 end
 
 local function session_path(name)
@@ -36,7 +36,7 @@ function M.list()
   local files = vim.fn.glob(dir .. "/*.vim", false, true)
   local names = {}
   for _, path in ipairs(files) do
-    names[#names + 1] = vim.fn.fnamemodify(path, ":t:r")
+    names[#names + 1] = vim.fn.fnamemodify(path, ":t:r"):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
   end
   table.sort(names)
   return names
@@ -60,8 +60,9 @@ function M.save(name)
   local path = session_path(name)
   local old_opts = vim.o.sessionoptions
   vim.o.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,winpos"
-  vim.cmd("mksession! " .. vim.fn.fnameescape(path))
+  local ok, err = pcall(vim.cmd, "mksession! " .. vim.fn.fnameescape(path))
   vim.o.sessionoptions = old_opts
+  if not ok then vim.notify(tostring(err), vim.log.levels.ERROR); return nil end
   vim.notify("Session saved: " .. name, vim.log.levels.INFO)
   return path
 end
@@ -75,8 +76,14 @@ function M.load(name)
     vim.notify("Session not found: " .. name, vim.log.levels.WARN)
     return false
   end
-  vim.cmd("silent! %bdelete")
-  vim.cmd("source " .. vim.fn.fnameescape(path))
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.bo[b].buftype == "" then
+      vim.notify("Save modified buffers before loading a session.", vim.log.levels.WARN)
+      return false
+    end
+  end
+  local ok, err = pcall(vim.cmd, "source " .. vim.fn.fnameescape(path))
+  if not ok then vim.notify(tostring(err), vim.log.levels.ERROR); return false end
   vim.notify("Session loaded: " .. name, vim.log.levels.INFO)
   return true
 end
@@ -87,7 +94,7 @@ function M.delete(name)
   end
   local path = session_path(name)
   if vim.fn.filereadable(path) == 1 then
-    vim.fn.delete(path)
+    if vim.fn.delete(path) ~= 0 then return false end
     vim.notify("Session deleted: " .. name, vim.log.levels.INFO)
     return true
   end
