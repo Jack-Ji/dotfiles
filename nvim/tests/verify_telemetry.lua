@@ -39,7 +39,7 @@ for _, old_cmd in ipairs({ ":InkstoneFeedbackAnalyze", ":InkstoneFeedbackExport"
   check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
 end
 
--- 2. Signal capture, vim.notify hook (no recursion), privacy sanitization, and context snapshot
+-- 2. Signal capture, vim.notify hook (no recursion), diagnostic detail, and context snapshot
 local home = vim.env.HOME or vim.fn.expand("~")
 vim.notify("AI simulated error at " .. home .. "/secret/app.lua", vim.log.levels.ERROR)
 vim.wait(10, function() return false end)
@@ -47,13 +47,8 @@ local st = tel._state()
 check(st.meta.new_errors_since == 1, "vim.notify ERROR captured without recursion (got " .. st.meta.new_errors_since .. ")")
 
 local evs = tel._events()
-local sanitized = true
-for _, e in ipairs(evs) do
-  if home ~= "" and home ~= "~" and e.msg:find(home, 1, true) then
-    sanitized = false
-  end
-end
-check(sanitized, "home directory path sanitized in telemetry events")
+check(evs[#evs].msg:find(home .. "/secret/app.lua", 1, true) and evs[#evs].meta.source == "vim.notify"
+  and evs[#evs].meta.traceback:find("verify_telemetry.lua", 1, true), "notify preserves full path and calling stack (#123)")
 
 tel.record_unmatched_leader("<Space>zk")
 tel.record_ai_feedback("applied", { category = "bug", title = "A" }, "lua")
@@ -1547,6 +1542,78 @@ do
   if pwin and vim.api.nvim_win_is_valid(pwin) then
     vim.api.nvim_win_close(pwin, true)
   end
+end
+
+do
+  vim.g.inkstone_telemetry_auto_analyze = false
+  local finding = { title = "检查边界", category = "bug", file = home .. "/src/main.odin", line = 17 }
+  tel.record_ai_feedback("applied", finding, "odin", "panel")
+  finding.applied_at = os.time() - 12
+  tel.record_ai_feedback("reverted", finding, "odin", "undo")
+  tel.record_ai_feedback("dismissed", finding, "odin")
+  local err = tel._extract_message_errors(sample_msgs)[2]
+  tel.record_error("org", err.msg, { source = "messages" })
+  tel.record_error("org", "same message", { traceback = "org.lua:42", source = "setup" })
+  tel.record_error("org", "same message", { traceback = "org.lua:51", source = "setup" })
+  tel.record_error("org", "different fault", { source = "messages" })
+  tel.record_error("org", err.msg, { source = "messages" })
+  tel.record_ai_call("review", 20, { err = "original ACP reason" })
+  check(tel.flush(), "persist detailed telemetry (#123)")
+  tel.load({ reload = true })
+  local payload = vim.json.decode(tel._build_diagnostic_prompt():match("Telemetry Summary %(JSON%) %-%-%-\n(.*)$"))
+  local by_kind, frames = {}, {}
+  for _, e in ipairs(payload.recent_events) do
+    if e.msg == "same message" then frames[e.meta.traceback] = true end
+    if e.kind == "error" and e.msg == err.msg then
+      by_kind.org = e
+    elseif (e.meta and e.meta.finding_id == finding.feedback_id) or e.kind == "ai_error" then
+      by_kind[e.kind] = e
+    end
+  end
+  check(frames["org.lua:42"] and frames["org.lua:51"], "same error at distinct call sites stays separate (#123)")
+  local org = by_kind.org
+  check(org and org.count == 2 and org.meta.source == "messages" and org.msg:find("refresh_agenda", 1, true)
+    and org.msg:find("BufEnter Autocommands", 1, true) and by_kind.ai_error.msg:find("original ACP reason", 1, true),
+    "reload and self-diagnosis preserve distinct errors, autocmd and full trace (#123)")
+  check(by_kind.ai_applied and by_kind.ai_dismissed and by_kind.ai_reverted
+    and by_kind.ai_reverted.meta.elapsed_sec >= 12 and by_kind.ai_reverted.meta.method == "undo"
+    and by_kind.ai_reverted.meta.title == finding.title and by_kind.ai_applied.meta.path == finding.file,
+    "Odin apply, rollback timing and dismissal share a finding ID (#122)")
+end
+
+do
+  vim.g.inkstone_telemetry_auto_analyze = false
+  tel._reset_for_test()
+  vim.cmd("messages clear")
+  vim.v.errmsg = ""
+  local root = "[Org] Snapshot changed or unreadable: /tmp/inkstone_org/clock.json"
+  local wrapped = '[Command Palette] [string "vim/_core/editor"]:480: nvim_exec2(), line 1: Vim:' .. root
+  local st = tel._state()
+  local before, count = st.meta.new_errors_since, st.stats.module_errors.org or 0
+  tel.record_error("org", root, { source = "vim.notify", traceback = "org.lua:3257" })
+  local original = tel._events()[#tel._events()]
+  tel.record_error("org", wrapped, { source = "vim.notify", traceback = "picker.lua:1789" })
+  vim.v.errmsg = wrapped
+  tel.poll_runtime_errors()
+  vim.v.errmsg = ""
+  local copies = original.meta.propagation or {}
+  check(st.meta.new_errors_since == before + 1 and st.stats.module_errors.org == count + 1
+    and original.msg == root and original.meta.traceback == "org.lua:3257" and #copies == 2
+    and copies[1].source == "command_palette" and copies[1].traceback == "picker.lua:1789"
+    and copies[2].source == "v_errmsg" and copies[2].msg:find(wrapped, 1, true),
+    "notification, command wrapper and v:errmsg count once with all sources (#125)")
+  tel.record_error("org", root, { source = "vim.notify", traceback = "org.lua:3317" })
+  check(st.stats.module_errors.org == count + 2, "independent call site counts separately (#125)")
+  original.ts = original.ts - 10
+  tel._events()[#tel._events()].ts = original.ts
+  tel.record_error("org", wrapped, { source = "vim.notify", traceback = "picker.lua:1789" })
+  check(st.stats.module_errors.org == count + 3, "later command error starts another incident (#125)")
+  local body = "E999: independent test error"
+  tel.record_error("core", "Error in command line:\n" .. body .. "\nstack traceback:\n\tfile.lua:7", { source = "messages" })
+  local event = tel._events()[#tel._events()]
+  tel.record_error("core", "v:errmsg: " .. body, { source = "v_errmsg" })
+  check(event.meta.propagation and event.meta.propagation[1].source == "v_errmsg"
+    and event.msg:find("file.lua:7", 1, true), "short v:errmsg joins the full messages traceback (#125)")
 end
 
 -- 9. Full clear (:InkstoneFeedback! clear)

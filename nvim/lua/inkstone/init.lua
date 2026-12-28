@@ -113,7 +113,7 @@ end
 local function setup_plugin_tracked(short_name, mod, cfg)
   clear_module_commands(short_name)
   local before = snapshot_commands()
-  local ok, err = pcall(mod.setup, cfg)
+  local ok, err = xpcall(mod.setup, debug.traceback, cfg)
   local after = snapshot_commands()
   local added = {}
   for name in pairs(after) do
@@ -207,7 +207,7 @@ function M._reload_impl(target)
     -- fixes such as guicursor blink and coalesced <A-Left>/<A-Right> resize take effect immediately.
     for _, core_name in ipairs({ "inkstone.core.platform", "inkstone.core.options", "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
       package.loaded[core_name] = nil
-      local cok, cerr = pcall(require, core_name)
+      local cok, cerr = xpcall(require, debug.traceback, core_name)
       if cok then
         reloaded[#reloaded + 1] = core_name:gsub("^inkstone%.", "")
       else
@@ -220,8 +220,11 @@ function M._reload_impl(target)
     if short_name == "org_sync" and package.loaded[full_name] then package.loaded[full_name].stop_timers() end
     local old = package.loaded[full_name]
     if type(old) == "table" and old.teardown then old.teardown() end
+    -- New clock readers need the current snapshot API. Pending writers keep
+    -- their own revision and module closure until their save succeeds.
+    if short_name == "org" then package.loaded["inkstone.core.file"] = nil end
     package.loaded[full_name] = nil
-    local ok, mod = pcall(require, full_name)
+    local ok, mod = xpcall(require, debug.traceback, full_name)
     if not ok then
       failed[#failed + 1] = short_name .. ": " .. tostring(mod)
     else
@@ -287,10 +290,10 @@ function M.setup(opts)
   cleanup_legacy_cursor_anim()
 
   for _, mod_name in ipairs(core_modules) do
-    local ok, err = pcall(require, mod_name)
+    local ok, err = xpcall(require, debug.traceback, mod_name)
     if not ok then
       pcall(function()
-        require("inkstone.plugins.telemetry").record_error(mod_name, tostring(err))
+        require("inkstone.plugins.telemetry").record_error(mod_name, tostring(err), { source = "require" })
       end)
       vim.notify(
         string.format("Inkstone failed to load core module '%s': %s", mod_name, tostring(err)),
@@ -314,10 +317,10 @@ function M.setup(opts)
     local full_name = "inkstone.plugins." .. short_name
     local cfg = plugin_opts[short_name]
     if cfg ~= false then
-      local ok, mod = pcall(require, full_name)
+      local ok, mod = xpcall(require, debug.traceback, full_name)
       if not ok then
         pcall(function()
-          require("inkstone.plugins.telemetry").record_error(short_name, tostring(mod))
+          require("inkstone.plugins.telemetry").record_error(short_name, tostring(mod), { source = "require" })
         end)
         vim.notify(
           string.format("Inkstone failed to load module '%s': %s", full_name, tostring(mod)),
@@ -327,7 +330,7 @@ function M.setup(opts)
         local sok, err = setup_plugin_tracked(short_name, mod, type(cfg) == "table" and cfg or {})
         if not sok then
           pcall(function()
-            require("inkstone.plugins.telemetry").record_error(short_name, tostring(err))
+            require("inkstone.plugins.telemetry").record_error(short_name, tostring(err), { source = "setup" })
           end)
           vim.notify(
             string.format("Inkstone failed to setup module '%s': %s", full_name, tostring(err)),

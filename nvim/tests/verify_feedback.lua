@@ -48,6 +48,78 @@ local function verify()
   check(parser.smart_newline_template("| a\\|b | c |") == "|  |  |"
     and parser.smart_newline_template("| `a|b` | c |") == "|  |  |", "table templates skip literal pipes")
   check(parser.normalize_checkbox_line("- [x](url)") == "- [x](url)" and not parser.smart_newline_template("# API docs"), "links and ordinary headings remain intact")
+  do
+    local root = org._clock_store_dir()
+    vim.fn.mkdir(root, "p", 0x1ed)
+    local path, task = root .. "/clock.json", dir .. "/clock.md"
+    local initial = "- [ ] Audit clock"
+    vim.fn.writefile({ initial }, task)
+    local function start()
+      return org.clock_in_entry({ file = task, task = parser.parse_lines(vim.fn.readfile(task), task).tasks[1] })
+    end
+    local messages, notify = {}, vim.notify
+    vim.notify = function(msg) messages[#messages + 1] = msg end
+    local function reload()
+      vim.cmd("InkstoneReload org")
+      org = plugin("org")
+    end
+    local valid = vim.json.encode({ version = 1, entries = {} })
+    vim.fn.writefile({ valid }, path)
+    org._reload_clock()
+    local _, other = file.snapshot(path)
+    assert(other({ version = 1, entries = { { title = "other" } } }))
+    check(not start() and messages[#messages]:find("Snapshot changed", 1, true)
+      and vim.fn.readfile(task)[1] == initial, "clock conflict stops before task edits (#124)")
+    messages = {}
+    reload()
+    check(org._clock_state().entries[1].title == "other" and not table.concat(messages):find("Snapshot"),
+      "clean reload reads the other clock without a stale write (#124)")
+    local _, unchanged = file.snapshot(path)
+    reload()
+    check(unchanged({ version = 1, entries = {} }), "clean reload does not change clock revision (#124)")
+    vim.fn.writefile({ "{" }, path)
+    reload()
+    check(not start() and messages[#messages]:find("Snapshot unreadable", 1, true)
+      and vim.fn.readfile(path)[1] == "{" and vim.fn.readfile(task)[1] == initial,
+      "broken clock is reported separately and preserved (#124)")
+    vim.fn.writefile({ valid }, path)
+    reload()
+    file = require("inkstone.core.file")
+    local replace = file.replace
+    file.replace = function(target, data)
+      if target == path then error("simulated clock write failure") end
+      return replace(target, data)
+    end
+    messages = {}
+    check(not start() and org._clock_state().dirty and org.status_badge(0).text:find("未保存")
+      and not table.concat(messages):find("Clocked in") and not vim.uv.fs_stat(path .. ".lock"),
+      "failed clock-in keeps pending state and releases the lock (#124)")
+    local started = org._clock_state().active.started_at
+    reload()
+    check(org._clock_state().dirty and org._clock_state().active.started_at == started
+      and not file.snapshot(path).active, "failed save survives hot reload (#124)")
+    file.replace = replace
+    reload()
+    check(not org._clock_state().dirty and file.snapshot(path).active.started_at == started,
+      "retry saves original start time (#124)")
+    vim.fn.writefile({ "held" }, path .. ".lock")
+    messages = {}
+    check(not org.clock_out(false) and org._clock_state().dirty and not table.concat(messages):find("Clocked out")
+      and file.snapshot(path).active, "locked clock-out does not report success (#124)")
+    reload()
+    check(#org._clock_state().entries == 1 and org._clock_state().dirty,
+      "unsaved clock-out survives reload once (#124)")
+    api.nvim_exec_autocmds("VimLeavePre", { group = "InkstoneOrg" })
+    local backups = vim.fn.globpath(root, "clock.pending.*.json", false, true)
+    check(#backups == 1 and #file.snapshot(backups[1]).entries == 1 and file.snapshot(path).active,
+      "exit saves pending clock separately without replacing a locked snapshot (#124)")
+    assert(vim.uv.fs_unlink(path .. ".lock"))
+    reload()
+    local saved = file.snapshot(path)
+    check(not saved.active and #saved.entries == 1 and not org._clock_state().dirty,
+      "recovery commits exactly one clock entry (#124)")
+    vim.notify = notify
+  end
   local ctx = plugin("ai_context")
   check(#ctx.parse_mentions("@/ @~ @dir:/", dir).items == 0, "no implicit root directory enumeration")
   check(#ctx.parse_mentions("@dir:.", dir).items > 0, "explicit current directory works")
@@ -313,6 +385,67 @@ local function verify()
     vim.wait(100)
     check(not git.status_summary(buf), "missing index clears hunks")
     vim.cmd("enew!")
+  end
+  do
+    vim.g.inkstone_ai_debounce_ms = 40
+    vim.g.inkstone_ai_headless = true
+    vim.g.inkstone_telemetry_headless = true
+    vim.g.inkstone_telemetry_auto_analyze = false
+    vim.cmd("InkstoneReload ai")
+    local ai, acp = plugin("ai"), plugin("acp")
+    local b = api.nvim_get_current_buf()
+    vim.bo[b].filetype = "odin"
+    ai._set_analysis_session_for_test("audit-l1", vim.fs.normalize(vim.fn.getcwd()), 0, true)
+    local calls = {}
+    local prompt, available = acp.prompt, acp.is_available
+    acp.is_available = function() return true end
+    acp.prompt = function(_, text, opts)
+      calls[#calls + 1] = { text = text, finish = opts.on_done }
+      opts.on_dispatch()
+    end
+    local function edit(text, event)
+      api.nvim_buf_set_lines(b, 0, -1, false, { text })
+      api.nvim_exec_autocmds(event or "TextChanged", { buffer = b, group = "InkstoneAi" })
+    end
+    local function finish(n)
+      calls[n].finish(nil, "[]", {})
+      check(vim.wait(500, function() return not ai._get_buf_state(b).in_flight end, 5), "L1 completed turn " .. n)
+    end
+    edit("version_1")
+    check(vim.wait(500, function() return #calls == 1 end, 5), "initial L1 dispatch (#120)")
+    for n = 1, 2 do
+      if n == 1 then
+        api.nvim_buf_set_lines(b, -1, -1, false, { "new last line" })
+        api.nvim_exec_autocmds("TextChanged", { buffer = b, group = "InkstoneAi" })
+      else
+        edit("discard_this")
+        edit("latest_" .. n, "BufWritePost")
+      end
+      vim.wait(15)
+      check(#calls == n, "edits and saves coalesce during L1 analysis (#120)")
+      finish(n)
+      local samples = tel._state().stats.ai.l1_turn_latency
+      local sample = samples[#samples]
+      check(sample.stale_reason == "edited" and sample.stale_streak == n, "L1 records consecutive stale turns (#120)")
+      local started = vim.uv.now()
+      edit("stable_" .. n)
+      check(vim.wait(800, function() return #calls == n + 1 end, 5)
+        and vim.uv.now() - started >= 40 * 2 ^ n - 5 and calls[n + 1].text:find("stable_" .. n, 1, true),
+        "L1 backs off and dispatches only the latest version (#120)")
+    end
+    finish(3)
+    edit("version_4")
+    check(vim.wait(500, function() return #calls == 4 end, 5), "L1 resumes after success (#120)")
+    finish(4)
+    local samples = tel._state().stats.ai.l1_turn_latency
+    check(samples[#samples].debounce_ms == 40 and samples[#samples].stale_streak == 0
+      and samples[#samples].edit_to_result_ms >= 35
+      and ai._config().max_turns_per_session == 8, "L1 resets debounce and retains eight turns (#120)")
+    edit("disabled")
+    ai.toggle_auto()
+    vim.wait(90)
+    check(#calls == 4, "disabling auto cancels pending L1 (#120)")
+    acp.prompt, acp.is_available = prompt, available
   end
 end
 local ok, err = xpcall(verify, debug.traceback)

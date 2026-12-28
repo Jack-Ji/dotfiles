@@ -29,7 +29,9 @@ local agenda_state = {
   view_state = {},
 }
 local capture_state = { buf = nil, win = nil, origin_buf = nil, origin_win = nil, target = "inbox", prio = nil, ref = nil }
-local clock_state = { active = nil, entries = {}, loaded = false }
+-- Only an unsaved clock crosses reloads. Its writer retains the original
+-- revision so a retry cannot adopt and overwrite another instance's save.
+local clock_state = _G._inkstone_pending_clock or { entries = {}, dirty = false }
 local clock_timer = nil
 local org_ai_session = { cwd = nil, sid = nil }
 local archive_undo_stack = {}
@@ -3129,37 +3131,53 @@ local function clock_store_path()
   return platform.join(clock_store_dir(), "clock.json")
 end
 
-local clock_writer
 local function load_clock(force)
-  if clock_state.loaded and not force then
-    return
+  if clock_state.dirty or (clock_state.loaded and not force) then return end
+  local dec, writer, check = require("inkstone.core.file").snapshot(clock_store_path())
+  if dec and (dec.version ~= CLOCK_VERSION or not vim.islist(dec.entries)
+      or (dec.active ~= nil and type(dec.active) ~= "table")) then
+    dec = nil
+    check = function() return false, "Invalid clock snapshot: " .. clock_store_path() end
   end
   clock_state.loaded = true
-  clock_state.active = nil
-  clock_state.entries = {}
-  local p = clock_store_path()
-  local dec, writer = require("inkstone.core.file").snapshot(p)
-  clock_writer = writer
-  if dec then
-    clock_state.active = type(dec.active) == "table" and dec.active or nil
-    clock_state.entries = type(dec.entries) == "table" and dec.entries or {}
-  end
+  clock_state.writer, clock_state.check = writer, check
+  clock_state.active = dec and type(dec.active) == "table" and dec.active or nil
+  clock_state.entries = dec and type(dec.entries) == "table" and dec.entries or {}
+end
+
+local function clock_payload()
+  return { version = CLOCK_VERSION, active = clock_state.active, entries = clock_state.entries }
 end
 
 local function save_clock()
-  local dir = clock_store_dir()
-  pcall(function()
-    ensure_dir(dir)
-    while #clock_state.entries > MAX_CLOCK_ENTRIES do
-      table.remove(clock_state.entries, 1)
-    end
-    local ok, err = clock_writer({
-      version = CLOCK_VERSION,
-      active = clock_state.active,
-      entries = clock_state.entries,
-    })
-    if not ok then vim.notify("[Org] " .. tostring(err), vim.log.levels.ERROR) end
+  if not clock_state.dirty then return true end
+  local called, ok, err = pcall(function()
+    ensure_dir(clock_store_dir())
+    while #clock_state.entries > MAX_CLOCK_ENTRIES do table.remove(clock_state.entries, 1) end
+    return clock_state.writer(clock_payload())
   end)
+  if not called or not ok then
+    _G._inkstone_pending_clock = clock_state
+    local why = tostring(called and (err or "clock write failed") or ok)
+    if clock_state.error ~= why then
+      clock_state.error = why
+      pcall(vim.notify, "[Org] 计时未保存，已保留待重试: " .. why, vim.log.levels.ERROR)
+    end
+    refresh_statusline()
+    return false, why
+  end
+  clock_state.dirty, clock_state.error = false, nil
+  _G._inkstone_pending_clock = nil
+  return true
+end
+
+local function can_change_clock()
+  if not save_clock() then return false end
+  local ok, why = clock_state.check()
+  if not ok then
+    vim.notify("[Org] " .. why .. "，请检查文件后执行 :InkstoneReload org", vim.log.levels.ERROR)
+  end
+  return ok
 end
 
 local function start_clock_timer()
@@ -3208,6 +3226,11 @@ end
 function M.clock_out(silent)
   load_clock()
   if not clock_state.active then
+    if clock_state.dirty then
+      if not save_clock() then return nil end
+      refresh_statusline()
+      return clock_state.entries[#clock_state.entries]
+    end
     if not silent then
       vim.notify("No active Org clock.", vim.log.levels.INFO)
     end
@@ -3226,7 +3249,7 @@ function M.clock_out(silent)
       ended_at = now,
       duration_sec = dur,
     }
-    if clock_state.active ~= act then return end
+    if clock_state.active ~= act or not can_change_clock() then return end
     local reverted = false
     if act.file and act.lnum then
       local lines = read_file_lines(act.file)
@@ -3254,7 +3277,8 @@ function M.clock_out(silent)
     clock_state.entries[#clock_state.entries + 1] = entry
     clock_state.active = nil
     clock_timer = stop_timer(clock_timer)
-    save_clock()
+    clock_state.dirty = true
+    if not save_clock() then return nil end
     refresh_statusline()
 
     if not silent then
@@ -3293,6 +3317,13 @@ function M.clock_in_entry(entry)
   if not entry or not entry.file or not entry.task then
     return nil
   end
+  local pending = clock_state.dirty and clock_state.active
+  if not can_change_clock() then return nil end
+  if pending and pending.file == entry.file and pending.lnum == entry.task.lnum and pending.title == entry.task.title then
+    start_clock_timer()
+    refresh_statusline()
+    return pending
+  end
   if clock_state.active then
     if not M.clock_out(true) then return end
   end
@@ -3314,7 +3345,8 @@ function M.clock_in_entry(entry)
     prev_state = prev_state,
     started_at = os.time(),
   }
-  save_clock()
+  clock_state.dirty = true
+  if not save_clock() then return nil end
   start_clock_timer()
   local lb = find_loaded_buf(entry.file)
   if lb then refresh_buf_decorations(lb) end
@@ -3706,6 +3738,7 @@ end
 -- ---------------------------------------------------------------------------
 function M.status_badge(bufnr)
   bufnr = resolve_bufnr(bufnr)
+  if clock_state.dirty then return { text = "! 计时未保存", hl = "DiagnosticError" } end
   if clock_state.active then
     local mins = math.floor((os.time() - (tonumber(clock_state.active.started_at) or os.time())) / 60)
     local short = clock_state.active.title or "task"
@@ -4038,9 +4071,7 @@ function M.teardown()
   hint_timer = stop_timer(hint_timer)
   clock_timer = stop_timer(clock_timer)
   org_sync.stop_timers()
-  if clock_state.loaded then
-    save_clock()
-  end
+  return save_clock()
 end
 
 function M.setup()
@@ -4156,7 +4187,13 @@ function M.setup()
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
-      M.teardown()
+      if not M.teardown() then
+        -- Never replace a conflicting clock.json when the process exits.
+        local path = platform.join(clock_store_dir(), "clock.pending." .. vim.fn.getpid() .. "." .. vim.uv.hrtime() .. ".json")
+        local ok, err = require("inkstone.core.file").replace(path, vim.json.encode(clock_payload()) .. "\n")
+        vim.notify("[Org] " .. (ok and ("计时恢复副本: " .. path) or ("计时恢复副本写入失败: " .. tostring(err))),
+          ok and vim.log.levels.WARN or vim.log.levels.ERROR)
+      end
     end,
   })
 

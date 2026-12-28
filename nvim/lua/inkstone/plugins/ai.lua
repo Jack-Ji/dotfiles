@@ -1419,8 +1419,8 @@ local function apply_finding_fix(bufnr, finding, idx)
   local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
   shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
-  persist_after_mutation(bufnr, find_root(bufnr))
   telemetry_call("record_ai_feedback", "applied", finding, vim.bo[bufnr].filetype)
+  persist_after_mutation(bufnr, find_root(bufnr))
   sync_diagnostics_for_buf(bufnr)
   refresh_statusline()
   vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
@@ -1461,8 +1461,8 @@ local function revert_finding_fix(bufnr, finding)
   local tfile = finding.file or vim.api.nvim_buf_get_name(bufnr)
   shift_sibling_findings(bufnr, tfile, finding, old_end, delta)
   s.last_hash = nil
+  telemetry_call("record_ai_feedback", "reverted", finding, vim.bo[bufnr].filetype, "panel")
   persist_after_mutation(bufnr, find_root(bufnr))
-  telemetry_call("record_ai_feedback", "reverted", finding, vim.bo[bufnr].filetype)
   sync_diagnostics_for_buf(bufnr)
   refresh_statusline()
   vim.notify("AI fix reverted.", vim.log.levels.INFO)
@@ -1544,7 +1544,7 @@ local function sync_undone_findings(bufnr)
         if back_delta ~= 0 then
           shift_sibling_findings(bufnr, tfile, f, cur_end, back_delta)
         end
-        telemetry_call("record_ai_feedback", "reverted", f, vim.bo[bufnr].filetype)
+        telemetry_call("record_ai_feedback", "reverted", f, vim.bo[bufnr].filetype, seq_undone and "undo" or "restored_text")
         reverted = reverted + 1
       end
     end
@@ -2470,6 +2470,32 @@ local function should_inject_l1_context(cwd, org_hash)
   return will_rotate, need_brief, need_org
 end
 
+-- Keep only the latest edit time. An edit never cancels a dispatched turn.
+local function schedule_auto(bufnr, trigger)
+  if not config.auto or not is_interactive() or is_excluded_buf(bufnr) then return end
+  local s = get_state(bufnr)
+  s.timer = stop_timer(s.timer)
+  if trigger ~= "pending" then s.edited_at = vim.uv.now() end
+  if s.in_flight or not s.edited_at then return end
+  local streak = s.stale_streak or 0
+  local delay = config.debounce_ms * 2 ^ math.min(streak, 2)
+  if trigger == "save" and streak == 0 then delay = 0 end
+  local remaining = math.max(0, delay - (vim.uv.now() - s.edited_at))
+  local timer = vim.uv.new_timer()
+  s.timer = timer
+  timer:start(remaining, 0, vim.schedule_wrap(function()
+    if s.timer ~= timer then return end
+    s.timer = stop_timer(timer)
+    if not config.auto or buf_state[bufnr] ~= s or s.in_flight or not vim.api.nvim_buf_is_loaded(bufnr)
+      or is_excluded_buf(bufnr) then return end
+    -- InsertLeave re-arms the timer after typing or accepting completion.
+    if bufnr == vim.api.nvim_get_current_buf() and (vim.fn.mode():sub(1, 1) == "i" or vim.fn.pumvisible() == 1) then return end
+    local edited_at = s.edited_at
+    s.edited_at = nil
+    M.analyze(bufnr, { manual = false, debounce_ms = delay, edited_at = edited_at })
+  end))
+end
+
 --- Trigger code analysis for buffer or line range.
 ---@param bufnr integer|nil
 ---@param opts table|nil  { force = boolean, start_line = integer, end_line = integer, manual = boolean }
@@ -2524,12 +2550,26 @@ function M.analyze(bufnr, opts)
   end
 
   s.timer = stop_timer(s.timer)
+  s.edited_at = nil
   if s.in_flight and analysis_session.sid then
     acp.cancel(analysis_session.sid)
   end
 
   s.req_seq = s.req_seq + 1
   local my_seq = s.req_seq
+  local function finish_request()
+    s.in_flight = false
+    s.in_flight_opts = nil
+    s.seen_suspend = false
+    set_activity(nil)
+    if s.edited_at then
+      vim.schedule(function()
+        if buf_state[bufnr] == s and s.req_seq == my_seq and s.edited_at and not s.timer then
+          schedule_auto(bufnr, "pending")
+        end
+      end)
+    end
+  end
   local my_tick = vim.b[bufnr].changedtick
   local req_start_hr = vim.uv.hrtime()
   s.in_flight = true
@@ -2553,10 +2593,7 @@ function M.analyze(bufnr, opts)
     end
     if serr then
       local was_susp = s.seen_suspend or is_suspended or (#vim.api.nvim_list_uis() == 0 and has_seen_ui)
-      s.in_flight = false
-      s.in_flight_opts = nil
-      s.seen_suspend = false
-      set_activity(nil)
+      finish_request()
       if was_susp then
         local ropts = { force = true, manual = opts.manual, start_line = start_line, end_line = end_line }
         if is_suspended then
@@ -2594,27 +2631,27 @@ function M.analyze(bufnr, opts)
           if not this_turn then return end
           local sample = metrics or {}
           sample.session_turn = this_turn
+          sample.debounce_ms = opts.debounce_ms
+          if opts.edited_at then sample.edit_to_result_ms = vim.uv.now() - opts.edited_at end
+          sample.stale_streak = s.stale_streak or 0
           sample.session = vim.fn.sha256(sid):sub(1, 16)
           sample.rotated = rotated_from_cap and this_turn == 1
           telemetry_call("record_ai_call", "analyze", elapsed_ms, vim.tbl_extend("force", sample, outcome or {}))
         end
         vim.schedule(function()
           if s.req_seq ~= my_seq then
-            record({ stale = true })
+            record({ stale = true, stale_reason = "superseded" })
             return
           end
           local was_susp = s.seen_suspend or is_suspended or (#vim.api.nvim_list_uis() == 0 and has_seen_ui)
-          s.in_flight = false
-          s.in_flight_opts = nil
-          s.seen_suspend = false
-          set_activity(nil)
+          finish_request()
           if type(res) == "table" and res.stopReason == "cancelled" then
             record({ cancelled = true })
             return
           end
           if perr then
             if was_susp then
-              record({ stale = true })
+              record({ stale = true, stale_reason = "suspended" })
               local ropts = { force = true, manual = opts.manual, start_line = start_line, end_line = end_line }
               if is_suspended then
                 s.retry_on_resume = ropts
@@ -2638,20 +2675,20 @@ function M.analyze(bufnr, opts)
           if #vim.api.nvim_list_uis() > 0 and config.auto and fetch_quota then
             fetch_quota(false)
           end
-          if not vim.api.nvim_buf_is_valid(bufnr) then
-            record({ stale = true })
+          if not vim.api.nvim_buf_is_loaded(bufnr) then
+            record({ stale = true, stale_reason = "buffer_closed" })
             return
           end
           if vim.b[bufnr].changedtick ~= my_tick then
             local cur_slice = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
             local cur_hash = vim.fn.sha256(string.format("%d:%d:%s", start_line, end_line, table.concat(cur_slice, "\n")))
-            if cur_hash ~= hash then
-              record({ stale = true })
+            local resized = start_line == 1 and end_line == total and vim.api.nvim_buf_line_count(bufnr) ~= total
+            if resized or cur_hash ~= hash then
+              s.stale_streak = (s.stale_streak or 0) + 1
+              record({ stale = true, stale_reason = "edited" })
               return
             end
           end
-          s.last_hash = hash
-          s.restored_from_store = true
           local line_count = vim.api.nvim_buf_line_count(bufnr)
           local findings, ok_parsed = M._parse_findings(full_text, line_count)
           if not ok_parsed and vim.trim(full_text or "") ~= "" then
@@ -2669,6 +2706,9 @@ function M.analyze(bufnr, opts)
             end
             return
           end
+          s.last_hash = hash
+          s.restored_from_store = true
+          s.stale_streak = 0
           record()
           local full_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
           local bname = vim.api.nvim_buf_get_name(bufnr)
@@ -4384,6 +4424,12 @@ end
 
 function M.toggle_auto()
   config.auto = not config.auto
+  if not config.auto then
+    for _, s in pairs(buf_state) do
+      s.timer = stop_timer(s.timer)
+      s.edited_at = nil
+    end
+  end
   vim.notify("AI auto-analysis: " .. (config.auto and "ON" or "OFF"), vim.log.levels.INFO)
   refresh_statusline()
 end
@@ -4410,6 +4456,7 @@ function M.clear(bufnr, clear_all)
 
     for b, s in pairs(buf_state) do
       s.timer = stop_timer(s.timer)
+      s.edited_at = nil
       s.suggestions = {}
       s.last_hash = nil
       s.restored_from_store = false
@@ -4431,6 +4478,7 @@ function M.clear(bufnr, clear_all)
   local s = buf_state[bufnr]
   if s then
     s.timer = stop_timer(s.timer)
+    s.edited_at = nil
     s.suggestions = {}
     s.last_hash = nil
   end
@@ -4473,6 +4521,7 @@ function M.cancel()
   end
   for _, s in pairs(buf_state) do
     s.timer = stop_timer(s.timer)
+    s.edited_at = nil
     s.in_flight = false
   end
   set_activity(nil)
@@ -4954,20 +5003,12 @@ function M.status_badge(bufnr)
   return { text = prefix .. (count_str or ""), hl = base_hl }
 end
 
-local function schedule_auto(bufnr)
-  if not config.auto or not is_interactive() or is_excluded_buf(bufnr) then
-    return
-  end
-  if vim.fn.pumvisible() == 1 then
-    return
-  end
-  local s = get_state(bufnr)
-  s.timer = stop_timer(s.timer)
-  s.timer = vim.uv.new_timer()
-  s.timer:start(config.debounce_ms, 0, vim.schedule_wrap(function()
+function M.teardown()
+  for _, s in pairs(buf_state) do
     s.timer = stop_timer(s.timer)
-    M.analyze(bufnr, { force = false, manual = false })
-  end))
+    s.edited_at = nil
+    s.req_seq = s.req_seq + 1
+  end
 end
 
 function M.setup()
@@ -5196,14 +5237,7 @@ function M.setup()
   })
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = group,
-    callback = function(ev)
-      if not config.auto or not is_interactive() or is_excluded_buf(ev.buf) then
-        return
-      end
-      local s = get_state(ev.buf)
-      s.timer = stop_timer(s.timer)
-      M.analyze(ev.buf, { force = false, manual = false })
-    end,
+    callback = function(ev) schedule_auto(ev.buf, "save") end,
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinEnter" }, {
     group = group,

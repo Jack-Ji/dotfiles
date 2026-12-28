@@ -51,25 +51,33 @@ function M.snapshot(path)
     end
     if not data then rev = nil end
   end
+  -- Optional preflight before editing a related file. Always check again
+  -- under the exclusive lock, since another instance may write in between.
+  local function check()
+    local current = revision(path)
+    if not rev or not current then return false, "Snapshot unreadable: " .. path end
+    if current ~= rev then return false, "Snapshot changed: " .. path end
+    return true
+  end
   local function save(value)
     local payload = value and (vim.json.encode(value) .. "\n")
     local lock = path .. ".lock"
     local fd, err = uv.fs_open(lock, "wx", 384)
     if not fd then return false, err end
     uv.fs_close(fd)
-    local ok, why
-    if not rev or revision(path) ~= rev then
-      why = "Snapshot changed or unreadable: " .. path
-    elseif payload then
-      ok, why = M.replace(path, payload)
-    else
-      ok, why = rev == "missing" or uv.fs_unlink(path)
-    end
-    if ok then rev = revision(path) end
+    local called, ok, why = pcall(function()
+      local valid, reason = check()
+      if not valid then return false, reason end
+      if payload then return M.replace(path, payload) end
+      if rev == "missing" then return true end
+      return uv.fs_unlink(path)
+    end)
+    if called and ok then rev = revision(path) end
     uv.fs_unlink(lock)
+    if not called then return false, ok end
     return ok, why
   end
-  return data, save
+  return data, save, check
 end
 
 return M

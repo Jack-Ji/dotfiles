@@ -1320,6 +1320,8 @@ check(vim.fn.filereadable(fpath) == 1, "9f: findings snapshot saved to " .. fpat
 check(vim.fn.getfperm(fdir) == "rwxr-xr-x", "9f: inkstone_ai_findings dir mode is 0755 (got " .. vim.fn.getfperm(fdir) .. ")")
 
 -- Apply fix (Y) on pbuf inside popup, then simulate cold restart
+local tel9f = require("inkstone.plugins.telemetry")
+vim.g.inkstone_telemetry_headless = true
 ai.list_suggestions()
 local spop = ai._suggestions_popup()
 check(spop ~= nil, "9f: opened popup to apply fix")
@@ -1338,6 +1340,7 @@ end
 check(vim.api.nvim_buf_get_lines(pbuf, 1, 2, false)[1] == "    if (b == 0) return 0;",
   "9f: Y applied fix before simulated restart")
 
+local applied9f = tel9f._events()[#tel9f._events()]
 -- Simulate full Neovim cold restart (reset in-memory runtime + reload JSON from disk)
 ai._reset_runtime_for_test(pbuf, tmp_repo)
 check(#ai._get_suggestions(pbuf) == 0 and ai._get_buf_state(pbuf).last_hash == nil,
@@ -1352,6 +1355,8 @@ end
 check(#restored_sugs == 2 and restored_acc ~= nil and restored_bs.last_hash ~= nil,
   "9f: cold restart restored 2 findings, accepted=true & last_hash (got n=" .. #restored_sugs .. ")")
 
+check(restored_acc and restored_acc.applied_at and restored_acc.feedback_id == applied9f.meta.finding_id,
+  "9f: finding identity and apply time survive restart (#122)")
 -- Verify U rollback works AFTER cold restart!
 ai.list_suggestions()
 spop = ai._suggestions_popup()
@@ -1370,6 +1375,10 @@ end
 check(vim.api.nvim_buf_get_lines(pbuf, 1, 2, false)[1] == "    return a / b;",
   "9f: U reverted applied fix cleanly after cold restart")
 
+local reverted9f = tel9f._events()[#tel9f._events()]
+check(reverted9f.kind == "ai_reverted" and reverted9f.meta.finding_id == applied9f.meta.finding_id
+  and reverted9f.meta.elapsed_sec >= 0 and reverted9f.meta.method == "panel", "9f: panel reversion linked to earlier apply (#122)")
+vim.g.inkstone_telemetry_headless = nil
 -- External edit validation: modify unrelated line -> findings kept, last_hash=nil
 local cur_p = vim.api.nvim_buf_get_lines(pbuf, 0, -1, false)
 cur_p[1] = "int main_fn(int a, int b) { // UNSAVED_MARKER EDITED_HEADER"

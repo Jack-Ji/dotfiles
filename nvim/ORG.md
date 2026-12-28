@@ -295,4 +295,6 @@ vim.g.inkstone_org_cursor_hint = true      -- 编辑时在底部显示光标行�
 - **Windows 上 `~/notes` 路径是否可用？**
   可以。`org.lua` 会经 `vim.fn.expand` 与 `platform.normalize` 统一规范化路径分隔符。
 - **计时记录保存在哪？会丢吗？**
-  保存在 `stdpath("state")/inkstone_org/clock.json`（目录权限 `0755`），跨重启自动恢复活跃计时和历史记录。
+  保存在 `stdpath("state")/inkstone_org/clock.json`（目录权限 `0755`），跨重启自动恢复已保存的计时和历史记录。
+  若提示快照冲突或不可读，请检查 `clock.json`，再用 `:InkstoneReload org` 重新读取。未保存的计时会在热重载时重试，状态栏显示 `! 计时未保存`。
+  退出时若重试仍失败，Inkstone 会尝试在同目录保存 `clock.pending.*.json`。请对照主文件手动恢复缺失的记录，避免覆盖其他实例的更新。

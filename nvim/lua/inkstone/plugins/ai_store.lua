@@ -133,6 +133,8 @@ local function serialize_finding(f)
     message = type(f.message) == "string" and f.message or "",
     suggestion = (type(f.suggestion) == "string" and f.suggestion ~= "") and f.suggestion or nil,
     accepted = f.accepted == true,
+    feedback_id = f.feedback_id,
+    applied_at = f.applied_at,
     snippet_hash = (type(f.snippet_hash) == "string" and f.snippet_hash ~= "") and f.snippet_hash or nil,
   }
   if item.accepted then
@@ -161,6 +163,8 @@ local function hydrate_finding(raw)
     message = type(raw.message) == "string" and raw.message or "",
     suggestion = (type(raw.suggestion) == "string" and raw.suggestion ~= "") and raw.suggestion or nil,
     accepted = accepted,
+    feedback_id = type(raw.feedback_id) == "string" and raw.feedback_id or nil,
+    applied_at = tonumber(raw.applied_at),
     orig_lines = accepted and copy_string_list(raw.orig_lines) or nil,
     applied_lines = accepted and copy_string_list(raw.applied_lines) or nil,
     snippet_hash = (type(raw.snippet_hash) == "string" and raw.snippet_hash ~= "") and raw.snippet_hash or nil,

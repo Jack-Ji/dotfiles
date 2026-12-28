@@ -24,7 +24,8 @@
   - 分析结果持久化：单文件建议、回退快照、L2 审查进度与忽略指纹跨重启保留。
 - **自我改进反馈闭环**：
   - 静默采集异常、交互摩擦、AI 采纳/回退率及 `:InkstoneNote` 随手笔记。
-  - 严格隐私边界：仅记录脱敏元数据，**不采集业务源码正文或 AI 对话内容**。
+  - **诊断数据不脱敏**。本地记录错误原文、绝对路径、调用栈及建议标题。AI 自诊会发送近期样本，错误文本可能含敏感片段。
+  - 建议应用、回退和忽略通过同一 ID 关联，跨重启保留应用时间。回退记录耗时及方式。
   - 达阈值后在空闲时段自动只读分析 Inkstone 源码，并自动更新 `nvim/FEEDBACK.md`。
 - **Org-flavored Markdown 工作流**（纯 `.md`，双范围聚合 `~/notes` 与仓库 `TODO.md`）：
   - 任务与进度：`TODO/DOING/WAIT/DONE/CANCEL`、优先级、标签、`@due/@sched` 与 `[x/y]` 自动计数。
@@ -102,6 +103,8 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 | `md`: `<leader>ni` · 全局 `<leader>no` | 开始计时（仅 TODO 行） / 停止计时（可选取消继续计时） |
 | `md`: `gd` / `<leader>nb` / `<leader>nB` | 跳双链或源码 / 查反链 / AI 拆解子任务 |
 
+状态栏出现 `! 计时未保存` 时，检查计时目录的写入权限和其他实例的改动，再执行 `:InkstoneReload org` 重试。详见 [计时恢复](ORG.md)。
+
 ### 基础、窗口与面板
 
 | 快捷键 / 命令 | 说明 |
@@ -163,7 +166,7 @@ Picker 预览标题和状态栏中的 `<M-h/j/k/l>` 表示按住 Alt，用 `j/k`
 ```lua
 vim.g.inkstone_transparent = true                    -- 透明背景
 vim.g.inkstone_ai_auto = true                        -- 默认开启实时 AI 分析
-vim.g.inkstone_ai_debounce_ms = 3000                 -- 编辑停顿防抖毫秒数
+vim.g.inkstone_ai_debounce_ms = 3000                 -- 自动分析基础等待时间。编辑使结果过期后延长至 2 倍、4 倍，成功后恢复
 -- vim.g.inkstone_ai_model = "gpt-6.3-astra[medium]" -- 默认模型，设为 "" 跟随后端，可用 <leader>am 切换
 vim.g.inkstone_ai_context_budget = 100000            -- AI 上下文预算（字符数）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
