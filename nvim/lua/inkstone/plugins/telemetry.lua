@@ -1469,6 +1469,115 @@ local function merge_insights(new_items, opts)
   return added, updated
 end
 
+function M.has_open_insight(module, title_prefix)
+  ensure_loaded()
+  if vim.fn.filereadable(feedback_path()) == 1 then
+    M.sync_from_markdown({ normalize = false })
+  end
+  local want_mod = tostring(module or ""):lower()
+  local prefix = tostring(title_prefix or "")
+  for _, item in ipairs(state.insights) do
+    if item.status == "open"
+      and tostring(item.module or ""):lower() == want_mod
+      and (prefix == "" or tostring(item.title or ""):sub(1, #prefix) == prefix)
+    then
+      return true
+    end
+  end
+  return false
+end
+
+function M.upsert_insight(item, opts)
+  if type(item) ~= "table" then
+    return nil, "invalid"
+  end
+  local title = sanitize_text(item.title or "", 120)
+  if title == "" then
+    return nil, "invalid"
+  end
+  opts = opts or {}
+  ensure_loaded()
+  if vim.fn.filereadable(feedback_path()) == 1 then
+    M.sync_from_markdown({ normalize = false })
+  end
+  local mod = sanitize_text(item.module or "core", 40):lower()
+  if mod == "" then mod = "core" end
+  local kind = (item.kind == "bug" or item.kind == "improvement") and item.kind or "improvement"
+  local priority = (item.priority == "P0" or item.priority == "P1" or item.priority == "P2") and item.priority or "P2"
+  local cand = {
+    kind = kind,
+    priority = priority,
+    module = mod,
+    title = title,
+    evidence = sanitize_text(item.evidence or "", 1200),
+    detail = sanitize_text(item.detail or "", 1200),
+    suggestion = sanitize_text(item.suggestion or "", 1200),
+  }
+  local now = os.time()
+  local replace_prefix = opts.replace_open_prefix
+  if type(replace_prefix) == "string" and replace_prefix ~= "" then
+    for _, existing in ipairs(state.insights) do
+      if existing.status == "open"
+        and tostring(existing.module or ""):lower() == cand.module
+        and tostring(existing.title or ""):sub(1, #replace_prefix) == replace_prefix
+      then
+        existing.title = cand.title
+        existing.kind = cand.kind
+        existing.priority = cand.priority
+        existing.evidence = cand.evidence ~= "" and cand.evidence or existing.evidence
+        existing.detail = cand.detail ~= "" and cand.detail or existing.detail
+        existing.suggestion = cand.suggestion ~= "" and cand.suggestion or existing.suggestion
+        existing.updated_at = now
+        existing.seen_count = (tonumber(existing.seen_count) or 1) + 1
+        M.flush()
+        M.export_markdown()
+        if refresh_panel then refresh_panel() end
+        return existing, "updated"
+      end
+    end
+  end
+  local k = insight_key(cand)
+  for _, existing in ipairs(state.insights) do
+    if insight_key(existing) == k then
+      if existing.status ~= "open" then
+        return existing, "skipped"
+      end
+      existing.priority = cand.priority
+      existing.evidence = cand.evidence ~= "" and cand.evidence or existing.evidence
+      existing.detail = cand.detail ~= "" and cand.detail or existing.detail
+      existing.suggestion = cand.suggestion ~= "" and cand.suggestion or existing.suggestion
+      existing.updated_at = now
+      existing.seen_count = (tonumber(existing.seen_count) or 1) + 1
+      M.flush()
+      M.export_markdown()
+      if refresh_panel then refresh_panel() end
+      return existing, "updated"
+    end
+  end
+  local entry = {
+    id = state.next_insight_id,
+    kind = cand.kind,
+    priority = cand.priority,
+    module = cand.module,
+    title = cand.title,
+    evidence = cand.evidence,
+    detail = cand.detail,
+    suggestion = cand.suggestion,
+    related_note_ids = {},
+    status = "open",
+    created_at = now,
+    updated_at = now,
+    seen_count = 1,
+  }
+  state.next_insight_id = state.next_insight_id + 1
+  state.insights[#state.insights + 1] = entry
+  roll_archived_entries(state.insights, "insight")
+  M.flush()
+  M.export_markdown()
+  if refresh_panel then refresh_panel() end
+  return entry, "added"
+end
+
 local function top_entries(tbl, limit)
   local list = {}
   for k, v in pairs(tbl or {}) do

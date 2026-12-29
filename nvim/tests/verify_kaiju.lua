@@ -2,7 +2,7 @@ local function check_discovery()
   local api = vim.api
   local picker = require("inkstone.plugins.picker")
   local status = require("inkstone.plugins.statusline")
-  local names = { "info", "selection", "validate", "build", "play", "playtest" }
+  local names = { "info", "selection", "validate", "build", "play", "playtest", "sync" }
   local function text(buf) return table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n") end
   local function press(keys) api.nvim_feedkeys(vim.keycode(keys), "mx", false) end
   assert(vim.fn.exists(":Kaiji") == 0)
@@ -358,6 +358,8 @@ local function test()
   do
     local sess = require("inkstone.plugins.session")
     local orig_embedded = vim.g.inkstone_kaiju_embedded
+    local orig_auto_sync = vim.g.inkstone_kaiju_auto_sync
+    vim.g.inkstone_kaiju_auto_sync = false
     local sroot = vim.fn.tempname()
     vim.fn.mkdir(sroot, "p", 0x1ed)
     local f1 = sroot .. "/one.go"
@@ -453,8 +455,136 @@ local function test()
       pcall(vim.keymap.del, "n", lhs)
     end
     vim.g.inkstone_kaiju_embedded = orig_embedded
+    vim.g.inkstone_kaiju_auto_sync = orig_auto_sync
     sess.delete(sess.kaiju_session_name(sroot))
     vim.fn.delete(sroot, "rf")
+  end
+
+  -- Isolated Kaiju upstream sync & MCP/plugin API drift detection.
+  do
+    local orig_src = vim.g.inkstone_kaiju_source_dir
+    local orig_fb = vim.g.inkstone_feedback_path
+    local orig_auto = vim.g.inkstone_kaiju_auto_sync
+    local orig_notify = vim.notify
+    local notes = {}
+    vim.notify = function(msg, level)
+      notes[#notes + 1] = { msg = tostring(msg), level = level }
+    end
+    vim.g.inkstone_kaiju_auto_sync = false
+
+    local base = vim.fn.tempname()
+    local bare = base .. "/origin.git"
+    local work = base .. "/work"
+    local local_repo = base .. "/kaiju"
+    local fb_file = base .. "/FEEDBACK.md"
+    local sync_state = vim.fn.stdpath("state") .. "/inkstone_kaiju_sync.json"
+    pcall(vim.fn.delete, sync_state)
+    vim.fn.mkdir(base, "p", 0x1ed)
+    vim.g.inkstone_feedback_path = fb_file
+    vim.g.inkstone_kaiju_source_dir = local_repo
+
+    local function git_run(cwd, args)
+      local res = vim.system(vim.list_extend({ "git" }, args), { cwd = cwd, text = true }):wait()
+      assert(res.code == 0, "git failed: " .. table.concat(args, " ") .. "\n" .. (res.stderr or "") .. (res.stdout or ""))
+      return vim.trim(res.stdout or "")
+    end
+
+    local function commit_and_push(rel, content, msg)
+      local full = work .. "/" .. rel
+      vim.fn.mkdir(vim.fn.fnamemodify(full, ":h"), "p", 0x1ed)
+      vim.fn.writefile(vim.split(content, "\n", { plain = true }), full)
+      git_run(work, { "add", rel })
+      git_run(work, { "commit", "-m", msg })
+      git_run(work, { "push", "-q", "origin", "master" })
+      return git_run(work, { "rev-parse", "HEAD" })
+    end
+
+    local function sync_wait(force)
+      local result
+      assert(mod.sync_upstream({
+        force = force,
+        cb = function(res) result = res end,
+      }) ~= nil or result ~= nil)
+      assert(vim.wait(10000, function() return result ~= nil end), "sync_upstream timed out")
+      return result
+    end
+
+    local function read_fb()
+      if vim.fn.filereadable(fb_file) ~= 1 then return "" end
+      return table.concat(vim.fn.readfile(fb_file), "\n")
+    end
+
+    -- Classification unit checks (test files ignored).
+    local cls = mod._classify_changed_files({
+      "src/editor/editor_mcp.go",
+      "src/editor/editor_mcp_help_test.go",
+      "src/platform/windowing/navigation.go",
+      "src/physics/world.go",
+    })
+    assert(#cls.mcp == 1 and cls.mcp[1] == "src/editor/editor_mcp.go")
+    assert(#cls.plugin == 1 and cls.plugin[1] == "src/platform/windowing/navigation.go")
+
+    git_run(base, { "init", "--bare", "-b", "master", bare })
+    git_run(base, { "clone", "-q", bare, work })
+    git_run(work, { "config", "user.name", "Test User" })
+    git_run(work, { "config", "user.email", "test@example.com" })
+    commit_and_push("src/editor/editor_mcp.go", "package editor\n// v1\n", "init mcp")
+    git_run(base, { "clone", "-q", bare, local_repo })
+    git_run(local_repo, { "config", "user.name", "Test User" })
+    git_run(local_repo, { "config", "user.email", "test@example.com" })
+
+    -- 1. Up-to-date check.
+    local r1 = sync_wait(true)
+    assert(r1.status == "up_to_date", tostring(r1.status))
+    assert(read_fb() == "", "no insight expected when up-to-date")
+
+    -- 2. Throttled within 24h on non-forced check.
+    local r2 = sync_wait(false)
+    assert(r2.status == "throttled", tostring(r2.status))
+
+    -- 3. Unrelated commit auto-pulls even with untracked binary present; no FEEDBACK entry.
+    vim.fn.writefile({ "binary" }, local_repo .. "/kaijuengine.com")
+    local h_unrel = commit_and_push("src/physics/foo.go", "package physics\n", "unrelated physics")
+    local r3 = sync_wait(true)
+    assert(r3.status == "pulled" and r3.relevant == false, vim.inspect(r3))
+    assert(git_run(local_repo, { "rev-parse", "HEAD" }) == h_unrel)
+    assert(read_fb() == "", "no insight expected for unrelated commit")
+
+    -- 4. MCP commit auto-pulls and creates open P2 insight.
+    local h_mcp = commit_and_push("src/editor/editor_mcp.go", "package editor\n// v2 mcp\n", "feat: new mcp tool")
+    local r4 = sync_wait(true)
+    assert(r4.status == "pulled" and r4.relevant == true, vim.inspect(r4))
+    assert(git_run(local_repo, { "rev-parse", "HEAD" }) == h_mcp)
+    local fb4 = read_fb()
+    assert(fb4:find("Kaiju 上游接口/MCP 更新待适配", 1, true), fb4)
+    assert(fb4:find("[P2]", 1, true), fb4)
+
+    -- 5. Plugin API commit updates the SAME open insight in place and upgrades to P1.
+    local h_plug = commit_and_push("src/editor/editor_workspace/editor_workspace.go", "package editor_workspace\n", "feat: workspace api")
+    local r5 = sync_wait(true)
+    assert(r5.status == "pulled" and r5.relevant == true, vim.inspect(r5))
+    assert(git_run(local_repo, { "rev-parse", "HEAD" }) == h_plug)
+    local fb5 = read_fb()
+    local _, count5 = fb5:gsub("Kaiju 上游接口/MCP 更新待适配", "")
+    assert(count5 == 1, "expected single updated open insight, got " .. count5 .. "\n" .. fb5)
+    assert(fb5:find("[P1]", 1, true), fb5)
+    assert(fb5:find(h_unrel:sub(1, 7) .. ".." .. h_plug:sub(1, 7), 1, true), fb5)
+
+    -- 6. Dirty tracked file prevents auto-pull (fetched_dirty) yet still records upstream diff.
+    vim.fn.writefile({ "package editor", "// local dirty" }, local_repo .. "/src/editor/editor_mcp.go")
+    local h_dirty = commit_and_push("src/editor/editor_mcp.go", "package editor\n// v3 mcp\n", "feat: mcp v3")
+    local r6 = sync_wait(true)
+    assert(r6.status == "fetched_dirty" and r6.relevant == true, vim.inspect(r6))
+    assert(git_run(local_repo, { "rev-parse", "HEAD" }) == h_plug, "HEAD must stay at h_plug when tracked file is dirty")
+    local fb6 = read_fb()
+    assert(fb6:find(h_unrel:sub(1, 7) .. ".." .. h_dirty:sub(1, 7), 1, true), fb6)
+
+    vim.notify = orig_notify
+    vim.g.inkstone_kaiju_source_dir = orig_src
+    vim.g.inkstone_feedback_path = orig_fb
+    vim.g.inkstone_kaiju_auto_sync = orig_auto
+    pcall(vim.fn.delete, sync_state)
+    vim.fn.delete(base, "rf")
   end
 
   vim.fn.delete(root, "rf")

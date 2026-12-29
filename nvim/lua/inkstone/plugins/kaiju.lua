@@ -2,10 +2,16 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest" }
+local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "sync" }
 local PROBE_TIMEOUT_MS = 4000
 local ACTION_TIMEOUT_MS = 15000
 local REFRESH_INTERVAL_MS = 15000
+local SYNC_INTERVAL_SEC = 86400
+local SYNC_ERROR_BACKOFF_SEC = 3600
+local SYNC_STARTUP_DELAY_MS = 5000
+local SYNC_GIT_TIMEOUT_MS = 30000
+local SYNC_LOCAL_TIMEOUT_MS = 5000
+local SYNC_INSIGHT_PREFIX = "Kaiju 上游"
 
 local actions = {
   build = "editor.build",
@@ -177,6 +183,8 @@ function M._exec_quit(kind, bang)
   return true
 end
 
+local schedule_embedded_sync
+
 function M.enable_embedded()
   vim.g.inkstone_kaiju_embedded = true
   vim.keymap.set("c", "<CR>", function()
@@ -194,6 +202,7 @@ function M.enable_embedded()
   for _, lhs in ipairs({ "<C-w>q", "<C-w><C-q>", "<C-w>c", "<C-w><C-c>" }) do
     vim.keymap.set("n", lhs, function() M._exec_quit("q", false) end, { silent = true, desc = "Kaiju: close window or buffer (keep last window)" })
   end
+  schedule_embedded_sync(SYNC_STARTUP_DELAY_MS)
 end
 
 function M.prepare_host_shutdown(root)
@@ -307,10 +316,406 @@ end
 
 -- Only refreshers touch the filesystem or spawn the editor. Rendering reads
 -- the last verified connection for the current working directory.
-local state, active_root, timer, probe_proc, result_win
+local state, active_root, timer, probe_proc, result_win, sync_timer
+local sync_in_flight = false
 local generation = 0
 local teardown_gen = 0
 local active_procs = {}
+
+local function stop_sync_timer()
+  if sync_timer and not sync_timer:is_closing() then
+    pcall(function()
+      sync_timer:stop()
+      sync_timer:close()
+    end)
+  end
+  sync_timer = nil
+end
+
+local function sync_state_path()
+  return platform.join(vim.fn.stdpath("state"), "inkstone_kaiju_sync.json")
+end
+
+local function load_sync_state()
+  local path = sync_state_path()
+  if vim.fn.filereadable(path) ~= 1 then return {} end
+  local ok, lines = pcall(vim.fn.readfile, path)
+  if not ok or type(lines) ~= "table" then return {} end
+  local dok, data = pcall(vim.json.decode, table.concat(lines, "\n"))
+  return (dok and type(data) == "table") and data or {}
+end
+
+local function save_sync_state(st)
+  local path = sync_state_path()
+  local dir = vim.fn.fnamemodify(path, ":h")
+  if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
+    vim.fn.mkdir(dir, "p", 0x1ed)
+  end
+  local ok, encoded = pcall(vim.json.encode, st or {})
+  if not ok or type(encoded) ~= "string" then return false end
+  return pcall(function()
+    require("inkstone.core.file").replace(path, encoded .. "\n")
+  end)
+end
+
+local function is_kaiju_repo(dir)
+  if type(dir) ~= "string" or dir == "" or vim.fn.isdirectory(dir) ~= 1 then
+    return false
+  end
+  local has_git = vim.fn.isdirectory(platform.join(dir, ".git")) == 1
+    or vim.fn.filereadable(platform.join(dir, ".git")) == 1
+  if not has_git then return false end
+  return vim.fn.filereadable(platform.join(dir, "src/editor/editor_mcp.go")) == 1
+    or vim.fn.isdirectory(platform.join(dir, "src/editor/editor_plugin")) == 1
+end
+
+local function normalize_repo(dir)
+  return platform.normalize(vim.uv.fs_realpath(dir) or dir)
+end
+
+local function find_kaiju_repo()
+  local override = vim.g.inkstone_kaiju_source_dir
+  if type(override) == "string" and vim.trim(override) ~= "" then
+    local d = vim.trim(override)
+    return is_kaiju_repo(d) and normalize_repo(d) or nil
+  end
+  local env_dir = vim.trim(vim.env.KAIJU_SOURCE_DIR or "")
+  if env_dir ~= "" and is_kaiju_repo(env_dir) then
+    return normalize_repo(env_dir)
+  end
+  local exe = vim.trim(vim.env.KAIJU_EDITOR or "")
+  if exe ~= "" then
+    local cur = vim.fs.dirname(vim.uv.fs_realpath(exe) or exe)
+    for _ = 1, 4 do
+      if is_kaiju_repo(cur) then
+        return normalize_repo(cur)
+      end
+      local parent = vim.fs.dirname(cur)
+      if not parent or parent == cur then break end
+      cur = parent
+    end
+  end
+  local home = vim.uv.os_homedir() or ""
+  if home ~= "" then
+    local fallback = platform.join(home, "dev/kaiju")
+    if is_kaiju_repo(fallback) then
+      return normalize_repo(fallback)
+    end
+  end
+  return nil
+end
+
+local function classify_changed_files(files)
+  local mcp, plugin = {}, {}
+  local mcp_seen, plugin_seen = {}, {}
+  for _, raw in ipairs(files or {}) do
+    local p = tostring(raw or ""):gsub("\\", "/")
+    if p ~= "" and not p:match("_test%.go$") then
+      local is_mcp = p:match("^src/editor/editor_mcp")
+        or p:match("^src/editor/.*_mcp[^/]*%.go$")
+        or p:match("^src/editor/editor_action")
+        or p:match("^src/editor/editor_actions")
+        or p:match("^src/editor/automation/")
+      local is_plugin = p:match("^src/editor/editor_plugin")
+        or p:match("^src/editor/editor_update_plugins%.go$")
+        or p:match("^src/editor/editor_workspace/")
+        or p:match("^src/editor/editor_workspace_registry/")
+        or p:match("^src/editor/editor_workspace_state")
+        or p:match("^src/editor/editor_game_interface%.go$")
+        or p:match("^src/editor/editor%.go$")
+        or p:match("^src/platform/windowing/")
+        or p:match("^src/platform/hid/")
+        or p:match("^src/engine/host%.go$")
+        or p:match("^src/engine/ui/")
+        or p:match("^src/rendering/textures/")
+      if is_mcp and not mcp_seen[p] then
+        mcp_seen[p] = true
+        mcp[#mcp + 1] = p
+      end
+      if is_plugin and not plugin_seen[p] then
+        plugin_seen[p] = true
+        plugin[#plugin + 1] = p
+      end
+    end
+  end
+  return { mcp = mcp, plugin = plugin }
+end
+
+M._classify_changed_files = classify_changed_files
+
+local function run_git(repo, git_args, timeout_ms, cb)
+  local run_gen = teardown_gen
+  local cmd = vim.list_extend({ "git" }, git_args)
+  local rec = { obj = nil, done = false }
+  local function finish(ok, stdout, err)
+    if rec.done then return end
+    rec.done = true
+    if rec.obj then active_procs[rec.obj] = nil end
+    if run_gen ~= teardown_gen then return end
+    cb(ok, stdout or "", err)
+  end
+  local ok, obj = pcall(vim.system, platform.resolve_cmd(cmd), {
+    cwd = repo,
+    text = true,
+    timeout = timeout_ms or SYNC_LOCAL_TIMEOUT_MS,
+  }, vim.schedule_wrap(function(res)
+    res = res or {}
+    if res.code == 0 then
+      finish(true, res.stdout or "", nil)
+      return
+    end
+    if res.code == 124 or (res.signal and res.signal ~= 0) then
+      finish(false, res.stdout or "", "git command timed out")
+      return
+    end
+    local detail = first_nonempty_line(res.stderr, 160) or first_nonempty_line(res.stdout, 160) or ("exit " .. tostring(res.code))
+    finish(false, res.stdout or "", detail)
+  end))
+  if not ok then
+    finish(false, "", "Cannot start git")
+    return
+  end
+  if obj and not rec.done then
+    rec.obj = obj
+    active_procs[obj] = rec
+  end
+end
+
+local function split_nonempty_lines(text)
+  local out = {}
+  for line in tostring(text or ""):gmatch("[^\r\n]+") do
+    local t = vim.trim(line)
+    if t ~= "" then out[#out + 1] = t end
+  end
+  return out
+end
+
+local function join_sample(list, max_n)
+  local out = {}
+  for i = 1, math.min(#list, max_n) do
+    out[#out + 1] = list[i]
+  end
+  if #list > max_n then
+    out[#out + 1] = string.format("...(+%d)", #list - max_n)
+  end
+  return table.concat(out, ", ")
+end
+
+local function sync_mode_label(mode)
+  if mode == "pulled" then return "已自动 git pull --ff-only" end
+  if mode == "fetched_dirty" then return "工作区有已追踪改动，仅 fetch" end
+  if mode == "fetched_diverged" then return "本地分支领先上游，仅 fetch" end
+  return "ff-only pull 受阻，仅 fetch"
+end
+
+function M.sync_upstream(opts)
+  opts = opts or {}
+  local force = opts.force == true
+  local user_cb = type(opts.cb) == "function" and opts.cb or function() end
+  if sync_in_flight then
+    if force then vim.notify("[Kaiju] 正在同步上游源码，请稍候", vim.log.levels.INFO) end
+    return false
+  end
+  local repo = find_kaiju_repo()
+  if not repo then
+    if force then
+      vim.notify("[Kaiju] 未找到本地 Kaiju 源码仓库（可设置 KAIJU_SOURCE_DIR）", vim.log.levels.WARN)
+    end
+    user_cb({ status = "no_repo" })
+    return false
+  end
+  local st = load_sync_state()
+  local now = os.time()
+  if not force then
+    if tonumber(st.last_check_ts) and (now - tonumber(st.last_check_ts)) < SYNC_INTERVAL_SEC then
+      user_cb({ status = "throttled" })
+      return false
+    end
+    if st.last_status == "fetch_error" and tonumber(st.last_attempt_ts) and (now - tonumber(st.last_attempt_ts)) < SYNC_ERROR_BACKOFF_SEC then
+      user_cb({ status = "backoff" })
+      return false
+    end
+  end
+  sync_in_flight = true
+  local run_gen = teardown_gen
+  local function done(res)
+    if run_gen == teardown_gen then sync_in_flight = false end
+    user_cb(res)
+  end
+  run_git(repo, { "rev-parse", "HEAD" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_head, head_out, head_err)
+    if not ok_head then
+      st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
+      save_sync_state(st)
+      if force then vim.notify("[Kaiju] 读取 HEAD 失败: " .. tostring(head_err), vim.log.levels.WARN) end
+      return done({ status = "fetch_error", error = head_err })
+    end
+    local old_head = vim.trim(head_out)
+    local function proceed_with_upstream(upstream)
+      run_git(repo, { "fetch", "--quiet" }, SYNC_GIT_TIMEOUT_MS, function(ok_fetch, _, fetch_err)
+        if not ok_fetch then
+          st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
+          save_sync_state(st)
+          if force then vim.notify("[Kaiju] 拉取上游失败: " .. tostring(fetch_err), vim.log.levels.WARN) end
+          return done({ status = "fetch_error", error = fetch_err })
+        end
+        run_git(repo, { "rev-parse", upstream }, SYNC_LOCAL_TIMEOUT_MS, function(ok_tgt, tgt_out, tgt_err)
+          if not ok_tgt then
+            st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
+            save_sync_state(st)
+            if force then vim.notify("[Kaiju] 解析上游分支失败: " .. tostring(tgt_err), vim.log.levels.WARN) end
+            return done({ status = "fetch_error", error = tgt_err })
+          end
+          local target_head = vim.trim(tgt_out)
+          run_git(repo, { "rev-list", "--left-right", "--count", "HEAD..." .. upstream }, SYNC_LOCAL_TIMEOUT_MS, function(ok_cnt, cnt_out, cnt_err)
+            if not ok_cnt then
+              st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
+              save_sync_state(st)
+              if force then vim.notify("[Kaiju] 比对提交数失败: " .. tostring(cnt_err), vim.log.levels.WARN) end
+              return done({ status = "fetch_error", error = cnt_err })
+            end
+            local a_str, b_str = vim.trim(cnt_out):match("^(%d+)%s+(%d+)$")
+            local ahead, behind = tonumber(a_str) or 0, tonumber(b_str) or 0
+            if behind == 0 then
+              st.last_check_ts = now
+              st.last_attempt_ts = now
+              st.repo = repo
+              st.last_seen_head = old_head
+              st.last_status = "up_to_date"
+              save_sync_state(st)
+              if force then
+                vim.notify("[Kaiju] 源码已是最新 (" .. old_head:sub(1, 7) .. ")", vim.log.levels.INFO)
+              end
+              return done({ status = "up_to_date", head = old_head })
+            end
+            local function after_sync(sync_mode, new_head, pull_err)
+              local ok_t, telemetry = pcall(require, "inkstone.plugins.telemetry")
+              local has_open = ok_t and type(telemetry.has_open_insight) == "function"
+                and telemetry.has_open_insight("kaiju", SYNC_INSIGHT_PREFIX)
+              local diff_base = (has_open and type(st.pending_base_head) == "string" and st.pending_base_head ~= "")
+                and st.pending_base_head or old_head
+              run_git(repo, { "diff", "--name-only", diff_base .. ".." .. target_head }, SYNC_LOCAL_TIMEOUT_MS, function(_, diff_out)
+                run_git(repo, { "log", "--oneline", "-n", "12", diff_base .. ".." .. target_head }, SYNC_LOCAL_TIMEOUT_MS, function(_, log_out)
+                  local files = split_nonempty_lines(diff_out)
+                  local commits = split_nonempty_lines(log_out)
+                  local classified = classify_changed_files(files)
+                  local has_relevant = (#classified.mcp > 0 or #classified.plugin > 0)
+                  st.last_check_ts = now
+                  st.last_attempt_ts = now
+                  st.repo = repo
+                  st.last_seen_head = new_head
+                  st.last_status = sync_mode
+                  if has_relevant then
+                    st.pending_base_head = diff_base
+                    st.last_reported_ref = target_head
+                    local ev_parts = {
+                      sync_mode_label(sync_mode) .. string.format("（+%d commits，%s..%s）", behind, diff_base:sub(1, 7), target_head:sub(1, 7)),
+                    }
+                    if pull_err and pull_err ~= "" then
+                      ev_parts[#ev_parts + 1] = "pull 错误: " .. pull_err
+                    end
+                    if #classified.mcp > 0 then
+                      ev_parts[#ev_parts + 1] = "MCP/Actions: " .. join_sample(classified.mcp, 6)
+                    end
+                    if #classified.plugin > 0 then
+                      ev_parts[#ev_parts + 1] = "Plugin/API: " .. join_sample(classified.plugin, 6)
+                    end
+                    if #commits > 0 then
+                      ev_parts[#ev_parts + 1] = "Commits: " .. join_sample(commits, 5)
+                    end
+                    local detail = (sync_mode == "pulled")
+                      and "本地 Kaiju 源码已快进更新，上游改动涉及 MCP 或 Go 插件/输入接口，请复核 Inkstone 适配。"
+                      or "本地 Kaiju 仓库未自动拉取，请先清理/合并本地改动后核对上游 MCP 与 Go 插件/输入接口差异。"
+                    if ok_t and type(telemetry.upsert_insight) == "function" then
+                      telemetry.upsert_insight({
+                        kind = "improvement",
+                        priority = (#classified.plugin > 0) and "P1" or "P2",
+                        module = "kaiju",
+                        title = string.format("Kaiju 上游接口/MCP 更新待适配 (%s..%s)", diff_base:sub(1, 7), target_head:sub(1, 7)),
+                        evidence = table.concat(ev_parts, "；"),
+                        detail = detail,
+                        suggestion = "使用 kaiju-upstream-sync 技能核对变更并适配 nvim/kaiju/ 与 nvim/lua/inkstone/plugins/kaiju.lua，跑完 Go/Lua 回归后执行 ./nvim/install.sh --kaiju 并在 Kaiju 编辑器中重编译。",
+                      }, { replace_open_prefix = SYNC_INSIGHT_PREFIX })
+                    end
+                    vim.notify(
+                      string.format("[Kaiju] %s (+%d commits，涉及 MCP/插件接口，已写入 FEEDBACK.md)", sync_mode_label(sync_mode), behind),
+                      vim.log.levels.INFO
+                    )
+                  else
+                    if not has_open then
+                      st.pending_base_head = nil
+                      st.last_reported_ref = nil
+                    end
+                    if sync_mode == "pulled" then
+                      vim.notify(
+                        string.format("[Kaiju] 源码已更新至 %s (+%d commits，无 MCP/插件接口变更)", new_head:sub(1, 7), behind),
+                        vim.log.levels.INFO
+                      )
+                    else
+                      vim.notify(
+                        string.format("[Kaiju] 上游有 %d 个新提交（%s，无 MCP/插件接口变更）", behind, sync_mode_label(sync_mode)),
+                        vim.log.levels.INFO
+                      )
+                    end
+                  end
+                  save_sync_state(st)
+                  done({
+                    status = sync_mode,
+                    old_head = old_head,
+                    target_head = target_head,
+                    behind = behind,
+                    ahead = ahead,
+                    relevant = has_relevant,
+                    mcp = classified.mcp,
+                    plugin = classified.plugin,
+                  })
+                end)
+              end)
+            end
+            run_git(repo, { "status", "--porcelain", "--untracked-files=no" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_st, st_out)
+              local tracked_dirty = (not ok_st) or (vim.trim(st_out) ~= "")
+              if tracked_dirty then
+                return after_sync("fetched_dirty", old_head)
+              end
+              if ahead > 0 then
+                return after_sync("fetched_diverged", old_head)
+              end
+              run_git(repo, { "pull", "--ff-only", "--quiet" }, SYNC_GIT_TIMEOUT_MS, function(ok_pull, _, pull_err)
+                if ok_pull then
+                  return after_sync("pulled", target_head)
+                end
+                return after_sync("fetched_blocked", old_head, pull_err)
+              end)
+            end)
+          end)
+        end)
+      end)
+    end
+    run_git(repo, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_up, up_out)
+      if ok_up and vim.trim(up_out) ~= "" then
+        return proceed_with_upstream(vim.trim(up_out))
+      end
+      run_git(repo, { "rev-parse", "--verify", "origin/master" }, SYNC_LOCAL_TIMEOUT_MS, function()
+        proceed_with_upstream("origin/master")
+      end)
+    end)
+  end)
+  return true
+end
+
+schedule_embedded_sync = function(delay_ms)
+  if not M.is_embedded() or vim.g.inkstone_kaiju_auto_sync == false then
+    return
+  end
+  stop_sync_timer()
+  local scheduled
+  scheduled = vim.defer_fn(function()
+    if sync_timer == scheduled then
+      sync_timer = nil
+      M.sync_upstream({ force = false })
+    end
+  end, delay_ms)
+  sync_timer = scheduled
+end
 
 local function set_state(next_state)
   if state == next_state then return end
@@ -446,6 +851,8 @@ function M.teardown()
   generation = generation + 1
   teardown_gen = teardown_gen + 1
   stop_timer()
+  stop_sync_timer()
+  sync_in_flight = false
   close_result_win()
   active_root = nil
   state = nil
@@ -617,6 +1024,9 @@ dispatch = function(sub)
   if not vim.tbl_contains(commands, sub) then
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
   end
+  if sub == "sync" then
+    return M.sync_upstream({ force = true })
+  end
   local cfg, reason = config(vim.fn.getcwd())
   monitor(cfg, reason)
   if not cfg then
@@ -674,7 +1084,12 @@ function M.setup()
   local group = vim.api.nvim_create_augroup("InkstoneKaiju", { clear = true })
   vim.api.nvim_create_autocmd({ "DirChanged", "FocusGained", "TabEnter" }, {
     group = group,
-    callback = M.refresh,
+    callback = function(ev)
+      M.refresh()
+      if ev and ev.event == "FocusGained" and M.is_embedded() and vim.g.inkstone_kaiju_auto_sync ~= false then
+        M.sync_upstream({ force = false })
+      end
+    end,
   })
   vim.api.nvim_create_autocmd("WinEnter", {
     group = group,

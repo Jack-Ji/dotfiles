@@ -18,6 +18,7 @@ import (
 	"kaijuengine.com/engine/systems/events"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/platform/windowing"
 	"kaijuengine.com/rendering"
 	"kaijuengine.com/rendering/textures"
 )
@@ -46,6 +47,7 @@ type Workspace struct {
 	cols, rows, top int
 	changed, exited *atomic.Bool
 	active          bool
+	mouse           mouseTrack
 	onCloseID       events.Id
 	projectRoot     string
 	defaultFile     string
@@ -215,6 +217,7 @@ func (w *Workspace) Open() {
 
 func (w *Workspace) Close() {
 	w.active = false
+	w.resetMouse()
 	w.closeIME()
 	if w.view != nil {
 		w.view.Base().Entity().Deactivate()
@@ -389,30 +392,145 @@ func (w *Workspace) input() {
 		}
 		w.shiftTap = hid.KeyBoardKeyInvalid
 	}
-	cw, ch := w.width, w.height
-	m := &win.Mouse
-	x, y := int(m.SX), int(m.SY)-w.top
-	if x < 0 || y < 0 || x >= w.cols*cw || y >= w.rows*ch {
-		return
-	}
-	send := func(b, a string) {
-		if err := w.client.InputMouse(b, a, "", 0, y/ch, x/cw); err != nil {
+	w.handleMouse(&win.Mouse, kb, &win.Navigation, func(b, a, mod string, row, col int) {
+		if err := w.client.InputMouse(b, a, mod, 0, row, col); err != nil {
 			slog.Warn("Neovim mouse", "error", err)
 		}
+	})
+}
+
+type mouseTrack struct {
+	down    [3]bool
+	row     [3]int
+	col     [3]int
+	scrollX float32
+	scrollY float32
+}
+
+var mouseButtons = [3]struct {
+	id   int
+	name string
+}{
+	{hid.MouseButtonLeft, "left"},
+	{hid.MouseButtonMiddle, "middle"},
+	{hid.MouseButtonRight, "right"},
+}
+
+func mouseModifiers(kb *hid.Keyboard) string {
+	if kb == nil {
+		return ""
 	}
-	if m.Pressed(hid.MouseButtonLeft) {
-		send("left", "press")
-	} else if m.Held(hid.MouseButtonLeft) && m.Moved() {
-		send("left", "drag")
+	mod := ""
+	if kb.HasShift() {
+		mod += "S"
 	}
-	if m.Released(hid.MouseButtonLeft) {
-		send("left", "release")
+	if kb.HasCtrl() {
+		mod += "C"
 	}
-	if m.ScrollY > 0 {
-		send("wheel", "up")
-	} else if m.ScrollY < 0 {
-		send("wheel", "down")
+	if kb.HasAlt() {
+		mod += "A"
 	}
+	if kb.HasMeta() {
+		mod += "D"
+	}
+	return mod
+}
+
+func clampCell(x, y, cw, ch, cols, rows int) (row, col int, inside bool) {
+	inside = x >= 0 && y >= 0 && x < cols*cw && y < rows*ch
+	col = min(max(x/cw, 0), cols-1)
+	row = min(max(y/ch, 0), rows-1)
+	return row, col, inside
+}
+
+func (w *Workspace) handleMouse(m *hid.Mouse, kb *hid.Keyboard, nav *windowing.Navigation, send func(button, action, mod string, row, col int)) {
+	cw, ch := w.width, w.height
+	if cw <= 0 || ch <= 0 || w.cols <= 0 || w.rows <= 0 {
+		return
+	}
+	x, y := int(m.SX), int(m.SY)-w.top
+	row, col, inside := clampCell(x, y, cw, ch, w.cols, w.rows)
+	mod := mouseModifiers(kb)
+
+	for i, b := range mouseButtons {
+		if inside && m.Pressed(b.id) {
+			send(b.name, "press", mod, row, col)
+			w.mouse.down[i] = true
+			w.mouse.row[i] = row
+			w.mouse.col[i] = col
+		} else if w.mouse.down[i] && m.Held(b.id) && (row != w.mouse.row[i] || col != w.mouse.col[i]) {
+			send(b.name, "drag", mod, row, col)
+			w.mouse.row[i] = row
+			w.mouse.col[i] = col
+		}
+		if w.mouse.down[i] && (m.Released(b.id) || (!m.Pressed(b.id) && !m.Held(b.id))) {
+			send(b.name, "release", mod, row, col)
+			w.mouse.down[i] = false
+		}
+	}
+
+	srow, scol := row, col
+	var dx, dy float32
+	if inside {
+		dx += m.ScrollX
+		dy += m.ScrollY
+	}
+	if nav != nil {
+		if g, ok := nav.Take(w, inside); ok {
+			if !inside {
+				srow, scol, _ = clampCell(int(g.Anchor[0]), int(g.Anchor[1])-w.top, cw, ch, w.cols, w.rows)
+			}
+			dy += float32(g.Pan[1]) / 40.0
+			dx += -float32(g.Pan[0]) / 40.0
+		}
+	}
+	if dy != 0 {
+		if (dy > 0 && w.mouse.scrollY < 0) || (dy < 0 && w.mouse.scrollY > 0) {
+			w.mouse.scrollY = 0
+		}
+		w.mouse.scrollY += dy
+	}
+	if dx != 0 {
+		if (dx > 0 && w.mouse.scrollX < 0) || (dx < 0 && w.mouse.scrollX > 0) {
+			w.mouse.scrollX = 0
+		}
+		w.mouse.scrollX += dx
+	}
+	for steps := 0; steps < 8; steps++ {
+		if w.mouse.scrollY >= 1 {
+			send("wheel", "up", mod, srow, scol)
+			w.mouse.scrollY -= 1
+		} else if w.mouse.scrollY <= -1 {
+			send("wheel", "down", mod, srow, scol)
+			w.mouse.scrollY += 1
+		} else {
+			break
+		}
+	}
+	for steps := 0; steps < 8; steps++ {
+		if w.mouse.scrollX >= 1 {
+			send("wheel", "right", mod, srow, scol)
+			w.mouse.scrollX -= 1
+		} else if w.mouse.scrollX <= -1 {
+			send("wheel", "left", mod, srow, scol)
+			w.mouse.scrollX += 1
+		} else {
+			break
+		}
+	}
+}
+
+func (w *Workspace) resetMouse() {
+	if w.client != nil && (w.exited == nil || !w.exited.Load()) {
+		for i, b := range mouseButtons {
+			if w.mouse.down[i] {
+				if err := w.client.InputMouse(b.name, "release", "", 0, w.mouse.row[i], w.mouse.col[i]); err != nil {
+					slog.Warn("Neovim mouse release", "error", err)
+				}
+			}
+		}
+	}
+	w.mouse = mouseTrack{}
 }
 
 func (w *Workspace) press(p hid.KeyPress, r rune) {

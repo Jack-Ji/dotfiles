@@ -769,6 +769,7 @@ local cmd_hints = {
       { "build", "构建调试版本" },
       { "play", "构建并运行工程入口" },
       { "playtest", "运行默认 Playtest" },
+      { "sync", "同步 Kaiju 源码并检查接口" },
     },
   },
   Session = {

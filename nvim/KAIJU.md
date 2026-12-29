@@ -93,6 +93,7 @@
 | `:Kaiju build` | 触发编辑器构建（先确认保存，返回任务 ID） |
 | `:Kaiju play` | 构建并运行 |
 | `:Kaiju playtest` | 以 `default` profile 运行 Playtest |
+| `:Kaiju sync` | 手动拉取本地 Kaiju 源码并检查 MCP / 插件接口变更 |
 
 ### 状态栏显示
 
@@ -109,6 +110,9 @@
 
 - **嵌入工作区模式**：插件通过内嵌 RPC 通道传入 MCP 端口与令牌（切回标签页且禁用 MCP 时自动清空），令牌不写入 Git 也不暴露给 LSP 等子进程环境变量。
 - **末窗保护与会话保活**：嵌入模式下最后一个编辑窗执行 `:q`/`:wq`/`:x`/`:qa`/`:wqa`、`ZZ`/`ZQ`、`<C-w>q/c` 仅关闭缓冲区并保留窗口；Kaiju 退出或重编译重启时自动保存与恢复工程会话及对话状态。
+- **上游同步与接口追踪**：嵌入模式下每日（24h 节流）自动检查本地 Kaiju 源码（`KAIJU_SOURCE_DIR` 或 `~/dev/kaiju`）。
+  - 仅在已追踪文件干净且不领先上游时执行 `git pull --ff-only`；未追踪产物（如 `kaijuengine.com`）不阻塞拉取。
+  - 若新增提交涉及 MCP/Actions 或 Go 插件/工作区/输入接口，自动在 `FEEDBACK.md` 原位更新待适配条目；可用 `.agents/skills/kaiju-upstream-sync/SKILL.md` 技能执行适配与验证。
 - **独立运行模式**：设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 `39393`）。
 - 启用编辑器 MCP 后，匹配工程的新建、恢复、加载与派生 ACP 会话会自动获得 Kaiju MCP 服务配置；请仅使用可信的 Neovim 配置与 ACP 后端。
 - 构建读取磁盘源码，执行前请先保存 Go 文件；若编辑器有待保存内容，按确认弹窗操作。组件 schema 变更需通过成功的桌面 debug 构建刷新。

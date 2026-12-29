@@ -57,6 +57,7 @@ func (w *Workspace) closeIME() {
 }
 
 func (w *Workspace) Blur() {
+	w.resetMouse()
 	w.imeFocus(false)
 	w.CommonWorkspace.Blur()
 }

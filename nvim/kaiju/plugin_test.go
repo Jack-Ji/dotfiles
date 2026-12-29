@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"kaijuengine.com/editor/editor_workspace_registry"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/platform/windowing"
 )
 
 func TestEmbed(t *testing.T) {
@@ -248,5 +251,195 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
 	b, err := os.ReadFile(marker)
 	if err != nil || !strings.Contains(string(b), "ok") {
 		t.Fatalf("expected VimLeavePre marker written, got %q err=%v", b, err)
+	}
+}
+
+func TestMouseButtonsAndScroll(t *testing.T) {
+	type ev struct {
+		button, action, mod string
+		row, col            int
+	}
+	var events []ev
+	send := func(button, action, mod string, row, col int) {
+		events = append(events, ev{button, action, mod, row, col})
+	}
+	w := &Workspace{
+		metrics: metrics{width: 8, height: 16},
+		cols:    20,
+		rows:    10,
+		top:     24,
+	}
+	kb := hid.NewKeyboard()
+	m := hid.NewMouse()
+	win := &windowing.Window{}
+	win.Mouse = m
+	win.Keyboard = kb
+	win.Navigation.Mode = func() windowing.ScrollMode { return windowing.PreferTouchpad }
+
+	// Left-click with same-cell 2px jitter must NOT emit drag.
+	m.SetPosition(16, 40, 160, 200) // x=16 (col 2), y=16 (row 1)
+	m.SetDown(hid.MouseButtonLeft)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetPosition(18, 42, 160, 200) // still col 2, row 1
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetUp(hid.MouseButtonLeft)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	wantClick := []ev{
+		{"left", "press", "", 1, 2},
+		{"left", "release", "", 1, 2},
+	}
+	if len(events) != len(wantClick) || events[0] != wantClick[0] || events[1] != wantClick[1] {
+		t.Fatalf("same-cell click events = %+v, want %+v", events, wantClick)
+	}
+
+	// Cross-cell drag emits drag only on cell change; releasing outside grid still emits clamped release.
+	events = nil
+	m.SetPosition(16, 40, 160, 200) // row 1, col 2
+	m.SetDown(hid.MouseButtonLeft)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetPosition(24, 56, 160, 200) // row 2, col 3
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetPosition(25, 57, 160, 200) // still row 2, col 3 (no extra drag)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetPosition(25, 0, 160, 200) // y = -24 (outside top)
+	m.SetUp(hid.MouseButtonLeft)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	wantDrag := []ev{
+		{"left", "press", "", 1, 2},
+		{"left", "drag", "", 2, 3},
+		{"left", "release", "", 0, 3},
+	}
+	if len(events) != len(wantDrag) {
+		t.Fatalf("drag events = %+v, want %+v", events, wantDrag)
+	}
+	for i := range wantDrag {
+		if events[i] != wantDrag[i] {
+			t.Fatalf("drag event[%d] = %+v, want %+v", i, events[i], wantDrag[i])
+		}
+	}
+
+	// Right-click and middle-click with Ctrl+Shift modifiers.
+	events = nil
+	kb.SetKeyDown(hid.KeyboardKeyLeftShift)
+	kb.SetKeyDown(hid.KeyboardKeyLeftCtrl)
+	m.SetPosition(8, 24, 160, 200) // row 0, col 1
+	m.SetDown(hid.MouseButtonRight)
+	m.SetUp(hid.MouseButtonRight)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetDown(hid.MouseButtonMiddle)
+	m.SetUp(hid.MouseButtonMiddle)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	kb.SetKeyUp(hid.KeyboardKeyLeftShift)
+	kb.SetKeyUp(hid.KeyboardKeyLeftCtrl)
+	kb.EndUpdate()
+	wantButtons := []ev{
+		{"right", "press", "SC", 0, 1},
+		{"right", "release", "SC", 0, 1},
+		{"middle", "press", "SC", 0, 1},
+		{"middle", "release", "SC", 0, 1},
+	}
+	if len(events) != len(wantButtons) {
+		t.Fatalf("button events = %+v, want %+v", events, wantButtons)
+	}
+	for i := range wantButtons {
+		if events[i] != wantButtons[i] {
+			t.Fatalf("button event[%d] = %+v, want %+v", i, events[i], wantButtons[i])
+		}
+	}
+
+	// Direct mouse wheel vertical and horizontal events.
+	events = nil
+	m.SetPosition(16, 40, 160, 200) // row 1, col 2
+	m.SetScroll(1, 1)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	m.SetScroll(-1, -2)
+	w.handleMouse(&m, &kb, nil, send)
+	m.EndUpdate()
+	wantWheel := []ev{
+		{"wheel", "up", "", 1, 2},
+		{"wheel", "right", "", 1, 2},
+		{"wheel", "down", "", 1, 2},
+		{"wheel", "down", "", 1, 2},
+		{"wheel", "left", "", 1, 2},
+	}
+	if len(events) != len(wantWheel) {
+		t.Fatalf("wheel events = %+v, want %+v", events, wantWheel)
+	}
+	for i := range wantWheel {
+		if events[i] != wantWheel[i] {
+			t.Fatalf("wheel event[%d] = %+v, want %+v", i, events[i], wantWheel[i])
+		}
+	}
+
+	// Navigation touchpad pan zeroes ScrollY/ScrollX yet still emits fractional and reversed scroll events.
+	events = nil
+	win.Mouse.SetPosition(16, 40, 160, 200) // row 1, col 2
+	win.Mouse.SetScroll(0, 0.6)
+	win.Touchpad.Push(hid.GestureEvent{
+		ID:       1,
+		Source:   hid.SourceTouchpad,
+		Phase:    hid.GestureBegin,
+		Fields:   hid.GesturePan,
+		Position: matrix.NewVec2(16, 40),
+		Pan:      matrix.NewVec2(0, 24), // +0.6 up
+	}, matrix.NewVec2(0, 0.6))
+	win.PrepareNavigation()
+	if win.Mouse.ScrollY != 0 {
+		t.Fatalf("expected PrepareNavigation to consume wheel into Navigation, got ScrollY=%v", win.Mouse.ScrollY)
+	}
+	w.handleMouse(&win.Mouse, &win.Keyboard, &win.Navigation, send)
+	win.Mouse.EndUpdate()
+	win.Touchpad.EndUpdate()
+	if len(events) != 0 {
+		t.Fatalf("expected 0 events for +0.6 fractional pan, got %+v", events)
+	}
+	win.Mouse.SetScroll(0, 0.6)
+	win.Touchpad.Push(hid.GestureEvent{
+		ID:       1,
+		Source:   hid.SourceTouchpad,
+		Phase:    hid.GestureUpdate,
+		Fields:   hid.GesturePan,
+		Position: matrix.NewVec2(16, 40),
+		Pan:      matrix.NewVec2(0, 24), // +0.6 -> 1.2 => 1 wheel/up, rem 0.2
+	}, matrix.NewVec2(0, 0.6))
+	win.PrepareNavigation()
+	w.handleMouse(&win.Mouse, &win.Keyboard, &win.Navigation, send)
+	win.Mouse.EndUpdate()
+	win.Touchpad.EndUpdate()
+	// Direction reversal resets leftover +0.2 before accumulating -1.0 => 1 wheel/down.
+	win.Mouse.SetScroll(0, -1.0)
+	win.Touchpad.Push(hid.GestureEvent{
+		ID:       1,
+		Source:   hid.SourceTouchpad,
+		Phase:    hid.GestureUpdate,
+		Fields:   hid.GesturePan,
+		Position: matrix.NewVec2(16, 40),
+		Pan:      matrix.NewVec2(0, -40), // -1.0 => 1 wheel/down
+	}, matrix.NewVec2(0, -1.0))
+	win.PrepareNavigation()
+	w.handleMouse(&win.Mouse, &win.Keyboard, &win.Navigation, send)
+	win.Mouse.EndUpdate()
+	win.Touchpad.EndUpdate()
+	wantNav := []ev{
+		{"wheel", "up", "", 1, 2},
+		{"wheel", "down", "", 1, 2},
+	}
+	if len(events) != len(wantNav) {
+		t.Fatalf("nav scroll events = %+v, want %+v", events, wantNav)
+	}
+	for i := range wantNav {
+		if events[i] != wantNav[i] {
+			t.Fatalf("nav scroll event[%d] = %+v, want %+v", i, events[i], wantNav[i])
+		}
 	}
 }
