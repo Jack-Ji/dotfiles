@@ -386,6 +386,9 @@ def main():
                 })
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 
+            elif "inkstone_silent_timeout_probe" in text:
+                pass  # Intentionally stay silent to exercise session/prompt inactivity timeout.
+
             elif "refactoring assistant" in text:
                 code = "```c\nint safe_div(int a, int b) {\n    return b == 0 ? 0 : a / b;\n}\n```"
                 send({

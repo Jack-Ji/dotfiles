@@ -1906,7 +1906,7 @@ function M.build_bundle(opts, cb)
   end
 
   if need_lsp then
-    M.gather_lsp_context(bufnr, root, { timeout_ms = 600, diag_ns = opts.diag_ns }, assemble)
+    M.gather_lsp_context(bufnr, root, { timeout_ms = opts.lsp_timeout_ms or 600, diag_ns = opts.diag_ns }, assemble)
   else
     assemble(nil)
   end

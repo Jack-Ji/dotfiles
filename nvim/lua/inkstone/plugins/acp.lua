@@ -334,6 +334,19 @@ local function update_models_from_session(res, sid)
   end
 end
 
+local function touch_req_timer(id)
+  local entry = id and pending[id] or nil
+  if not entry or not entry.timer or not entry.on_timeout or not entry.timeout_ms or entry.timeout_ms <= 0 then
+    return
+  end
+  pcall(function()
+    if not entry.timer:is_closing() then
+      entry.timer:stop()
+      entry.timer:start(entry.timeout_ms, 0, entry.on_timeout)
+    end
+  end)
+end
+
 local function handle_update(params)
   if type(params) ~= "table" then
     return
@@ -379,6 +392,9 @@ local function handle_update(params)
     return
   end
 
+  if turn.req_id and (kind == "agent_message_chunk" or kind == "agent_thought_chunk" or kind == "tool_call" or kind == "tool_call_update" or kind == "usage_update") then
+    touch_req_timer(turn.req_id)
+  end
   if turn.metrics then
     merge_usage(turn.metrics, upd)
     if ctx_used ~= nil then turn.metrics.ctx_used = ctx_used end
@@ -735,13 +751,15 @@ function M.request(method, params, cb)
   end
   next_id = next_id + 1
   local id = next_id
+  local session_id = (type(params) == "table") and (params.sessionId or params.session_id) or nil
   local timer = nil
+  local on_timeout = nil
+  local timeout_ms = cb and default_timeout_ms(method) or nil
   if cb then
-    local timeout_ms = default_timeout_ms(method)
     if timeout_ms and timeout_ms > 0 then
       timer = vim.uv.new_timer()
       if timer then
-        timer:start(timeout_ms, 0, vim.schedule_wrap(function()
+        on_timeout = vim.schedule_wrap(function()
           local entry = pending[id]
           if not entry then
             stop_req_timer(timer)
@@ -749,12 +767,23 @@ function M.request(method, params, cb)
           end
           pending[id] = nil
           stop_req_timer(entry.timer)
-          pcall(entry.cb, { code = -32001, message = "ACP request timed out: " .. tostring(method) }, nil)
+          if entry.method == "session/prompt" and entry.session_id then
+            M.notify("session/cancel", { sessionId = entry.session_id })
+          end
+          pcall(entry.cb, { code = -32001, message = "ACP request timed out: " .. tostring(entry.method) }, nil)
           notify_busy()
-        end))
+        end)
+        timer:start(timeout_ms, 0, on_timeout)
       end
     end
-    pending[id] = { cb = cb, timer = timer, method = method }
+    pending[id] = {
+      cb = cb,
+      timer = timer,
+      on_timeout = on_timeout,
+      timeout_ms = timeout_ms,
+      method = method,
+      session_id = session_id,
+    }
   end
   local ok, err = send_raw({
     jsonrpc = "2.0",
@@ -845,10 +874,10 @@ function M.capabilities()
   }
 end
 
-local function prepare_session(cwd, cb)
+local function prepare_session(cwd, cb, opts)
   M.ensure_ready(function(err)
     if err then return cb(err) end
-    if vim.v.exiting ~= vim.NIL or (_G._inkstone_plugin_options or {}).kaiju == false then
+    if (opts and opts.skip_mcp == true) or vim.v.exiting ~= vim.NIL or (_G._inkstone_plugin_options or {}).kaiju == false then
       return cb(nil, {})
     end
     local ok_mod, kaiju = pcall(require, "inkstone.plugins.kaiju")
@@ -1027,7 +1056,7 @@ function M.close_session(session_id, cb)
   end)
 end
 
-function M.new_session(cwd, cb)
+function M.new_session(cwd, cb, opts)
   cwd = cwd or vim.fn.getcwd()
   prepare_session(cwd, function(err, servers)
     if err then
@@ -1054,7 +1083,7 @@ function M.new_session(cwd, cb)
       end
       cb(nil, sid, res)
     end)
-  end)
+  end, opts)
 end
 
 function M.set_session_policy(session_id, opts)
@@ -1141,7 +1170,7 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
   active_turns[session_id] = turn
   cancelling_sessions[session_id] = nil
   notify_busy()
-  return M.request("session/prompt", {
+  local req_id = M.request("session/prompt", {
     sessionId = session_id,
     prompt = {
       { type = "text", text = text },
@@ -1183,6 +1212,8 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
     end
     notify_busy()
   end)
+  turn.req_id = req_id
+  return req_id
 end
 
 function M.prompt(session_id, text, opts)

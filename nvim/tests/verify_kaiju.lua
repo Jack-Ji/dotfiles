@@ -318,6 +318,11 @@ local function test()
   assert(captured_params.mcpServers[1].name == "kaiju")
 
   captured_params = nil
+  acp.new_session(root .. "/src", function() end, { skip_mcp = true })
+  assert(vim.wait(1000, function() return captured_params ~= nil end))
+  assert(#captured_params.mcpServers == 0, "skip_mcp must bypass Kaiju MCP attachment")
+
+  captured_params = nil
   local old_opts = _G._inkstone_plugin_options
   _G._inkstone_plugin_options = { kaiju = false }
   acp.new_session(root .. "/src", function() end)

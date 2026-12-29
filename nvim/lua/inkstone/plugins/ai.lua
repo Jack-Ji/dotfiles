@@ -48,6 +48,7 @@ local excluded_fts = {
 local buf_state = {} -- bufnr -> { timer, last_hash, in_flight, req_seq, suggestions }
 local analysis_session = { cwd = nil, sid = nil, turns = 0 }
 local review_session = { cwd = nil, sid = nil, turns = 0 }
+local refactor_session = { cwd = nil, sid = nil, turns = 0 }
 local chat_session = { cwd = nil, sid = nil }
 local rules_injected_sids = {} -- sid -> true
 local org_hash_injected_sids = {} -- sid -> sha256(org_context.text)
@@ -409,7 +410,8 @@ function M.classify_service_error(err)
     return nil
   end
   local low = raw:lower()
-  if low:find("acp server stopped", 1, true)
+  if low:find("acp request timed out: session/prompt", 1, true)
+    or low:find("acp server stopped", 1, true)
     or low:find("cancelled", 1, true)
     or low:find("canceled", 1, true)
   then
@@ -634,7 +636,7 @@ local function ensure_session(slot, cwd, refresh_after, cb, opts)
     end
     refresh_statusline()
     cb(nil, sid)
-  end)
+  end, opts)
 end
 
 local function severity_from_str(sev)
@@ -1711,10 +1713,81 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
   return fbuf, fwin
 end
 
+local function apply_refactor_patches(full_text, orig_lines, start_line, end_line)
+  local candidates = {}
+  local json_block = full_text:match("```[jJ][sS][oO][nN]%s*\n(.-)```")
+  if json_block and json_block ~= "" then
+    candidates[#candidates + 1] = vim.trim(json_block)
+  end
+  for _, arr in ipairs(extract_balanced_containers(full_text, "[", "]")) do
+    candidates[#candidates + 1] = arr
+  end
+  for _, raw in ipairs(candidates) do
+    local ok, parsed = pcall(vim.json.decode, raw)
+    if ok and type(parsed) == "table" and vim.islist(parsed) and #parsed > 0 then
+      local valid = true
+      local patches = {}
+      for _, item in ipairs(parsed) do
+        if type(item) ~= "table" then
+          valid = false
+          break
+        end
+        local s = tonumber(item.start)
+        local e = tonumber(item["end"])
+        local code = item.code
+        if not s or not e or type(code) ~= "string"
+          or s % 1 ~= 0 or e % 1 ~= 0
+          or s < start_line or s > end_line + 1
+          or e < s - 1 or e > end_line
+        then
+          valid = false
+          break
+        end
+        patches[#patches + 1] = { start = s, stop = e, code = code }
+      end
+      if valid then
+        table.sort(patches, function(a, b)
+          if a.start ~= b.start then return a.start > b.start end
+          return a.stop > b.stop
+        end)
+        for i = 2, #patches do
+          local prev = patches[i - 1]
+          local cur = patches[i]
+          if cur.stop >= prev.start or (cur.stop < cur.start and prev.stop < prev.start and cur.start == prev.start) then
+            valid = false
+            break
+          end
+        end
+      end
+      if valid then
+        local out = vim.deepcopy(orig_lines)
+        for _, p in ipairs(patches) do
+          local s_idx = p.start - start_line + 1
+          local e_idx = p.stop - start_line + 1
+          if e_idx >= s_idx then
+            for _ = s_idx, e_idx do
+              table.remove(out, s_idx)
+            end
+          end
+          if p.code ~= "" then
+            local rep = normalize_suggestion_lines(p.code)
+            for k = #rep, 1, -1 do
+              table.insert(out, s_idx, rep[k])
+            end
+          end
+        end
+        return table.concat(out, "\n")
+      end
+    end
+  end
+  return nil
+end
+
 --- Parse structured AI refactor output into optional reasoning bullets + replacement code (#62).
 ---@param full_text string
----@return table { reasoning = string[], code = string }
-function M._parse_refactor_output(full_text)
+---@param opts table|nil { allow_patch_json = bool, orig_lines = string[], start_line = int, end_line = int }
+---@return table { reasoning = string[], code = string, used_patch_json = boolean }
+function M._parse_refactor_output(full_text, opts)
   local text = tostring(full_text or ""):gsub("\r\n", "\n")
   local reasoning = {}
   local before_fence = text:match("^(.-)```")
@@ -1726,16 +1799,66 @@ function M._parse_refactor_output(full_text)
       end
     end
   end
+  if opts and opts.allow_patch_json == true and type(opts.orig_lines) == "table" and tonumber(opts.start_line) then
+    local sl = tonumber(opts.start_line)
+    local el = tonumber(opts.end_line) or (sl + #opts.orig_lines - 1)
+    local patched = apply_refactor_patches(text, opts.orig_lines, sl, el)
+    if patched ~= nil then
+      return { reasoning = reasoning, code = patched, used_patch_json = true }
+    end
+    for lang, body in text:gmatch("```([^`\r\n]*)\r?\n(.-)\r?\n```") do
+      if vim.trim(lang):lower() ~= "json" then
+        return { reasoning = reasoning, code = (body:gsub("\r\n", "\n")), used_patch_json = false }
+      end
+    end
+    return { reasoning = reasoning, code = "", used_patch_json = false }
+  end
   local code = M._extract_code_block(text)
-  return { reasoning = reasoning, code = code }
+  return { reasoning = reasoning, code = code, used_patch_json = false }
 end
 
 --- Spacious 2-column, 3-pane AI Refactor preview (#56 #F1 / #62 / #62 #F1 / #62 #F2 / #62 #F3):
 ---   Top-left (>= 2/3 height, non-focusable, Up/Down): reasoning bullets with list highlights
 ---   Bottom-left (focused): compact hunk selector list (j/k updates right diff live)
 ---   Right (non-focusable, M-j/M-k): live code diff preview with rich buffer context
+local function truncate_path_left(path, max_w)
+  local s = tostring(path or "")
+  if max_w <= 0 or vim.fn.strdisplaywidth(s) <= max_w then
+    return s
+  end
+  if max_w <= 3 then
+    return string.rep(".", max_w)
+  end
+  local n = vim.fn.strchars(s)
+  local budget = max_w - 3
+  local start_idx = n
+  local width = 0
+  while start_idx > 0 do
+    local ch = vim.fn.strcharpart(s, start_idx - 1, 1)
+    local cw = vim.fn.strdisplaywidth(ch)
+    if width + cw > budget then
+      break
+    end
+    width = width + cw
+    start_idx = start_idx - 1
+  end
+  return "..." .. vim.fn.strcharpart(s, start_idx)
+end
+
 local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts)
   opts = opts or {}
+  local target_root = (type(opts.root) == "string" and opts.root ~= "") and opts.root or find_root(bufnr)
+  local raw_name = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  local file_path = "[No Name]"
+  if raw_name ~= "" then
+    local norm = platform.normalize(raw_name)
+    local rel = (target_root and target_root ~= "") and platform.relative_to(norm, target_root) or nil
+    if rel and rel ~= "" then
+      file_path = rel
+    else
+      file_path = platform.normalize(vim.fn.fnamemodify(raw_name, ":~:."))
+    end
+  end
   local old_lines = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
   local old_text = #old_lines > 0 and (table.concat(old_lines, "\n") .. "\n") or ""
   local new_lines = normalize_suggestion_lines(new_text)
@@ -1762,6 +1885,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
       local orig_start = (c_old > 0) and (start_line + s_old - 1) or (start_line + s_old)
       hunks[#hunks + 1] = {
         id = i,
+        file = file_path,
         orig_lines = h_orig,
         new_lines = h_new,
         orig_count = c_old,
@@ -1774,6 +1898,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   if #hunks == 0 then
     hunks[1] = {
       id = 1,
+      file = file_path,
       orig_lines = vim.deepcopy(old_lines),
       new_lines = vim.deepcopy(new_lines),
       orig_count = #old_lines,
@@ -2092,7 +2217,10 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
       local is_cur = (i == cur_hunk)
       local badge = h.applied and "[APPLIED]" or "[PENDING]"
       local mark = is_cur and "> " or "  "
-      local row_txt = string.format("%s#%d L%d (+%d/-%d) %s", mark, i, h.cur_start, #h.new_lines, #h.orig_lines, badge)
+      local prefix = string.format("%s#%d ", mark, i)
+      local suffix = string.format(":%d (+%d/-%d) %s", h.cur_start, #h.new_lines, #h.orig_lines, badge)
+      local max_path_w = math.max(10, left_w - vim.fn.strdisplaywidth(prefix) - vim.fn.strdisplaywidth(suffix) - 1)
+      local row_txt = prefix .. truncate_path_left(h.file or file_path, max_path_w) .. suffix
       local r0 = #lines
       lines[#lines + 1] = row_txt
       hunk_rows[i] = r0 + 1
@@ -2131,7 +2259,8 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     local badge = h.applied and "[APPLIED]" or "[PENDING]"
     local lines = {}
     local hls = {}
-    local hdr = string.format("Hunk #%d/%d | L%d (+%d / -%d) | %s", cur_hunk, #hunks, h.cur_start, #h.new_lines, #h.orig_lines, badge)
+    local h_file = h.file or file_path
+    local hdr = string.format("Hunk #%d/%d | %s:%d (+%d / -%d) | %s", cur_hunk, #hunks, h_file, h.cur_start, #h.new_lines, #h.orig_lines, badge)
     lines[1] = hdr
     hls[#hls + 1] = { 0, 0, -1, "Title" }
     local bs, be = hdr:find(badge, 1, true)
@@ -2176,8 +2305,11 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     end
 
     write_ro_buf(diff_buf, lines, hls)
+    local title_prefix = " 代码 Diff 预览 | "
+    local title_suffix = string.format(":%d (#%d/%d) %s ", h.cur_start, cur_hunk, #hunks, badge)
+    local title_path = truncate_path_left(h_file, math.max(10, right_w - vim.fn.strdisplaywidth(title_prefix) - vim.fn.strdisplaywidth(title_suffix) - 2))
     pcall(vim.api.nvim_win_set_config, diff_win, {
-      title = string.format(" 代码 Diff 预览 | Hunk #%d/%d (L%d) %s ", cur_hunk, #hunks, h.cur_start, badge),
+      title = title_prefix .. title_path .. title_suffix,
       title_pos = "left",
     })
     pcall(vim.api.nvim_win_set_cursor, diff_win, { 1, 0 })
@@ -2663,6 +2795,13 @@ function M.analyze(bufnr, opts)
                 end)
               end
             else
+              if type(perr) == "table" and perr.code == -32001 then
+                analysis_session.sid = nil
+                analysis_session.turns = 0
+                if ui_ready_now() and fetch_quota and quota_cache.state ~= "loading" then
+                  fetch_quota(false)
+                end
+              end
               M.report_service_error(perr)
               record({ err = perr.message or tostring(perr) })
               if opts.manual then
@@ -2733,7 +2872,7 @@ function M.analyze(bufnr, opts)
         end)
       end,
     })
-  end)
+  end, { skip_mcp = true })
 end
 
 local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files)
@@ -2815,6 +2954,10 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
               return
             end
             if perr then
+              if type(perr) == "table" and perr.code == -32001 then
+                review_session.sid = nil
+                review_session.turns = 0
+              end
               M.report_service_error(perr)
               telemetry_call("record_ai_call", "review", rev_elapsed, { err = perr.message or tostring(perr) })
               notify_or_defer("AI review error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
@@ -4321,7 +4464,140 @@ function M.refactor(opts)
     local parsed = ai_context.parse_mentions(instruction, cwd)
     refactor_seq = refactor_seq + 1
     local seq = refactor_seq
+    local ref_start_hr = vim.uv.hrtime()
+    local ref_max_turns = 6
+    local ref_budget = tonumber(vim.g.inkstone_ai_refactor_budget) or 16000
+    local patch_min = tonumber(vim.g.inkstone_ai_refactor_patch_min_lines) or 25
+    local use_patch_mode = (opts.patch_mode ~= false) and (#lines > patch_min)
+    local reusing_rules = refactor_session.sid ~= nil
+      and refactor_session.cwd == cwd
+      and (refactor_session.turns or 0) < ref_max_turns
+      and rules_injected_sids[refactor_session.sid] == true
     set_activity("refactoring")
+
+    local bundle_ready, session_ready = false, false
+    local ready_bundle, ready_sid, ready_serr = nil, nil, nil
+    local function maybe_send()
+      if seq ~= refactor_seq or not bundle_ready or not session_ready then
+        return
+      end
+      if ready_serr then
+        local elapsed_ms = (vim.uv.hrtime() - ref_start_hr) / 1e6
+        set_activity(nil)
+        M.report_service_error(ready_serr)
+        telemetry_call("record_ai_call", "refactor", elapsed_ms, { err = ready_serr.message or tostring(ready_serr) })
+        vim.notify("AI refactor failed: " .. tostring(ready_serr.message or ready_serr), vim.log.levels.ERROR)
+        return
+      end
+      local sid = ready_sid
+      refactor_session.turns = (refactor_session.turns or 0) + 1
+      if not reusing_rules then
+        rules_injected_sids[sid] = true
+      end
+      local parts = {
+        "You are a refactoring assistant inside Neovim. Do NOT call any tools, do NOT read/edit files, do NOT run commands. Output directly without extra preamble.",
+        "Instruction: " .. instruction,
+        "Output format:",
+        "1) First, write 1-3 concise Chinese bullet points under `### 重构思路` explaining why and how to refactor.",
+      }
+      if use_patch_mode then
+        parts[#parts + 1] = "2) Then return ONLY modified line ranges as a JSON array inside a single ```json ... ``` code block (do NOT repeat unchanged lines). Schema:"
+        parts[#parts + 1] = '[{"start":<1-based line>,"end":<1-based inclusive line, or start-1 to insert before start>,"code":"<replacement lines with \\n, no line numbers, no markdown fences>"}]'
+      else
+        parts[#parts + 1] = "2) Then return the complete replacement code wrapped inside a single markdown code block (```" .. ft .. " ... ```), preserving indentation style."
+      end
+      parts[#parts + 1] = ""
+      if ready_bundle and ready_bundle.text ~= "" then
+        parts[#parts + 1] = "--- Context Bundle ---\n" .. ready_bundle.text .. "\n"
+      end
+      parts[#parts + 1] = string.format(
+        "File: %s (lines %d..%d, scope=%s)",
+        vim.api.nvim_buf_get_name(bufnr), start_line, end_line, scope_label
+      )
+      parts[#parts + 1] = "```" .. ft
+      if use_patch_mode then
+        local numbered = {}
+        for i, l in ipairs(lines) do
+          numbered[i] = string.format("%d| %s", start_line + i - 1, l)
+        end
+        parts[#parts + 1] = table.concat(numbered, "\n")
+      else
+        parts[#parts + 1] = table.concat(lines, "\n")
+      end
+      parts[#parts + 1] = "```"
+      local prompt = table.concat(parts, "\n")
+
+      local streamed_chars = 0
+      local last_echo_hr = 0
+      local showed_progress = false
+      acp.prompt(sid, prompt, {
+        on_chunk = function(chunk)
+          if seq ~= refactor_seq or type(chunk) ~= "string" then return end
+          streamed_chars = streamed_chars + #chunk
+          local now_hr = vim.uv.hrtime()
+          if (now_hr - last_echo_hr) >= 4e8 and ui_ready_now() and vim.api.nvim_get_mode().mode == "n" then
+            last_echo_hr = now_hr
+            showed_progress = true
+            pcall(vim.api.nvim_echo, { { string.format("[AI Refactor] 正在生成... (%d chars)", streamed_chars), "Comment" } }, false, {})
+          end
+        end,
+        on_done = function(perr, full_text, res)
+          vim.schedule(function()
+            local elapsed_ms = (vim.uv.hrtime() - ref_start_hr) / 1e6
+            if seq ~= refactor_seq or (res and res.stopReason == "cancelled") then
+              if seq == refactor_seq then
+                set_activity(nil)
+                telemetry_call("record_ai_call", "refactor", elapsed_ms, { cancelled = true })
+              end
+              return
+            end
+            set_activity(nil)
+            if showed_progress and ui_ready_now() and vim.api.nvim_get_mode().mode == "n" then
+              pcall(vim.api.nvim_echo, { { "", "None" } }, false, {})
+            end
+            if perr then
+              if type(perr) == "table" and perr.code == -32001 then
+                refactor_session.sid = nil
+                refactor_session.turns = 0
+              end
+              M.report_service_error(perr)
+              telemetry_call("record_ai_call", "refactor", elapsed_ms, { err = perr.message or tostring(perr) })
+              vim.notify("AI refactor error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
+              return
+            end
+            M.report_service_ok()
+            local parsed_ref = M._parse_refactor_output(full_text, {
+              allow_patch_json = use_patch_mode,
+              orig_lines = lines,
+              start_line = start_line,
+              end_line = end_line,
+            })
+            local code = parsed_ref.code
+            telemetry_call("record_ai_call", "refactor", elapsed_ms, {
+              parse_error = (code == ""),
+              patch_mode = use_patch_mode,
+              used_patch_json = parsed_ref.used_patch_json == true,
+            })
+            if code == "" then
+              notify_or_defer("AI returned empty refactor output.", vim.log.levels.WARN)
+              return
+            end
+            run_ui_or_defer(function()
+              if seq ~= refactor_seq or not vim.api.nvim_buf_is_loaded(bufnr) then return end
+              if lines_equal(lines, vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)) then
+                open_refactor_preview(bufnr, start_line, end_line, code, {
+                  title = "AI Refactor Plan",
+                  reasoning = parsed_ref.reasoning,
+                  root = cwd,
+                })
+              else
+                vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
+              end
+            end)
+          end)
+        end,
+      })
+    end
 
     ai_context.build_bundle({
       bufnr = bufnr,
@@ -4329,77 +4605,30 @@ function M.refactor(opts)
       start_line = start_line,
       end_line = end_line,
       mode = "refactor",
+      budget_chars = ref_budget,
+      lsp_timeout_ms = 350,
       extra_mentions = parsed.items,
       include_tray = true,
-      include_rules = true,
-      include_org = true,
+      include_rules = not reusing_rules,
+      include_org = false,
       include_repo_map = false,
       include_lsp = true,
       include_header = true,
       diag_ns = diag_ns,
     }, function(bundle)
       if seq ~= refactor_seq then return end
-      local parts = {
-        "You are a refactoring assistant inside Neovim. Do NOT call any tools or modify files.",
-        "Instruction: " .. instruction,
-        "Output format:",
-        "1) First, write 2-4 concise Chinese bullet points under `### 重构思路` explaining why and how to refactor.",
-        "2) Then return the complete replacement code wrapped inside a single markdown code block (```" .. ft .. " ... ```), preserving indentation style.",
-        "",
-      }
-      if bundle and bundle.text ~= "" then
-        parts[#parts + 1] = "--- Context Bundle ---\n" .. bundle.text .. "\n"
-      end
-      parts[#parts + 1] = string.format(
-        "File: %s (lines %d..%d, scope=%s)",
-        vim.api.nvim_buf_get_name(bufnr), start_line, end_line, scope_label
-      )
-      parts[#parts + 1] = "```" .. ft
-      parts[#parts + 1] = table.concat(lines, "\n")
-      parts[#parts + 1] = "```"
-      local prompt = table.concat(parts, "\n")
-
-      ensure_session(chat_session, cwd, nil, function(serr, sid)
-        if seq ~= refactor_seq then return end
-        if serr then
-          set_activity(nil)
-          M.report_service_error(serr)
-          vim.notify("AI refactor failed: " .. tostring(serr.message or serr), vim.log.levels.ERROR)
-          return
-        end
-        acp.prompt(sid, prompt, {
-          on_done = function(perr, full_text, res)
-            vim.schedule(function()
-              if seq ~= refactor_seq or (res and res.stopReason == "cancelled") then return end
-              set_activity(nil)
-              if perr then
-                M.report_service_error(perr)
-                vim.notify("AI refactor error: " .. tostring(perr.message or perr), vim.log.levels.ERROR)
-                return
-              end
-              M.report_service_ok()
-              local parsed_ref = M._parse_refactor_output(full_text)
-              local code = parsed_ref.code
-              if code == "" then
-                notify_or_defer("AI returned empty refactor output.", vim.log.levels.WARN)
-                return
-              end
-              run_ui_or_defer(function()
-                if seq ~= refactor_seq or not vim.api.nvim_buf_is_loaded(bufnr) then return end
-                if lines_equal(lines, vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)) then
-                  open_refactor_preview(bufnr, start_line, end_line, code, {
-                    title = "AI Refactor Plan",
-                    reasoning = parsed_ref.reasoning,
-                  })
-                else
-                  vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
-                end
-              end)
-            end)
-          end,
-        })
-      end)
+      ready_bundle = bundle
+      bundle_ready = true
+      maybe_send()
     end)
+
+    ensure_session(refactor_session, cwd, ref_max_turns, function(serr, sid)
+      if seq ~= refactor_seq then return end
+      ready_serr = serr
+      ready_sid = sid
+      session_ready = true
+      maybe_send()
+    end, { skip_mcp = true })
   end
 
   if opts.instruction then
@@ -4512,6 +4741,7 @@ function M.cancel()
   refactor_seq = refactor_seq + 1
   telemetry_call("record_ai_call", "cancel", 0, { cancelled = true })
   ai_chat.cancel()
+  if refactor_session.sid then acp.cancel(refactor_session.sid) end
   if chat_session.sid then acp.cancel(chat_session.sid) end
   if review_session.sid then
     acp.cancel(review_session.sid)
@@ -4559,6 +4789,11 @@ function M.select_model(query_or_opts)
       review_session.sid = nil
       review_session.rules_injected = false
     end
+    if refactor_session.sid == sid then
+      refactor_session.sid = nil
+      refactor_session.turns = 0
+      rules_injected_sids[sid] = nil
+    end
     if chat_session.sid == sid then
       chat_session.sid = nil
     end
@@ -4576,7 +4811,7 @@ function M.select_model(query_or_opts)
     ai_chat.sync_default_model(model.id)
     local sids = {}
     local seen_sid = {}
-    local all = { analysis_session.sid, review_session.sid, chat_session.sid }
+    local all = { analysis_session.sid, review_session.sid, refactor_session.sid, chat_session.sid }
     for _, csid in ipairs(ai_chat.non_custom_sids()) do
       all[#all + 1] = csid
     end
@@ -4776,6 +5011,7 @@ local function build_status_lines()
     "Last error:     " .. tostring(st.last_error or "none"),
     "Analysis SID:   " .. tostring(analysis_session.sid or "none"),
     "Review SID:     " .. tostring(review_session.sid or "none"),
+    "Refactor SID:   " .. tostring(refactor_session.sid or "none"),
     string.format(
       "Chat Sessions:  %d (active=#%d model=%s sid=%s)",
       ai_chat.get_state().session_count,
@@ -5116,6 +5352,7 @@ function M.setup()
     end
     analysis_session = { cwd = nil, sid = nil, turns = 0 }
     review_session = { cwd = nil, sid = nil, turns = 0 }
+    refactor_session = { cwd = nil, sid = nil, turns = 0 }
     chat_session = { cwd = nil, sid = nil }
     rules_injected_sids = {}
     org_hash_injected_sids = {}

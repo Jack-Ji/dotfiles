@@ -921,6 +921,8 @@ function M.record_ai_call(kind, duration_ms, opts)
     ai_s.analyses = ai_s.analyses + 1
   elseif kind == "review" then
     ai_s.reviews = ai_s.reviews + 1
+  elseif kind == "refactor" then
+    ai_s.refactors = (ai_s.refactors or 0) + 1
   elseif kind == "chat" then
     ai_s.chats = ai_s.chats + 1
   end

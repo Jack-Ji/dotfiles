@@ -1975,6 +1975,46 @@ end
   local parsed_ref = ai._parse_refactor_output("### 重构思路\n- 优化 `alpha_val` 初始化值\n- 调整 `gamma_val` 返回配置\n```lua\nlocal alpha_val = 10\nlocal beta_val = 2\nlocal gamma_val = 30\n```")
   check(#parsed_ref.reasoning == 2 and parsed_ref.code:find("local alpha_val = 10", 1, true) ~= nil,
     "_parse_refactor_output extracts reasoning bullets and replacement code (#62)")
+  -- Patch JSON protocol: replacement + insertion (end=start-1) + deletion (code=""), plus fallback & overlap rejection
+  local orig30 = {}
+  for i = 1, 30 do orig30[i] = "local line_" .. i .. " = " .. i end
+  local patch_resp = "### 重构思路\n- 替换第 5 行、在第 10 行前插入注释、删除第 20 行\n```json\n"
+    .. '[{"start":5,"end":5,"code":"local line_5 = 500"},'
+    .. '{"start":10,"end":9,"code":"-- inserted"},'
+    .. '{"start":20,"end":20,"code":""}]\n```'
+  local p_ok = ai._parse_refactor_output(patch_resp, {
+    allow_patch_json = true,
+    orig_lines = orig30,
+    start_line = 1,
+    end_line = 30,
+  })
+  local p_lines = vim.split(p_ok.code, "\n", { plain = true })
+  check(p_ok.used_patch_json == true
+    and #p_lines == 30
+    and p_lines[5] == "local line_5 = 500"
+    and p_lines[10] == "-- inserted"
+    and p_lines[11] == "local line_10 = 10"
+    and p_lines[20] == "local line_19 = 19"
+    and p_lines[21] == "local line_21 = 21",
+    "_parse_refactor_output applies non-overlapping JSON replace/insert/delete patches")
+  local fb_resp = "### 重构思路\n- 回退完整代码块\n```lua\nlocal full = 1\n```"
+  local p_fb = ai._parse_refactor_output(fb_resp, {
+    allow_patch_json = true,
+    orig_lines = orig30,
+    start_line = 1,
+    end_line = 30,
+  })
+  check(p_fb.used_patch_json == false and p_fb.code == "local full = 1",
+    "_parse_refactor_output falls back to fenced code block when no JSON patch")
+  local bad_resp = '```json\n[{"start":5,"end":8,"code":"x"},{"start":7,"end":9,"code":"y"}]\n```\n```lua\nlocal safe = 1\n```'
+  local p_bad = ai._parse_refactor_output(bad_resp, {
+    allow_patch_json = true,
+    orig_lines = orig30,
+    start_line = 1,
+    end_line = 30,
+  })
+  check(p_bad.used_patch_json == false and p_bad.code == "local safe = 1",
+    "_parse_refactor_output rejects overlapping JSON patch and falls back cleanly")
   local rf = tmp_repo .. "/ref_hunks.lua"
   vim.fn.writefile({ "local alpha_val = 1", "local beta_val = 2", "local gamma_val = 3" }, rf)
   vim.cmd("edit " .. vim.fn.fnameescape(rf))
@@ -2017,10 +2057,14 @@ end
     and #reason_lines == 3 and reason_lines[2] == ""
     and bg_rows1[0] == true and not bg_rows1[2]
     and #ctrl.hunks == 2
+    and ctrl.hunks[1].file == "ref_hunks.lua"
+    and ctrl.hunks[2].file == "ref_hunks.lua"
     and reason_txt:find("alpha_val", 1, true) ~= nil
-    and list_txt:find("#1 ", 1, true) ~= nil
-    and list_txt:find("#2 ", 1, true) ~= nil
+    and list_txt:find("#1 ref_hunks.lua:1", 1, true) ~= nil
+    and list_txt:find("#2 ref_hunks.lua:3", 1, true) ~= nil
+    and diff_txt1:find("ref_hunks.lua:1", 1, true) ~= nil
     and diff_txt1:find("local alpha_val = 10", 1, true) ~= nil
+    and vim.inspect(vim.api.nvim_win_get_config(ctrl.diff_win).title):find("ref_hunks.lua", 1, true) ~= nil
     and type(up_m.callback) == "function"
     and type(mj_m.callback) == "function"
     and (tab_m.rhs == "<Nop>" or tab_m.callback == nil),
@@ -2034,7 +2078,8 @@ end
   for _, m in ipairs(r_marks2) do
     if m[4] and m[4].line_hl_group == "InkstoneAiTargetInfo" then bg_rows2[m[2]] = true end
   end
-  check(diff_txt2:find("local beta_val = 2", 1, true) ~= nil
+  check(diff_txt2:find("ref_hunks.lua:3", 1, true) ~= nil
+    and diff_txt2:find("local beta_val = 2", 1, true) ~= nil
     and diff_txt2:find("local gamma_val = 30", 1, true) ~= nil
     and not bg_rows2[0] and bg_rows2[2] == true,
     "moving cursor to hunk #2 updates right diff preview & switches reasoning background highlight (#62 #F3/#62 #F4)")
@@ -2155,8 +2200,38 @@ end)()
     and ai.classify_service_error("I1225 21:00:00.123456 1 server.go:10] network config timeout=5s") == nil
     and ai.classify_service_error("no quota groups found") == nil
     and ai.classify_service_error("Request cancelled") == nil
-    and ai.classify_service_error("ACP server stopped") == nil,
-    "10: classify_service_error strictly detects offline, ignores quota/glog/bare-words/cancel/stop")
+    and ai.classify_service_error("ACP server stopped") == nil
+    and ai.classify_service_error({ code = -32001, message = "ACP request timed out: session/prompt" }) == nil
+    and ai.classify_service_error({ code = -32001, message = "ACP request timed out: session/new" }) == "offline",
+    "10: classify_service_error strictly detects offline, ignores prompt timeouts/quota/glog/bare-words/cancel/stop")
+
+  -- session/prompt inactivity timeout resets on stream updates, sends session/cancel on expiry,
+  -- and does not falsely flip AI service_health to offline.
+  ;(function()
+    local prev_tmo = vim.g.inkstone_acp_prompt_timeout_ms
+    vim.g.inkstone_acp_prompt_timeout_ms = 120
+    ai._reset_health_for_test()
+    local orig_notify = acp.notify
+    local cancels = {}
+    acp.notify = function(method, params)
+      if method == "session/cancel" then
+        cancels[#cancels + 1] = params and params.sessionId
+      end
+      return orig_notify(method, params)
+    end
+    local got_err = nil
+    acp.prompt("timeout-test-sid", "inkstone_silent_timeout_probe", {
+      on_done = function(err) got_err = err end,
+    })
+    local timed_out = vim.wait(600, function() return got_err ~= nil end)
+    acp.notify = orig_notify
+    vim.g.inkstone_acp_prompt_timeout_ms = prev_tmo
+    ai.report_service_error(got_err)
+    check(timed_out and type(got_err) == "table" and got_err.code == -32001
+      and cancels[1] == "timeout-test-sid"
+      and ai.service_health().state == "ok",
+      "10: session/prompt timeout sends session/cancel and does not trigger false AI:offline")
+  end)()
 
   local prev_usage_cmd = vim.g.inkstone_ai_usage_cmd
   ai._reset_health_for_test()
