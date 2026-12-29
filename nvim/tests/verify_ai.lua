@@ -49,20 +49,20 @@ check(wrap_ok and #wrap_arr == 1 and wrap_arr[1].title == "Wrap" and wrap_arr[1]
   "ai._parse_findings parses wrapper object with 'issues' key")
 
 -- 2. End-to-end mock ACP server test + spinner animation test
-check(vim.deep_equal(acp.status().cmd, { "codex-acp" }), "default ACP command is codex-acp")
+check(vim.deep_equal(acp.status().cmd, { "agy", "acp", "--stdio" }), "default ACP command is agy acp --stdio")
 do
   local models = acp.models
-  local medium = "gpt-6.3-astra[medium]"
+  local default_model = "gemini-pro-orchestrator-neon"
   acp.models = function()
     return {
-      current = "gpt-6.3-astra[high]",
-      available = { { id = "gpt-6.3-astra[high]" }, { id = medium } },
+      current = "gemini-4-neon-high",
+      available = { { id = "gemini-4-neon-high" }, { id = default_model } },
     }
   end
   local initial = require("inkstone.plugins.ai_chat").get_state().active_model
   acp.models = models
-  check(vim.g.inkstone_ai_model == medium and initial == medium,
-    "new chat prefers the exact Astra medium default over the backend's current model")
+  check(vim.g.inkstone_ai_model == default_model and initial == default_model,
+    "new chat prefers Orchestrator (Neon) default over the backend's current model")
 end
 vim.g.inkstone_acp_cmd = {
   "python3",
@@ -132,8 +132,8 @@ end
 check(fix_diag ~= nil and fix_diag.severity == vim.diagnostic.severity.WARN, "diagnostic line=2 & severity=WARN")
 check(fix_diag ~= nil and fix_diag.source == "ai", "diagnostic source is generic 'ai'")
 check(fix_diag ~= nil and fix_diag.message:find("unsaved=YES", 1, true) ~= nil, "fs/read_text_file served live unsaved buffer")
-check(acp.models().current == "gemini-4-neon-high", "kept backend default gemini-4-neon-high (got " .. tostring(acp.models().current) .. ")")
-check(statusline.render():find("AI(neon-h):2", 1, true) ~= nil, "statusline shows AI(neon-h):2 (got " .. statusline.render() .. ")")
+check(acp.models().current == "gemini-pro-orchestrator-neon", "switched to default gemini-pro-orchestrator-neon (got " .. tostring(acp.models().current) .. ")")
+check(statusline.render():find("AI(orch-neon):2", 1, true) ~= nil, "statusline shows AI(orch-neon):2 (got " .. statusline.render() .. ")")
 
 -- 2b. Model switcher popup & :AiModel direct switch tests
 check(ai._short_model_label("gemini-helium-medium") == "helium-m", "short_model_label helium-m")
@@ -151,7 +151,10 @@ if mp then
   vim.api.nvim_feedkeys(vim.keycode("<C-x><C-v><C-s>i<C-x><C-v><C-s>"), "mx", false)
   check(picker._active() == mp, "split keys cannot confirm a model (#145)")
   local first_disp = mp.items[1] and mp.items[1].display or ""
-  check(mp.title == "AI Models" and first_disp == "* Gemini Neon (High) (gemini-4-neon-high)"
+  local second_disp = mp.items[2] and mp.items[2].display or ""
+  check(mp.title == "AI Models"
+    and first_disp == "  Gemini Neon (High) (gemini-4-neon-high)"
+    and second_disp == "* Orchestrator (Neon) (gemini-pro-orchestrator-neon)"
     and mp.items[2].model.id == "gemini-pro-orchestrator-neon",
     "model picker preserves ACP order and marks the current model without inferred tiers")
   -- Verify universal Bash Readline in picker.open (shared by <C-p> & :AiModel)

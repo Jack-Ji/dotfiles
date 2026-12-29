@@ -14,9 +14,9 @@
 - **原生现代 LSP 与补全**：声明式多语言挂载、Inlay Hints、异步原生 PUM 补全、浮窗文档与 Snippet。
 - **统一浮窗交互体验**：圆角浮窗、自动右边框滚动条、头部翻页提示与智能防误滚。
 - **集成效率面板**：模糊查找（`Picker`）、Git 状态文件树（`Explorer`）、符号大纲（`Outline`）、行内 Diff 与会话管理。
-- **标准 ACP AI 助手**（默认使用 Codex，请确保 `codex-acp` 在 Neovim 的 PATH 中）：
+- **标准 ACP AI 助手**（默认使用 Antigravity CLI，请确保 `agy` 在 Neovim 的 PATH 中）：
   - `:AI status`（`<leader>as`）按后端查询账户配额和本地重置时间。按 `R` 跳过 60 秒缓存刷新。可用 `vim.g.inkstone_ai_usage_cmd` 指定输出用量 JSON 的命令。
-  - 默认后端使用已登录 ChatGPT 的 `codex` 查询主额度，`agy` 使用 `usage --json`。状态栏显示当前额度各窗口中最低的剩余百分比。未适配配额的后端仍可使用 ACP。
+  - 默认后端 `agy` 使用 `usage --json`，`codex-acp` 使用已登录 ChatGPT 的 `codex` 查询主额度。状态栏显示当前额度各窗口中最低的剩余百分比。未适配配额的后端仍可使用 ACP。
   - 上下文引擎：语义块扩展、轻量 Repo Map、项目规则自动注入、显式 `@` 引用与 Context Tray。
   - 多层次审查：单文件实时分析（L1）、只读工具深度审查（`:AI review` / `:AI diff`）与语义块重构。
   - 多会话持久对话：独立草稿/模型、多选 `@file`、在线恢复与本地快照双保险。
@@ -39,7 +39,7 @@
 ### Linux / macOS
 
 ```bash
-./nvim/install.sh --dry-run   # 预览安装操作与本机 LSP / codex-acp / codex 检测结果
+./nvim/install.sh --dry-run   # 预览安装操作与本机 LSP / agy 检测结果
 ./nvim/install.sh             # 软链到 ~/.config/nvim（自动备份旧配置）
 ./nvim/install.sh --uninstall # 仅移除指向本仓库的软链
 ```
@@ -47,7 +47,7 @@
 ### Windows（PowerShell 5.1 / 7+）
 
 ```powershell
-.\nvim\install.ps1 -DryRun    # 预览安装操作与本机 LSP / codex-acp / codex 检测结果
+.\nvim\install.ps1 -DryRun    # 预览安装操作与本机 LSP / agy 检测结果
 .\nvim\install.ps1            # 以 Directory Junction 连接到 %LOCALAPPDATA%\nvim（免管理员）
 .\nvim\install.ps1 -Uninstall # 安全移除 Junction（不删除仓库源文件）
 ```
@@ -73,18 +73,18 @@
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见（`<M-j/k>` 滚参考） · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
-| `:InkstoneDev[!] [sub\|UUID]` | 开关 Codex 抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
-| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `codex` 抽屉） |
+| `:InkstoneDev[!] [sub\|UUID]` | 开关 `agy` 抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
+| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
 
 工作区建议仅可作用于当前项目内的文件。预览后原文有变动时，请核对刷新后的内容再确认。
 
 Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目移动，跳过标题和说明，首尾不循环。空节可停在 `(none)` 行。
 这三个面板和 AI 建议列表都支持在 Normal 模式按 `gg` / `G` 跳到首条 / 末条。AI 建议列表按当前筛选结果跳转。
 
-重开 Neovim 后运行 `:InkstoneDev`，默认续聊当前账号在 Dev 工作目录最近更新的 Codex 终端会话，跳过 ACP 自动审查和子任务。没有匹配时新建。
+重开 Neovim 后运行 `:InkstoneDev`，默认使用 `agy -c` 续聊最近会话；`:InkstoneDev new` 新建，`:InkstoneDev <UUID>` 指定会话恢复。
 在 Dev 中按 `<C-\><C-n>` 进入普通模式，用 `<C-u>/<C-d>` 翻半页，`<C-b>/<C-f>` 翻整页。上翻暂停跟随，`G` 回到最新输出，`i` 继续输入。
-隐藏再打开时，屏幕列数不变就沿用上次的分屏宽度。已有 Codex 进程需在任务结束后用 `:InkstoneDev!` 重启，才能启用保留终端历史的启动参数。
-若抽屉已接错会话，用 `:InkstoneDev!` 重新查找，或用 `:InkstoneDev <UUID>` 指定会话。查询失败会保留现有终端。
+隐藏再打开时，屏幕列数不变就沿用上次的分屏宽度。若通过 `vim.g.inkstone_dev_cmd` 切为 `codex`，自动附带 `--no-alt-screen` 并按工作目录查询主会话。
+已有旧后端进程时，可在任务结束后用 `:InkstoneDev!` 重启切换到当前默认后端。
 
 ### Org 与写作（`:Org`，完整教程见 [ORG.md](ORG.md)）
 
@@ -145,6 +145,7 @@ Picker 预览标题和状态栏中的 `<M-h/j/k/l>` 表示按住 Alt，用 `j/k`
 | --- | --- |
 | `]h` / `[h` | 跳转下 / 上一个 Git Hunk |
 | `<leader>gp` / `gs` / `gr` / `gb` / `gd` | 预览 / 暂存 / 重置 Hunk / Blame / 对比 Index |
+| `:Kaiju` | [Kaiju 工程与 MCP](#kaiju) |
 | `<leader>gg` / `:Git` | 交互式 Git 状态面板 |
 | `<leader>ss` / `sl` / `sr` / `sd` | 会话保存 / 加载 / 恢复 cwd / 删除（默认名含目录摘要，加载前请保存修改） |
 | Go `<leader>r` / Dart 保存 | 底部终端运行 Go 文件 / LSP 自动格式化 Dart |
@@ -167,12 +168,12 @@ Picker 预览标题和状态栏中的 `<M-h/j/k/l>` 表示按住 Alt，用 `j/k`
 vim.g.inkstone_transparent = true                    -- 透明背景
 vim.g.inkstone_ai_auto = true                        -- 默认开启实时 AI 分析
 vim.g.inkstone_ai_debounce_ms = 3000                 -- 自动分析基础等待时间。编辑使结果过期后延长至 2 倍、4 倍，成功后恢复
--- vim.g.inkstone_ai_model = "gpt-6.3-astra[medium]" -- 默认模型，设为 "" 跟随后端，可用 <leader>am 切换
+-- vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon" -- 默认模型（Orchestrator），设为 "" 跟随后端，可用 <leader>am 切换
 vim.g.inkstone_ai_context_budget = 100000            -- AI 上下文预算（字符数）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_ai_org_context = true                 -- 自动注入工程 Org 与 :INKSTONE-AI: 偏好
 vim.g.inkstone_ai_org_max_chars = 3000               -- Org 上下文上限（字符数）
-vim.g.inkstone_acp_cmd = { "codex-acp" } -- 可替换为其他支持标准 ACP 的 Agent
+vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
 vim.g.inkstone_telemetry_enabled = true              -- 启用本地体验遥测与异常采集
 vim.g.inkstone_telemetry_auto_analyze = true         -- 达阈值后空闲自动分析并更新 FEEDBACK.md
 vim.g.inkstone_org_dir = "~/notes"                   -- 全局 Org Markdown 笔记目录
@@ -192,3 +193,14 @@ require("inkstone").setup({
 ```
 
 更多实现细节、跨平台设计与排坑经验见 **[DESIGN.md](DESIGN.md)**。
+
+## Kaiju
+
+用 `<leader>:` 搜索 `kaiju`，再按空格展开子命令。用 `<leader>?` 打开速查表，按 `c` 切到 Commands。输入 `:Kaiju ` 时状态栏显示子命令提示。
+
+- 在 Kaiju 工程中用 `:Kaiju [info|selection|validate|build|play|playtest]`，支持 Tab 补全。默认查看当前编辑器会话。
+- 工程内状态栏显示 `Kaiju MCP:online`（窄屏为 `MCP:online`）。`checking` 检查中，`off` 未配置，`error` 连接失败，`mismatch` 工程不一致。
+- 状态表示当前编辑器可达且工程匹配。每 15 秒复查，切换目录、标签或回到窗口时刷新。可用 `:Kaiju info` 立即核对。
+- 嵌入工作区自动传入连接参数。独立运行时设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 39393）。
+- 启用编辑器 MCP 后，匹配工程的新建、恢复、加载和派生 ACP 会话会收到 Kaiju 服务配置。请仅使用可信的 ACP 后端。
+- 构建使用磁盘源码，请先保存 Go 文件。若编辑器有待保存内容，按提示确认。命令返回任务 ID，进度见编辑器。

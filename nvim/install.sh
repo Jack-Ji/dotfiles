@@ -89,8 +89,7 @@ print_lsp_status() {
     "lua-language-server:lua"
     "pyright-langserver:python"
     "typescript-language-server:js/ts"
-    "codex-acp:acp ai assistant"
-    "codex:InkstoneDev"
+    "agy:acp ai & InkstoneDev"
   )
   for entry in "${servers[@]}"; do
     local bin="${entry%%:*}"

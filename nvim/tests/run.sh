@@ -17,6 +17,7 @@ export XDG_CACHE_HOME="${TMP_XDG}/cache"
 SUITES=(
   verify_nvim.lua
   verify_directory.lua
+  verify_kaiju.lua
   verify_telemetry.lua
   verify_org.lua
   verify_ai.lua

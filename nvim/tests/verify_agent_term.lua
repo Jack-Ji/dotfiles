@@ -39,20 +39,56 @@ local dev_comp = vim.fn.getcompletion("InkstoneDev ", "cmdline")
 check(agent_term.pick_session == nil and not vim.tbl_contains(dev_comp, "sessions"),
   "InkstoneDev sessions subcommand and pick_session removed")
 
--- 4. Codex session commands and custom launchers
+-- 4. Default agy session commands, explicit Codex commands, and custom launchers
 vim.g.inkstone_dev_cmd = nil
 local function check_launch(opts, expected)
   check(vim.deep_equal(agent_term._build_launch_cmd(opts), platform.resolve_cmd(expected)),
     "drawer launches " .. table.concat(expected, " "))
 end
+check_launch({}, { "agy", "-c" })
+check_launch({ mode = "new" }, { "agy" })
+local sid = "5464b017-d077-4402-ba3b-d9b6cb352c02"
+check_launch({ mode = "resume", conv_id = sid }, { "agy", "-r", sid })
+vim.g.inkstone_dev_cmd = { "agy", "--model", "gemini-pro-orchestrator-neon" }
+check_launch({}, { "agy", "--model", "gemini-pro-orchestrator-neon", "-c" })
+check_launch({ mode = "new" }, { "agy", "--model", "gemini-pro-orchestrator-neon" })
+vim.g.inkstone_dev_cmd = { "codex" }
 check_launch({}, { "codex", "--no-alt-screen" })
 check_launch({ mode = "new" }, { "codex", "--no-alt-screen" })
-local sid = "5464b017-d077-4402-ba3b-d9b6cb352c02"
 check_launch({ mode = "resume", conv_id = sid }, { "codex", "--no-alt-screen", "resume", sid })
 vim.g.inkstone_dev_cmd = { "codex", "--no-alt-screen" }
 check_launch({}, { "codex", "--no-alt-screen" })
 vim.g.inkstone_dev_cmd = { "sh", "-c", "cat" }
 check_launch({}, { "sh", "-c", "cat" })
+
+-- Mock agy launcher verifies cold -c, new without -c, and explicit -r <UUID>.
+do
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local mock_agy = dir .. "/agy"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import sys
+print("AGY_LAUNCH " + " ".join(sys.argv[1:] or ["new"]), flush=True)
+for line in sys.stdin:
+    print("AGY_RECV " + line.strip(), flush=True)
+]=], "\n"), mock_agy)
+  vim.fn.setfperm(mock_agy, "rwxr-xr-x")
+  vim.g.inkstone_dev_cmd = mock_agy
+  local function saw_agy(text)
+    return vim.wait(3000, function()
+      local buf = agent_term._state().buf
+      return buf and table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"):find(text, 1, true) ~= nil
+    end, 15)
+  end
+  vim.o.columns = 180
+  agent_term.open({ enter = false })
+  check(saw_agy("AGY_LAUNCH -c"), "cold agy drawer passes -c")
+  vim.cmd("InkstoneDev new")
+  check(saw_agy("AGY_LAUNCH new") and agent_term._state().conv_id == nil, ":InkstoneDev new launches agy without -c")
+  vim.cmd("InkstoneDev " .. sid)
+  check(saw_agy("AGY_LAUNCH -r " .. sid) and agent_term._state().conv_id == sid, ":InkstoneDev <UUID> launches agy -r <UUID>")
+  agent_term.stop()
+end
 
 -- Both ACP and TUI are "vscode" here, just as in the local Codex thread index.
 do
@@ -492,7 +528,7 @@ check(vim.fn.exists(":OrgStaleLegacyCmd") == 0 and vim.fn.exists(":CustomTracked
   ":InkstoneReload deleted stale and previously tracked commands")
 for _, active_cmd in ipairs({
   ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload",
-  ":AI", ":Org", ":Lsp", ":Session", ":Git",
+  ":AI", ":Org", ":Lsp", ":Kaiju", ":Session", ":Git",
 }) do
   check(vim.fn.exists(active_cmd) == 2, "active command preserved after reload: " .. active_cmd)
 end

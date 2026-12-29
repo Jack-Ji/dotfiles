@@ -1700,6 +1700,8 @@ function M._filter_command_palette(all_items, raw_query)
     local roots = {}
     for _, it in ipairs(all_items) do
       if it.depth == 1 then
+        -- An exact command name wins over fuzzy matches (e.g. AI vs Kaiju).
+        if it.parts[1] == q then return match_pool({ it }) end
         roots[#roots + 1] = it
       end
     end

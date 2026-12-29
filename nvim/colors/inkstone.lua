@@ -458,6 +458,8 @@ hi("InkstoneStatusCommand",      "#1c1e26", "#e5c07b", 234, 222, 0,  11, "bold")
 hi("InkstoneStatusTerminal",     "#1c1e26", "#4fd6be", 234, 79,  0,  14, "bold")
 hi("InkstoneStatusMuted",        "#9aa5ce", "#2b3040", 146, 237, 7,  0,  "NONE")
 hi("InkstoneStatusSection",      "#d8dee9", "#343b50", 253, 238, 15, 0,  "NONE")
+hi("InkstoneKaijuOnline",       "#9ece6a", "#2b3040", 114, 237, 10, 0, "bold")
+hi("InkstoneKaijuError",        "#f7768e", "#2b3040", 211, 237, 9,  0, "bold")
 hi("InkstoneStatusKey",          "#ff9e64", "#2b3040", 215, 237, 3,  0,  "bold")
 
 hi("InkstoneGitAdd",             "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "bold")

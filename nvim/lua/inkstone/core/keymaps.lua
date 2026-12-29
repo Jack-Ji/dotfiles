@@ -22,7 +22,7 @@ map("n", "<C-l>", "<C-w>l", { desc = "Focus right window" })
 
 map("n", "<A-Up>", "<cmd>resize +2<CR>", { desc = "Increase window height" })
 map("n", "<A-Down>", "<cmd>resize -2<CR>", { desc = "Decrease window height" })
--- Width resize: when a terminal split (e.g. :InkstoneDev Codex TUI) is visible, every
+-- Width resize: when a terminal split (e.g. :InkstoneDev agy TUI) is visible, every
 -- `vertical resize` sends SIGWINCH and forces a full TUI re-render. Coalesce rapid
 -- <A-Left>/<A-Right> presses behind a floating guide and apply ONE resize on idle.
 local prev_rs = _G._inkstone_resize_state

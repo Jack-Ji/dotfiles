@@ -216,8 +216,82 @@ local function scroll_lsp_float(direction)
   return false
 end
 
+local INLAY_META_COOLDOWN_SEC = 300
+local inlay_meta_warned = {}
+local now_sec = os.time
+
+local function is_gopls_no_package_metadata(err, ctx)
+  if type(err) ~= "table" or type(err.message) ~= "string" then
+    return false
+  end
+  local codes = vim.lsp.protocol.ErrorCodes
+  if err.code == codes.ContentModified or err.code == codes.ServerCancelled then
+    return false
+  end
+  local client = ctx and ctx.client_id and vim.lsp.get_client_by_id(ctx.client_id) or nil
+  if client and client.name ~= "gopls" then
+    return false
+  end
+  return err.message:lower():find("no package metadata", 1, true) ~= nil
+end
+
+local function handle_gopls_inlay_hint(err, result, ctx, config)
+  if not is_gopls_no_package_metadata(err, ctx) then
+    return vim.lsp.handlers["textDocument/inlayHint"](err, result, ctx, config)
+  end
+  local client_id = (ctx and ctx.client_id) or 0
+  local client = vim.lsp.get_client_by_id(client_id)
+  local client_name = (client and client.name) or "gopls"
+  local root_dir = (client and client.config and client.config.root_dir) or ""
+  local buf_path = (ctx and ctx.bufnr and vim.api.nvim_buf_is_valid(ctx.bufnr))
+    and vim.api.nvim_buf_get_name(ctx.bufnr) or ""
+  local key = tostring(client_id) .. "|" .. platform.path_key(root_dir)
+  local now = now_sec()
+  local suppressed = (inlay_meta_warned[key] ~= nil) and ((now - inlay_meta_warned[key]) < INLAY_META_COOLDOWN_SEC)
+  local raw_msg = string.format("%s: %s: %s", client_name, tostring(err.code), err.message)
+  pcall(function()
+    require("inkstone.plugins.telemetry").record_friction("lsp_inlay_hint_no_metadata", "lsp", raw_msg, {
+      client = client_name,
+      client_id = client_id,
+      root = root_dir,
+      method = "textDocument/inlayHint",
+      code = err.code,
+      path = buf_path,
+      suppressed = suppressed,
+    })
+  end)
+  if not suppressed then
+    inlay_meta_warned[key] = now
+    local target = (buf_path ~= "" and root_dir ~= "" and platform.relative_to(buf_path, root_dir))
+      or (buf_path ~= "" and vim.fn.fnamemodify(buf_path, ":t"))
+      or (root_dir ~= "" and root_dir)
+      or "workspace"
+    vim.notify(
+      string.format("[LSP] gopls 缺少包元数据，已限频同类 InlayHint 提示（%s）。请检查 go.work、模块根目录或构建标签（//go:build）。", target),
+      vim.log.levels.WARN,
+      { inkstone_telemetry_recorded = true }
+    )
+  end
+  pcall(vim.lsp.inlay_hint.on_inlayhint, err, nil, ctx)
+end
+
+local function clear_inlay_meta_client(client_id)
+  local prefix = tostring(client_id) .. "|"
+  for key in pairs(inlay_meta_warned) do
+    if key:sub(1, #prefix) == prefix then
+      inlay_meta_warned[key] = nil
+    end
+  end
+end
+
 M._smart_list_handler = smart_list_handler
 M._scroll_lsp_float = scroll_lsp_float
+M._handle_gopls_inlay_hint = handle_gopls_inlay_hint
+M._reset_inlay_hint_throttle = function(clock_fn, cooldown_sec)
+  inlay_meta_warned = {}
+  now_sec = type(clock_fn) == "function" and clock_fn or os.time
+  INLAY_META_COOLDOWN_SEC = tonumber(cooldown_sec) or 300
+end
 
 local function configure_and_enable_servers()
   vim.lsp.config("*", {
@@ -226,7 +300,7 @@ local function configure_and_enable_servers()
   })
   for name, cfg in pairs(M.servers) do
     local markers = cfg.root_markers
-    vim.lsp.config[name] = {
+    local server_cfg = {
       cmd = platform.resolve_cmd(cfg.cmd),
       filetypes = cfg.filetypes,
       root_markers = markers,
@@ -239,16 +313,23 @@ local function configure_and_enable_servers()
         on_dir(root)
       end,
       settings = cfg.settings,
-      on_exit = function(code, signal)
-        if code ~= 0 and vim.v.exiting == vim.NIL then
-          vim.schedule(function()
+      on_exit = function(code, signal, client_id)
+        vim.schedule(function()
+          if client_id then clear_inlay_meta_client(client_id) end
+          if code ~= 0 and vim.v.exiting == vim.NIL then
             pcall(function()
               require("inkstone.plugins.telemetry").record_lsp_error(name, code, signal)
             end)
-          end)
-        end
+          end
+        end)
       end,
     }
+    if name == "gopls" then
+      server_cfg.handlers = {
+        ["textDocument/inlayHint"] = handle_gopls_inlay_hint,
+      }
+    end
+    vim.lsp.config[name] = server_cfg
     vim.lsp.enable(name, vim.fn.executable(cfg.cmd[1]) == 1)
   end
 end
@@ -332,6 +413,7 @@ local function sync_bindings(buf, clients)
 end
 
 function M.teardown()
+  inlay_meta_warned = {}
   for buf in pairs(owned) do sync_bindings(buf, {}) end
 end
 
@@ -451,6 +533,10 @@ function M.setup()
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     local clients = vim.lsp.get_clients({ bufnr = buf })
     if #clients > 0 then sync_bindings(buf, clients) end
+  end
+  for _, client in ipairs(vim.lsp.get_clients({ name = "gopls" })) do
+    client.handlers = client.handlers or {}
+    client.handlers["textDocument/inlayHint"] = handle_gopls_inlay_hint
   end
 
   vim.api.nvim_create_user_command("Lsp", function(args)

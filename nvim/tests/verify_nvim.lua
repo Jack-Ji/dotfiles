@@ -296,7 +296,7 @@ vim.api.nvim_win_close(help_win, true)
 
 local cmds_help = ui._build_commands_help(120)
 local cmds_joined = table.concat(cmds_help.lines, "\n")
-for _, c in ipairs({ ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload", ":AI", ":Org", ":Lsp", ":Session", ":Git" }) do
+for _, c in ipairs({ ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload", ":AI", ":Org", ":Lsp", ":Kaiju", ":Session", ":Git" }) do
   assert_ok(cmds_joined:find(c, 1, true) ~= nil, "commands cheat sheet lists " .. c)
 end
 assert_ok(vim.fn.exists(":AI") == 2 and vim.fn.exists(":Ai") == 0, ":AI command registered and legacy :Ai removed")

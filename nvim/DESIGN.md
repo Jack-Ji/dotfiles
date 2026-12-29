@@ -39,10 +39,10 @@
 
 - `vim.g.inkstone_transparent`（`boolean`）：透明背景开关（需在加载主题前设置）。
 - `vim.g.inkstone_ui2`（`boolean`）：是否启用 Neovim 0.12+/0.13 实验性 `vim._core.ui2` 消息与命令行浮层，默认 `false`。
-- `vim.g.inkstone_acp_cmd`（`string[] | string`）：ACP 启动命令，默认 `{ "codex-acp" }`。
+- `vim.g.inkstone_acp_cmd`（`string[] | string`）：ACP 启动命令，默认 `{ "agy", "acp", "--stdio" }`。
 - `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
 - `vim.g.inkstone_ai_debounce_ms`（`number`）：编辑停顿防抖延迟（毫秒），默认 `3000`。
-- `vim.g.inkstone_ai_model`（`string`）：默认 `gpt-6.3-astra[medium]`，供新聊天、分析、审查和反馈诊断使用。设为空字符串或后端未提供该模型时跟随后端。运行中可通过 `:AI model` / `<leader>am` 随时切换。
+- `vim.g.inkstone_ai_model`（`string`）：默认 `gemini-pro-orchestrator-neon`（Orchestrator：Neon High + Helium Medium），供新聊天、分析、审查和反馈诊断使用。设为空字符串或后端未提供该模型时跟随后端。运行中可通过 `:AI model` / `<leader>am` 随时切换。
 - `vim.g.inkstone_ai_context_budget`（`number`）：AI 上下文 Bundle 总字符预算，默认 `100000`（范围 `4000..400000`）。
 - `vim.g.inkstone_ai_rules_max_chars`（`number`）：项目规则/设计文档自动注入上限（字符数），默认 `10000`。
 - `vim.g.inkstone_ai_org_context`（`boolean`）：是否自动向 AI 注入当前工程与白名单 Org 上下文，默认 `true`。
@@ -96,6 +96,7 @@ nvim/
         ├── lsp.lua                 # 声明式原生 vim.lsp 多语言管理与诊断 UI
         ├── completion.lua          # 异步原生 PUM 补全 + 文档预览 + 自动导入 + Snippet
         ├── session.lua             # stdpath("state")/sessions 会话管理
+        ├── kaiju.lua               # Kaiju 工程校验、编辑器操作、ACP 的 MCP 服务发现
         ├── acp.lua                 # 标准 ACP NDJSON JSON-RPC 2.0 双向客户端（按会话只读工具策略）
         ├── ai_app_server.lua       # App Server 短连接、握手与分页查询，供配额与 Dev 续聊共用
         ├── ai_quota.lua            # 各后端的配额查询、窗口解析与模型适配
@@ -117,8 +118,8 @@ nvim/
 5. **非侵入式侧栏与安全 Leader**：`explorer.lua`（`<leader>e` / `<leader>E`，`inkstone_explorer`）与 `outline.lua` 默认仅展开不抢光标焦点（需交互时 `<C-h>` / `<C-l>` 切入），作为专门浏览当前工程/符号的工具栏；直接打开任意目录（`nvim <dir>` / `:e <dir>` / `:vsplit <dir>`）则会在**当前目标窗口内**就地打开独立目录树（`inkstone_dir`，支持展开子目录、`../`、`g<CR>` 进子目录、`<CR>` 在同窗打开文件），绝不强制抢占左侧分屏。`core/keymaps.lua` 在普通模式为 `<Space>` 注册未匹配兜底，经 `getchar(1)` + `getcharstr(0)` 吞掉误触的后续按键，避免回落成编辑或插入指令。
 6. **状态栏上下文快捷键提示基线**：所有交互面板、侧栏、浮窗或特殊视图均须通过 `statusline.lua`（`vim.b[buf].inkstone_status_hints` 或 `statusline.register_context()`）在底部状态栏按当前模式展示相关快捷键（`InkstoneStatusKey` + `InkstoneStatusMuted`），随终端宽度自适应裁剪且保持纯内存零子进程；命令行输入 `:` 时亦通过 `CmdlineEnter`/`CmdlineChanged`/`CmdlineLeave` 实时展示子命令提示与简要说明（`statusline.register_command_hints()`）。
 7. **功能与入口正交原则**：严控全局命令与 `<leader>` 快捷键数量；禁止为面板内已有操作或可由主命令子参数（Tab 补全）表达的行为新增碎片化命令或同义别名。
-8. **命令元数据单一来源**：`statusline.lua` 的 `cmd_hints` + `cmd_order`（经 `statusline.get_command_hints()` 导出）同时驱动 `:` 命令行子命令提示与 `<leader>?` 速查表的 Commands 标签页（`<Tab>` / `c` / `1` / `2` 切换，不新增全局入口）；每级子命令以 `default = true` 标记无参默认行为，排在首位并渲染为 `(默认)`。新增命令时只需补充该表。
-9. **终端分屏的宽度调整合并**：可见终端分屏（如 `:InkstoneDev` 中的 Codex TUI）每次 `vertical resize` 都会触发 `SIGWINCH` 与整屏重绘，连续 `<A-Left>/<A-Right>` 会严重卡顿。`core/keymaps.lua` 的 `resize_width()` 在检测到终端分屏时仅移动浮动竖线预览，空闲 160ms（`vim.g.inkstone_resize_debounce_ms`）后一次性 `nvim_win_set_width`；无终端时保持即时调整。`agent_term.lua` 的自动跟随以 35ms uv 定时器节流，`on_lines` 在已排队或未跟随时快速返回。
+8. **命令元数据单一来源**：`statusline.lua` 的 `cmd_hints` + `cmd_order`（经 `statusline.get_command_hints()` 导出）同时驱动 `<leader>:` 命令面板、`:` 命令行子命令提示与 `<leader>?` 速查表的 Commands 标签页（`<Tab>` / `c` / `1` / `2` 切换，不新增全局入口）；每级子命令以 `default = true` 标记无参默认行为，排在首位并渲染为 `(默认)`。新增命令时只需补充该表。
+9. **终端分屏的宽度调整合并**：可见终端分屏（如 `:InkstoneDev` 中的 `agy` TUI）每次 `vertical resize` 都会触发 `SIGWINCH` 与整屏重绘，连续 `<A-Left>/<A-Right>` 会严重卡顿。`core/keymaps.lua` 的 `resize_width()` 在检测到终端分屏时仅移动浮动竖线预览，空闲 160ms（`vim.g.inkstone_resize_debounce_ms`）后一次性 `nvim_win_set_width`；无终端时保持即时调整。`agent_term.lua` 的自动跟随以 35ms uv 定时器节流，`on_lines` 在已排队或未跟随时快速返回。
 
 ---
 
@@ -214,6 +215,7 @@ nvim/
 
 - 优先复用 Neovim 0.13 内置语法（`rust`/`zig`/`odin`/`go`/`dart`/`php`/`c`/`cpp`/`lua`），仅内嵌缺失的 `templ`/`kage`/`glsl`/`hlsl`。
 - `LspAttach` 自动开启 Inlay Hints 与 `CursorHold` Document Highlight；多跳转结果自动接入 `picker.open`，单结果直接跳转。
+- `gopls` 的 `textDocument/inlayHint` 缺少包元数据（`no package metadata`）错误按 `(client_id, root_dir)` 限频（冷却 300s）：首次给出检查 `go.work`/模块根目录/`//go:build` 的可操作 `WARN` 提示（标记 `inkstone_telemetry_recorded` 避免重复 `notify_warn`），完整原始事件持续写入遥测（`lsp_inlay_hint_no_metadata`），并调用 `vim.lsp.inlay_hint.on_inlayhint` 清理 `active_request` 以保证元数据恢复后可正常请求；其他错误与其他 LSP 客户端不受影响。
 - 内置统一 `:Lsp [info|restart]` 命令（格式化/整理导入使用 `<leader>lf` / `<leader>lo`）；`PATH` 中存在对应二进制即自动挂载。
 
 ### 6.4 实时 Git Diff（`git.lua`）
@@ -287,13 +289,13 @@ nvim/
 - **原生普通光标**：已按体验反馈移除 `cursor.lua` 呼吸闪烁、easing 动画与残影浮窗特效，热重载时自动清理残留定时器并发送 `\x1b]112\x07` 恢复原生光标。
 - **面板按键纪律**：任何支持光标自由移动的交互面板禁止占用裸 `g` / `G`，确保 `gg` / `G` 等高频跳转正常可用。
 
-### 6.8 内嵌 `codex` 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
+### 6.8 内嵌 `agy` 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
 
 - **纯命令入口**：`:Inkstone*` 系列属于非常规/元工具命令，统一不绑定全局 `<leader>` 快捷键，保留 `<leader>at` 专用于 AI 自动分析开关。
 - **保活右侧抽屉**：`agent_term.lua` 通过 `_G._inkstone_agent_term_state` 跨热重载保存 PTY。统一用 `:InkstoneDev[!] [new|send|<UUID>]`，`new` 新建，`!` 强制重启，`send` 支持选区/行号。抽屉内 `<C-h>` 回代码窗，`<M-q>` / Normal `q` 仅隐藏，`VimLeavePre` 用进程组 `SIGKILL` 快速退出。
-- **Dev 视口**：Codex 交互命令加 `--no-alt-screen` 保留终端回滚历史，查询用的 app-server 不传。直接按目标宽度挂载 PTY，避免中间宽度使输入区重排。终端窗口局部关闭折叠、换行和滚动边距。普通模式同时检查光标与视口上移，延迟跟随前复查，避免覆盖仅滚动视口的操作。原生 `G` 或重新输入恢复跟随。
-- **跨重启续聊**：Codex TUI 与 ACP 自动审查的 `source` 都可能是 `vscode`，`resume --last` 会选错。冷启动与 `!` 通过 `ai_app_server.lua` 异步分页查询 `thread/list`，按更新时间降序选择当前账号、Dev 工作目录下 `originator=codex-tui` 的未归档主会话，用 `codex resume <UUID>` 恢复。无匹配才新建，查询失败保留原 PTY。显式切换存活会话前核验目标 UUID，后台启动用 `nvim_buf_call` 绑定终端缓冲区。
-- **自动重载与热更新**：`options.lua` 启用 `autoread`，`autocmds.lua` 在 `FocusGained`/`BufEnter`/`TermLeave`/`CursorHold` 执行 `checktime`；`:InkstoneReload [mod]` 安全重载核心 UI/工具模块与主题并保持 `codex` 抽屉存活。
+- **Dev 视口**：直接按目标宽度挂载 PTY，避免中间宽度使输入区重排。终端窗口局部关闭折叠、换行和滚动边距。普通模式同时检查光标与视口上移，延迟跟随前复查，避免覆盖仅滚动视口的操作。原生 `G` 或重新输入恢复跟随。若显式切换为 `codex`，交互命令附加 `--no-alt-screen` 保留回滚历史。
+- **跨重启续聊**：默认 `agy` 使用 `-c` 续聊最近会话、`new` 启动新会话、`-r <UUID>` 恢复指定会话。若通过 `vim.g.inkstone_dev_cmd` 显式切为 `codex`，冷启动与 `!` 通过 `ai_app_server.lua` 异步分页查询 `thread/list`，按更新时间降序选择当前账号、Dev 工作目录下 `originator=codex-tui` 的未归档主会话并用 `codex resume <UUID>` 恢复，无匹配才新建、查询失败保留原 PTY。后台启动用 `nvim_buf_call` 绑定终端缓冲区。
+- **自动重载与热更新**：`options.lua` 启用 `autoread`，`autocmds.lua` 在 `FocusGained`/`BufEnter`/`TermLeave`/`CursorHold` 执行 `checktime`；`:InkstoneReload [mod]` 安全重载核心 UI/工具模块与主题并保持 `agy` 抽屉存活。
 - **跨机器开发上下文**：仓库根目录维护 `AGENTS.md`（AI 入口指令与硬性约束），`nvim/tests/` 收纳 7 套隔离 `XDG_*` 回归测试（`./nvim/tests/run.sh`），换机 `git pull` 即可完整接续 Inkstone 开发上下文。
 
 #### 文件写入与异步操作边界
@@ -333,5 +335,13 @@ nvim/
 2. **冷启动检查**：`nvim --headless -c 'qa'` 零报错/零 `v:errmsg`。
 3. **核心与跨平台回归**：主题/高亮、15 种后缀 filetype、4 套内嵌 syntax、`picker`/`explorer`/`outline`/`git`/`session`（含目录 `0755`）/真实 `clangd` 挂载、Windows 路径与 CRLF 单测。
 4. **浮窗与补全回归**：四象限（`NW`/`NE`/`SW`/`SE`）滚动条对齐、无重绘循环、短弹窗 `<C-f>`/`<C-b>` 不穿透、头部提示显示与恢复、`textlock` 下文档浮窗及滚动条同步销毁、实时 `clangd` `<C-n>` + `<CR>`/`<C-e>` 不重弹。
-5. **ACP 回归**：真实 `codex-acp` `initialize` 握手 + Mock ACP 端到端链路（双向读未保存内存、权限拒绝、诊断渲染、Diff 预览应用与 `u` 撤销、流式问答、状态栏徽标、进程退出清理）。
+5. **ACP 回归**：真实 `agy acp --stdio` `initialize` 握手 + Mock ACP 端到端链路（双向读未保存内存、权限拒绝、诊断渲染、Diff 预览应用与 `u` 撤销、流式问答、状态栏徽标、进程退出清理）。
 6. **安装脚本**：`bash -n nvim/install.sh`、`./nvim/install.sh --dry-run`、临时目录安装/幂等/卸载往返及 `install.ps1` 语法校验。
+
+### Kaiju 编辑器集成
+
+`:Kaiju` 使用 statusline 的 cmd_order 与 cmd_hints，共享命令面板、速查表、状态栏及 Tab 补全的子命令顺序。首项 info 为默认，且禁止对第二个参数继续补全子命令。
+`kaiju.lua` 使用异步 CLI 检查当前工程和已附加编辑器的真实根路径，校验失败时 ACP 仍可工作，省略 Kaiju 服务；`prepare_session` 通过 `pcall` 和 `job_id`/`state` 快照隔离故障并防止 `acp.stop()` 后迟到回调创建会话。
+状态栏只读最近一次异步 inspect session 的结果（经 `escape_stl` 与 `strdisplaywidth` 处理）。仅对已配置工程定时检查（后台探测默认 4s 超时并自动替换旧探测进程，动作命令 15s 超时），按请求序号丢弃过期响应；`WinEnter` 仅在 `:lcd` 切换工程根时刷新，`teardown()` 终止所有在途进程、关闭结果浮窗并将挂起的 `servers()` 回调安全收敛为 `{}`。
+查询结果（`info`/`selection`/`validate`）使用 `ui.float_win` 展示并支持 `r` 刷新，写入确认统一走 `ui.confirm`，构建类命令使用 `return actions.run(...)` 返回任务 ID 并提示工程内未保存缓冲区。
+全部错误与结果文本均按明文替换脱敏 `KAIJU_MCP_TOKEN`，日志统一 `[Kaiju]` 前缀；`telemetry.lua` 仅按 `[kaiju]` 标签归因，避免将工程路径 `/kaiju/` 下的 `gopls` 等错误误判为 `kaiju`。

@@ -447,6 +447,87 @@ local function verify()
     check(#calls == 4, "disabling auto cancels pending L1 (#120)")
     acp.prompt, acp.is_available = prompt, available
   end
+  -- #127: gopls InlayHint missing package metadata throttling with telemetry & recovery.
+  do
+    local lsp = plugin("lsp")
+    check(vim.lsp.config.gopls and vim.lsp.config.gopls.handlers
+      and vim.lsp.config.gopls.handlers["textDocument/inlayHint"] == lsp._handle_gopls_inlay_hint,
+      "gopls configures custom textDocument/inlayHint handler (#127)")
+    local fake_now = 1000
+    lsp._reset_inlay_hint_throttle(function() return fake_now end, 300)
+    local orig_get_client = vim.lsp.get_client_by_id
+    local orig_default_handler = vim.lsp.handlers["textDocument/inlayHint"]
+    local orig_on_inlayhint = vim.lsp.inlay_hint.on_inlayhint
+    local orig_notify = _G._inkstone_telemetry_orig_notify
+    local clients = {
+      [101] = { id = 101, name = "gopls", config = { root_dir = "/tmp/kaiju_a" } },
+      [102] = { id = 102, name = "gopls", config = { root_dir = "/tmp/kaiju_a" } },
+      [103] = { id = 103, name = "gopls", config = { root_dir = "/tmp/kaiju_b" } },
+      [201] = { id = 201, name = "clangd", config = { root_dir = "/tmp/kaiju_a" } },
+    }
+    local notices, delegated, cleared = {}, {}, 0
+    vim.lsp.get_client_by_id = function(id) return clients[id] end
+    vim.lsp.handlers["textDocument/inlayHint"] = function(e, r, c)
+      delegated[#delegated + 1] = { err = e, result = r, client_id = c and c.client_id }
+      if e then vim.notify(tostring(e.message), vim.log.levels.ERROR) end
+    end
+    vim.lsp.inlay_hint.on_inlayhint = function() cleared = cleared + 1 end
+    _G._inkstone_telemetry_orig_notify = function(msg, level)
+      notices[#notices + 1] = { msg = tostring(msg), level = level }
+    end
+
+    local orig_tel_events = tel._events
+    local before_n = #tel._events()
+    local meta_err = { code = -32603, message = "getting file for InlayHint: no package metadata" }
+    local function make_buf(path)
+      local b = api.nvim_create_buf(false, true)
+      api.nvim_buf_set_name(b, path)
+      return b
+    end
+    local b1 = make_buf("/tmp/kaiju_a/build/editor.go")
+    local b2 = make_buf("/tmp/kaiju_a/build/generator.go")
+    local b3 = make_buf("/tmp/kaiju_a/main.ed.dbg.go")
+    local b4 = make_buf("/tmp/kaiju_a/main.ed.sources.go")
+
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 101, bufnr = b1 })
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 101, bufnr = b2 })
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 101, bufnr = b3 })
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 101, bufnr = b4 })
+    check(#notices == 1 and notices[1].level == vim.log.levels.WARN
+      and notices[1].msg:find("go.work", 1, true) and notices[1].msg:find("构建标签", 1, true),
+      "gopls InlayHint metadata error warns once per client+root with actionable hint (#127)")
+    check(cleared == 4, "on_inlayhint clears active_request on every suppressed/warned error (#127)")
+
+    local evs = orig_tel_events()
+    local meta_evs, dup_warns = 0, 0
+    for i = before_n + 1, #evs do
+      if evs[i].kind == "lsp_inlay_hint_no_metadata" then meta_evs = meta_evs + 1 end
+      if evs[i].kind == "notify_warn" and tostring(evs[i].msg):find("go.work", 1, true) then dup_warns = dup_warns + 1 end
+    end
+    check(meta_evs == 4 and dup_warns == 0, "all 4 metadata errors kept in telemetry with zero duplicate notify_warn (#127)")
+
+    -- Different client_id and cooldown expiry warn again.
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 102, bufnr = b1 })
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 103, bufnr = b1 })
+    check(#notices == 3, "distinct gopls client/root each warn once (#127)")
+    fake_now = fake_now + 301
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 101, bufnr = b1 })
+    check(#notices == 4, "cooldown expiry allows re-warning for original client+root (#127)")
+
+    -- Metadata recovery, other gopls errors, and non-gopls clients delegate untouched.
+    lsp._handle_gopls_inlay_hint(nil, {}, { client_id = 101, bufnr = b1 })
+    lsp._handle_gopls_inlay_hint({ code = -32603, message = "internal error" }, nil, { client_id = 101, bufnr = b1 })
+    lsp._handle_gopls_inlay_hint(meta_err, nil, { client_id = 201, bufnr = b1 })
+    check(#delegated == 3 and delegated[1].err == nil and delegated[2].err ~= nil and delegated[3].client_id == 201,
+      "normal hints, other gopls errors, and other LSP clients bypass throttle (#127)")
+
+    for _, b in ipairs({ b1, b2, b3, b4 }) do pcall(api.nvim_buf_delete, b, { force = true }) end
+    vim.lsp.get_client_by_id = orig_get_client
+    vim.lsp.handlers["textDocument/inlayHint"] = orig_default_handler
+    vim.lsp.inlay_hint.on_inlayhint = orig_on_inlayhint
+    _G._inkstone_telemetry_orig_notify = orig_notify
+    lsp._reset_inlay_hint_throttle()
+  end
 end
 local ok, err = xpcall(verify, debug.traceback)
 if not ok then io.stderr:write(err .. "\n"); vim.cmd("cquit 1") end

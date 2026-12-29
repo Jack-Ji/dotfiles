@@ -1,4 +1,4 @@
--- Embedded persistent Codex CLI dev drawer (:InkstoneDev*) for editing & testing Inkstone
+-- Embedded persistent agy CLI dev drawer (:InkstoneDev*) for editing & testing Inkstone
 -- inside a single Neovim instance. Command-only (no global <leader> bindings).
 local platform = require("inkstone.core.platform")
 local M = {}
@@ -91,7 +91,12 @@ local function get_base_cmd()
   if type(cfg) == "string" and vim.trim(cfg) ~= "" then
     return { vim.trim(cfg) }
   end
-  return { "codex" }
+  return { "agy" }
+end
+
+local function is_agy(bin)
+  local base = vim.fn.fnamemodify(tostring(bin or ""), ":t"):lower()
+  return base == "agy" or base == "agy.exe" or base == "agy.cmd" or base == "agy.bat"
 end
 
 local function is_codex(bin)
@@ -104,8 +109,21 @@ local function valid_id(id)
 end
 
 local function build_launch_cmd(opts, raw)
-  raw = raw or get_base_cmd()
-  if is_codex(raw[1]) then
+  raw = raw and vim.deepcopy(raw) or get_base_cmd()
+  if is_agy(raw[1]) then
+    local has_resume = vim.tbl_contains(raw, "-c")
+      or vim.tbl_contains(raw, "--continue")
+      or vim.tbl_contains(raw, "-r")
+      or vim.tbl_contains(raw, "--conversation")
+    if opts and type(opts.conv_id) == "string" and opts.conv_id ~= "" then
+      if not vim.tbl_contains(raw, "-r") and not vim.tbl_contains(raw, "--conversation") then
+        raw[#raw + 1] = "-r"
+        raw[#raw + 1] = opts.conv_id
+      end
+    elseif (not opts or opts.mode ~= "new") and not has_resume then
+      raw[#raw + 1] = "-c"
+    end
+  elseif is_codex(raw[1]) then
     -- Only the interactive CLI needs inline output. Keep app-server argv clean.
     if not vim.tbl_contains(raw, "--no-alt-screen") then raw[#raw + 1] = "--no-alt-screen" end
     if opts and opts.conv_id then
@@ -705,7 +723,7 @@ function M.stop(opts)
   term_state.cwd = nil
 end
 
-local function launch(raw_base, cwd, want_conv, enter)
+local function launch(raw_base, cwd, want_conv, enter, mode)
   clear_unread_reply()
   if is_job_alive() then
     pcall(vim.fn.jobstop, term_state.job_id)
@@ -714,7 +732,7 @@ local function launch(raw_base, cwd, want_conv, enter)
   end
   local old_buf = term_state.buf
 
-  local cmd = build_launch_cmd({ conv_id = want_conv }, raw_base)
+  local cmd = build_launch_cmd({ conv_id = want_conv, mode = mode }, raw_base)
   local buf = vim.api.nvim_create_buf(false, true)
   term_state.follow = true
   term_state.in_term_mode = false
@@ -782,7 +800,7 @@ local function resume_thread(cmd, cwd, target, enter)
       return
     end
     local focus = enter and vim.api.nvim_get_current_win() == origin
-    local buf = launch(cmd, cwd, id, focus)
+    local buf = launch(cmd, cwd, id, focus, id and "resume" or "new")
     if not buf then return end
     for _, msg in ipairs(pending.messages) do
       M.send_text(msg.text, { enter = false, no_newline = msg.no_newline })
@@ -801,7 +819,7 @@ function M.open(opts)
   local enter = opts.enter ~= false
   local want_conv = (type(opts.conv_id) == "string" and vim.trim(opts.conv_id) ~= "") and vim.trim(opts.conv_id):lower() or nil
   if want_conv and not valid_id(want_conv) then
-    vim.notify("[InkstoneDev] 请输入有效的 Codex 会话 UUID", vim.log.levels.WARN)
+    vim.notify("[InkstoneDev] 请输入有效的会话 UUID", vim.log.levels.WARN)
     return
   end
   if opts.force_restart or want_conv or opts.mode == "new" then
@@ -853,7 +871,7 @@ function M.open(opts)
     return
   end
 
-  return launch(raw_base, cwd, want_conv, enter)
+  return launch(raw_base, cwd, want_conv, enter, opts.mode)
 end
 
 function M.toggle(opts)
@@ -1051,7 +1069,7 @@ function M.setup()
       end
       return {}
     end,
-    desc = "Embedded Codex dev drawer (:InkstoneDev [new|send|<conv-id>])",
+    desc = "Embedded agy dev drawer (:InkstoneDev [new|send|<conv-id>])",
   })
 end
 

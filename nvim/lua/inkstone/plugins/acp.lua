@@ -1,4 +1,4 @@
--- Pure-Lua NDJSON JSON-RPC 2.0 client for Agent Client Protocol (default backend: codex-acp).
+-- Pure-Lua NDJSON JSON-RPC 2.0 client for Agent Client Protocol (default backend: agy).
 -- Zero external dependencies; lazy-starts on first request and works across Linux/macOS/Windows.
 local platform = require("inkstone.core.platform")
 local M = {}
@@ -109,7 +109,7 @@ local function get_cmd()
   if type(cfg) == "string" and cfg ~= "" then
     return { cfg, "acp", "--stdio" }
   end
-  return { "codex-acp" }
+  return { "agy", "acp", "--stdio" }
 end
 
 local function push_stderr(line)
@@ -817,13 +817,42 @@ function M.capabilities()
   }
 end
 
+local function prepare_session(cwd, cb)
+  M.ensure_ready(function(err)
+    if err then return cb(err) end
+    if vim.v.exiting ~= vim.NIL or (_G._inkstone_plugin_options or {}).kaiju == false then
+      return cb(nil, {})
+    end
+    local ok_mod, kaiju = pcall(require, "inkstone.plugins.kaiju")
+    if not ok_mod or type(kaiju) ~= "table" or type(kaiju.servers) ~= "function" then
+      return cb(nil, {})
+    end
+    local my_job = job_id
+    local my_state = state
+    local settled = false
+    local function finish(servers)
+      if settled then return end
+      settled = true
+      if state ~= my_state or job_id ~= my_job then
+        cb({ code = -32000, message = "ACP server stopped before session start" })
+        return
+      end
+      cb(nil, type(servers) == "table" and servers or {})
+    end
+    local ok_call = pcall(kaiju.servers, cwd, finish)
+    if not ok_call and not settled then
+      finish({})
+    end
+  end)
+end
+
 function M.resume_session(session_id, cwd, cb)
   if not session_id or session_id == "" then
     cb({ code = -32602, message = "Missing session_id" }, nil)
     return
   end
   cwd = cwd or vim.fn.getcwd()
-  M.ensure_ready(function(err)
+  prepare_session(cwd, function(err, servers)
     if err then
       cb(err, nil)
       return
@@ -831,7 +860,7 @@ function M.resume_session(session_id, cwd, cb)
     M.request("session/resume", {
       sessionId = session_id,
       cwd = cwd,
-      mcpServers = {},
+      mcpServers = servers,
     }, function(rerr, res)
       if rerr then
         cb(rerr, nil)
@@ -852,7 +881,7 @@ function M.load_session(session_id, cwd, opts)
     return
   end
   cwd = cwd or vim.fn.getcwd()
-  M.ensure_ready(function(err)
+  prepare_session(cwd, function(err, servers)
     if err then
       on_done(err, nil)
       return
@@ -868,7 +897,7 @@ function M.load_session(session_id, cwd, opts)
     M.request("session/load", {
       sessionId = session_id,
       cwd = cwd,
-      mcpServers = {},
+      mcpServers = servers,
     }, function(lerr, res)
       if active_turns[session_id] == load_turn then
         active_turns[session_id] = nil
@@ -923,7 +952,7 @@ function M.fork_session(session_id, cwd, cb)
     return
   end
   cwd = cwd or vim.fn.getcwd()
-  M.ensure_ready(function(err)
+  prepare_session(cwd, function(err, servers)
     if err then
       cb(err, nil)
       return
@@ -931,7 +960,7 @@ function M.fork_session(session_id, cwd, cb)
     M.request("session/fork", {
       sessionId = session_id,
       cwd = cwd,
-      mcpServers = {},
+      mcpServers = servers,
     }, function(ferr, res)
       if ferr then
         cb(ferr, nil)
@@ -971,14 +1000,14 @@ end
 
 function M.new_session(cwd, cb)
   cwd = cwd or vim.fn.getcwd()
-  M.ensure_ready(function(err)
+  prepare_session(cwd, function(err, servers)
     if err then
       cb(err, nil)
       return
     end
     M.request("session/new", {
       cwd = cwd,
-      mcpServers = {},
+      mcpServers = servers,
     }, function(serr, res)
       if serr then
         cb(serr, nil)

@@ -2161,6 +2161,14 @@ local function keymap_sections()
     },
   }
 
+  local ok_stl, stl = pcall(require, "inkstone.plugins.statusline")
+  local kaiju = ok_stl and stl.get_command_hints().commands.Kaiju or nil
+  if kaiju then
+    right[#right + 1] = {
+      title = "Kaiju Engine",
+      rows = { { kaiju.sig, "MCP / build / play" }, { note = "  <leader>:  kaiju + Space" } },
+    }
+  end
   return left, right
 end
 

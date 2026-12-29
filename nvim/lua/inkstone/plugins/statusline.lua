@@ -146,6 +146,17 @@ local function diagnostics_segment(bufnr)
   return " " .. table.concat(items, " ") .. "%#StatusLine# "
 end
 
+local function kaiju_segment()
+  local kaiju = package.loaded["inkstone.plugins.kaiju"]
+  local state = kaiju and kaiju.status_badge and kaiju.status_badge()
+  if not state then return "", 0 end
+  local hl = state == "online" and "InkstoneKaijuOnline"
+    or (state == "error" or state == "mismatch") and "InkstoneKaijuError"
+    or state == "checking" and "InkstoneStatusKey" or "InkstoneStatusMuted"
+  local text = (vim.o.columns >= 90 and " Kaiju MCP:" or " MCP:") .. state .. " "
+  return "%#" .. hl .. "#" .. escape_stl(text) .. "%#StatusLine#", vim.fn.strdisplaywidth(text)
+end
+
 local function lsp_segment(bufnr)
   local clients = vim.lsp.get_clients({ bufnr = bufnr })
   if #clients == 0 then
@@ -599,7 +610,8 @@ local function render_context_statusline(info, spec, mode)
   end
 
   local nseg, notify_w = ai_activity_segment()
-  local avail = vim.o.columns - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - notify_w - 14
+  local mcp, mcp_w = kaiju_segment()
+  local avail = vim.o.columns - mcp_w - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - notify_w - 14
   local used = 0
   local hint_parts = {}
   for _, h in ipairs(list or {}) do
@@ -619,6 +631,7 @@ local function render_context_statusline(info, spec, mode)
     "%#" .. info[2] .. "# " .. info[1] .. " ",
     "%#" .. label_hl .. "# " .. esc_stl(label) .. " %#StatusLine#",
     nseg,
+    mcp,
   })
   local right_hints = #hint_parts > 0
     and (" " .. table.concat(hint_parts, "%#InkstoneStatusMuted# | ") .. " ")
@@ -638,6 +651,7 @@ local cmd_order = {
   "AI",
   "Org",
   "Lsp",
+  "Kaiju",
   "Session",
   "Git",
 }
@@ -744,6 +758,19 @@ local cmd_hints = {
       { "restart", "重启当前LSP" },
     },
   },
+  Kaiju = {
+    category = "开发、Git 与会话",
+    sig = ":Kaiju [sub]",
+    desc = "查看 Kaiju 工程、场景选择与构建操作",
+    subcommands = {
+      { "info", "查看编辑器 MCP 会话", default = true },
+      { "selection", "查看 Stage 选中实体" },
+      { "validate", "校验工程" },
+      { "build", "构建调试版本" },
+      { "play", "构建并运行工程入口" },
+      { "playtest", "运行默认 Playtest" },
+    },
+  },
   Session = {
     category = "开发、Git 与会话",
     sig = ":Session [sub] [name]",
@@ -765,6 +792,11 @@ local cmd_hints = {
     },
   },
 }
+
+if (_G._inkstone_plugin_options or {}).kaiju == false then
+  cmd_hints.Kaiju = nil
+  cmd_order = vim.tbl_filter(function(name) return name ~= "Kaiju" end, cmd_order)
+end
 
 --- Register live subcommand hints for a `:` user command.
 ---@param name string
@@ -907,6 +939,7 @@ function M.render()
     org_segment(bufnr),
     (ai_activity_segment()),
     ai_segment(bufnr),
+    (kaiju_segment()),
     lsp_segment(bufnr),
     "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",
     "%#InkstoneStatusSection# %l:%c ",

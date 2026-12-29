@@ -739,6 +739,7 @@ local function infer_module(msg)
   local path_mod = low:match("inkstone/plugins/([%w_]+)%.lua")
     or low:match("inkstone/core/([%w_]+)%.lua")
   if path_mod then return path_mod end
+  if low:find("[kaiju]", 1, true) then return "kaiju" end
   if low:find("[org sync]", 1, true) then return "org_sync" end
   if low:find("[org]", 1, true) then return "org" end
   if low:find("[feedback]", 1, true) or low:find("[telemetry]", 1, true) then return "telemetry" end
@@ -4716,8 +4717,11 @@ local function install_notify_hook()
       return res
     end
   end
-  my_notify_handler = function(msg, level)
+  my_notify_handler = function(msg, level, opts)
     if is_stale_gen() or not is_active_env() then
+      return
+    end
+    if type(opts) == "table" and opts.inkstone_telemetry_recorded == true then
       return
     end
     local lv = tonumber(level) or vim.log.levels.INFO
@@ -5257,6 +5261,7 @@ end
 M._get_feedback_session_for_test = function()
   return feedback_session
 end
+M._infer_module_for_test = infer_module
 M._panel_active_ns = panel_active_ns
 M._parse_markdown_lines = parse_markdown_lines
 M._build_diagnostic_prompt = build_diagnostic_prompt

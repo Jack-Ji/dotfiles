@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（诊断事件保留原始路径、错误、调用栈和建议标题，近期样本用于 AI 自诊）。
 
-- **更新时间**：2026-12-28 20:18:22
-- **累计会话**：98 次（上次 AI 分析：2026-12-28 20:18:22）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 235｜暂不处理 0
+- **更新时间**：2026-12-29 14:06:44
+- **累计会话**：168 次（上次 AI 分析：2026-12-29 14:06:44）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 237｜暂不处理 0
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待处理 Bug
@@ -21,15 +21,34 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `48ms` / 峰值 `68ms`（采样 20 次）
-- **AI 调用**：analyze=38 · review=4 · chat=28 · cancel=5 · parse_fail=9 · acp_err=1（平均耗时 `73980ms` / 峰值 `421601ms`）
+- **启动耗时**：平均 `53ms` / 峰值 `64ms`（采样 20 次）
+- **AI 调用**：analyze=46 · review=4 · chat=31 · cancel=5 · parse_fail=9 · acp_err=1（平均耗时 `60465ms` / 峰值 `421601ms`）
 - **AI 建议采纳**：采纳 3 (38%) · 回退 3 (38%) · 忽略 2 (25%)
-- **LSP**：attach=73 · 异常退出=0
+- **LSP**：attach=110 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng` (x9)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>;` (x3)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)、`<Space>:` (x2)
-- **模块错误分布**：`core` (x59)、`ui` (x35)、`ai` (x9)、`org` (x9)、`lsp` (x6)、`cursor` (x4)、`git` (x3)
-- **高频功能使用**：`ai_chat` (x80)、`ai_list` (x64)、`ai_refactor` (x11)
+- **模块错误分布**：`core` (x59)、`ui` (x35)、`lsp` (x10)、`ai` (x9)、`org` (x9)、`cursor` (x4)、`git` (x3)
+- **高频功能使用**：`ai_chat` (x84)、`ai_list` (x70)、`ai_refactor` (x11)
 
 ## 已处理 / 暂不处理归档
+
+### [x] #127 [P2] `lsp` gopls 缺少包元数据时连续弹出 InlayHint 错误
+- **依据**：53 秒内 Kaiju 工程的 build/editor.go、build/generator.go、main.ed.dbg.go、main.ed.sources.go 分别触发一次 getting file for InlayHint: no package metadata。gopls 累计附着 32 次，异常退出 0 次。
+- **原因分析**：gopls 对缺少包元数据的文件无法提供内联提示，错误经 Neovim LSP handler 直接进入 vim.notify。连续浏览此类文件会重复打断操作。现有证据不足以区分构建标签排除、工作区配置异常或索引尚未完成。
+- **建议方案**：针对 gopls 的该类 InlayHint 错误按客户端和工作区限频，首次保留可操作提示，引导检查 go.work、模块根目录及构建标签。保留完整遥测，允许元数据恢复后正常请求，并补充其他 LSP 错误不受影响的回归测试。
+  - **处理说明**：在 `lsp.lua` 为 `gopls` 注册专属 `textDocument/inlayHint` 处理器，对 `no package metadata` 错误按 `(client_id, root_dir)` 限频（300s 冷却），首次提示检查 `go.work`、模块根目录或构建标签（`//go:build`）。全部原始错误以 `lsp_inlay_hint_no_metadata` 保留遥测且不重复产生 `notify_warn`，同时调用 `on_inlayhint` 清理 `active_request` 确保元数据恢复后可继续请求。已补充 `verify_feedback.lua` 回归覆盖限频、多客户端隔离、冷却到期、元数据恢复及其他 LSP 错误透传。
+- **历史记录**：
+  - [2026-12-29 12:32:58] 提出: gopls 缺少包元数据时连续弹出 InlayHint 错误
+  - [2026-12-29 13:55:00] 修复: 为 gopls 的 textDocument/inlayHint 增加按客户端和工作区限频，保留完整遥测与元数据恢复，补充回归测试。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-29 14:06:19
+
+### [x] #126 [P2] `kaiju` 命令面板和速查表缺少 Kaiju，状态栏未显示工程 MCP 连接状态
+- **依据**：用户在 `<leader>:` 和 `<leader>?` 中找不到 Kaiju 命令，需要查看当前 MCP 状态。
+- **原因分析**：仅注册了 Ex 命令，未接入共享的命令元数据，也没有异步检查编辑器会话。
+  - **处理说明**：统一为 `:Kaiju`，接入命令搜索、速查表两页、提示和补全。状态栏显示异步工程匹配结果。八组隔离回归通过，并在 Linux 编辑器中核对了真实 MCP 在线显示。后续审核加固：修复 `return actions.run(...)` 返回任务 ID、`telemetry.lua` `/kaiju/` 路径误归因与 `acp.lua` `prepare_session` 异常/竞态防护；补齐令牌脱敏、在途进程回收、结果浮窗/`ui.confirm` 交互、未保存缓冲区提示、`WinEnter` `:lcd` 刷新及扩展回归测试。
+- **历史记录**：
+  - [2026-12-29 12:24:44] 提出: 命令面板和速查表缺少 Kaiju，状态栏未显示工程 MCP 连接状态
+  - [2026-12-29 12:24:44] 修复: 统一为 `:Kaiju`，接入命令搜索、速查表两页、提示和补全。状态栏显示异步工程匹配结果。八组隔离回归通过，并在 Linux 编辑器中核对了真实 MCP 在线显示。
+- **状态**：`done` · 类型 `bug` · 出现 1 次 · 更新于 2026-12-29 13:52:37
 
 ### [x] #125 [P2] `telemetry` 同一次计时快照异常经命令面板和 v:errmsg 重复计数
 - **依据**：1798458861 的 Org 原始通知、1798458862 的 Command Palette 包装异常及同秒 v:errmsg 均包含相同的 clock.json 快照错误，共计 3 条，占 Org 累计 9 条错误的三分之一。

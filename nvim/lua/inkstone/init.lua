@@ -3,7 +3,7 @@ local M = {}
 
 -- Shared by AI sessions and feedback analysis. An empty string follows the backend.
 if vim.g.inkstone_ai_model == nil then
-  vim.g.inkstone_ai_model = "gpt-6.3-astra[medium]"
+  vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon"
 end
 
 -- Persist per-module registered command names across :InkstoneReload.
@@ -26,6 +26,7 @@ local plugin_modules = {
   "outline",
   "git",
   "lsp",
+  "kaiju",
   "completion",
   "session",
   "ai",
@@ -44,6 +45,7 @@ local reloadable_modules = {
   "outline",
   "git",
   "lsp",
+  "kaiju",
   "session",
   "ai_context",
   "ai_store",
@@ -65,6 +67,8 @@ local legacy_exact_commands = {
   Format = true,
   OR = true,
   Git = true,
+  Kaiju = true,
+  Kaiji = true,
   Ai = true,
 }
 
