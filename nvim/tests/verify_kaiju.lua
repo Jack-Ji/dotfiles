@@ -81,7 +81,7 @@ local function test()
   local function badge(expected)
     assert(vim.wait(1000, function() return mod.status_badge() == expected end), tostring(mod.status_badge()))
     local line = status.render()
-    assert(line:find("MCP:" .. expected, 1, true) and not line:find("test-key", 1, true), line)
+    assert(line:find("Kaiju:" .. expected, 1, true) and not line:find("MCP:", 1, true) and not line:find("test-key", 1, true), line)
   end
   badge("online")
 
@@ -127,9 +127,11 @@ local function test()
 
   local cols = vim.o.columns
   vim.o.columns = 128
-  assert(status.render():find("Kaiju MCP:online", 1, true))
+  local wide_line = status.render()
+  assert(wide_line:find(" Kaiju:online ", 1, true) and not wide_line:find("MCP:", 1, true))
   vim.o.columns = 72
-  assert(status.render():find(" MCP:online", 1, true))
+  local narrow_line = status.render()
+  assert(narrow_line:find(" Kaiju:online ", 1, true) and not narrow_line:find("MCP:", 1, true))
   vim.o.columns = cols
   local inspect = vim.system
   local calls = 0
@@ -350,7 +352,7 @@ local function test()
   vim.notify = orig_notify
   vim.system = system
   vim.cmd.cd(vim.fn.fnameescape(old_cwd))
-  assert(not mod.status_badge() and not status.render():find("MCP:", 1, true))
+  assert(not mod.status_badge() and not status.render():find("Kaiju:", 1, true))
   vim.fn.delete(root, "rf")
 end
 

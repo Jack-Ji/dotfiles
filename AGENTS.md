@@ -1,6 +1,6 @@
 # AGENTS.md — Inkstone Neovim Toolset Guidelines
 
-This repository hosts **Inkstone**, a personal, pure-Lua, zero-external-dependency, cross-platform Neovim (`0.13+`) toolset under `nvim/`.
+This repository hosts **Inkstone**, a personal, cross-platform toolset spanning the pure-Lua Neovim (`0.13+`) configuration under `nvim/` and its companion native Kaiju Editor Go (`1.27+`) workspace plugin under `nvim/kaiju/` (module `github.com/jack-ji/dotfiles/nvim/kaiju`). Both are managed under `nvim/DESIGN.md`, `nvim/FEEDBACK.md`, and `./nvim/tests/run.sh`.
 
 ## Required Reading Order
 
@@ -11,20 +11,20 @@ Before making non-trivial changes to Inkstone:
 ## Hard Constraints
 
 - **Personal project**: No backward-compatibility shims or legacy aliases needed; keep code clean and concise.
-- **Zero external downloads / pure Lua**: Rely only on built-in Neovim APIs (`vim.lsp`, `vim.diagnostic`, `vim.diff`, `vim.system`, `vim.fs`, `vim.ui`, Treesitter).
+- **Zero external downloads / pure Lua**: The Neovim configuration (`nvim/lua/inkstone/`) relies only on built-in Neovim APIs (`vim.lsp`, `vim.diagnostic`, `vim.diff`, `vim.system`, `vim.fs`, `vim.ui`, Treesitter). `nvim/kaiju/` is the optional Go plugin for Kaiju Engine (`go.work` is machine-local and gitignored).
 - **Cross-platform**: Linux, macOS (Bash 3.2 / `Apple_Terminal`), and Windows (PowerShell / NTFS / CRLF / `.cmd`/`.bat`) via `inkstone.core.platform`.
 - **Directory permissions**: All newly created directories MUST be mode `0755` (`mkdir -m 0755` / `vim.fn.mkdir(dir, "p", 0x1ed)`).
 - **Keymap discipline**: `:Inkstone*` commands (`:InkstoneFeedback`, `:InkstoneNote`, `:InkstoneDev*`, `:InkstoneReload`) are infrequent meta-commands — **do NOT bind global `<leader>` shortcuts** for them. Keep `<leader>at` for `AI: toggle auto-analysis`. Interactive scrollable panels MUST NOT bind bare `g` or `G` so `gg`/`G` cursor jumps always work.
 - **Orthogonality & minimal entrypoints**: Keep features, `:Commands`, and keymaps strictly orthogonal — do NOT create duplicate aliases or proliferating single-purpose commands/shortcuts for actions already reachable inside a panel or via a subcommand (`:Cmd <subcmd>` with tab completion). Prefer consolidating related actions under one cohesive command or panel keymap rather than expanding the global command/keymap surface.
 - **Contextual statusline hints**: Every interactive panel, sidebar, float, or special mode view MUST surface its mode-aware shortcuts in the bottom statusline via `statusline.lua` (`vim.b[buf].inkstone_status_hints` or `statusline.register_context()`), rendered with `InkstoneStatusKey` + `InkstoneStatusMuted`, width-adaptive and pure-memory (zero subprocesses).
 - **Typography / East Asian Ambiguous width**: Avoid placing East Asian Ambiguous (`EAW=A`, e.g. `×`, `…`, `≥`, `★`, `·`) glyphs directly adjacent to text or inside aligned table columns / statusline pills; prefer pure ASCII (`...`, `(xN)`, `>=`, `!`, `?`) or explicit spacing so CJK terminals never squish or misalign.
-- **Docs sync & formatting**: When changing architecture, invariants, safety/persistence boundaries, or discovering non-obvious pitfalls, update `nvim/DESIGN.md` concisely; when changing user-facing commands, keymaps, or workflows, sync `nvim/README.md` / `nvim/ORG.md`. Keep every line in `nvim/README.md` and `nvim/ORG.md` `<= 200` chars and display width.
+- **Docs sync & formatting**: When changing architecture, invariants, safety/persistence boundaries, or discovering non-obvious pitfalls, update `nvim/DESIGN.md` concisely; when changing user-facing commands, keymaps, or workflows, sync `nvim/README.md` / `nvim/ORG.md` / `nvim/KAIJU.md`. Keep every line in `nvim/README.md`, `nvim/ORG.md`, and `nvim/KAIJU.md` `<= 200` chars and display width.
 - **Git & artifacts**: Do NOT commit or push unless explicitly asked. Ignore pre-existing untracked `.nvimlog`.
 - **Communication**: Respond concisely in Chinese with clickable `file://` links.
 
 ## Verification
 
-Always run the isolated regression suite after code changes (it uses temporary `XDG_*` dirs and never touches `~/.local/state`, `~/notes`, or `nvim/FEEDBACK.md`):
+Always run the isolated regression suite after code changes (it uses temporary `XDG_*` dirs and never touches `~/.local/state`, `~/notes`, or `nvim/FEEDBACK.md`; it also automatically runs `nvim/kaiju` Go tests when `go` and a readable `nvim/kaiju/go.work` are present):
 
 ```bash
 ./nvim/tests/run.sh

@@ -1,0 +1,8 @@
+{
+  "Name": "Inkstone",
+  "PackageName": "inkstone",
+  "Description": "Embedded Neovim workspace with Kaiju MCP integration",
+  "Author": "Jack-Ji",
+  "Version": 0.104,
+  "Website": "https://github.com/jack-ji/dotfiles/tree/main/nvim/kaiju"
+}

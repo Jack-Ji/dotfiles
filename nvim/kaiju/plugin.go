@@ -1,0 +1,414 @@
+package inkstone
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
+
+	"github.com/neovim/go-client/nvim"
+	"kaijuengine.com/editor"
+	"kaijuengine.com/editor/editor_plugin"
+	"kaijuengine.com/editor/editor_workspace"
+	"kaijuengine.com/editor/editor_workspace/common_workspace"
+	"kaijuengine.com/editor/editor_workspace_registry"
+	"kaijuengine.com/engine/ui"
+	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/rendering"
+	"kaijuengine.com/rendering/textures"
+)
+
+const pluginKey = "github.com/jack-ji/dotfiles/nvim/kaiju"
+
+type Plugin struct{}
+
+func init() {
+	editor.RegisterPlugin(pluginKey, &Plugin{})
+	editor_workspace_registry.Register(&Workspace{})
+}
+
+func (*Plugin) Launch(editor_plugin.EditorInterface) error { return nil }
+
+type Workspace struct {
+	common_workspace.CommonWorkspace
+	ime      inputMethod
+	shiftTap hid.KeyboardKey
+	metrics
+	ed              editor_workspace.WorkspaceEditorInterface
+	client          *nvim.Nvim
+	grid            *grid
+	tex             *rendering.Texture
+	view            *ui.Image
+	cols, rows, top int
+	changed, exited *atomic.Bool
+	active          bool
+}
+
+func (*Workspace) ID() string { return "inkstone" }
+
+func (*Workspace) DisplayName() string { return "Inkstone" }
+
+func (*Workspace) IsRequired() bool { return false }
+
+func (*Workspace) Hotkeys() []common_workspace.HotKey { return nil }
+
+func (w *Workspace) IsFocusedOnInput() bool { return w.active && !w.IsBlurred && w.client != nil }
+
+func (w *Workspace) Initialize(ed editor_workspace.WorkspaceEditorInterface) error {
+	w.ed = ed
+	w.Host = ed.Host()
+	w.UiMan.Init(w.Host)
+	w.UiMan.Suspend()
+	return nil
+}
+
+func (w *Workspace) dimensions() (int, int) {
+	win := w.Host.Window
+	m := scaled(win.UIScale())
+	if m != w.metrics {
+		w.metrics = m
+		if w.grid != nil {
+			w.grid.setMetrics(m)
+		}
+	}
+	w.top = int(win.ScalePixels(common_workspace.MenuBarHeight))
+	if w.view != nil {
+		w.view.Base().Layout().SetOffset(0, float32(w.top))
+	}
+	cw, ch := m.width, m.height
+	return max(12, win.Width()/cw), max(3, (win.Height()-w.top-int(win.ScalePixels(common_workspace.StatusBarHeight)))/ch)
+}
+
+func (w *Workspace) start() error {
+	fs := w.ed.ProjectFileSystem()
+	if fs == nil || !fs.IsValid() {
+		return fmt.Errorf("open a Kaiju project first")
+	}
+	root, err := filepath.Abs(fs.Name())
+	if err != nil {
+		return err
+	}
+	exe, err := findNvim()
+	if err != nil {
+		return err
+	}
+	editorPath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	env := append(childEnv(exe), "KAIJU_EDITOR="+editorPath, "KAIJU_PROJECT="+root, "KAIJU_MCP_TOKEN=")
+	args := []string{"--embed"}
+	if fs.Exists("src/game.go") {
+		args = append(args, "src/game.go")
+	}
+	if raw := os.Getenv("KAIJU_NVIM_FONT_SIZE"); raw != "" {
+		if _, ok := parseFontSize(raw); !ok {
+			slog.Warn("Inkstone invalid KAIJU_NVIM_FONT_SIZE, using default", "value", raw)
+		}
+	}
+	w.cols, w.rows = w.dimensions()
+	return w.attach(exe, root, env, args)
+}
+
+func (w *Workspace) attach(exe, root string, env, args []string) error {
+	v, err := nvim.NewChildProcess(nvim.ChildProcessCommand(exe), nvim.ChildProcessArgs(args...), nvim.ChildProcessDir(root), nvim.ChildProcessEnv(env), nvim.ChildProcessServe(false))
+	if err != nil {
+		return err
+	}
+	if w.metrics.width == 0 {
+		w.metrics = scaled(1)
+	}
+	w.grid = newGrid(w.metrics)
+	changed, exited := new(atomic.Bool), new(atomic.Bool)
+	w.changed, w.exited = changed, exited
+	if err = v.RegisterHandler("redraw", w.grid.redraw); err == nil {
+		err = v.RegisterHandler("inkstone_changed", func(dirty bool) { changed.Store(dirty) })
+	}
+	if err != nil {
+		v.Close()
+		return err
+	}
+	go func() { v.Serve(); exited.Store(true) }()
+	if err = v.AttachUI(w.cols, w.rows, map[string]any{"rgb": true, "ext_linegrid": true}); err == nil {
+		err = v.ExecLua(`local channel=...
+ if vim.fn.has("macunix")==1 then
+   for _,mode in ipairs({"n","i","x"}) do
+     if vim.fn.maparg("<D-s>",mode)=="" then
+       vim.keymap.set(mode,"<D-s>","<Cmd>update<CR>",{silent=true})
+     end
+     if vim.fn.maparg("<D-v>",mode)=="" then
+       vim.keymap.set(mode,"<D-v>",function() vim.api.nvim_paste(vim.fn.getreg("+"),true,-1) end)
+     end
+   end
+ end
+ local function report()
+   vim.rpcnotify(channel,"inkstone_changed",#vim.fn.getbufinfo({bufmodified=1})>0)
+ end
+ vim.api.nvim_create_autocmd({"BufUnload","BufDelete","BufWritePost","TextChanged","TextChangedI"}, {callback=vim.schedule_wrap(report)})
+ report()`, nil, v.ChannelID())
+	}
+	if err != nil {
+		v.Close()
+		return err
+	}
+	w.client = v
+	return nil
+}
+
+// Settings can change while the Inkstone tab is hidden. Keep the key off the
+// command line and out of the environment inherited by language servers.
+func syncMCP(v *nvim.Nvim, port int32, token string) error {
+	return v.ExecLua(`local port, token = ...
+ package.loaded["inkstone.kaiju_host"] = {token=token}
+ vim.env.KAIJU_MCP_PORT = port
+ local k = package.loaded["inkstone.plugins.kaiju"]
+ if k and k.refresh then k.refresh() end`, nil, strconv.Itoa(int(port)), token)
+}
+
+func (w *Workspace) Open() {
+	w.active = true
+	w.shiftTap = hid.KeyBoardKeyInvalid
+	if w.ime == nil {
+		w.ime = openIME()
+	}
+	w.UiMan.EnableUpdate()
+	if w.client == nil {
+		if err := w.start(); err != nil {
+			slog.Error("Inkstone startup failed", "error", err)
+			return
+		}
+	}
+	m := w.ed.Settings().MCP
+	token := ""
+	if m.Enabled {
+		token = m.APIKey
+	}
+	if err := syncMCP(w.client, m.Port, token); err != nil {
+		slog.Warn("Inkstone MCP refresh failed", "error", err)
+	}
+	if w.view != nil {
+		w.view.Base().Entity().Activate()
+	}
+}
+
+func (w *Workspace) Close() {
+	w.active = false
+	w.closeIME()
+	if w.view != nil {
+		w.view.Base().Entity().Deactivate()
+	}
+	w.UiMan.Suspend()
+}
+
+func (w *Workspace) Shutdown() {
+	w.closeIME()
+	if w.client != nil {
+		go w.client.Close()
+	}
+	w.UiMan.Shutdown()
+	if w.tex != nil {
+		w.Host.TextureCache().ForceRemoveTexture(w.tex.Key, textures.TextureFilterNearest)
+	}
+	*w = Workspace{}
+}
+
+func (w *Workspace) UnsavedChanges() []editor_workspace.PendingChange {
+	if w.client == nil || w.exited.Load() || !w.changed.Load() {
+		return nil
+	}
+	v := w.client
+	return []editor_workspace.PendingChange{{Name: "Inkstone buffers", Save: func(done func(error)) { done(v.Command("wall")) }}}
+}
+
+func (w *Workspace) Update(float64) {
+	if w.client == nil {
+		return
+	}
+	if w.exited.Load() {
+		w.closeIME()
+		go w.client.Close()
+		w.client = nil
+		if w.view != nil {
+			w.view.Base().Entity().Deactivate()
+		}
+		slog.Info("Neovim exited. Reopen Inkstone to restart.")
+		return
+	}
+	cols, rows := w.dimensions()
+	if cols != w.cols || rows != w.rows {
+		w.cols, w.rows = cols, rows
+		if err := w.client.TryResizeUI(cols, rows); err != nil {
+			slog.Warn("Neovim resize", "error", err)
+		}
+	}
+	if !w.IsBlurred && !ui.AnyInputFocused() && w.Host.Window.IsFocused() {
+		w.input()
+	} else {
+		w.imeFocus(false)
+	}
+	if err := w.draw(); err != nil {
+		slog.Error("Inkstone texture", "error", err)
+	}
+}
+
+func (w *Workspace) draw() error {
+	dirty := w.grid.paint()
+	if len(dirty) == 0 {
+		return nil
+	}
+	img := w.grid.pixels
+	width, height := img.Rect.Dx(), img.Rect.Dy()
+	if w.tex != nil && width == w.tex.Width && height == w.tex.Height {
+		return w.tex.WriteRegions(w.Host.Window.GpuInstance.PrimaryDevice(), img, dirty)
+	}
+	cache := w.Host.TextureCache()
+	t, err := cache.InsertRawTexture(textures.GenerateUniqueTextureKey, append([]byte(nil), img.Pix...), width, height, textures.TextureFilterNearest)
+	if err != nil {
+		return err
+	}
+	if w.view == nil {
+		w.view = w.UiMan.Add().ToImage()
+		w.view.Init(t)
+		panel := w.view.Base().ToPanel()
+		panel.DontFitContent()
+		panel.SetSortKey(-1)
+	} else {
+		w.view.SetTexture(t)
+		cache.ForceRemoveTexture(w.tex.Key, textures.TextureFilterNearest)
+	}
+	w.tex = t
+	l := w.view.Base().Layout()
+	l.Scale(float32(width), float32(height))
+	l.SetOffset(0, float32(w.top))
+	return nil
+}
+
+var special = map[hid.KeyboardKey]string{
+	hid.KeyboardKeyReturn:    "CR",
+	hid.KeyboardKeyEnter:     "CR",
+	hid.KeyboardKeyEscape:    "Esc",
+	hid.KeyboardKeyTab:       "Tab",
+	hid.KeyboardKeyBackspace: "BS",
+	hid.KeyboardKeyDelete:    "Del",
+	hid.KeyboardKeyUp:        "Up",
+	hid.KeyboardKeyDown:      "Down",
+	hid.KeyboardKeyLeft:      "Left",
+	hid.KeyboardKeyRight:     "Right",
+	hid.KeyboardKeyHome:      "Home",
+	hid.KeyboardKeyEnd:       "End",
+	hid.KeyboardKeyPageUp:    "PageUp",
+	hid.KeyboardKeyPageDown:  "PageDown",
+	hid.KeyboardKeySpace:     "Space",
+}
+
+func (w *Workspace) input() {
+	win := w.Host.Window
+	kb := &win.Keyboard
+	w.grid.Lock()
+	editing := w.grid.editing
+	w.grid.Unlock()
+	w.imeFocus(editing)
+	for _, p := range kb.KeyPresses() {
+		if p.Key == hid.KeyboardKeyLeftShift || p.Key == hid.KeyboardKeyRightShift {
+			if editing {
+				w.shiftTap = p.Key
+			}
+			continue
+		}
+		w.shiftTap = hid.KeyBoardKeyInvalid
+		if p.Key == hid.KeyboardKeyV && p.Ctrl && p.Shift && !p.Alt && !p.Meta {
+			w.paste(win.ClipboardContents())
+			continue
+		}
+		var modifiers hid.Keyboard
+		if p.Shift {
+			modifiers.SetKeyDown(hid.KeyboardKeyLeftShift)
+		}
+		r := w.Host.Localization.KeyToRune(&modifiers, p.Key)
+		w.press(p, r)
+	}
+	// Only forward a standalone Shift tap to the input method. Shifted
+	// punctuation and capital letters must not toggle the engine.
+	if w.shiftTap != hid.KeyBoardKeyInvalid && kb.KeyUp(w.shiftTap) {
+		if editing && w.ime != nil {
+			w.ime.key(hid.KeyPress{Key: w.shiftTap}, 0)
+			w.readCommits()
+		}
+		w.shiftTap = hid.KeyBoardKeyInvalid
+	}
+	cw, ch := w.width, w.height
+	m := &win.Mouse
+	x, y := int(m.SX), int(m.SY)-w.top
+	if x < 0 || y < 0 || x >= w.cols*cw || y >= w.rows*ch {
+		return
+	}
+	send := func(b, a string) {
+		if err := w.client.InputMouse(b, a, "", 0, y/ch, x/cw); err != nil {
+			slog.Warn("Neovim mouse", "error", err)
+		}
+	}
+	if m.Pressed(hid.MouseButtonLeft) {
+		send("left", "press")
+	} else if m.Held(hid.MouseButtonLeft) && m.Moved() {
+		send("left", "drag")
+	}
+	if m.Released(hid.MouseButtonLeft) {
+		send("left", "release")
+	}
+	if m.ScrollY > 0 {
+		send("wheel", "up")
+	} else if m.ScrollY < 0 {
+		send("wheel", "down")
+	}
+}
+
+func (w *Workspace) press(p hid.KeyPress, r rune) {
+	if w.ime != nil {
+		consumed := w.ime.key(p, r)
+		w.readCommits()
+		if consumed {
+			return
+		}
+	}
+	keys := keyNotation(p, r)
+	if keys == "" {
+		return
+	}
+	if _, err := w.client.Input(keys); err != nil {
+		slog.Warn("Neovim input", "error", err)
+	}
+}
+
+func keyNotation(p hid.KeyPress, r rune) string {
+	name := special[p.Key]
+	if p.Key >= hid.KeyboardKeyF1 && p.Key <= hid.KeyboardKeyF12 {
+		name = fmt.Sprintf("F%d", p.Key-hid.KeyboardKeyF1+1)
+	}
+	mod := ""
+	if name == "" {
+		if r < 32 {
+			return ""
+		}
+		if r == '<' {
+			name = "lt"
+		} else if !p.Ctrl && !p.Alt && !p.Meta {
+			return string(r)
+		} else {
+			name = string(r)
+		}
+	} else if p.Shift {
+		mod += "S-"
+	}
+	if p.Ctrl {
+		mod += "C-"
+	}
+	if p.Alt {
+		mod += "M-"
+	}
+	if p.Meta {
+		mod += "D-"
+	}
+	return "<" + mod + name + ">"
+}

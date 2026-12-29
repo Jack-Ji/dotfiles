@@ -1,0 +1,169 @@
+# Inkstone Kaiju 集成与工作区插件指南
+
+本文档统一记录 Inkstone 与 **Kaiju Engine** 编辑器集成的所有内容，包括原生 Go 工作区插件（`nvim/kaiju/`）与 Neovim 侧 `:Kaiju` / MCP 协同模块。
+
+- 架构与安全边界请参阅 **[DESIGN.md](DESIGN.md)**
+- 整体配置与键位总览请参阅 **[README.md](README.md)**
+
+---
+
+## 1. 组件概览
+
+| 组件 | 位置 | 职责 |
+| --- | --- | --- |
+| **原生 Go 插件** | `nvim/kaiju/`（`github.com/jack-ji/dotfiles/nvim/kaiju`） | 嵌入 Neovim 0.13 RPC、打开 `src/game.go`、行网格渲染、切页保活与保存提示 |
+| **Neovim 协同模块** | `nvim/lua/inkstone/plugins/kaiju.lua` | 提供 `:Kaiju` 命令、状态栏 `Kaiju:<state>` 徽标以及 ACP 的 Kaiju MCP 服务发现 |
+
+两者共同纳入 Inkstone 工具集管理体系（`AGENTS.md`、`nvim/DESIGN.md`、`nvim/FEEDBACK.md` 与 `./nvim/tests/run.sh`）。
+
+---
+
+## 2. 安装与更新
+
+### 环境要求
+
+- Go `1.27+`
+- Git
+- Neovim `0.13+`
+- `gopls`（需位于 `PATH` 或 `GOBIN` / `GOPATH/bin` 中）
+- 支持原生工作区的 Kaiju 编辑器（macOS 需安装 MoltenVK）
+
+### 本地安装 / 更新（推荐）
+
+在 `dotfiles` 仓库根目录运行带 `--kaiju`（Windows 为 `-Kaiju`）的统一安装脚本：
+
+```bash
+./nvim/install.sh --kaiju             # Linux / macOS 安装或更新 Neovim 配置与 Kaiju 插件
+./nvim/install.sh --dry-run --kaiju   # 预览操作
+./nvim/install.sh --uninstall --kaiju # 同时卸载软链与受管 Kaiju 插件
+```
+
+```powershell
+.\nvim\install.ps1 -Kaiju             # Windows PowerShell 5.1 / 7+ 安装或更新
+.\nvim\install.ps1 -DryRun -Kaiju     # 预览操作
+.\nvim\install.ps1 -Uninstall -Kaiju  # 同时卸载 Junction 与受管 Kaiju 插件
+```
+
+脚本行为说明：
+- 以**真实目录**同步非测试 `*.go`、`go.mod`、`go.sum` 到 Kaiju 插件目录（因 Kaiju `os.ReadDir()` 跳过符号链接/Junction）。
+- 按内容比对覆盖，保留未变更文件的 mtime，避免 Kaiju 误报需要重编译。
+- 生成并写入 `"Enabled": true` 的 `plugin.json`（UTF-8 无 BOM），并写入 `.inkstone-managed` 标记供卸载校验。
+- 自动清理旧的冲突 Git 插件条目（`github.com/jack-ji/kaiju-inkstone` / `dotfiles/nvim/kaiju`）。
+
+安装或更新后重启 Kaiju 编辑器，确认弹窗中的 **Recompile now**（或进入 **Settings -> Plugins -> Recompile editor**）。
+
+### 从 Git 安装
+
+1. 在 **Settings -> Plugins -> Add a native Go plugin from Git** 中填入 `github.com/jack-ji/dotfiles/nvim/kaiju@main`（发布 `nvim/kaiju/vX.Y.Z` 标签后可用 `@vX.Y.Z` 或 `@latest`）。
+2. 点击 **Add plugin**，Kaiju 会自动重编译并重启，随后打开工程。
+3. 若未显示标签页，请在 **Settings -> Workspaces** 中启用 **Inkstone**。
+4. 升级前先禁用旧版本 Git 条目，同一时间仅保留一个版本。
+
+> macOS 下当 Neovim 未占用对应映射时，工作区默认提供 `Cmd+S`（保存）和 `Cmd+V`（粘贴），`Ctrl` 仍保留给 Vim 命令。
+
+---
+
+## 3. Neovim 环境探测
+
+`nvim/kaiju/desktop.go` 在启动嵌入工作区时优先读取 `KAIJU_NVIM`（需为 `nvim` 或 `nvim.exe` 可执行路径），未设置时先查找 `PATH`，再按平台回退探测已知安装目录：
+
+| 平台 | Neovim 回退路径（`PATH` 之后） |
+| --- | --- |
+| Windows x64 | Program Files、LocalAppData Programs、Scoop |
+| Linux x64 | `~/.local/bin`、本地 Neovim 目录、`/usr/local/bin`、`/usr/bin` |
+| macOS (arm64 / x64) | `/opt/homebrew/bin`、`/usr/local/bin` |
+
+启动 Kaiju 编辑器前请确保 `gopls` 与 ACP 后端位于 `PATH` 中。
+
+---
+
+## 4. `:Kaiju` 命令、状态栏与 ACP MCP 集成
+
+### 发现与子命令
+
+- 用 `<leader>:` 搜索 `kaiju`，按空格展开子命令。
+- 用 `<leader>?` 打开速查表，按 `c` 切到 Commands 标签页。
+- 输入 `:Kaiju ` 时底部状态栏实时提示子命令，支持 Tab 补全。
+
+| 命令 | 说明 |
+| --- | --- |
+| `:Kaiju` / `:Kaiju info` | 默认子命令，查看当前已连接编辑器会话信息 |
+| `:Kaiju selection` | 查看编辑器视口当前选中内容 |
+| `:Kaiju validate` | 校验当前 Kaiju 工程 |
+| `:Kaiju build` | 触发编辑器构建（先确认保存，返回任务 ID） |
+| `:Kaiju play` | 构建并运行 |
+| `:Kaiju playtest` | 以 `default` profile 运行 Playtest |
+
+### 状态栏显示
+
+在 Kaiju 工程内，状态栏显示精简标识 **`Kaiju:<state>`**：
+- `online`：编辑器可达且工程路径匹配。
+- `checking`：异步检查中。
+- `off`：未配置 `KAIJU_EDITOR` 或令牌。
+- `error`：连接失败或 `KAIJU_MCP_PORT` 非法。
+- `mismatch`：编辑器打开的工程与当前目录不一致。
+
+后台每 15 秒复查一次，切换目录、标签页或回到窗口时自动刷新；也可执行 `:Kaiju info` 立即核对。
+
+### 连接参数与安全说明
+
+- **嵌入工作区模式**：插件通过内嵌 RPC 通道传入 MCP 端口与令牌（切回标签页且禁用 MCP 时自动清空），令牌不写入 Git 也不暴露给 LSP 等子进程环境变量。
+- **独立运行模式**：设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 `39393`）。
+- 启用编辑器 MCP 后，匹配工程的新建、恢复、加载与派生 ACP 会话会自动获得 Kaiju MCP 服务配置；请仅使用可信的 Neovim 配置与 ACP 后端。
+- 构建读取磁盘源码，执行前请先保存 Go 文件；若编辑器有待保存内容，按确认弹窗操作。组件 schema 变更需通过成功的桌面 debug 构建刷新。
+
+---
+
+## 5. 字体、缩放与中文输入
+
+### 字体与网格缩放
+
+默认代码字体使用 Go Mono，缺失的中文字符自动回退到系统已安装字体：
+- Windows：Microsoft YaHei / SimHei / SimSun
+- macOS：PingFang / Heiti / Songti
+- Linux：Noto Sans CJK 及本地字体（可用 fontconfig 检索）
+
+可通过环境变量调整（支持 TTF / OTF / TTC，TTC 优先选择简体中文常规体，修改后需重启编辑器）：
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `KAIJU_NVIM_FONT` | 主代码字体文件路径 |
+| `KAIJU_NVIM_CJK_FONT` | 中文回退字体文件路径 |
+| `KAIJU_NVIM_FONT_SIZE` | 逻辑字号，默认 `13`（范围 `8..36`，100% 缩放对应 8x17 逻辑像素网格） |
+
+```bash
+KAIJU_NVIM_CJK_FONT=/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc kaijuengine.com
+```
+
+```powershell
+$env:KAIJU_NVIM_CJK_FONT = "$env:WINDIR\Fonts\msyh.ttc"
+kaijuengine.com.exe
+```
+
+网格与指针坐标跟随 Kaiju UI DPI 缩放，光标遵循 Neovim `guicursor` 形状与闪烁周期。
+
+### Linux 中文输入（IBus）
+
+- 选择中文输入法（如 SunPinyin）后，进入 Insert、Replace 或 Terminal 模式（含 `:InkstoneDev` 与 `:terminal`）即可直接拼音输入，Normal 模式保持 Vim 命令。
+- 预编辑与候选窗由 IBus 自身绘制；连接使用 `IBUS_ADDRESS` 或 `ibus address` 输出，IBus 重启后重开工作区即可重连。
+- 可设置 `KAIJU_NVIM_IME=ibus` 强制启用或 `KAIJU_NVIM_IME=off` 禁用。
+- 桌面端可使用 `Ctrl+Shift+V` 粘贴剪贴板文本（暂未实现 Fcitx、Windows 与 macOS 原生 IME 预编辑）。
+
+---
+
+## 6. 开发与测试
+
+本地 `go.work` 已被 `nvim/kaiju/.gitignore` 忽略，首次开发时在 `nvim/kaiju/` 下创建：
+
+```bash
+cd nvim/kaiju
+go work init . /path/to/kaiju/src
+go test -tags=editor,debug,rawsrc,filedrop ./...
+```
+
+可选环境变量：
+- `KAIJU_NVIM`：指定用于嵌入式 UI 测试的 Neovim 可执行文件路径。
+- `INKSTONE_TEST_CONFIG=1`：额外加载本地已安装的 Inkstone 配置进行测试。
+- `KAIJU_TEST_IBUS=1`：运行 IBus 中文输入集成测试（需启用 SunPinyin 且 `zhongwen` 映射为 `中文`）。
+
+在 `dotfiles` 仓库根目录执行 `./nvim/tests/run.sh`，会在跑完 8 组 Neovim 回归测试后，检测到 `go` 与可读的 `nvim/kaiju/go.work` 时自动执行上述 Go 测试（同时保留 `GOCACHE` 避免冷编译 Kaiju）。

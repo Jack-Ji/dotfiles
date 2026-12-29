@@ -75,6 +75,7 @@ nvim/
 ├── install.sh / install.ps1        # 跨平台幂等安装/卸载与环境检测脚本
 ├── colors/inkstone.lua             # 原生 nvim_set_hl 主题（TrueColor + 256/16/8 色回退）
 ├── ftplugin/{c,cpp,dart,go,php}.lua# 语言专属行为（缩进、保存格式化、Go 运行）
+├── kaiju/                          # Kaiju 原生 Go 编辑器工作区插件（嵌入 Neovim 0.13 + IBus/CJK/DPI/MCP 同步）
 ├── syntax/ indent/                 # 仅内嵌 Neovim 未自带的 templ / kage / glsl / hlsl
 └── lua/inkstone/
     ├── init.lua                    # 统一编排器：版本检查、core、主题、plugins（pcall 隔离）
@@ -165,8 +166,8 @@ nvim/
   - 预览用独立的 `InkstonePickerPreview` namespace 标记目标行与行内范围，换项先清理。列为 1 起始、结束列不含，LSP 编码按客户端换算到字节。分屏、预览的状态栏提示与按键共用可用性判断。
   - `live_grep`：`rg --json` → `git grep` → `grep` → 纯 Lua `lua_live_grep`（跳过二进制与 `> 512KB` 文件，支持 Windows 盘符路径解析 `^(%a:[^:]+):(%d+):...`）。
 - **安装脚本**：
-  - `install.sh`（Linux / macOS，权限 `0755`）：设置 `umask 022` 与 `mkdir -p -m 0755`，使用可移植 `resolve_path()` 兼容 macOS Bash 3.2 与旧版 BSD `readlink`。
-  - `install.ps1`（Windows PowerShell 5.1 / 7+）：使用 **Directory Junction**（免管理员/开发者模式），优先尊重 `XDG_CONFIG_HOME`，卸载时使用 `[System.IO.Directory]::Delete($Target, $false)` 确保绝不递归删除仓库源文件。
+  - `install.sh`（Linux / macOS，权限 `0755`）：设置 `umask 022` 与 `mkdir -p -m 0755`，使用可移植 `resolve_path()` 兼容 macOS Bash 3.2 与旧版 BSD `readlink`；支持 `--kaiju` 安装/更新本地 Kaiju 原生 Go 插件。
+  - `install.ps1`（Windows PowerShell 5.1 / 7+）：使用 **Directory Junction**（免管理员/开发者模式），优先尊重 `XDG_CONFIG_HOME`，卸载时使用 `[System.IO.Directory]::Delete($Target, $false)` 确保绝不递归删除仓库源文件；支持 `-Kaiju` 安装/更新本地 Kaiju 插件（UTF-8 无 BOM）。
 
 ---
 
@@ -345,3 +346,6 @@ nvim/
 状态栏只读最近一次异步 inspect session 的结果（经 `escape_stl` 与 `strdisplaywidth` 处理）。仅对已配置工程定时检查（后台探测默认 4s 超时并自动替换旧探测进程，动作命令 15s 超时），按请求序号丢弃过期响应；`WinEnter` 仅在 `:lcd` 切换工程根时刷新，`teardown()` 终止所有在途进程、关闭结果浮窗并将挂起的 `servers()` 回调安全收敛为 `{}`。
 查询结果（`info`/`selection`/`validate`）使用 `ui.float_win` 展示并支持 `r` 刷新，写入确认统一走 `ui.confirm`，构建类命令使用 `return actions.run(...)` 返回任务 ID 并提示工程内未保存缓冲区。
 全部错误与结果文本均按明文替换脱敏 `KAIJU_MCP_TOKEN`，日志统一 `[Kaiju]` 前缀；`telemetry.lua` 仅按 `[kaiju]` 标签归因，避免将工程路径 `/kaiju/` 下的 `gopls` 等错误误判为 `kaiju`。
+
+原生 Go 编辑器工作区插件统一收拢于 `nvim/kaiju/`（模块 `github.com/jack-ji/dotfiles/nvim/kaiju`），含 `plugin.go` / `grid.go` / `fonts.go` / `cursor.go` / `desktop.go` / `ime*.go`，与 `nvim/lua/inkstone/plugins/kaiju.lua` 共享 `AGENTS.md`、`nvim/DESIGN.md` 与 `nvim/FEEDBACK.md` 管理。Go 子目录模块发布标签约定为 `nvim/kaiju/vX.Y.Z`；本地 `go.work` 由 `nvim/kaiju/.gitignore` 忽略，`./nvim/tests/run.sh` 在 `go` 与 `go.work` 指向的目录均存在且可读时自动执行 Go 测试，否则跳过。
+`install.sh --kaiju` / `install.ps1 -Kaiju` 将非测试 `.go`、`go.mod`、`go.sum` 和启用后的 `plugin.json`（UTF-8 无 BOM）以真实目录同步到 Kaiju 插件目录（因 Kaiju `os.ReadDir()` 跳过符号链接/Junction），仅覆盖内容变化文件以保留未变更 mtime（配合 `StalePlugins()`），写入 `.inkstone-managed` 供 `--uninstall` 校验归属，并自动清理旧的冲突 Git 插件条目。

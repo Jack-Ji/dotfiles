@@ -153,7 +153,7 @@ local function kaiju_segment()
   local hl = state == "online" and "InkstoneKaijuOnline"
     or (state == "error" or state == "mismatch") and "InkstoneKaijuError"
     or state == "checking" and "InkstoneStatusKey" or "InkstoneStatusMuted"
-  local text = (vim.o.columns >= 90 and " Kaiju MCP:" or " MCP:") .. state .. " "
+  local text = " Kaiju:" .. state .. " "
   return "%#" .. hl .. "#" .. escape_stl(text) .. "%#StatusLine#", vim.fn.strdisplaywidth(text)
 end
 

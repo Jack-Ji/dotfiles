@@ -6,6 +6,7 @@
 - 所有自研模块统一收拢于 `inkstone` 命名空间（`nvim/lua/inkstone/`）。
 - 完整架构决策、技术要点与踩坑记录请参阅 **[DESIGN.md](DESIGN.md)**。
 - Org 工作流与写作实验教程请参阅 **[ORG.md](ORG.md)**。
+- Kaiju 编辑器插件与集成指南请参阅 **[KAIJU.md](KAIJU.md)**。
 
 ## 核心特性
 
@@ -39,17 +40,19 @@
 ### Linux / macOS
 
 ```bash
-./nvim/install.sh --dry-run   # 预览安装操作与本机 LSP / agy 检测结果
-./nvim/install.sh             # 软链到 ~/.config/nvim（自动备份旧配置）
-./nvim/install.sh --uninstall # 仅移除指向本仓库的软链
+./nvim/install.sh --dry-run           # 预览安装操作与本机 LSP / agy 检测结果
+./nvim/install.sh                     # 软链到 ~/.config/nvim（自动备份旧配置）
+./nvim/install.sh --kaiju             # 同时安装/更新 Kaiju 原生 Go 工作区插件
+./nvim/install.sh --uninstall         # 仅移除指向本仓库的软链（加 --kaiju 同时移除插件）
 ```
 
 ### Windows（PowerShell 5.1 / 7+）
 
 ```powershell
-.\nvim\install.ps1 -DryRun    # 预览安装操作与本机 LSP / agy 检测结果
-.\nvim\install.ps1            # 以 Directory Junction 连接到 %LOCALAPPDATA%\nvim（免管理员）
-.\nvim\install.ps1 -Uninstall # 安全移除 Junction（不删除仓库源文件）
+.\nvim\install.ps1 -DryRun            # 预览安装操作与本机 LSP / agy 检测结果
+.\nvim\install.ps1                    # 以 Directory Junction 连接到 %LOCALAPPDATA%\nvim（免管理员）
+.\nvim\install.ps1 -Kaiju             # 同时安装/更新 Kaiju 原生 Go 工作区插件
+.\nvim\install.ps1 -Uninstall         # 安全移除 Junction（加 -Kaiju 同时移除插件）
 ```
 
 ## 常用键位与命令（Leader：`<Space>`）
@@ -145,7 +148,7 @@ Picker 预览标题和状态栏中的 `<M-h/j/k/l>` 表示按住 Alt，用 `j/k`
 | --- | --- |
 | `]h` / `[h` | 跳转下 / 上一个 Git Hunk |
 | `<leader>gp` / `gs` / `gr` / `gb` / `gd` | 预览 / 暂存 / 重置 Hunk / Blame / 对比 Index |
-| `:Kaiju` | [Kaiju 工程与 MCP](#kaiju) |
+| `:Kaiju` | [Kaiju 工程、MCP 与工作区插件](KAIJU.md) |
 | `<leader>gg` / `:Git` | 交互式 Git 状态面板 |
 | `<leader>ss` / `sl` / `sr` / `sd` | 会话保存 / 加载 / 恢复 cwd / 删除（默认名含目录摘要，加载前请保存修改） |
 | Go `<leader>r` / Dart 保存 | 底部终端运行 Go 文件 / LSP 自动格式化 Dart |
@@ -193,14 +196,3 @@ require("inkstone").setup({
 ```
 
 更多实现细节、跨平台设计与排坑经验见 **[DESIGN.md](DESIGN.md)**。
-
-## Kaiju
-
-用 `<leader>:` 搜索 `kaiju`，再按空格展开子命令。用 `<leader>?` 打开速查表，按 `c` 切到 Commands。输入 `:Kaiju ` 时状态栏显示子命令提示。
-
-- 在 Kaiju 工程中用 `:Kaiju [info|selection|validate|build|play|playtest]`，支持 Tab 补全。默认查看当前编辑器会话。
-- 工程内状态栏显示 `Kaiju MCP:online`（窄屏为 `MCP:online`）。`checking` 检查中，`off` 未配置，`error` 连接失败，`mismatch` 工程不一致。
-- 状态表示当前编辑器可达且工程匹配。每 15 秒复查，切换目录、标签或回到窗口时刷新。可用 `:Kaiju info` 立即核对。
-- 嵌入工作区自动传入连接参数。独立运行时设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 39393）。
-- 启用编辑器 MCP 后，匹配工程的新建、恢复、加载和派生 ACP 会话会收到 Kaiju 服务配置。请仅使用可信的 ACP 后端。
-- 构建使用磁盘源码，请先保存 Go 文件。若编辑器有待保存内容，按提示确认。命令返回任务 ID，进度见编辑器。
