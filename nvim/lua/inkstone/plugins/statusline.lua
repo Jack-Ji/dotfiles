@@ -149,12 +149,11 @@ end
 local function kaiju_segment()
   local kaiju = package.loaded["inkstone.plugins.kaiju"]
   local state = kaiju and kaiju.status_badge and kaiju.status_badge()
-  if not state then return "", 0 end
+  if not state then return "" end
   local hl = state == "online" and "InkstoneKaijuOnline"
     or (state == "error" or state == "mismatch") and "InkstoneKaijuError"
     or state == "checking" and "InkstoneStatusKey" or "InkstoneStatusMuted"
-  local text = " Kaiju:" .. state .. " "
-  return "%#" .. hl .. "#" .. escape_stl(text) .. "%#StatusLine#", vim.fn.strdisplaywidth(text)
+  return "%#" .. hl .. "#" .. escape_stl(" Kaiju:" .. state .. " ") .. "%#StatusLine#"
 end
 
 local function lsp_segment(bufnr)
@@ -610,8 +609,7 @@ local function render_context_statusline(info, spec, mode)
   end
 
   local nseg, notify_w = ai_activity_segment()
-  local mcp, mcp_w = kaiju_segment()
-  local avail = vim.o.columns - mcp_w - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - notify_w - 14
+  local avail = vim.o.columns - vim.fn.strdisplaywidth(info[1]) - vim.fn.strdisplaywidth(label) - notify_w - 14
   local used = 0
   local hint_parts = {}
   for _, h in ipairs(list or {}) do
@@ -631,7 +629,6 @@ local function render_context_statusline(info, spec, mode)
     "%#" .. info[2] .. "# " .. info[1] .. " ",
     "%#" .. label_hl .. "# " .. esc_stl(label) .. " %#StatusLine#",
     nseg,
-    mcp,
   })
   local right_hints = #hint_parts > 0
     and (" " .. table.concat(hint_parts, "%#InkstoneStatusMuted# | ") .. " ")
@@ -940,7 +937,7 @@ function M.render()
     org_segment(bufnr),
     (ai_activity_segment()),
     ai_segment(bufnr),
-    (kaiju_segment()),
+    kaiju_segment(),
     lsp_segment(bufnr),
     "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",
     "%#InkstoneStatusSection# %l:%c ",

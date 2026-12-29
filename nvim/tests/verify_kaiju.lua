@@ -132,6 +132,14 @@ local function test()
   vim.o.columns = 72
   local narrow_line = status.render()
   assert(narrow_line:find(" Kaiju:online ", 1, true) and not narrow_line:find("MCP:", 1, true))
+  local sep_pos = narrow_line:find("%=", 1, true)
+  local badge_pos = narrow_line:find(" Kaiju:online ", 1, true)
+  assert(sep_pos and badge_pos and badge_pos > sep_pos, "expected Kaiju badge on right side in normal statusline")
+  vim.b[0].inkstone_status_hints = { label = "Panel", hints = { { "r", "刷新" }, { "q", "关闭" } } }
+  local ctx_line = status.render()
+  vim.b[0].inkstone_status_hints = nil
+  assert(ctx_line:find("刷新", 1, true) and ctx_line:find("关闭", 1, true), ctx_line)
+  assert(not ctx_line:find("Kaiju:", 1, true), "contextual shortcut statusline must not show Kaiju badge: " .. ctx_line)
   vim.o.columns = cols
   local inspect = vim.system
   local calls = 0
