@@ -27,6 +27,10 @@ function M.cwd_session_name(cwd_override)
   return (vim.fs.basename(cwd):gsub("[^%w%._%-]", "_"):sub(1, 60)) .. "-" .. vim.fn.sha256(cwd):sub(1, 20)
 end
 
+function M.kaiju_session_name(cwd_override)
+  return "kaiju-" .. M.cwd_session_name(cwd_override)
+end
+
 local function session_path(name)
   return platform.join(session_dir(), sanitize(name) .. ".vim")
 end
@@ -42,14 +46,79 @@ function M.list()
   return names
 end
 
-local function close_utility_windows()
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    local buf = vim.api.nvim_win_get_buf(win)
-    local ft = vim.bo[buf].filetype
-    if side_fts[ft] then
-      pcall(vim.api.nvim_win_close, win, true)
+local function close_utility_windows(opts)
+  opts = opts or {}
+  local wins = vim.api.nvim_list_wins()
+  local non_float = 0
+  for _, win in ipairs(wins) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_config(win).relative == "" then
+      non_float = non_float + 1
     end
   end
+  for _, win in ipairs(wins) do
+    if vim.api.nvim_win_is_valid(win) then
+      local is_float = vim.api.nvim_win_get_config(win).relative ~= ""
+      local buf = vim.api.nvim_win_get_buf(win)
+      local ft = vim.bo[buf].filetype
+      local bt = vim.bo[buf].buftype
+      if is_float and opts.close_floats then
+        pcall(vim.api.nvim_win_close, win, true)
+      elseif (not is_float) and non_float > 1 and (side_fts[ft] or (opts.close_terminals and bt == "terminal")) then
+        if pcall(vim.api.nvim_win_close, win, true) then
+          non_float = non_float - 1
+        end
+      end
+    end
+  end
+end
+
+local function has_named_file_buffer()
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buflisted and vim.bo[b].buftype == "" and vim.api.nvim_buf_get_name(b) ~= "" then
+      return true
+    end
+  end
+  return false
+end
+
+function M.save_quiet(name, opts)
+  opts = opts or {}
+  if not name or name == "" then
+    name = M.cwd_session_name()
+  end
+  close_utility_windows(opts)
+  local path = session_path(name)
+  if opts.require_named_file and not has_named_file_buffer() then
+    if vim.fn.filereadable(path) == 1 then
+      pcall(vim.fn.delete, path)
+    end
+    return nil
+  end
+  local old_opts = vim.o.sessionoptions
+  vim.o.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,winpos"
+  local ok = pcall(vim.cmd, "silent! mksession! " .. vim.fn.fnameescape(path))
+  vim.o.sessionoptions = old_opts
+  if not ok then
+    return nil
+  end
+  return path
+end
+
+function M.load_quiet(name)
+  if not name or name == "" then
+    name = M.cwd_session_name()
+  end
+  local path = session_path(name)
+  if vim.fn.filereadable(path) == 0 then
+    return false
+  end
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.bo[b].buftype == "" then
+      return false
+    end
+  end
+  local ok = pcall(vim.cmd, "silent! source " .. vim.fn.fnameescape(path))
+  return ok
 end
 
 function M.save(name)

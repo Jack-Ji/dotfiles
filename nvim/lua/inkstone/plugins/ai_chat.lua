@@ -10,6 +10,7 @@ local M = {}
 
 local MAX_PERSISTED_SESSIONS = 30
 local MAX_PERSISTED_HISTORY = 100
+local DEFAULT_SESSION_TOKEN_LIMIT = 200000
 
 local function report_service_health(err, ok_opts)
   local ai_mod = package.loaded["inkstone.plugins.ai"]
@@ -213,6 +214,8 @@ local function make_session(cwd, ctx, model_id)
     model_custom = false,
     rules_injected = false,
     org_hash = nil,
+    ctx_used = nil,
+    ctx_size = nil,
     injected_special = {},
     injected_special_set = {},
     injected_files = {},
@@ -313,6 +316,8 @@ local function serialize_session(s)
     model_id = s.model_id,
     model_custom = s.model_custom == true,
     rules_injected = s.rules_injected == true,
+    ctx_used = tonumber(s.ctx_used),
+    ctx_size = tonumber(s.ctx_size),
     injected_special = vim.deepcopy(s.injected_special or {}),
     injected_files = files,
     context_tray = vim.deepcopy(s.context_tray or {}),
@@ -389,6 +394,8 @@ local function hydrate_session(raw, fallback_cwd)
     model_id = (type(raw.model_id) == "string" and raw.model_id ~= "") and raw.model_id or nil,
     model_custom = raw.model_custom == true,
     rules_injected = raw.rules_injected == true,
+    ctx_used = (tonumber(raw.ctx_used) and tonumber(raw.ctx_used) >= 0) and math.floor(tonumber(raw.ctx_used)) or nil,
+    ctx_size = (tonumber(raw.ctx_size) and tonumber(raw.ctx_size) >= 4000) and math.floor(tonumber(raw.ctx_size)) or nil,
     injected_special = special,
     injected_special_set = special_set,
     injected_files = files,
@@ -679,26 +686,87 @@ end
 
 local function format_tok(n)
   n = tonumber(n) or 0
+  if n >= 1000000 then
+    return string.format("%.1fM", n / 1000000)
+  end
   if n >= 1000 then
     return string.format("%.1fk", n / 1000)
   end
   return tostring(n)
 end
 
+local function sync_session_ctx_usage(sess, sid, upd)
+  if type(sess) ~= "table" then
+    return false
+  end
+  local used, size = nil, nil
+  if type(upd) == "table" then
+    used = tonumber(upd.used)
+    size = tonumber(upd.size)
+    if type(upd.usage) == "table" then
+      if used == nil then used = tonumber(upd.usage.used) end
+      if size == nil then size = tonumber(upd.usage.size) end
+    end
+  end
+  if (used == nil or size == nil) and sid and acp.session_context_usage then
+    local cached = acp.session_context_usage(sid)
+    if type(cached) == "table" then
+      if used == nil then used = tonumber(cached.used) end
+      if size == nil then size = tonumber(cached.size) end
+    end
+  end
+  local changed = false
+  if used ~= nil and used >= 0 and used % 1 == 0 then
+    local v = math.floor(used)
+    if sess.ctx_used ~= v then
+      sess.ctx_used = v
+      changed = true
+    end
+  end
+  if size ~= nil and size >= 4000 and size % 1 == 0 then
+    local v = math.floor(size)
+    if sess.ctx_size ~= v then
+      sess.ctx_size = v
+      changed = true
+    end
+  end
+  return changed
+end
+
 --- Estimate total context token usage for a session against the configured limit (`#36`).
 ---@param sess table|nil
----@return table { tokens, limit, pct, level, hl }
+---@return table { tokens, limit, pct, level, hl, estimated }
 function M._session_token_stats(sess)
   sess = sess or ensure_current_session()
-  local chars = 0
-  for _, t in ipairs(sess.history or {}) do
-    chars = chars + #(t.text or "")
+  local explicit_limit = tonumber(vim.g.inkstone_ai_session_token_limit)
+  local reported_size = tonumber(sess.ctx_size)
+  local limit
+  if explicit_limit then
+    limit = math.max(4000, math.floor(explicit_limit))
+  elseif reported_size and reported_size >= 4000 then
+    limit = math.floor(reported_size)
+  else
+    limit = DEFAULT_SESSION_TOKEN_LIMIT
   end
-  for _, f in ipairs(sess.injected_files or {}) do
-    chars = chars + (tonumber(f.chars) or 0)
+
+  local reported_used = tonumber(sess.ctx_used)
+  local tokens, estimated
+  if reported_used and reported_used >= 0 and (#(sess.history or {}) > 0 or reported_used > 0) then
+    tokens = math.floor(reported_used)
+    estimated = false
+  else
+    local est = 0
+    for _, t in ipairs(sess.history or {}) do
+      est = est + ai_context.estimate_text_tokens(t.text or "")
+    end
+    local file_chars = 0
+    for _, f in ipairs(sess.injected_files or {}) do
+      file_chars = file_chars + (tonumber(f.chars) or 0)
+    end
+    tokens = est + ai_context.estimate_tokens(file_chars)
+    estimated = true
   end
-  local tokens = ai_context.estimate_tokens(chars)
-  local limit = math.max(4000, tonumber(vim.g.inkstone_ai_session_token_limit) or 100000)
+
   local pct = math.min(999, math.floor(tokens * 100 / limit + 0.5))
   local level, hl
   if pct >= 90 then
@@ -710,16 +778,17 @@ function M._session_token_stats(sess)
   else
     level, hl = "low", "InkstoneTokenLow"
   end
-  return { tokens = tokens, limit = limit, pct = pct, level = level, hl = hl }
+  return { tokens = tokens, limit = limit, pct = pct, level = level, hl = hl, estimated = estimated }
 end
 
 local function build_header_title()
   local sess = ensure_current_session()
   local short = session_model_label(sess)
   local tstats = M._session_token_stats(sess)
+  local prefix = tstats.estimated == false and "" or "~"
   local parts = {
     string.format("AI Chat #%d (%d/%d) [%s]", sess.id, active_idx, #sessions, short),
-    string.format("~%s/%s (%d%%)", format_tok(tstats.tokens), format_tok(tstats.limit), tstats.pct),
+    string.format("%s%s/%s (%d%%)", prefix, format_tok(tstats.tokens), format_tok(tstats.limit), tstats.pct),
   }
   if sess.active_context and sess.active_context.rel_path then
     parts[#parts + 1] = string.format(
@@ -752,9 +821,10 @@ local function build_context_footer(sess, max_w)
   max_w = max_w or last_width or 80
   local tstats = M._session_token_stats(sess)
   if tstats.pct >= 75 then
+    local prefix = tstats.estimated == false and "" or "~"
     return fit_width(
-      string.format(" ⚠ 上下文已用 %d%% (~%s/%s) — 建议 N 新建 / S→f 分叉 / F 检查文件 ",
-        tstats.pct, format_tok(tstats.tokens), format_tok(tstats.limit)),
+      string.format(" ⚠ 上下文已用 %d%% (%s%s/%s) — 建议 N 新建 / S→f 分叉 / F 检查文件 ",
+        tstats.pct, prefix, format_tok(tstats.tokens), format_tok(tstats.limit)),
       math.max(16, max_w - 2)
     )
   end
@@ -1210,6 +1280,7 @@ function M.set_session_model(model_id, cb)
   local sess = ensure_current_session()
   sess.model_id = model_id
   sess.model_custom = true
+  sess.ctx_size = nil
   M.refresh_ui()
   if not sess.acp_sid or not sess.acp_attached then
     save_workspace_sessions(loaded_cwd or sess.cwd)
@@ -1303,6 +1374,8 @@ function M.fork_session(idx, cb)
   local forked = make_session(cwd, src.active_context, src.model_id)
   forked.model_custom = src.model_custom == true
   forked.rules_injected = src.rules_injected == true
+  forked.ctx_used = tonumber(src.ctx_used)
+  forked.ctx_size = tonumber(src.ctx_size)
   forked.title = fit_chars(src.title .. " (fork)", 40)
   forked.history = vim.deepcopy(src.history)
   forked.injected_special = vim.deepcopy(src.injected_special or {})
@@ -1594,7 +1667,7 @@ local function render_sessions_manager(st)
         id = "#" .. tostring(s.id),
         title = fit_chars(s.title, 30),
         model = "[" .. tostring(session_model_label(s)) .. "]",
-        tok = string.format("~%s(%d%%)", format_tok(tstats.tokens), tstats.pct),
+        tok = string.format("%s%s(%d%%)", tstats.estimated == false and "" or "~", format_tok(tstats.tokens), tstats.pct),
         turns = tostring(turns) .. "t",
         time = s.created_at or "",
         tag = "[" .. acp_tag .. "]",
@@ -2376,8 +2449,18 @@ function M.send(question, opts)
       local final_prompt = (recap_text and recap_text ~= "") and (recap_text .. "\n\n" .. prompt) or prompt
       local acc = ""
       acp.prompt(sid, final_prompt, {
-        on_chunk = function(chunk, kind)
+        on_chunk = function(chunk, kind, upd)
           if obsolete() then return end
+          if kind == "usage_update" then
+            if sync_session_ctx_usage(target_sess, sid, upd) then
+              vim.schedule(function()
+                if is_open() and ensure_current_session() == target_sess then
+                  render_transcript(false)
+                end
+              end)
+            end
+            return
+          end
           if kind ~= "agent_message_chunk" or chunk == "" then
             return
           end
@@ -2395,6 +2478,7 @@ function M.send(question, opts)
           if obsolete() then return end
           finish_turn()
           target_sess.updated_at = os.time()
+          sync_session_ctx_usage(target_sess, sid, nil)
           local is_cancelled = (my_seq <= (tonumber(target_sess.cancel_seq) or 0)) or (type(res) == "table" and res.stopReason == "cancelled")
           if is_cancelled then
             record_chat_telemetry({ cancelled = true })
@@ -2459,6 +2543,10 @@ function M.send(question, opts)
           return
         end
         local recap = (mode == "fallback") and build_local_recap(target_sess.history) or nil
+        if mode == "fallback" then
+          target_sess.ctx_used = nil
+          target_sess.ctx_size = nil
+        end
         run_on_sid(sid, recap)
       end)
       return
@@ -2478,6 +2566,8 @@ function M.send(question, opts)
         return
       end
       local recap = (#target_sess.history > 2) and build_local_recap(target_sess.history) or nil
+      target_sess.ctx_used = nil
+      target_sess.ctx_size = nil
       run_on_sid(sid, recap)
     end)
   end)
@@ -2884,6 +2974,7 @@ function M.open(opts)
         on_select = function(model)
           target_sess.model_id = model.id
           target_sess.model_custom = true
+          target_sess.ctx_size = nil
           if target_sess.acp_sid and target_sess.acp_attached == true then
             acp.set_model(target_sess.acp_sid, model.id, function(err)
               vim.schedule(function()

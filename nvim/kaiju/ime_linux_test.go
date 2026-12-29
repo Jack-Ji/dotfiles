@@ -3,10 +3,13 @@
 package inkstone
 
 import (
+	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/godbus/dbus/v5"
 	"kaijuengine.com/platform/hid"
 )
 
@@ -70,4 +73,110 @@ func TestIBusInsert(t *testing.T) {
 	w.imeFocus(false)
 	typeLetters("x")
 	wait(false, "中")
+}
+
+func TestIBusTransientTimeoutKeepsConnection(t *testing.T) {
+	calls := 0
+	b := &ibusInput{
+		alive:  true,
+		active: true,
+		processFn: func(context.Context, uint32, uint32) (bool, error) {
+			calls++
+			if calls <= 2 {
+				return false, context.DeadlineExceeded
+			}
+			return true, nil
+		},
+	}
+	if b.key(hid.KeyPress{Key: hid.KeyboardKeyA}, 'a') {
+		t.Fatal("1st timeout should fall back to direct input")
+	}
+	if !b.alive || !b.active || b.timeouts != 1 {
+		t.Fatalf("after 1st timeout: alive=%v active=%v timeouts=%d", b.alive, b.active, b.timeouts)
+	}
+	if b.key(hid.KeyPress{Key: hid.KeyboardKeyB}, 'b') {
+		t.Fatal("2nd timeout should fall back to direct input")
+	}
+	if !b.alive || !b.active || b.timeouts != 2 {
+		t.Fatalf("after 2nd timeout: alive=%v active=%v timeouts=%d", b.alive, b.active, b.timeouts)
+	}
+	if !b.key(hid.KeyPress{Key: hid.KeyboardKeyC}, 'c') {
+		t.Fatal("3rd call should succeed and be consumed")
+	}
+	if !b.alive || !b.active || b.timeouts != 0 {
+		t.Fatalf("after success: alive=%v active=%v timeouts=%d", b.alive, b.active, b.timeouts)
+	}
+}
+
+func TestIBusRepeatedTimeoutsDisconnectAndAutoReconnect(t *testing.T) {
+	now := time.Unix(1000, 0)
+	connects := 0
+	failKeys := true
+	b := &ibusInput{
+		alive:  true,
+		active: true,
+		nowFn:  func() time.Time { return now },
+		connectFn: func(time.Duration) (*dbus.Conn, dbus.BusObject, chan *dbus.Signal, error) {
+			connects++
+			return nil, nil, make(chan *dbus.Signal, 1), nil
+		},
+		processFn: func(context.Context, uint32, uint32) (bool, error) {
+			if failKeys {
+				return false, context.DeadlineExceeded
+			}
+			return true, nil
+		},
+	}
+	for range ibusMaxTimeouts {
+		b.key(hid.KeyPress{Key: hid.KeyboardKeyA}, 'a')
+	}
+	if b.alive || b.active {
+		t.Fatalf("expected disconnect after %d timeouts: alive=%v active=%v", ibusMaxTimeouts, b.alive, b.active)
+	}
+	b.focus(true)
+	if connects != 0 {
+		t.Fatalf("reconnect should respect cooldown, got %d connects", connects)
+	}
+	now = now.Add(ibusRetryCooldown)
+	failKeys = false
+	b.focus(true)
+	if connects != 1 || !b.alive || !b.active {
+		t.Fatalf("expected reconnect after cooldown: connects=%d alive=%v active=%v", connects, b.alive, b.active)
+	}
+	if !b.key(hid.KeyPress{Key: hid.KeyboardKeyA}, 'a') {
+		t.Fatal("expected key to work after reconnect")
+	}
+}
+
+func TestIBusTransportErrorDisconnectsAndAutoReconnects(t *testing.T) {
+	now := time.Unix(2000, 0)
+	connects := 0
+	b := &ibusInput{
+		alive:  true,
+		active: true,
+		nowFn:  func() time.Time { return now },
+		connectFn: func(time.Duration) (*dbus.Conn, dbus.BusObject, chan *dbus.Signal, error) {
+			connects++
+			return nil, nil, make(chan *dbus.Signal, 1), nil
+		},
+		processFn: func(context.Context, uint32, uint32) (bool, error) {
+			return false, errors.New("EOF")
+		},
+	}
+	if b.key(hid.KeyPress{Key: hid.KeyboardKeyA}, 'a') {
+		t.Fatal("transport error should return false")
+	}
+	if b.alive || b.active {
+		t.Fatalf("expected immediate disconnect on EOF: alive=%v active=%v", b.alive, b.active)
+	}
+	now = now.Add(ibusRetryCooldown - time.Millisecond)
+	b.focus(true)
+	if connects != 0 {
+		t.Fatalf("expected cooldown to suppress reconnect, got %d", connects)
+	}
+	now = now.Add(time.Millisecond)
+	b.focus(true)
+	if connects != 1 || !b.alive || !b.active {
+		t.Fatalf("expected reconnect after cooldown: connects=%d alive=%v active=%v", connects, b.alive, b.active)
+	}
 }

@@ -27,6 +27,7 @@ local available_models = {}
 local models_source = nil -- "available_models" | "config_options" | nil
 local current_model_id = nil
 local session_models = {} -- session_id -> model_id
+local session_ctx_usage = {} -- session_id -> { used = int|nil, size = int|nil }
 local model_cache_mem = nil -- map: cmd_key -> { models = table[], updated_at = number }
 local session_usage = {
   turns = 0,
@@ -75,6 +76,27 @@ local function merge_usage(out, msg)
   merge(meta.usage)
   if msg.sessionUpdate == "usage_update" or msg.type == "usage_update" then merge(msg) end
   merge(msg.usage)
+end
+
+local function record_context_usage(sid, msg)
+  if type(sid) ~= "string" or sid == "" or type(msg) ~= "table" then
+    return nil, nil
+  end
+  local used = tonumber(msg.used)
+  local size = tonumber(msg.size)
+  if type(msg.usage) == "table" then
+    if used == nil then used = tonumber(msg.usage.used) end
+    if size == nil then size = tonumber(msg.usage.size) end
+  end
+  local valid_used = (used and used >= 0 and used % 1 == 0) and used or nil
+  local valid_size = (size and size > 0 and size % 1 == 0) and size or nil
+  if valid_used ~= nil or valid_size ~= nil then
+    local entry = session_ctx_usage[sid] or {}
+    if valid_used ~= nil then entry.used = valid_used end
+    if valid_size ~= nil then entry.size = valid_size end
+    session_ctx_usage[sid] = entry
+  end
+  return valid_used, valid_size
 end
 
 function M.is_busy()
@@ -347,6 +369,10 @@ local function handle_update(params)
     update_models_from_session(upd, sid)
     return
   end
+  local ctx_used, ctx_size = nil, nil
+  if kind == "usage_update" then
+    ctx_used, ctx_size = record_context_usage(sid, upd)
+  end
 
   local turn = sid and active_turns[sid] or nil
   if not turn then
@@ -355,6 +381,8 @@ local function handle_update(params)
 
   if turn.metrics then
     merge_usage(turn.metrics, upd)
+    if ctx_used ~= nil then turn.metrics.ctx_used = ctx_used end
+    if ctx_size ~= nil then turn.metrics.ctx_size = ctx_size end
     if not turn.first and (kind == "agent_message_chunk" or kind == "agent_thought_chunk" or kind == "tool_call") then
       turn.first = vim.uv.hrtime()
     end
@@ -987,6 +1015,7 @@ function M.close_session(session_id, cb)
     return
   end
   session_models[session_id] = nil
+  session_ctx_usage[session_id] = nil
   session_read_policy[session_id] = nil
   session_cwds[session_id] = nil
   if state ~= "ready" or not job_id or job_id <= 0 then
@@ -1041,6 +1070,11 @@ end
 
 function M.session_model(sid)
   return sid and session_models[sid] or nil
+end
+
+function M.session_context_usage(sid)
+  local entry = sid and session_ctx_usage[sid] or nil
+  return entry and vim.deepcopy(entry) or nil
 end
 
 function M.set_model(session_id, model_id, cb, opts)
@@ -1214,6 +1248,7 @@ function M.stop(opts)
   current_model_id = nil
   agent_capabilities = nil
   session_models = {}
+  session_ctx_usage = {}
   session_read_policy = {}
   session_cwds = {}
   reset_usage()

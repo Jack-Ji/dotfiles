@@ -13,6 +13,217 @@ local actions = {
   playtest = "editor.runPlaytest",
 }
 
+local aux_fts = {
+  inkstone_explorer = true,
+  inkstone_outline = true,
+  inkstone_git = true,
+  inkstone_blame = true,
+  inkstone_help = true,
+  inkstone_kaiju = true,
+}
+
+function M.is_embedded()
+  return vim.g.inkstone_kaiju_embedded == true or vim.env.KAIJU_EMBEDDED == "1"
+end
+
+local quit_cmd_map = {
+  q = "q", qu = "q", qui = "q", quit = "q",
+  wq = "wq", wqu = "wq", wqui = "wq", wquit = "wq",
+  x = "x", xi = "x", xit = "x",
+  qa = "qa", qal = "qa", qall = "qa",
+  wqa = "wqa", wqal = "wqa", wqall = "wqa",
+  cq = "cq", cqu = "cq", cqui = "cq", cquit = "cq",
+}
+
+local function parse_quit_cmdline(raw)
+  local s = vim.trim(tostring(raw or ""))
+  if s == "" then return nil end
+  -- Strip optional leading :silent[!] / :confirm / :conf modifiers.
+  while true do
+    local rest = s:match("^silent!?%s+(.+)$")
+      or s:match("^sil!?%s+(.+)$")
+      or s:match("^confirm%s+(.+)$")
+      or s:match("^conf%s+(.+)$")
+    if not rest then break end
+    s = rest
+  end
+  local cmd, bang = s:match("^(%a+)(!?)$")
+  if not cmd then return nil end
+  local kind = quit_cmd_map[cmd]
+  if not kind then return nil end
+  if kind == "cq" then
+    return "qa", true
+  end
+  return kind, bang == "!"
+end
+
+local function is_aux_win(w)
+  if not vim.api.nvim_win_is_valid(w) then return false end
+  local b = vim.api.nvim_win_get_buf(w)
+  return aux_fts[vim.bo[b].filetype] == true or vim.bo[b].buftype ~= ""
+end
+
+local function list_non_float_wins()
+  local non_float = {}
+  local editor_wins = {}
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+      if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_config(w).relative == "" then
+        non_float[#non_float + 1] = w
+        if not is_aux_win(w) then
+          editor_wins[#editor_wins + 1] = w
+        end
+      end
+    end
+  end
+  return non_float, editor_wins
+end
+
+local function find_next_listed_normal_buf(cur_buf)
+  local alt = vim.fn.bufnr("#")
+  if alt > 0 and alt ~= cur_buf and vim.api.nvim_buf_is_valid(alt) and vim.bo[alt].buflisted and vim.bo[alt].buftype == "" then
+    return alt
+  end
+  local candidate = nil
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if b ~= cur_buf and vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted and vim.bo[b].buftype == "" then
+      candidate = b
+    end
+  end
+  return candidate
+end
+
+local function is_empty_unnamed_buf(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then return false end
+  if vim.bo[buf].buftype ~= "" or vim.bo[buf].modified or vim.api.nvim_buf_get_name(buf) ~= "" then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  return #lines == 1 and lines[1] == ""
+end
+
+local function close_buf_keep_win(win, buf, force)
+  if not force and vim.bo[buf].modified and vim.bo[buf].buftype == "" then
+    vim.notify("[Kaiju] E37: No write since last change (add ! to override)", vim.log.levels.ERROR)
+    return false
+  end
+  local next_buf = find_next_listed_normal_buf(buf)
+  if next_buf then
+    vim.api.nvim_win_set_buf(win, next_buf)
+    pcall(vim.api.nvim_buf_delete, buf, { force = force })
+    return true
+  end
+  if is_empty_unnamed_buf(buf) then
+    pcall(vim.api.nvim_echo, { { "[Kaiju] 嵌入式 Neovim 保留最后一个窗口", "Comment" } }, false, {})
+    return true
+  end
+  local empty = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_win_set_buf(win, empty)
+  pcall(vim.api.nvim_buf_delete, buf, { force = force })
+  return true
+end
+
+function M._exec_quit(kind, bang)
+  bang = bang == true
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_win_get_buf(win)
+  if kind == "qa" or kind == "wqa" then
+    if kind == "wqa" then
+      local ok, err = pcall(vim.cmd, bang and "wall!" or "wall")
+      if not ok then
+        vim.notify("[Kaiju] " .. tostring(err), vim.log.levels.ERROR)
+        return false
+      end
+    elseif not bang then
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.bo[b].buftype == "" then
+          vim.notify("[Kaiju] E37: No write since last change (add ! to override)", vim.log.levels.ERROR)
+          return false
+        end
+      end
+    end
+    pcall(vim.cmd, "tabonly!")
+    pcall(vim.cmd, "only!")
+    win = vim.api.nvim_get_current_win()
+    local empty = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_win_set_buf(win, empty)
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if b ~= empty and vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted and vim.bo[b].buftype == "" then
+        pcall(vim.api.nvim_buf_delete, b, { force = bang })
+      end
+    end
+    pcall(vim.api.nvim_echo, { { "[Kaiju] 已关闭所有缓冲区并保留窗口", "Comment" } }, false, {})
+    return true
+  end
+
+  if kind == "wq" or kind == "x" then
+    local wcmd = kind == "wq" and (bang and "write!" or "write") or (bang and "update!" or "update")
+    local ok, err = pcall(vim.cmd, wcmd)
+    if not ok then
+      vim.notify("[Kaiju] " .. tostring(err), vim.log.levels.ERROR)
+      return false
+    end
+  end
+
+  if vim.api.nvim_win_get_config(win).relative ~= "" then
+    pcall(vim.cmd, bang and "quit!" or "quit")
+    return true
+  end
+  local non_float, editor_wins = list_non_float_wins()
+  if #non_float <= 1 or ((not is_aux_win(win)) and #editor_wins <= 1) then
+    return close_buf_keep_win(win, buf, bang)
+  end
+  pcall(vim.cmd, bang and "quit!" or "quit")
+  return true
+end
+
+function M.enable_embedded()
+  vim.g.inkstone_kaiju_embedded = true
+  vim.keymap.set("c", "<CR>", function()
+    if vim.fn.getcmdtype() ~= ":" then
+      return "<CR>"
+    end
+    local kind, bang = parse_quit_cmdline(vim.fn.getcmdline())
+    if not kind then
+      return "<CR>"
+    end
+    return string.format("<C-u>lua require('inkstone.plugins.kaiju')._exec_quit(%q,%s)<CR>", kind, tostring(bang))
+  end, { expr = true, desc = "Keep last Neovim window open in Kaiju" })
+  vim.keymap.set("n", "ZZ", function() M._exec_quit("x", false) end, { silent = true, desc = "Kaiju: save and close buffer (keep last window)" })
+  vim.keymap.set("n", "ZQ", function() M._exec_quit("q", true) end, { silent = true, desc = "Kaiju: discard and close buffer (keep last window)" })
+  for _, lhs in ipairs({ "<C-w>q", "<C-w><C-q>", "<C-w>c", "<C-w><C-c>" }) do
+    vim.keymap.set("n", lhs, function() M._exec_quit("q", false) end, { silent = true, desc = "Kaiju: close window or buffer (keep last window)" })
+  end
+end
+
+function M.prepare_host_shutdown(root)
+  local target_root = (type(root) == "string" and root ~= "") and root or (active_root or vim.fn.getcwd())
+  local ok_sess, sess = pcall(require, "inkstone.plugins.session")
+  if ok_sess and type(sess.save_quiet) == "function" and type(sess.kaiju_session_name) == "function" then
+    pcall(sess.save_quiet, sess.kaiju_session_name(target_root), {
+      close_floats = true,
+      close_terminals = true,
+      require_named_file = true,
+    })
+  end
+  local chat = package.loaded["inkstone.plugins.ai_chat"]
+  if type(chat) == "table" and type(chat.flush) == "function" then
+    pcall(chat.flush)
+  end
+end
+
+function M.restore_embedded_session(root)
+  local target_root = (type(root) == "string" and root ~= "") and root or vim.fn.getcwd()
+  local ok_sess, sess = pcall(require, "inkstone.plugins.session")
+  if ok_sess and type(sess.load_quiet) == "function" and type(sess.kaiju_session_name) == "function" then
+    local ok, loaded = pcall(sess.load_quiet, sess.kaiju_session_name(target_root))
+    return ok and loaded == true
+  end
+  return false
+end
+
+M._parse_quit_cmdline = parse_quit_cmdline
+
 local function subcommands()
   local ok, stl = pcall(require, "inkstone.plugins.statusline")
   local spec = ok and type(stl.get_command_hints) == "function"
@@ -482,6 +693,9 @@ function M.setup()
     callback = M.teardown,
   })
   M.refresh()
+  if M.is_embedded() then
+    M.enable_embedded()
+  end
   vim.api.nvim_create_user_command("Kaiju", function(args)
     dispatch(vim.trim(args.args or ""))
   end, {

@@ -989,7 +989,7 @@ function M.record_ai_call(kind, duration_ms, opts)
   elseif kind == "chat" and tonumber(opts.chat_ctx_pct) and tonumber(opts.chat_ctx_pct) >= 90 then
     state.meta.new_frictions_since = state.meta.new_frictions_since + 1
     push_event("chat_ctx_high", "ai_chat", "warn", string.format("AI chat context reached %d%% (%d/%d tok, %d turns)",
-      tonumber(opts.chat_ctx_pct), tonumber(opts.chat_ctx_tokens) or 0, tonumber(opts.chat_ctx_limit) or 100000, tonumber(opts.chat_turns) or 0))
+      tonumber(opts.chat_ctx_pct), tonumber(opts.chat_ctx_tokens) or 0, tonumber(opts.chat_ctx_limit) or 200000, tonumber(opts.chat_turns) or 0))
     arm_idle_timer()
   else
     dirty = true
@@ -2749,8 +2749,8 @@ local function build_diagnostic_prompt()
     stats = state.stats,
     runtime_config = {
       l1_max_turns = math.max(1, tonumber(vim.g.inkstone_ai_max_turns) or 8),
-      chat_session_token_limit = math.max(4000, tonumber(vim.g.inkstone_ai_session_token_limit) or 100000),
-      ai_context_budget = tonumber(vim.g.inkstone_ai_context_budget) or 100000,
+      chat_session_token_limit = math.max(4000, tonumber(vim.g.inkstone_ai_session_token_limit) or 200000),
+      ai_context_budget = tonumber(vim.g.inkstone_ai_context_budget) or 200000,
       ai_org_max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000,
     },
     recent_events = recent_evs,

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/neovim/go-client/nvim"
 	"kaijuengine.com/editor"
@@ -14,6 +15,7 @@ import (
 	"kaijuengine.com/editor/editor_workspace"
 	"kaijuengine.com/editor/editor_workspace/common_workspace"
 	"kaijuengine.com/editor/editor_workspace_registry"
+	"kaijuengine.com/engine/systems/events"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/rendering"
@@ -44,6 +46,9 @@ type Workspace struct {
 	cols, rows, top int
 	changed, exited *atomic.Bool
 	active          bool
+	onCloseID       events.Id
+	projectRoot     string
+	defaultFile     string
 }
 
 func (*Workspace) ID() string { return "inkstone" }
@@ -59,6 +64,9 @@ func (w *Workspace) IsFocusedOnInput() bool { return w.active && !w.IsBlurred &&
 func (w *Workspace) Initialize(ed editor_workspace.WorkspaceEditorInterface) error {
 	w.ed = ed
 	w.Host = ed.Host()
+	if w.Host != nil {
+		w.onCloseID = w.Host.OnClose.Add(w.shutdownClient)
+	}
 	w.UiMan.Init(w.Host)
 	w.UiMan.Suspend()
 	return nil
@@ -98,11 +106,12 @@ func (w *Workspace) start() error {
 	if err != nil {
 		return err
 	}
-	env := append(childEnv(exe), "KAIJU_EDITOR="+editorPath, "KAIJU_PROJECT="+root, "KAIJU_MCP_TOKEN=")
-	args := []string{"--embed"}
+	env := append(childEnv(exe), "KAIJU_EDITOR="+editorPath, "KAIJU_PROJECT="+root, "KAIJU_MCP_TOKEN=", "KAIJU_EMBEDDED=1")
+	w.defaultFile = ""
 	if fs.Exists("src/game.go") {
-		args = append(args, "src/game.go")
+		w.defaultFile = "src/game.go"
 	}
+	args := []string{"--embed"}
 	if raw := os.Getenv("KAIJU_NVIM_FONT_SIZE"); raw != "" {
 		if _, ok := parseFontSize(raw); !ok {
 			slog.Warn("Inkstone invalid KAIJU_NVIM_FONT_SIZE, using default", "value", raw)
@@ -120,6 +129,7 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 	if w.metrics.width == 0 {
 		w.metrics = scaled(1)
 	}
+	w.projectRoot = root
 	w.grid = newGrid(w.metrics)
 	changed, exited := new(atomic.Bool), new(atomic.Bool)
 	w.changed, w.exited = changed, exited
@@ -132,7 +142,8 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 	}
 	go func() { v.Serve(); exited.Store(true) }()
 	if err = v.AttachUI(w.cols, w.rows, map[string]any{"rgb": true, "ext_linegrid": true}); err == nil {
-		err = v.ExecLua(`local channel=...
+		err = v.ExecLua(`local channel, root, default_file = ...
+ vim.g.inkstone_kaiju_embedded = true
  if vim.fn.has("macunix")==1 then
    for _,mode in ipairs({"n","i","x"}) do
      if vim.fn.maparg("<D-s>",mode)=="" then
@@ -143,11 +154,20 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
      end
    end
  end
+ local ok_k, k = pcall(require, "inkstone.plugins.kaiju")
+ local restored = false
+ if ok_k and type(k) == "table" then
+   if k.enable_embedded then k.enable_embedded() end
+   if k.restore_embedded_session then restored = k.restore_embedded_session(root) == true end
+ end
+ if not restored and default_file ~= "" and vim.api.nvim_buf_get_name(0) == "" and not vim.bo.modified then
+   pcall(vim.cmd.edit, default_file)
+ end
  local function report()
    vim.rpcnotify(channel,"inkstone_changed",#vim.fn.getbufinfo({bufmodified=1})>0)
  end
  vim.api.nvim_create_autocmd({"BufUnload","BufDelete","BufWritePost","TextChanged","TextChangedI"}, {callback=vim.schedule_wrap(report)})
- report()`, nil, v.ChannelID())
+ report()`, nil, v.ChannelID(), root, w.defaultFile)
 	}
 	if err != nil {
 		v.Close()
@@ -202,11 +222,42 @@ func (w *Workspace) Close() {
 	w.UiMan.Suspend()
 }
 
-func (w *Workspace) Shutdown() {
+func (w *Workspace) shutdownClient() {
 	w.closeIME()
-	if w.client != nil {
-		go w.client.Close()
+	v, exited, root := w.client, w.exited, w.projectRoot
+	w.client = nil
+	if v == nil {
+		return
 	}
+	if exited == nil || !exited.Load() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = v.ExecLua(`local root = ...
+ local k = package.loaded["inkstone.plugins.kaiju"]
+ if type(k) == "table" and type(k.prepare_host_shutdown) == "function" then
+   pcall(k.prepare_host_shutdown, root)
+ end
+ vim.schedule(function() pcall(vim.cmd, "qa!") end)`, nil, root)
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for exited != nil && !exited.Load() && time.Now().Before(deadline) {
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	_ = v.Close()
+}
+
+func (w *Workspace) Shutdown() {
+	if w.Host != nil && w.onCloseID != 0 {
+		w.Host.OnClose.Remove(w.onCloseID)
+		w.onCloseID = 0
+	}
+	w.shutdownClient()
 	w.UiMan.Shutdown()
 	if w.tex != nil {
 		w.Host.TextureCache().ForceRemoveTexture(w.tex.Key, textures.TextureFilterNearest)

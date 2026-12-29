@@ -5,7 +5,7 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local DEFAULT_BUDGET_CHARS = 100000
+local DEFAULT_BUDGET_CHARS = 200000
 local DEFAULT_RULES_MAX_CHARS = 10000
 local CACHE_TTL_SEC = 60
 
@@ -72,10 +72,24 @@ end
 -- ---------------------------------------------------------------------------
 function M.budget_chars()
   local v = tonumber(vim.g.inkstone_ai_context_budget) or DEFAULT_BUDGET_CHARS
-  return math.max(4000, math.min(400000, math.floor(v)))
+  return math.max(4000, math.min(800000, math.floor(v)))
+end
+
+function M.estimate_text_tokens(text)
+  if type(text) ~= "string" or text == "" then
+    return 0
+  end
+  -- ASCII bytes at ~3.5 bytes/token; non-ASCII UTF-8 scalars (e.g. CJK) at ~0.65 tokens/char.
+  local _, non_ascii_chars = text:gsub("[\192-\255]", "")
+  local _, non_ascii_bytes = text:gsub("[\128-\255]", "")
+  local ascii_bytes = #text - non_ascii_bytes
+  return math.ceil(ascii_bytes / 3.5 + non_ascii_chars * 0.65)
 end
 
 function M.estimate_tokens(chars)
+  if type(chars) == "string" then
+    return M.estimate_text_tokens(chars)
+  end
   return math.ceil(math.max(0, tonumber(chars) or 0) / 3.5)
 end
 

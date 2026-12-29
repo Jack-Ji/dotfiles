@@ -2,6 +2,7 @@ package inkstone
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -16,6 +17,34 @@ import (
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 )
+
+var symbolProbes = []rune{'⠋', '▸', '▾', '▎', '┃', '●', '✓', '✗', '⚠', '⚡', '✎', '↳', '◈', '⏱', '⏳'}
+
+func symbolFonts() []string {
+	switch runtime.GOOS {
+	case "windows":
+		root := os.Getenv("WINDIR")
+		if root == "" {
+			root = `C:\Windows`
+		}
+		dir := filepath.Join(root, "Fonts")
+		return []string{filepath.Join(dir, "seguisym.ttf"), filepath.Join(dir, "consola.ttf")}
+	case "darwin":
+		return []string{"/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/Apple Symbols.ttf"}
+	default:
+		return []string{
+			"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+			"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+			"/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+			"/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+			"/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+			"/usr/share/fonts/TTF/DejaVuSans.ttf",
+			"/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+			"/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+			"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+		}
+	}
+}
 
 func systemFonts() []string {
 	switch runtime.GOOS {
@@ -44,6 +73,100 @@ func systemFonts() []string {
 func covers(f *opentype.Font, r rune) bool {
 	id, err := f.GlyphIndex(nil, r)
 	return err == nil && id != 0
+}
+
+func renderable(f *opentype.Font, r rune) bool {
+	id, err := f.GlyphIndex(nil, r)
+	if err != nil || id == 0 {
+		return false
+	}
+	_, err = f.LoadGlyph(nil, id, fixed.I(16), nil)
+	return err == nil
+}
+
+func uncoveredProbes(sources []*opentype.Font) []rune {
+	var missing []rune
+	for _, r := range symbolProbes {
+		found := false
+		for _, f := range sources {
+			if renderable(f, r) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, r)
+		}
+	}
+	return missing
+}
+
+func fcMatchSymbol(r rune) string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	query := fmt.Sprintf(":charset=%x:scalable=true", r)
+	b, err := exec.CommandContext(ctx, "fc-match", "-f", "%{file}", query).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func appendSymbolFonts(sources []*opentype.Font, seen map[string]bool) []*opentype.Font {
+	if path := os.Getenv("KAIJU_NVIM_SYMBOL_FONT"); path != "" {
+		seen[path] = true
+		if f := readFont(path, false); f != nil {
+			sources = append(sources, f)
+		} else {
+			slog.Warn("Inkstone cannot load KAIJU_NVIM_SYMBOL_FONT", "path", path)
+		}
+	}
+	addIfHelpful := func(path string) {
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		missing := uncoveredProbes(sources)
+		if len(missing) == 0 {
+			return
+		}
+		f := readFont(path, false)
+		if f == nil {
+			return
+		}
+		for _, r := range missing {
+			if renderable(f, r) {
+				sources = append(sources, f)
+				return
+			}
+		}
+	}
+	for _, path := range symbolFonts() {
+		if len(uncoveredProbes(sources)) == 0 {
+			return sources
+		}
+		addIfHelpful(path)
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		for _, r := range uncoveredProbes(sources) {
+			if len(uncoveredProbes(sources)) == 0 {
+				break
+			}
+			// Re-check in case a previously added font already covered r.
+			covered := false
+			for _, f := range sources {
+				if renderable(f, r) {
+					covered = true
+					break
+				}
+			}
+			if covered {
+				continue
+			}
+			addIfHelpful(fcMatchSymbol(r))
+		}
+	}
+	return sources
 }
 
 // A TTC may put a Japanese or traditional face first. Prefer simplified
@@ -84,8 +207,10 @@ func readFont(path string, chinese bool) *opentype.Font {
 }
 
 func gridFonts() []*opentype.Font {
-	sources := make([]*opentype.Font, 0, 3)
+	sources := make([]*opentype.Font, 0, 5)
+	seen := make(map[string]bool)
 	if path := os.Getenv("KAIJU_NVIM_FONT"); path != "" {
+		seen[path] = true
 		if f := readFont(path, false); f != nil {
 			sources = append(sources, f)
 		} else {
@@ -94,22 +219,30 @@ func gridFonts() []*opentype.Font {
 	}
 	mono, _ := opentype.Parse(gomono.TTF)
 	sources = append(sources, mono)
+	cjkAdded := false
 	if path := os.Getenv("KAIJU_NVIM_CJK_FONT"); path != "" {
+		seen[path] = true
 		if f := readFont(path, true); f != nil {
-			return append(sources, f)
-		}
-		slog.Warn("Inkstone cannot use KAIJU_NVIM_CJK_FONT for Chinese", "path", path)
-	}
-	if covers(sources[0], '中') && covers(sources[0], '文') {
-		return sources
-	}
-	for _, path := range systemFonts() {
-		if f := readFont(path, true); f != nil {
-			return append(sources, f)
+			sources = append(sources, f)
+			cjkAdded = true
+		} else {
+			slog.Warn("Inkstone cannot use KAIJU_NVIM_CJK_FONT for Chinese", "path", path)
 		}
 	}
-	slog.Warn("Inkstone found no usable Chinese font. Set KAIJU_NVIM_CJK_FONT to a local TTF, OTF or TTC file.")
-	return sources
+	if !cjkAdded && (!covers(sources[0], '中') || !covers(sources[0], '文')) {
+		for _, path := range systemFonts() {
+			if f := readFont(path, true); f != nil {
+				sources = append(sources, f)
+				seen[path] = true
+				cjkAdded = true
+				break
+			}
+		}
+		if !cjkAdded {
+			slog.Warn("Inkstone found no usable Chinese font. Set KAIJU_NVIM_CJK_FONT to a local TTF, OTF or TTC file.")
+		}
+	}
+	return appendSymbolFonts(sources, seen)
 }
 
 func (g *grid) faceFor(r rune) font.Face {

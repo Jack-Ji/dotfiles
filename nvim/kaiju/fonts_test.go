@@ -40,3 +40,24 @@ func TestChineseFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestSymbolFallback(t *testing.T) {
+	t.Setenv("KAIJU_NVIM_FONT", "")
+	t.Setenv("KAIJU_NVIM_SYMBOL_FONT", "")
+	g := newGrid(scaled(1))
+	const symbols = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏▸▾▎┃│─●○■◆◈★⚠⚡✎✓✗→↳⏱⏳"
+	for _, scale := range []float32{1, 1.5} {
+		g.setMetrics(scaled(scale))
+		for _, r := range symbols {
+			face := g.faceFor(r)
+			idx := g.glyphs[r]
+			if !covers(g.sources[idx], r) {
+				t.Fatalf("symbol U+%04X (%c) fell back to font without glyph", r, r)
+			}
+			box, _, _, _, ok := face.Glyph(fixed.P(0, g.baseline), r)
+			if !ok || box.Empty() {
+				t.Fatalf("symbol U+%04X (%c) at %v failed to rasterize: ok=%v box=%v", r, r, scale, ok, box)
+			}
+		}
+	}
+}

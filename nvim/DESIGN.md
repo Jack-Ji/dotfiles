@@ -43,7 +43,8 @@
 - `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
 - `vim.g.inkstone_ai_debounce_ms`（`number`）：编辑停顿防抖延迟（毫秒），默认 `3000`。
 - `vim.g.inkstone_ai_model`（`string`）：默认 `gemini-pro-orchestrator-neon`（Orchestrator：Neon High + Helium Medium），供新聊天、分析、审查和反馈诊断使用。设为空字符串或后端未提供该模型时跟随后端。运行中可通过 `:AI model` / `<leader>am` 随时切换。
-- `vim.g.inkstone_ai_context_budget`（`number`）：AI 上下文 Bundle 总字符预算，默认 `100000`（范围 `4000..400000`）。
+- `vim.g.inkstone_ai_context_budget`（`number`）：AI 上下文 Bundle 总字符预算，默认 `200000`（范围 `4000..800000`）。
+- `vim.g.inkstone_ai_session_token_limit`（`number`）：AI Chat 会话总上下文警戒上限（tokens），默认 `200000`；未显式设置时优先采用 ACP `usage_update.size`（需 `>= 4000`），已用 token 优先显示 ACP `usage_update.used`（不带 `~`），否则回退 CJK 感知本地估算 `estimate_text_tokens()`。
 - `vim.g.inkstone_ai_rules_max_chars`（`number`）：项目规则/设计文档自动注入上限（字符数），默认 `10000`。
 - `vim.g.inkstone_ai_org_context`（`boolean`）：是否自动向 AI 注入当前工程与白名单 Org 上下文，默认 `true`。
 - `vim.g.inkstone_ai_org_max_chars`（`number`）：Org 上下文自动注入上限（字符数），默认 `3000`（L2 最高不超过预算 15% 与 `6000`）。
@@ -349,3 +350,4 @@ nvim/
 
 原生 Go 编辑器工作区插件统一收拢于 `nvim/kaiju/`（模块 `github.com/jack-ji/dotfiles/nvim/kaiju`），含 `plugin.go` / `grid.go` / `fonts.go` / `cursor.go` / `desktop.go` / `ime*.go`，与 `nvim/lua/inkstone/plugins/kaiju.lua` 共享 `AGENTS.md`、`nvim/DESIGN.md` 与 `nvim/FEEDBACK.md` 管理。Go 子目录模块发布标签约定为 `nvim/kaiju/vX.Y.Z`；本地 `go.work` 由 `nvim/kaiju/.gitignore` 忽略，`./nvim/tests/run.sh` 在 `go` 与 `go.work` 指向的目录均存在且可读时自动执行 Go 测试，否则跳过。
 `install.sh --kaiju` / `install.ps1 -Kaiju` 将非测试 `.go`、`go.mod`、`go.sum` 和启用后的 `plugin.json`（UTF-8 无 BOM）以真实目录同步到 Kaiju 插件目录（因 Kaiju `os.ReadDir()` 跳过符号链接/Junction），仅覆盖内容变化文件以保留未变更 mtime（配合 `StalePlugins()`），写入 `.inkstone-managed` 供 `--uninstall` 校验归属，并自动清理旧的冲突 Git 插件条目。
+嵌入工作区通过 `KAIJU_EMBEDDED=1` / `vim.g.inkstone_kaiju_embedded = true` 启用末窗保护（`:q`/`:wq`/`:x`/`:qa`/`:wqa`/`:cq`、`ZZ`/`ZQ`、`<C-w>q/c` 在最后一个编辑窗上只关闭缓冲区与文件、保留窗口）。由于 Kaiju 编辑器退出与插件重编译重启触发 `Host.OnClose` 而非 `Workspace.Shutdown()`，`plugin.go` 在 `Initialize()` 注册 `Host.OnClose` 回调，在关闭前调用 `kaiju.prepare_host_shutdown(root)` 静默保存按工程隔离的 `kaiju-<cwd_hash>.vim` 会话并刷新 `ai_chat`，再 `qa!` 触发全部 `VimLeavePre` 钩子；下次进入工作区时先尝试 `kaiju.restore_embedded_session(root)`，无会话才回退打开 `src/game.go`。

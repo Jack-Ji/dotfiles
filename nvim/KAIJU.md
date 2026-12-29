@@ -108,6 +108,7 @@
 ### 连接参数与安全说明
 
 - **嵌入工作区模式**：插件通过内嵌 RPC 通道传入 MCP 端口与令牌（切回标签页且禁用 MCP 时自动清空），令牌不写入 Git 也不暴露给 LSP 等子进程环境变量。
+- **末窗保护与会话保活**：嵌入模式下最后一个编辑窗执行 `:q`/`:wq`/`:x`/`:qa`/`:wqa`、`ZZ`/`ZQ`、`<C-w>q/c` 仅关闭缓冲区并保留窗口；Kaiju 退出或重编译重启时自动保存与恢复工程会话及对话状态。
 - **独立运行模式**：设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 `39393`）。
 - 启用编辑器 MCP 后，匹配工程的新建、恢复、加载与派生 ACP 会话会自动获得 Kaiju MCP 服务配置；请仅使用可信的 Neovim 配置与 ACP 后端。
 - 构建读取磁盘源码，执行前请先保存 Go 文件；若编辑器有待保存内容，按确认弹窗操作。组件 schema 变更需通过成功的桌面 debug 构建刷新。
@@ -129,6 +130,7 @@
 | --- | --- |
 | `KAIJU_NVIM_FONT` | 主代码字体文件路径 |
 | `KAIJU_NVIM_CJK_FONT` | 中文回退字体文件路径 |
+| `KAIJU_NVIM_SYMBOL_FONT` | 符号回退字体文件路径（默认自动加载 DejaVu / Noto Sans Symbols 2 / Segoe UI Symbol / Menlo） |
 | `KAIJU_NVIM_FONT_SIZE` | 逻辑字号，默认 `13`（范围 `8..36`，100% 缩放对应 8x17 逻辑像素网格） |
 
 ```bash
@@ -145,7 +147,7 @@ kaijuengine.com.exe
 ### Linux 中文输入（IBus）
 
 - 选择中文输入法（如 SunPinyin）后，进入 Insert、Replace 或 Terminal 模式（含 `:InkstoneDev` 与 `:terminal`）即可直接拼音输入，Normal 模式保持 Vim 命令。
-- 预编辑与候选窗由 IBus 自身绘制；连接使用 `IBUS_ADDRESS` 或 `ibus address` 输出，IBus 重启后重开工作区即可重连。
+- 预编辑与候选窗由 IBus 自身绘制；连接使用 `IBUS_ADDRESS` 或 `ibus address` 输出，单次超时仅回退当前按键不断开，断开或 IBus 重启后会在进入输入时自动节流重连（2s 冷却）。
 - 可设置 `KAIJU_NVIM_IME=ibus` 强制启用或 `KAIJU_NVIM_IME=off` 禁用。
 - 桌面端可使用 `Ctrl+Shift+V` 粘贴剪贴板文本（暂未实现 Fcitx、Windows 与 macOS 原生 IME 预编辑）。
 

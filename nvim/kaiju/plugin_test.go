@@ -216,3 +216,37 @@ return id`, &jid); err != nil {
 		return !w.grid.editing
 	})
 }
+
+func TestShutdownFlushesAndExitsCleanly(t *testing.T) {
+	exe, err := findNvim()
+	if err != nil {
+		if os.Getenv("KAIJU_NVIM") != "" {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "vim_leave_pre.ok")
+	w := Workspace{cols: 80, rows: 25}
+	args := []string{"--embed", "--clean", "-i", "NONE", "-n"}
+	if err := w.attach(exe, dir, os.Environ(), args); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.client.ExecLua(`local marker = ...
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  callback = function()
+    vim.fn.writefile({ "ok" }, marker)
+  end,
+})`, nil, marker); err != nil {
+		t.Fatal(err)
+	}
+	exited := w.exited
+	w.shutdownClient()
+	if exited == nil || !exited.Load() {
+		t.Fatal("expected embedded Neovim to exit cleanly during shutdownClient")
+	}
+	b, err := os.ReadFile(marker)
+	if err != nil || !strings.Contains(string(b), "ok") {
+		t.Fatalf("expected VimLeavePre marker written, got %q err=%v", b, err)
+	}
+}

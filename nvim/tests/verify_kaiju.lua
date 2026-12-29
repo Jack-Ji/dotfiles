@@ -353,6 +353,110 @@ local function test()
   vim.system = system
   vim.cmd.cd(vim.fn.fnameescape(old_cwd))
   assert(not mod.status_badge() and not status.render():find("Kaiju:", 1, true))
+
+  -- Embedded Kaiju mode: last-window guard and session save/restore.
+  do
+    local sess = require("inkstone.plugins.session")
+    local orig_embedded = vim.g.inkstone_kaiju_embedded
+    local sroot = vim.fn.tempname()
+    vim.fn.mkdir(sroot, "p", 0x1ed)
+    local f1 = sroot .. "/one.go"
+    local f2 = sroot .. "/two.go"
+    vim.fn.writefile({ "package main", "// one" }, f1)
+    vim.fn.writefile({ "package main", "// two" }, f2)
+
+    local k, b = mod._parse_quit_cmdline("q")
+    assert(k == "q" and b == false)
+    k, b = mod._parse_quit_cmdline("silent! wq!")
+    assert(k == "wq" and b == true)
+    k, b = mod._parse_quit_cmdline("x")
+    assert(k == "x" and b == false)
+    k, b = mod._parse_quit_cmdline("qa!")
+    assert(k == "qa" and b == true)
+    k, b = mod._parse_quit_cmdline("cq")
+    assert(k == "qa" and b == true)
+    assert(mod._parse_quit_cmdline("w") == nil)
+    assert(mod._parse_quit_cmdline("q foo") == nil)
+    assert(mod._parse_quit_cmdline("s/q/x/") == nil)
+
+    mod.enable_embedded()
+    vim.cmd("only!")
+    vim.cmd("edit " .. vim.fn.fnameescape(f1))
+    -- Single buffer :q keeps window open and replaces with empty unnamed buffer.
+    assert(mod._exec_quit("q", false) == true)
+    assert(#vim.api.nvim_list_wins() == 1 and vim.api.nvim_buf_get_name(0) == "")
+    -- Two buffers: :q deletes current buffer, switches to remaining buffer, keeps window.
+    vim.cmd("edit " .. vim.fn.fnameescape(f1))
+    local b1 = vim.api.nvim_get_current_buf()
+    vim.cmd("edit " .. vim.fn.fnameescape(f2))
+    local b2 = vim.api.nvim_get_current_buf()
+    assert(mod._exec_quit("q", false) == true)
+    assert(#vim.api.nvim_list_wins() == 1 and vim.api.nvim_get_current_buf() == b1)
+    assert(not vim.api.nvim_buf_is_valid(b2))
+    -- Modified buffer: :q refuses, :q! discards and keeps window open.
+    vim.api.nvim_buf_set_lines(b1, 0, 1, false, { "package changed" })
+    assert(mod._exec_quit("q", false) == false)
+    assert(vim.api.nvim_get_current_buf() == b1 and vim.bo[b1].modified)
+    assert(mod._exec_quit("q", true) == true)
+    assert(#vim.api.nvim_list_wins() == 1 and vim.api.nvim_buf_get_name(0) == "")
+    -- :wq saves file, closes buffer, keeps window open.
+    vim.cmd("edit " .. vim.fn.fnameescape(f1))
+    vim.api.nvim_buf_set_lines(0, 1, 2, false, { "// saved_by_wq" })
+    assert(mod._exec_quit("wq", false) == true)
+    assert(#vim.api.nvim_list_wins() == 1 and vim.api.nvim_buf_get_name(0) == "")
+    assert(table.concat(vim.fn.readfile(f1), "\n"):find("// saved_by_wq", 1, true) ~= nil)
+    -- Two code splits: :q closes split normally.
+    vim.cmd("edit " .. vim.fn.fnameescape(f1))
+    vim.cmd("vsplit " .. vim.fn.fnameescape(f2))
+    assert(#vim.api.nvim_list_wins() == 2)
+    assert(mod._exec_quit("q", false) == true)
+    assert(#vim.api.nvim_list_wins() == 1)
+    -- One code window + explorer sidebar: :q closes code buffer, keeps both windows.
+    vim.cmd("leftabove vnew")
+    vim.bo.filetype = "inkstone_explorer"
+    vim.bo.buftype = "nofile"
+    vim.cmd("wincmd l")
+    vim.cmd("edit " .. vim.fn.fnameescape(f1))
+    local code_win = vim.api.nvim_get_current_win()
+    assert(mod._exec_quit("q", false) == true)
+    assert(#vim.api.nvim_list_wins() == 2 and vim.api.nvim_win_is_valid(code_win))
+    assert(vim.fs.normalize(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(code_win))) == vim.fs.normalize(f2))
+    assert(mod._exec_quit("q", false) == true)
+    assert(#vim.api.nvim_list_wins() == 2 and vim.api.nvim_win_is_valid(code_win))
+    assert(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(code_win)) == "")
+    vim.cmd("only!")
+    -- Session save & restore across shutdown, and stale session cleanup when empty.
+    vim.cmd("edit " .. vim.fn.fnameescape(f1))
+    vim.cmd("vsplit " .. vim.fn.fnameescape(f2))
+    mod.prepare_host_shutdown(sroot)
+    vim.cmd("only!")
+    vim.cmd("enew!")
+    assert(mod.restore_embedded_session(sroot) == true)
+    assert(#vim.api.nvim_list_wins() == 2)
+    local open_names = {}
+    for _, w in ipairs(vim.api.nvim_list_wins()) do
+      open_names[vim.fs.normalize(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)))] = true
+    end
+    assert(open_names[vim.fs.normalize(f1)] and open_names[vim.fs.normalize(f2)], "expected both files restored")
+    -- :qa closes all buffers and keeps 1 empty window.
+    assert(mod._exec_quit("qa", false) == true)
+    assert(#vim.api.nvim_list_wins() == 1 and vim.api.nvim_buf_get_name(0) == "")
+    -- Saving with no named files removes the stale Kaiju session.
+    mod.prepare_host_shutdown(sroot)
+    assert(mod.restore_embedded_session(sroot) == false)
+
+    -- Clean up mappings/state created for embedded test.
+    pcall(vim.keymap.del, "c", "<CR>")
+    pcall(vim.keymap.del, "n", "ZZ")
+    pcall(vim.keymap.del, "n", "ZQ")
+    for _, lhs in ipairs({ "<C-w>q", "<C-w><C-q>", "<C-w>c", "<C-w><C-c>" }) do
+      pcall(vim.keymap.del, "n", lhs)
+    end
+    vim.g.inkstone_kaiju_embedded = orig_embedded
+    sess.delete(sess.kaiju_session_name(sroot))
+    vim.fn.delete(sroot, "rf")
+  end
+
   vim.fn.delete(root, "rf")
 end
 

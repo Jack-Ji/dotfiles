@@ -776,7 +776,7 @@ local ctx = ai._context
 local chat = ai._chat
 
 check(vim.fn.exists(":AI") == 2, ":AI command registered for P0/P1/P2 subcommands")
-check(ctx.budget_chars() == 100000, "ai_context default budget is 100000 (got " .. tostring(ctx.budget_chars()) .. ")")
+check(ctx.budget_chars() == 200000, "ai_context default budget is 200000 (got " .. tostring(ctx.budget_chars()) .. ")")
 
 -- 9a. Semantic range & file header extraction
 local hdr_buf = vim.api.nvim_create_buf(true, false)
@@ -1602,8 +1602,31 @@ local cur_sid = chat.get_state().active_session_id
 check(chat.rename_session(cur_sid, "重构网络层") == true and chat.get_state().sessions[chat.get_state().active_idx].title == "重构网络层",
   "9g: rename_session updated session title (#35)")
 local tstats = chat._session_token_stats()
-check(type(tstats) == "table" and tstats.hl ~= nil and tstats.limit >= 4000,
-  "9g: _session_token_stats computed token usage and heatmap hl (#36)")
+check(type(tstats) == "table" and tstats.hl ~= nil and tstats.limit == 200000 and tstats.estimated == true,
+  "9g: _session_token_stats defaults to 200k estimated (#36)")
+check(ctx.estimate_text_tokens("hello world") == ctx.estimate_tokens(11),
+  "9g: estimate_text_tokens matches ASCII byte estimate")
+check(ctx.estimate_text_tokens(string.rep("中", 100)) == 65
+  and ctx.estimate_text_tokens(string.rep("中", 100)) < ctx.estimate_tokens(300),
+  "9g: estimate_text_tokens avoids overestimating CJK UTF-8")
+do
+  local saved_lim = vim.g.inkstone_ai_session_token_limit
+  vim.g.inkstone_ai_session_token_limit = nil
+  local mock_s = { history = { { role = "user", text = "hi" } }, injected_files = {}, ctx_used = 42000, ctx_size = 1000000 }
+  local ts_real = chat._session_token_stats(mock_s)
+  check(ts_real.tokens == 42000 and ts_real.limit == 1000000 and ts_real.pct == 4 and ts_real.estimated == false,
+    "9g: _session_token_stats prefers ACP usage_update used/size")
+  mock_s.ctx_used, mock_s.ctx_size = 512, 1024
+  local ts_small = chat._session_token_stats(mock_s)
+  check(ts_small.tokens == 512 and ts_small.limit == 200000 and ts_small.estimated == false,
+    "9g: _session_token_stats ignores tiny ctx_size < 4000")
+  mock_s.ctx_used, mock_s.ctx_size = 42000, 1000000
+  vim.g.inkstone_ai_session_token_limit = 150000
+  local ts_override = chat._session_token_stats(mock_s)
+  check(ts_override.limit == 150000 and ts_override.tokens == 42000,
+    "9g: explicit inkstone_ai_session_token_limit overrides ACP ctx_size")
+  vim.g.inkstone_ai_session_token_limit = saved_lim
+end
 local st_ui = chat.open_sessions_manager({ reopen_chat = false })
 local sbuf_txt = table.concat(vim.api.nvim_buf_get_lines(st_ui.buf, 0, -1, false), "\n")
 check(sbuf_txt:find("token使用量:", 1, true) ~= nil and sbuf_txt:find(">=90%", 1, true) ~= nil and sbuf_txt:find("重构网络层", 1, true) ~= nil,
@@ -2441,6 +2464,9 @@ end)()
     check(second and second.queue_ms >= 40 and second.input_tokens == nil and second.cache_read_tokens == nil
       and second.first_response_ms == nil and second.generation_ms == nil and second.request_ms >= 0,
       "queued turn isolates missing usage, window gauges and absent first response (#112)")
+    local ctx_gauge = acp.session_context_usage(sid_q)
+    check(ctx_gauge and ctx_gauge.used == 512 and ctx_gauge.size == 1024,
+      "acp.session_context_usage captures usage_update used/size separately from request usage")
     local p1_err, p2_err = "pending", "pending"
     acp.prompt(sid_q, "inline code reviewer\nSLOW_SPINNER_TEST", {
       on_done = function(e) p1_err = e end,
