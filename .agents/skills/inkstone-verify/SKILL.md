@@ -1,0 +1,18 @@
+---
+name: inkstone-verify
+description: 验证 Inkstone 修改是否解决真实操作问题，选择隔离回归、PTY、Mock ACP、持久化或 Kaiju 宿主验证方法，界定覆盖范围。
+---
+
+# 验证 Inkstone
+
+先确定可观察的失败条件和最接近用户的可用环境。测试文件均在 nvim/tests/，优先扩展原有夹具。按需读取对应指南。
+
+- 面板、补全、窗口和路径看 [UI](references/ui.md)。
+- Dev、PTY、热重载看[终端](references/terminal.md)。
+- AI、权限和配额看 [ACP](references/acp.md)。
+- Feedback、Org、遥测和会话看[持久化](references/persistence.md)。
+- 嵌入工作区及 Go 插件看 [Kaiju](references/kaiju.md)。
+
+从仓库根运行 ./nvim/tests/run.sh，可用 NVIM_BIN 选择 Neovim。单独调试也沿用脚本中的临时 XDG、配置链接和环境清理，避免在真实笔记、状态目录或反馈文件上做破坏性测试。
+异步断言等待明确事件或状态，设定超时，失败时输出关键值。清理自己启动的进程、定时器和夹具。
+报告原场景前后结果、实际运行的套件和跳过项。区分源码推断、模拟输入、真实进程及真实宿主。缺少平台或设备时给出最短剩余验收路径。

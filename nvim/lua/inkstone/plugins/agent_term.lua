@@ -37,6 +37,12 @@ term_state.attach_gen = tonumber(term_state.attach_gen) or 0
 term_state.busy = term_state.busy == true
 term_state.burst_ts_ms = tonumber(term_state.burst_ts_ms) or 0
 term_state.burst_count = tonumber(term_state.burst_count) or 0
+if term_state.ready_for_input == nil then
+  term_state.ready_for_input = true
+end
+if term_state.tui_mode == nil then
+  term_state.tui_mode = false
+end
 local snap_pending = false
 local internal_snap = false
 
@@ -104,6 +110,115 @@ local function is_codex(bin)
   return base == "codex" or base == "codex.exe" or base == "codex.cmd" or base == "codex.bat"
 end
 
+local function is_tui_cli(bin)
+  return is_agy(bin) or is_codex(bin)
+end
+
+local is_job_alive, set_busy, schedule_activity_idle
+
+local function stop_timer_handle(t)
+  if t and not t:is_closing() then
+    pcall(function() t:stop(); t:close() end)
+  end
+end
+
+local function clear_input_timers()
+  if term_state.ready_timer then
+    stop_timer_handle(term_state.ready_timer)
+    term_state.ready_timer = nil
+  end
+  if type(term_state.submit_timers) == "table" then
+    for _, t in ipairs(term_state.submit_timers) do
+      stop_timer_handle(t)
+    end
+  end
+  term_state.submit_timers = {}
+  term_state.pending_sends = {}
+end
+
+local function deliver_text(jid, text, no_newline, tui_mode)
+  if not jid or jid <= 0 or type(text) ~= "string" or text == "" then
+    return false
+  end
+  if no_newline then
+    local ok, sent = pcall(vim.fn.chansend, jid, text)
+    return ok and sent and sent > 0
+  end
+  local clean = text:gsub("[\r\n]+$", "")
+  if tui_mode then
+    local ok, sent = pcall(vim.fn.chansend, jid, clean)
+    if not (ok and sent and sent > 0) then
+      return false
+    end
+    local st = vim.uv.new_timer()
+    if st then
+      term_state.submit_timers = term_state.submit_timers or {}
+      term_state.submit_timers[#term_state.submit_timers + 1] = st
+      local delay = math.max(20, tonumber(vim.g.inkstone_dev_submit_delay_ms) or 250)
+      st:start(delay, 0, vim.schedule_wrap(function()
+        stop_timer_handle(st)
+        if type(term_state.submit_timers) == "table" then
+          for i, x in ipairs(term_state.submit_timers) do
+            if x == st then table.remove(term_state.submit_timers, i); break end
+          end
+        end
+        if term_state.job_id == jid and is_job_alive() then
+          pcall(vim.fn.chansend, jid, "\r")
+        end
+      end))
+    else
+      pcall(vim.fn.chansend, jid, "\r")
+    end
+    return true
+  end
+  local ok, sent = pcall(vim.fn.chansend, jid, clean .. "\n")
+  return ok and sent and sent > 0
+end
+
+local function flush_pending_sends()
+  term_state.ready_for_input = true
+  if term_state.ready_timer then
+    stop_timer_handle(term_state.ready_timer)
+    term_state.ready_timer = nil
+  end
+  local queue = term_state.pending_sends
+  term_state.pending_sends = {}
+  if type(queue) ~= "table" or #queue == 0 or not is_job_alive() then
+    return
+  end
+  for _, item in ipairs(queue) do
+    deliver_text(term_state.job_id, item.text, item.no_newline, term_state.tui_mode)
+    if not item.no_newline then
+      set_busy(true)
+      schedule_activity_idle(term_state.buf)
+    end
+  end
+end
+
+local function schedule_ready_flush(delay_ms)
+  if term_state.ready_for_input then
+    return
+  end
+  if term_state.ready_timer then
+    stop_timer_handle(term_state.ready_timer)
+    term_state.ready_timer = nil
+  end
+  local gen = term_state.attach_gen
+  local t = vim.uv.new_timer()
+  if not t then
+    flush_pending_sends()
+    return
+  end
+  term_state.ready_timer = t
+  t:start(delay_ms, 0, vim.schedule_wrap(function()
+    if term_state.ready_timer ~= t or term_state.attach_gen ~= gen then
+      stop_timer_handle(t)
+      return
+    end
+    flush_pending_sends()
+  end))
+end
+
 local function valid_id(id)
   return type(id) == "string" and id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
 end
@@ -122,6 +237,12 @@ local function build_launch_cmd(opts, raw)
       end
     elseif (not opts or opts.mode ~= "new") and not has_resume then
       raw[#raw + 1] = "-c"
+    end
+    if opts and type(opts.initial_prompt) == "string" and vim.trim(opts.initial_prompt) ~= "" then
+      if not vim.tbl_contains(raw, "-i") and not vim.tbl_contains(raw, "--prompt-interactive") then
+        raw[#raw + 1] = "-i"
+        raw[#raw + 1] = opts.initial_prompt
+      end
     end
   elseif is_codex(raw[1]) then
     -- Only the interactive CLI needs inline output. Keep app-server argv clean.
@@ -192,7 +313,7 @@ local function drawer_width()
   return math.max(48, math.min(96, math.floor(vim.o.columns * 0.42)))
 end
 
-local function is_job_alive()
+is_job_alive = function()
   if not term_state.job_id or term_state.job_id <= 0 then
     return false
   end
@@ -255,7 +376,7 @@ local function notify_statusline()
   end
 end
 
-local function set_busy(flag)
+set_busy = function(flag)
   local want = flag == true
   if term_state.busy == want then
     return
@@ -288,7 +409,7 @@ local function clear_unread_reply()
   end
 end
 
-local function schedule_activity_idle(buf)
+schedule_activity_idle = function(buf)
   if not is_job_alive() or buf ~= term_state.buf then
     return
   end
@@ -565,6 +686,9 @@ local function setup_term_buf(buf)
         return true
       end
       if is_job_alive() then
+        if not term_state.ready_for_input and type(term_state.pending_sends) == "table" and #term_state.pending_sends > 0 then
+          schedule_ready_flush(math.max(40, tonumber(vim.g.inkstone_dev_ready_settle_ms) or 200))
+        end
         local hidden_or_unfocused = (not is_win_open())
           or vim.api.nvim_get_current_win() ~= term_state.win
           or not term_state.in_term_mode
@@ -691,6 +815,9 @@ function M.stop(opts)
   cancel_lookup()
   local jid = term_state.job_id
   term_state.job_id = nil
+  clear_input_timers()
+  term_state.ready_for_input = true
+  term_state.tui_mode = false
   stop_activity_timers()
   clear_unread_reply()
   if term_state.snap_timer and not term_state.snap_timer:is_closing() then
@@ -723,7 +850,7 @@ function M.stop(opts)
   term_state.cwd = nil
 end
 
-local function launch(raw_base, cwd, want_conv, enter, mode)
+local function launch(raw_base, cwd, want_conv, enter, mode, background, initial_prompt)
   clear_unread_reply()
   if is_job_alive() then
     pcall(vim.fn.jobstop, term_state.job_id)
@@ -732,7 +859,14 @@ local function launch(raw_base, cwd, want_conv, enter, mode)
   end
   local old_buf = term_state.buf
 
-  local cmd = build_launch_cmd({ conv_id = want_conv, mode = mode }, raw_base)
+  local has_agy_prompt = is_agy(raw_base[1])
+    and type(initial_prompt) == "string"
+    and vim.trim(initial_prompt) ~= ""
+  local cmd = build_launch_cmd({
+    conv_id = want_conv,
+    mode = mode,
+    initial_prompt = has_agy_prompt and initial_prompt or nil,
+  }, raw_base)
   local buf = vim.api.nvim_create_buf(false, true)
   term_state.follow = true
   term_state.in_term_mode = false
@@ -744,22 +878,22 @@ local function launch(raw_base, cwd, want_conv, enter, mode)
   term_state.last_topline = 1
 
   local prev_win = vim.api.nvim_get_current_win()
-  local win
+  local win = nil
   if is_win_open() then
     win = term_state.win
     vim.api.nvim_win_set_buf(win, buf)
     apply_win_opts(win)
-    if enter then
+    if enter and not background then
       vim.api.nvim_set_current_win(win)
     end
-  else
+  elseif not background then
     win = open_right_split(buf, true)
   end
 
   local jid = start_term_in_buf(buf, cmd, cwd)
   if not jid or jid <= 0 then
     vim.notify("[InkstoneDev] Failed to start command: " .. table.concat(cmd, " "), vim.log.levels.ERROR)
-    if vim.api.nvim_win_is_valid(win) then
+    if win and vim.api.nvim_win_is_valid(win) then
       pcall(vim.api.nvim_win_close, win, true)
     end
     pcall(vim.api.nvim_buf_delete, buf, { force = true })
@@ -771,23 +905,35 @@ local function launch(raw_base, cwd, want_conv, enter, mode)
   term_state.job_id = jid
   term_state.conv_id = want_conv
   term_state.cwd = cwd
+  clear_input_timers()
+  term_state.tui_mode = is_tui_cli(raw_base[1])
+  term_state.ready_for_input = has_agy_prompt or (not term_state.tui_mode)
+  if background and not win then
+    term_state.hidden_sig = buf_content_sig(buf)
+  end
   setup_term_buf(buf)
+  if has_agy_prompt then
+    set_busy(true)
+    schedule_activity_idle(buf)
+  elseif term_state.tui_mode then
+    schedule_ready_flush(math.max(100, tonumber(vim.g.inkstone_dev_ready_fallback_ms) or 1500))
+  end
 
   if old_buf and old_buf ~= buf and vim.api.nvim_buf_is_valid(old_buf) then
     pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
   end
 
-  if enter then
+  if enter and not background and win then
     if #vim.api.nvim_list_uis() > 0 then
       pcall(vim.cmd, "startinsert")
     end
-  elseif vim.api.nvim_win_is_valid(prev_win) then
+  elseif win and vim.api.nvim_win_is_valid(prev_win) then
     vim.api.nvim_set_current_win(prev_win)
   end
   return buf, win
 end
 
-local function resume_thread(cmd, cwd, target, enter)
+local function resume_thread(cmd, cwd, target, enter, background)
   local origin = vim.api.nvim_get_current_win()
   local pending = { messages = {} }
   term_state.lookup = pending
@@ -799,11 +945,11 @@ local function resume_thread(cmd, cwd, target, enter)
       vim.notify("[InkstoneDev] 查询会话失败 (" .. reason .. ")，可用 :InkstoneDev new 或指定会话 ID", vim.log.levels.WARN)
       return
     end
-    local focus = enter and vim.api.nvim_get_current_win() == origin
-    local buf = launch(cmd, cwd, id, focus, id and "resume" or "new")
+    local focus = (not background) and enter and vim.api.nvim_get_current_win() == origin
+    local buf = launch(cmd, cwd, id, focus, id and "resume" or "new", background)
     if not buf then return end
     for _, msg in ipairs(pending.messages) do
-      M.send_text(msg.text, { enter = false, no_newline = msg.no_newline })
+      M.send_text(msg.text, { enter = false, background = background, no_newline = msg.no_newline })
     end
   end
   local ok, job = pcall(lookup_thread, cmd, cwd, target, finish)
@@ -816,7 +962,8 @@ end
 
 function M.open(opts)
   opts = opts or {}
-  local enter = opts.enter ~= false
+  local background = opts.background == true
+  local enter = (not background) and (opts.enter ~= false)
   local want_conv = (type(opts.conv_id) == "string" and vim.trim(opts.conv_id) ~= "") and vim.trim(opts.conv_id):lower() or nil
   if want_conv and not valid_id(want_conv) then
     vim.notify("[InkstoneDev] 请输入有效的会话 UUID", vim.log.levels.WARN)
@@ -833,6 +980,9 @@ function M.open(opts)
     or not is_buf_valid()
 
   if not need_restart then
+    if background then
+      return term_state.buf, resolve_term_win()
+    end
     clear_unread_reply()
     local cur_win = resolve_term_win()
     if cur_win then
@@ -867,11 +1017,11 @@ function M.open(opts)
   -- Check a replacement UUID before stopping a live PTY. Cold explicit
   -- resumes can go straight to Codex even if the list RPC is unavailable.
   if is_codex(raw_base[1]) and opts.mode ~= "new" and (not want_conv or is_job_alive()) then
-    resume_thread(raw_base, cwd, want_conv, enter)
+    resume_thread(raw_base, cwd, want_conv, enter, background)
     return
   end
 
-  return launch(raw_base, cwd, want_conv, enter, opts.mode)
+  return launch(raw_base, cwd, want_conv, enter, opts.mode, background, opts.initial_prompt)
 end
 
 function M.toggle(opts)
@@ -888,10 +1038,29 @@ end
 
 function M.send_text(text, opts)
   opts = opts or {}
+  local background = opts.background == true
   if type(text) ~= "string" or text == "" then
     return false
   end
-  if not term_state.lookup and (not is_job_alive() or not is_win_open()) then
+  local clean = text:gsub("[\r\n]+$", "")
+  if not term_state.lookup and not is_job_alive() and not opts.no_newline and is_agy(get_base_cmd()[1]) then
+    M.open({
+      background = background,
+      enter = (not background) and (opts.enter ~= false),
+      initial_prompt = clean,
+    })
+    if is_job_alive() then
+      set_busy(true)
+      schedule_activity_idle(term_state.buf)
+      return true
+    end
+    return false
+  end
+  if background then
+    if not term_state.lookup and not is_job_alive() then
+      M.open({ background = true, enter = false })
+    end
+  elseif not term_state.lookup and (not is_job_alive() or not is_win_open()) then
     M.open({ enter = opts.enter ~= false })
   end
   if term_state.lookup then
@@ -902,14 +1071,25 @@ function M.send_text(text, opts)
   if not is_job_alive() then
     return false
   end
-  local payload = opts.no_newline and text or (text .. "\n")
-  local ok, sent = pcall(vim.fn.chansend, term_state.job_id, payload)
-  if ok and sent and sent > 0 then
+  local ok = false
+  if not term_state.ready_for_input then
+    term_state.pending_sends = term_state.pending_sends or {}
+    term_state.pending_sends[#term_state.pending_sends + 1] = {
+      text = text,
+      no_newline = opts.no_newline,
+      background = background,
+      enter = opts.enter,
+    }
+    ok = true
+  else
+    ok = deliver_text(term_state.job_id, text, opts.no_newline, term_state.tui_mode)
+  end
+  if ok then
     if not opts.no_newline then
       set_busy(true)
       schedule_activity_idle(term_state.buf)
     end
-    if opts.enter ~= false and is_win_open() then
+    if not background and opts.enter ~= false and is_win_open() then
       vim.api.nvim_set_current_win(term_state.win)
       if #vim.api.nvim_list_uis() > 0 then
         pcall(vim.cmd, "startinsert")
@@ -943,6 +1123,21 @@ function M.send_selection(range, extra_text)
   return M.send_text(msg, { no_newline = extra_text == nil or extra_text == "" })
 end
 
+local feedback_workflow = "请按 .agents/skills/inkstone-dev/SKILL.md 的反馈流程，回读原条目、历次处理和全部未解决追问。"
+  .. "代码变更后运行 ./nvim/tests/run.sh，仅将已完成项移入待确认验收标为 [?]，补充 **处理说明** 和验证结果，由用户确认归档。Lua 或主题变更提醒 :InkstoneReload。"
+
+local function feedback_id(item)
+  local id = tostring(item.id or "?")
+  local followups = item.followups or {}
+  for i = #followups, 1, -1 do
+    local fu = followups[i]
+    if fu.status == "open" then
+      return id .. " #F" .. tostring(fu.id or i)
+    end
+  end
+  return id
+end
+
 function M.send_feedback_item(entry)
   if type(entry) ~= "table" or type(entry.item) ~= "table" then
     return false
@@ -952,7 +1147,7 @@ function M.send_feedback_item(entry)
   if entry.kind == "insight" then
     parts[#parts + 1] = string.format(
       "请处理 nvim/FEEDBACK.md 中的 %s #%s [%s] `%s`: %s",
-      it.kind or "item", tostring(it.id or "?"), it.priority or "P1", it.module or "core", it.title or ""
+      it.kind or "item", feedback_id(it), it.priority or "P1", it.module or "core", it.title or ""
     )
     if it.detail and it.detail ~= "" then
       parts[#parts + 1] = "原因分析: " .. it.detail
@@ -963,11 +1158,41 @@ function M.send_feedback_item(entry)
   else
     parts[#parts + 1] = string.format(
       "请处理 nvim/FEEDBACK.md 中的体验笔记 #%s: %s",
-      tostring(it.id or "?"), it.text or ""
+      feedback_id(it), it.text or ""
     )
   end
-  parts[#parts + 1] = "完成后把对应条目移入 nvim/FEEDBACK.md 的待确认验收，标为 [?]，补充缩进的处理说明和验证结果。由用户确认归档，并提醒运行 :InkstoneReload。"
+  parts[#parts + 1] = feedback_workflow
   return M.send_text(table.concat(parts, "\n"))
+end
+
+function M.send_feedback_all(items, opts)
+  if type(items) ~= "table" or #items == 0 then
+    return false
+  end
+  opts = opts or {}
+  local function one_line(s)
+    return vim.trim(tostring(s or ""):gsub("[\r\n]+", " "))
+  end
+  local parts = {}
+  for _, entry in ipairs(items) do
+    local it = type(entry) == "table" and entry.item or nil
+    if type(it) == "table" then
+      if entry.kind == "insight" then
+        parts[#parts + 1] = string.format(
+          "%s #%s [%s] %s: %s",
+          it.kind or "item", feedback_id(it), it.priority or "P2", it.module or "core", one_line(it.title)
+        )
+      else
+        parts[#parts + 1] = string.format("note #%s: %s", feedback_id(it), one_line(it.text))
+      end
+    end
+  end
+  local msg = string.format(
+    "请分析并处理 nvim/FEEDBACK.md 中全部 %d 项待处理遗留问题：%s。%s",
+    #parts, table.concat(parts, "; "), feedback_workflow
+  )
+  local background = opts.background ~= false
+  return M.send_text(msg, { background = background, enter = not background })
 end
 
 function M.statusline_hints(mode)
@@ -1001,12 +1226,26 @@ end
 
 function M.setup()
   cancel_lookup()
+  -- Normalize hot-reload persisted fields so pre-upgrade live sessions never stall pending_sends.
+  if term_state.ready_for_input == nil then
+    term_state.ready_for_input = true
+  end
+  if term_state.tui_mode == nil then
+    term_state.tui_mode = is_tui_cli(get_base_cmd()[1])
+  end
   -- Re-attach buffer keymaps and follow hooks when hot-reloading over a live drawer.
   if is_buf_valid() then
     local live_win = resolve_term_win()
     if live_win then configure_view(live_win) end
     if live_win and vim.api.nvim_win_get_width(live_win) < vim.o.columns then
       vim.wo[live_win].winfixwidth = true
+    end
+    term_state.tui_mode = is_tui_cli(get_base_cmd()[1])
+    if is_job_alive() and term_state.ready_timer == nil then
+      term_state.ready_for_input = true
+      if type(term_state.pending_sends) == "table" and #term_state.pending_sends > 0 then
+        flush_pending_sends()
+      end
     end
     setup_term_buf(term_state.buf)
   end

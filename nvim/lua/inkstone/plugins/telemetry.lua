@@ -3992,6 +3992,7 @@ panel_status_hints = function()
     }
     or {
       { "A", "分析" },
+      { "<C-d>", "后台解决" },
       { "<C-n>", "笔记" },
       { "E", "编辑" },
       { "x", "确认/状态" },
@@ -4565,6 +4566,46 @@ function M.open_panel()
   local o = { buffer = buf, silent = true, nowait = true }
   vim.keymap.set("n", "A", function()
     M.analyze({ force = true, manual = true })
+  end, o)
+  vim.keymap.set("n", "<C-d>", function()
+    local open_items = {}
+    local n_bugs, n_imps, n_notes = 0, 0, 0
+    for _, it in ipairs(state.insights or {}) do
+      if it.status == "open" then
+        open_items[#open_items + 1] = { kind = "insight", item = it }
+        if it.kind == "bug" then n_bugs = n_bugs + 1 else n_imps = n_imps + 1 end
+      end
+    end
+    for _, n in ipairs(state.notes or {}) do
+      if n.status == "open" then
+        open_items[#open_items + 1] = { kind = "note", item = n }
+        n_notes = n_notes + 1
+      end
+    end
+    if #open_items == 0 then
+      pcall(vim.api.nvim_echo, { { "[Feedback] 当前没有待处理的遗留问题", "WarningMsg" } }, false, {})
+      return
+    end
+    local title = string.format(
+      "后台启动 InkstoneDev 解决 %d 项遗留问题（Bug %d · 改进 %d · 笔记 %d）？",
+      #open_items, n_bugs, n_imps, n_notes
+    )
+    require("inkstone.plugins.ui").confirm(title, {
+      confirm_label = "确认后台启动",
+      cancel_label = "取消",
+      cancel_msg = "[Feedback] 已取消后台启动 Dev 会话",
+    }, function(confirmed)
+      if not confirmed then return end
+      local ok_at, at = pcall(require, "inkstone.plugins.agent_term")
+      if ok_at and type(at.send_feedback_all) == "function" and at.send_feedback_all(open_items) then
+        safe_notify(
+          string.format("已在后台启动 InkstoneDev 处理 %d 项遗留问题（状态栏查看进度，:InkstoneDev 可随时查看）。", #open_items),
+          vim.log.levels.INFO
+        )
+      else
+        safe_notify("后台启动 InkstoneDev 失败，请检查 CLI 配置。", vim.log.levels.WARN)
+      end
+    end)
   end, o)
   -- `#88`: Use <C-n> for new note so lowercase `n` stays free for `/` search navigation.
   vim.keymap.set("n", "<C-n>", function()

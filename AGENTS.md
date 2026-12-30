@@ -8,6 +8,8 @@ Before making non-trivial changes to Inkstone:
 1. Read `nvim/DESIGN.md` for architecture, API compatibility matrix, cross-platform invariants, and known pitfalls.
 2. Read `nvim/FEEDBACK.md` — it is the **Single Source of Truth (SSOT)** for pending bugs, improvements, and UX notes. After completing a fix/improvement, move the entry to `## 待确认验收` with `[?]` and attach `  - **处理说明**：...` explaining the changes and checks (do NOT jump straight to `[x]`). Users confirm `[?]` -> `[x]` archived inside `:InkstoneFeedback`.
 
+For non-trivial Inkstone development, follow [.agents/skills/inkstone-dev/SKILL.md](.agents/skills/inkstone-dev/SKILL.md) after the required reading. Load only the relevant playbook and references. Read-only diagnosis stays read-only.
+
 ## Hard Constraints
 
 - **Personal project**: No backward-compatibility shims or legacy aliases needed; keep code clean and concise.

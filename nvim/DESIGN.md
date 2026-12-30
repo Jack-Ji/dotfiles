@@ -323,6 +323,10 @@ nvim/
 
 ## 7. 持续改进与回归验证指南
 
+### 仓库开发流程
+
+Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-dev/SKILL.md`，以类型、编号和最新开放追问定位任务。Dev 按需读取流程，写回前复核 FEEDBACK.md。技能由开发代理读取，Neovim 不加载或执行这些文件。后台 ACP 自诊断仍只读。
+
 ### 常见扩展方式
 
 - **新增自研模块**：在 `nvim/lua/inkstone/plugins/` 新建 `<name>.lua` 暴露 `M.setup(opts)`，并加入 `nvim/lua/inkstone/init.lua` 的 `plugin_modules`。

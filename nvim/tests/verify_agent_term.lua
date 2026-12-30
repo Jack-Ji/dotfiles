@@ -291,6 +291,27 @@ do
   agent_term.send_text = original
   check(sent and sent:find(":L1-L2 ", 1, true), "explicit range overrides stale visual marks")
 end
+do
+  local original = agent_term.send_text
+  local messages = {}
+  agent_term.send_text = function(msg)
+    messages[#messages + 1] = msg
+    return true
+  end
+  local note = { kind = "note", item = { id = 152, text = "viewport", followups = {
+    { id = 1, status = "open" }, { id = 3, status = "open" }, { id = 4, status = "done" },
+  } } }
+  agent_term.send_feedback_item(note)
+  agent_term.send_feedback_all({ note, { kind = "insight", item = { id = 157, title = "options" } } })
+  agent_term.send_text = original
+  check(#messages == 2 and messages[2]:find("#157", 1, true), "single and batch feedback retain targets")
+  for _, msg in ipairs(messages) do
+    local skill = msg:match("%.agents/skills/inkstone%-dev/SKILL%.md")
+    check(skill and msg:find("#152 #F3", 1, true) and not msg:find("#F4", 1, true),
+      "feedback dispatch points to the development skill and latest open follow-up")
+  end
+end
+
 local sent_fb = agent_term.send_feedback_item({
   kind = "note",
   item = { id = 42, text = "FEEDBACK_DISPATCH_CHECK" },
@@ -723,6 +744,65 @@ do
     "post-reload Outline toggle closes cleanly without duplicate window or Dev width drift (got " .. vim.api.nvim_win_get_width(dwin) .. ")")
 
   vim.cmd("tabclose")
+end
+
+-- #148 #F1/#F2: cold-start agy uses -c -i <prompt> and hot-reload recovers nil ready_for_input.
+do
+  local cmd_with_prompt = agent_term_after._build_launch_cmd({ initial_prompt = "分析处理所有feedback" }, { "agy" })
+  check(vim.deep_equal(cmd_with_prompt, platform.resolve_cmd({ "agy", "-c", "-i", "分析处理所有feedback" })),
+    "cold agy launch with initial_prompt includes -c -i <prompt> (#148 #F2)")
+
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local mock_agy = dir .. "/agy"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import sys
+print("ARGV:" + " ".join(sys.argv[1:]), flush=True)
+for line in sys.stdin:
+    print("SUBMITTED:" + line.strip(), flush=True)
+]=], "\n"), mock_agy)
+  vim.fn.setfperm(mock_agy, "rwxr-xr-x")
+  local old_cmd = vim.g.inkstone_dev_cmd
+  local old_delay = vim.g.inkstone_dev_submit_delay_ms
+  vim.g.inkstone_dev_cmd = mock_agy
+  vim.g.inkstone_dev_submit_delay_ms = 40
+  agent_term_after.stop({ force = true })
+  local wins_before = #vim.api.nvim_list_wins()
+  local ok_fb = agent_term_after.send_feedback_all({
+    { kind = "insight", item = { id = 128, kind = "improvement", priority = "P1", module = "kaiju", title = "line1\nline2" } },
+    { kind = "note", item = { id = 148, text = "bg submit check" } },
+  })
+  local got_cold = vim.wait(3000, function()
+    local b = agent_term_after._state().buf
+    if not b or not vim.api.nvim_buf_is_valid(b) then return false end
+    local txt = table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n")
+    return txt:find("ARGV:", 1, true) ~= nil and txt:find("-i", 1, true) ~= nil
+      and txt:find("#128", 1, true) ~= nil and txt:find("#148", 1, true) ~= nil
+  end, 20)
+  check(ok_fb == true and got_cold and #vim.api.nvim_list_wins() == wins_before,
+    "send_feedback_all cold-starts background agy via -c -i (#148 #F2)")
+
+  -- Simulate pre-upgrade hot-reload state where ready_for_input & tui_mode were nil.
+  _G._inkstone_agent_term_state.ready_for_input = nil
+  _G._inkstone_agent_term_state.tui_mode = nil
+  _G._inkstone_agent_term_state.ready_timer = nil
+  agent_term_after.setup()
+  local ok_warm = agent_term_after.send_feedback_all({
+    { kind = "note", item = { id = 151, text = "warm reload submit" } },
+  })
+  local got_warm = vim.wait(3000, function()
+    local b = agent_term_after._state().buf
+    if not b or not vim.api.nvim_buf_is_valid(b) then return false end
+    local txt = table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n")
+    return txt:find("SUBMITTED:", 1, true) ~= nil and txt:find("#151", 1, true) ~= nil
+  end, 20)
+  check(ok_warm == true and got_warm,
+    "hot-reload recovers nil ready_for_input and delivers warm prompt (#148 #F2)")
+
+  agent_term_after.stop({ force = true })
+  vim.g.inkstone_dev_cmd = old_cmd
+  vim.g.inkstone_dev_submit_delay_ms = old_delay
+  vim.fn.delete(dir, "rf")
 end
 
 -- Clean shutdown so no child process holds stdio open; force stop must return quickly (#51)

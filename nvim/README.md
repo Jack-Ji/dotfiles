@@ -74,7 +74,7 @@
 | `<leader>am` / `:AI model` | 切换模型（按 ACP 后端顺序列出，`*` 标记当前模型） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
-| `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见（`<M-j/k>` 滚参考） · `R` 同步） |
+| `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-d>` 后台 Dev 解决全部 · `<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见 · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
 | `:InkstoneDev[!] [sub\|UUID]` | 开关 `agy` 抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
 | `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
@@ -83,6 +83,9 @@
 
 Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目移动，跳过标题和说明，首尾不循环。空节可停在 `(none)` 行。
 这三个面板和 AI 建议列表都支持在 Normal 模式按 `gg` / `G` 跳到首条 / 末条。AI 建议列表按当前筛选结果跳转。
+
+在反馈面板按 `<C-d>` 确认后，Dev 会收到[开发流程](../.agents/skills/inkstone-dev/SKILL.md)路径和任务清单，按编号复核追问。修复后由你按 `x` 验收。
+在支持仓库技能的 Agent 中也可直接输入 `$inkstone-dev 调查反馈 #152`。其他后端可要求其读取仓库根目录下的 `.agents/skills/inkstone-dev/SKILL.md`。
 
 重开 Neovim 后运行 `:InkstoneDev`，默认使用 `agy -c` 续聊最近会话；`:InkstoneDev new` 新建，`:InkstoneDev <UUID>` 指定会话恢复。
 在 Dev 中按 `<C-\><C-n>` 进入普通模式，用 `<C-u>/<C-d>` 翻半页，`<C-b>/<C-f>` 翻整页。上翻暂停跟随，`G` 回到最新输出，`i` 继续输入。
