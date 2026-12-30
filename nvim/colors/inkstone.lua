@@ -532,6 +532,16 @@ hi("InkstoneChatUserHeader",      "#7aa2f7", "#263650", 111, 24,     12, 4,     
 hi("InkstoneChatAssistantBg",     "#d8dee9", "#242836", 253, 236,    7,  0,      "NONE")
 hi("InkstoneChatAssistantHeader", "#4fd6be", "#242836", 79,  236,    14, 0,      "bold")
 
+-- AI Chat mode-tiered title & AI-name foregrounds (calm unified backgrounds; #166 #F3).
+hi("InkstoneChatAskTitle",             "#7aa2f7", "#252936", 111, 236, 12, 0, "bold")
+hi("InkstoneChatAskPrompt",            "#7aa2f7", "#252936", 111, 236, 12, 0, "bold")
+hi("InkstoneChatAgentTitle",           "#e5c07b", "#252936", 222, 236, 11, 0, "bold")
+hi("InkstoneChatAgentPrompt",          "#e5c07b", "#252936", 222, 236, 11, 0, "bold")
+hi("InkstoneChatAgentAssistantHeader", "#e5c07b", "#242836", 222, 236, 11, 0, "bold")
+hi("InkstoneChatAutoTitle",            "#ff6b7d", "#252936", 204, 236, 9,  0, "bold")
+hi("InkstoneChatAutoPrompt",           "#ff6b7d", "#252936", 204, 236, 9,  0, "bold")
+hi("InkstoneChatAutoAssistantHeader",  "#ff6b7d", "#242836", 204, 236, 9,  0, "bold")
+
 hi("InkstoneFeedbackHeader",       "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
 hi("InkstoneFeedbackMenuKey",      "#ff9e64", "NONE", 215, "NONE", 3,  "NONE", "bold")
 hi("InkstoneFeedbackMenuDesc",     "#9aa5ce", "NONE", 146, "NONE", 7,  "NONE", "NONE")

@@ -509,6 +509,7 @@ local context_providers = {
     label = "AI Files",
     hints = {
       { "<CR>", "跳转" },
+      { "d", "移除" },
       { "q", "返回" },
     },
   },

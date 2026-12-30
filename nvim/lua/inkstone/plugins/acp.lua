@@ -3,6 +3,8 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
+M.supports_agent_policy = true
+
 local job_id = nil
 local state = "stopped" -- stopped | starting | ready | error
 local agent_info = nil
@@ -17,7 +19,9 @@ local active_turns = {} -- session_id -> { token = int, on_chunk = fn, text = {}
 local next_turn_token = 0
 local cancelling_sessions = {} -- session_id -> bool
 local pending_prompts = {} -- session_id -> { { text = str, opts = tbl }, ... }
-local session_read_policy = {} -- session_id -> boolean (allow read/search tools only)
+local session_policies = {} -- session_id -> { allow_read_tools = bool, mode = "ask"|"agent"|"auto", on_permission = fn|nil }
+local perm_queue = {} -- FIFO queue of pending interactive permission requests
+local active_perm = nil -- { sid = str, close = fn|nil, decide = fn }
 local session_cwds = {} -- session_id -> normalized session root dir
 local exit_watchers = {}
 local busy_watchers = {}
@@ -335,6 +339,18 @@ local function update_models_from_session(res, sid)
   end
 end
 
+local function pause_req_timer(id)
+  local entry = id and pending[id] or nil
+  if not entry or not entry.timer then
+    return
+  end
+  pcall(function()
+    if not entry.timer:is_closing() then
+      entry.timer:stop()
+    end
+  end)
+end
+
 local function touch_req_timer(id)
   local entry = id and pending[id] or nil
   if not entry or not entry.timer or not entry.on_timeout or not entry.timeout_ms or entry.timeout_ms <= 0 then
@@ -453,11 +469,28 @@ local function resolve_canonical_path(p)
   if real and real ~= "" then
     return platform.normalize(real)
   end
-  local parent = vim.fn.fnamemodify(abs, ":h")
-  local base = vim.fn.fnamemodify(abs, ":t")
-  local real_parent = (parent and parent ~= "") and vim.uv.fs_realpath(parent) or nil
-  if real_parent and real_parent ~= "" and base ~= "" then
-    return platform.normalize(platform.join(real_parent, base))
+  -- Walk up to the nearest existing ancestor so creating files inside new
+  -- subdirectories (e.g. bsp/sub/file.odin) still resolves safely inside root.
+  local tail = {}
+  local cur = abs:gsub("[/\\]+$", "")
+  for _ = 1, 64 do
+    local base = vim.fn.fnamemodify(cur, ":t")
+    local parent = vim.fn.fnamemodify(cur, ":h")
+    if base == "" or base == ".." or not parent or parent == cur then
+      return nil
+    end
+    if base ~= "." then
+      table.insert(tail, 1, base)
+    end
+    local real_parent = vim.uv.fs_realpath(parent)
+    if real_parent and real_parent ~= "" then
+      local out = platform.normalize(real_parent)
+      for _, seg in ipairs(tail) do
+        out = platform.join(out, seg)
+      end
+      return platform.normalize(out)
+    end
+    cur = parent
   end
   return nil
 end
@@ -509,63 +542,425 @@ local function read_file_for_agent(params)
   return { content = first <= #lines and table.concat(lines, "\n", first) or "" }
 end
 
-local function handle_permission_request(params)
-  -- Strictly decline mutating/unknown tool requests so the agent never writes disk
-  -- or runs commands behind Neovim's undo history. Only explicitly allowed read/search
-  -- tool calls on sessions opting into read-only exploration may pass.
-  local sid = type(params) == "table" and (params.sessionId or params.session_id) or nil
-  local allow_read = false
-  if sid and session_read_policy[sid] == true and type(params.toolCall) == "table" then
-    local tc_kind = tostring(params.toolCall.kind or ""):lower()
-    if tc_kind == "read" or tc_kind == "search" then
-      local locations = params.toolCall.locations
-      allow_read = type(locations) == "table" and vim.islist(locations) and #locations > 0
-      if allow_read then
-        for _, loc in ipairs(locations) do
-          if type(loc) ~= "table" or not session_path(sid, loc.path) then allow_read = false; break end
+local function record_rejected_tool(sid, tc)
+  local turn = sid and active_turns[sid] or nil
+  if not turn then return end
+  local kind_lbl = (tc and type(tc.kind) == "string" and tc.kind ~= "") and tc.kind or "tool"
+  local title_lbl = (tc and type(tc.title) == "string" and tc.title ~= "") and tc.title or nil
+  local label = title_lbl and (kind_lbl .. ": " .. title_lbl) or kind_lbl
+  if #label > 48 then
+    label = label:sub(1, 45) .. "..."
+  end
+  turn.rejected_tools = turn.rejected_tools or {}
+  if #turn.rejected_tools < 8 then
+    turn.rejected_tools[#turn.rejected_tools + 1] = label
+  end
+end
+
+local function pick_option_result(options, decision)
+  if type(options) == "table" then
+    if decision == "allow_always" then
+      for _, opt in ipairs(options) do
+        if type(opt) == "table" then
+          local kind = tostring(opt.kind or ""):lower()
+          local oid = opt.optionId or opt.option_id or opt.id
+          if oid and kind == "allow_always" then
+            return { outcome = { outcome = "selected", optionId = oid } }
+          end
         end
       end
+      decision = "allow_once"
     end
-  end
-
-  local options = type(params) == "table" and params.options or nil
-  if type(options) == "table" then
-    if allow_read then
+    if decision == "allow_once" then
       for _, opt in ipairs(options) do
         if type(opt) == "table" then
           local kind = tostring(opt.kind or ""):lower()
           local oid = opt.optionId or opt.option_id or opt.id
           if oid and kind == "allow_once" then
-            return {
-              outcome = {
-                outcome = "selected",
-                optionId = oid,
-              },
-            }
+            return { outcome = { outcome = "selected", optionId = oid } }
+          end
+        end
+      end
+      for _, opt in ipairs(options) do
+        if type(opt) == "table" then
+          local kind = tostring(opt.kind or ""):lower()
+          local oid = opt.optionId or opt.option_id or opt.id
+          if oid and kind:find("allow", 1, true) then
+            return { outcome = { outcome = "selected", optionId = oid } }
           end
         end
       end
     end
-    for _, opt in ipairs(options) do
-      if type(opt) == "table" then
-        local kind = tostring(opt.kind or ""):lower()
-        local oid = opt.optionId or opt.option_id or opt.id
-        if oid and (kind:find("reject", 1, true) or kind:find("deny", 1, true)) then
-          return {
-            outcome = {
-              outcome = "selected",
-              optionId = oid,
-            },
-          }
+    if decision == "reject" then
+      for _, opt in ipairs(options) do
+        if type(opt) == "table" then
+          local kind = tostring(opt.kind or ""):lower()
+          local oid = opt.optionId or opt.option_id or opt.id
+          if oid and (kind:find("reject", 1, true) or kind:find("deny", 1, true)) then
+            return { outcome = { outcome = "selected", optionId = oid } }
+          end
         end
       end
     end
   end
-  return {
-    outcome = {
-      outcome = "cancelled",
+  return { outcome = { outcome = "cancelled" } }
+end
+
+local TOOL_PATH_FIELDS = {
+  "Path", "path", "file_path", "filePath", "target_path", "TargetFile", "DirectoryPath", "cwd", "Cwd",
+}
+
+local function collect_tool_paths(tc, sid)
+  local paths = {}
+  local seen = {}
+  local outside_workspace = false
+  local locations = tc and tc.locations or nil
+  local has_locations = type(locations) == "table" and vim.islist(locations) and #locations > 0
+  local function record(p, is_loc)
+    if type(p) ~= "string" or p == "" then
+      if is_loc then outside_workspace = true end
+      return
+    end
+    if not seen[p] then
+      seen[p] = true
+      paths[#paths + 1] = p
+    end
+    if not session_path(sid, p) then
+      outside_workspace = true
+    end
+  end
+  if has_locations then
+    for _, loc in ipairs(locations) do
+      record(type(loc) == "table" and loc.path or nil, true)
+    end
+  end
+  if type(tc) == "table" then
+    for _, tbl in ipairs({ tc.rawInput, tc.args }) do
+      if type(tbl) == "table" then
+        for _, field in ipairs(TOOL_PATH_FIELDS) do
+          local v = tbl[field]
+          if type(v) == "string" and v ~= "" then
+            record(v, false)
+          end
+        end
+      end
+    end
+  end
+  return paths, has_locations, outside_workspace
+end
+
+local function extract_tool_command(tc)
+  if type(tc) ~= "table" then
+    return nil
+  end
+  for _, tbl in ipairs({ tc.rawInput, tc.args }) do
+    if type(tbl) == "table" then
+      for _, field in ipairs({ "CommandLine", "command", "cmd" }) do
+        local v = tbl[field]
+        if type(v) == "string" and vim.trim(v) ~= "" then
+          return v
+        end
+      end
+    end
+  end
+  local kind = tostring(tc.kind or ""):lower()
+  if kind == "execute" and type(tc.title) == "string" and vim.trim(tc.title) ~= "" then
+    return tc.title
+  end
+  return nil
+end
+
+local function classify_tool_risk(tc, _sid, outside_workspace)
+  if outside_workspace then
+    return true, "目标路径位于当前工程根目录之外"
+  end
+  if type(tc) == "table" then
+    local raw = tc.rawInput
+    local args = tc.args
+    if (type(raw) == "table" and raw.BypassSandbox == true)
+      or (type(args) == "table" and args.BypassSandbox == true) then
+      return true, "请求绕过沙箱执行 (BypassSandbox)"
+    end
+    if tostring(tc.kind or ""):lower() == "delete" then
+      return true, "删除文件操作"
+    end
+  end
+  local cmd = extract_tool_command(tc)
+  if type(cmd) ~= "string" or cmd == "" then
+    return false, nil
+  end
+  local cmd_lower = cmd:lower()
+  local padded = " " .. cmd_lower .. " "
+  local padded_raw = " " .. cmd .. " "
+
+  -- Privilege escalation
+  for _, pat in ipairs({
+    "[%s;&|(]sudo%s",
+    "[%s;&|(]doas%s",
+    "[%s;&|(]pkexec%s",
+    "[%s;&|(]su%s",
+  }) do
+    if padded:match(pat) then
+      return true, "提权命令 (sudo/su/doas)"
+    end
+  end
+
+  -- Remote pipe-to-shell
+  if cmd_lower:find("curl", 1, true) or cmd_lower:find("wget", 1, true) then
+    for _, pat in ipairs({
+      "|%s*[%w/%._-]*sh[%s;&|)]",
+      "|%s*bash[%s;&|)]",
+      "|%s*zsh[%s;&|)]",
+      "|%s*fish[%s;&|)]",
+      "|%s*python[23]?[%s;&|)]",
+      "|%s*perl[%s;&|)]",
+      "|%s*ruby[%s;&|)]",
+      "|%s*node[%s;&|)]",
+      "|%s*iex[%s;&|)]",
+      "|%s*invoke%-expression[%s;&|)]",
+    }) do
+      if padded:match(pat) then
+        return true, "远程脚本管道执行"
+      end
+    end
+  end
+
+  -- Recursive / forced deletion
+  for _, pat in ipairs({
+    "[%s;&|(]rm%s+[^;&|]*%-[%a]*[rf]",
+    "[%s;&|(]rm%s+[^;&|]*%-%-recursive",
+    "[%s;&|(]rm%s+[^;&|]*%-%-force",
+    "[%s;&|(]find%s+[^;&|]*%-delete[%s;&|)]",
+    "[%s;&|(]shred[%s;&|)]",
+    "remove%-item%s+[^;&|]*%-recurse",
+    "remove%-item%s+[^;&|]*%-force",
+    "[%s;&|(]rd%s+[^;&|]*/[sq]",
+    "[%s;&|(]rmdir%s+[^;&|]*/[sq]",
+    "[%s;&|(]del%s+[^;&|]*/[sq]",
+  }) do
+    if padded:match(pat) then
+      return true, "强制或递归删除命令"
+    end
+  end
+
+  -- Destructive / remote-pushing Git
+  if padded:match("[%s;&|(]git%s+[^;&|]*push[%s;&|)]") then
+    return true, "Git 远程推送 (git push)"
+  end
+  if padded:match("[%s;&|(]git%s+[^;&|]*reset%s+[^;&|]*%-%-hard") then
+    return true, "破坏性 Git 重置 (git reset --hard)"
+  end
+  if padded:match("[%s;&|(]git%s+[^;&|]*clean%s+[^;&|]*%-[%a]*[fd]") then
+    return true, "破坏性 Git 清理 (git clean)"
+  end
+  if padded:match("[%s;&|(]git%s+[^;&|]*checkout%s+%-%-%s*%.")
+    or padded:match("[%s;&|(]git%s+[^;&|]*checkout%s+%.[%s;&|)]")
+    or padded:match("[%s;&|(]git%s+[^;&|]*restore%s+[^;&|]*%.[%s;&|)]") then
+    return true, "丢弃工作区改动 (git checkout/restore)"
+  end
+  if padded_raw:match("[%s;&|(]git%s+[^;&|]*branch%s+[^;&|]*%-D[%s;&|)]") then
+    return true, "强制删除分支 (git branch -D)"
+  end
+
+  -- External package publishing
+  for _, tool in ipairs({ "npm", "pnpm", "yarn", "cargo", "gem", "poetry" }) do
+    if padded:match("[%s;&|(]" .. tool .. "%s+publish[%s;&|)]") then
+      return true, "外部发布命令 (publish/upload)"
+    end
+  end
+  if padded:match("[%s;&|(]twine%s+upload[%s;&|)]") then
+    return true, "外部发布命令 (publish/upload)"
+  end
+
+  -- System / disk / recursive permission changes
+  for _, tool in ipairs({
+    "mkfs[%w%.%-]*", "fdisk", "parted", "shutdown", "reboot", "poweroff", "halt", "systemctl", "launchctl",
+  }) do
+    if padded:match("[%s;&|(]" .. tool .. "[%s;&|)]") then
+      return true, "系统级或权限变更命令"
+    end
+  end
+  if padded:match("[%s;&|(]dd%s+[^;&|]*if=")
+    or padded:match("[%s;&|(]chmod%s+[^;&|]*%-r[%s;&|)]")
+    or padded:match("[%s;&|(]chmod%s+[^;&|]*777[%s;&|)]")
+    or padded:match("[%s;&|(]chown%s+[^;&|]*%-r[%s;&|)]") then
+    return true, "系统级或权限变更命令"
+  end
+
+  -- Sensitive system / credential paths
+  for _, needle in ipairs({
+    "~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.netrc", "id_rsa", "id_ed25519", "c:\\windows\\",
+  }) do
+    if cmd_lower:find(needle, 1, true) then
+      return true, "命令涉及敏感系统或凭证路径"
+    end
+  end
+  for _, pat in ipairs({
+    "[%s\"'=:]/etc/",
+    "[%s\"'=:]/root/",
+    "[%s\"'=:]/system/",
+  }) do
+    if padded:match(pat) then
+      return true, "命令涉及敏感系统或凭证路径"
+    end
+  end
+
+  return false, nil
+end
+
+local function pump_perm_queue()
+  if active_perm or #perm_queue == 0 then
+    return
+  end
+  local item = table.remove(perm_queue, 1)
+  local turn = item.sid and active_turns[item.sid] or nil
+  local policy = item.sid and session_policies[item.sid] or nil
+  if not job_id or job_id ~= item.job_id or not turn or turn.cancelled then
+    if job_id and job_id == item.job_id then
+      reply_result(item.msg_id, { outcome = { outcome = "cancelled" } })
+    end
+    pump_perm_queue()
+    return
+  end
+  if policy and policy.mode == "auto" and not item.outside_workspace and not item.risky then
+    if turn.metrics then
+      turn.metrics.auto_approved = (turn.metrics.auto_approved or 0) + 1
+    end
+    reply_result(item.msg_id, pick_option_result(item.options, "allow_once"))
+    if turn.req_id then touch_req_timer(turn.req_id) end
+    pump_perm_queue()
+    return
+  end
+  local replied = false
+  local entry = { sid = item.sid, close = nil }
+  local function decide(decision)
+    if replied then return end
+    replied = true
+    if active_perm == entry then
+      active_perm = nil
+    end
+    local cur_policy = item.sid and session_policies[item.sid] or nil
+    local reply_decision = decision
+    if (decision == "switch_auto" or decision == "allow_always") and not item.outside_workspace and not item.risky and cur_policy then
+      cur_policy.mode = "auto"
+      reply_decision = "allow_once"
+    elseif decision == "reject" or decision == nil then
+      reply_decision = "reject"
+      record_rejected_tool(item.sid, item.tc)
+    end
+    if job_id and job_id == item.job_id then
+      reply_result(item.msg_id, pick_option_result(item.options, reply_decision))
+    end
+    local cur_turn = item.sid and active_turns[item.sid] or nil
+    if cur_turn and cur_turn.req_id then
+      touch_req_timer(cur_turn.req_id)
+    end
+    pump_perm_queue()
+  end
+  entry.decide = decide
+  active_perm = entry
+  if not policy or type(policy.on_permission) ~= "function" then
+    decide("reject")
+    return
+  end
+  vim.schedule(function()
+    if replied or active_perm ~= entry then
+      return
+    end
+    local ok, close_fn = pcall(policy.on_permission, item.req, decide)
+    if ok and type(close_fn) == "function" then
+      entry.close = close_fn
+    elseif not ok then
+      decide("reject")
+    end
+  end)
+end
+
+local function cancel_session_permissions(sid)
+  local kept = {}
+  for _, item in ipairs(perm_queue) do
+    if sid == nil or item.sid == sid then
+      if job_id and job_id == item.job_id then
+        reply_result(item.msg_id, { outcome = { outcome = "cancelled" } })
+      end
+    else
+      kept[#kept + 1] = item
+    end
+  end
+  perm_queue = kept
+  if active_perm and (sid == nil or active_perm.sid == sid) then
+    local ap = active_perm
+    active_perm = nil
+    if ap.close then pcall(ap.close) end
+    if ap.decide then pcall(ap.decide, "cancelled") end
+  end
+end
+
+local function dispatch_permission_request(msg_id, params)
+  local sid = type(params) == "table" and (params.sessionId or params.session_id) or nil
+  local policy = sid and session_policies[sid] or nil
+  local tc = type(params) == "table" and type(params.toolCall) == "table" and params.toolCall or nil
+  local tc_kind = tc and tostring(tc.kind or ""):lower() or ""
+  local tc_title = tc and type(tc.title) == "string" and tc.title or ""
+  local loc_paths, has_locations, outside_workspace = collect_tool_paths(tc, sid)
+  local is_risky, risk_reason = classify_tool_risk(tc, sid, outside_workspace)
+  local options = type(params) == "table" and params.options or nil
+  local is_agent_like = policy and (policy.mode == "agent" or policy.mode == "auto")
+  local turn = sid and active_turns[sid] or nil
+
+  -- Fast allow: read/search inside workspace in Ask mode (when opted in)
+  if policy and policy.allow_read_tools and (tc_kind == "read" or tc_kind == "search")
+    and has_locations and not outside_workspace then
+    reply_result(msg_id, pick_option_result(options, "allow_once"))
+    return
+  end
+  -- Fast allow: read/search inside workspace in Agent/Auto mode
+  if is_agent_like and (tc_kind == "read" or tc_kind == "search") and not outside_workspace then
+    reply_result(msg_id, pick_option_result(options, "allow_once"))
+    return
+  end
+  -- Fast allow: routine in-workspace operations in Auto mode (always send allow_once so Inkstone keeps inspecting)
+  if policy and policy.mode == "auto" and not outside_workspace and not is_risky then
+    if turn and turn.metrics then
+      turn.metrics.auto_approved = (turn.metrics.auto_approved or 0) + 1
+    end
+    reply_result(msg_id, pick_option_result(options, "allow_once"))
+    if turn and turn.req_id then
+      touch_req_timer(turn.req_id)
+    end
+    return
+  end
+  -- Non-agent or headless: synchronously reject mutating/unknown tools
+  if not is_agent_like or type(policy.on_permission) ~= "function" then
+    record_rejected_tool(sid, tc)
+    reply_result(msg_id, pick_option_result(options, "reject"))
+    return
+  end
+  -- Interactive Agent / Auto risk approval via FIFO queue; pause prompt inactivity timer while awaiting user
+  if turn and turn.req_id then
+    pause_req_timer(turn.req_id)
+  end
+  perm_queue[#perm_queue + 1] = {
+    msg_id = msg_id,
+    job_id = job_id,
+    sid = sid,
+    tc = tc,
+    options = options,
+    outside_workspace = outside_workspace,
+    risky = is_risky,
+    req = {
+      session_id = sid,
+      mode = policy.mode,
+      kind = tc_kind ~= "" and tc_kind or "tool",
+      title = tc_title,
+      paths = loc_paths,
+      cwd = sid and session_cwds[sid] or nil,
+      outside_workspace = outside_workspace,
+      risky = is_risky,
+      risk_reason = risk_reason,
     },
   }
+  pump_perm_queue()
 end
 
 local function handle_incoming_request(msg)
@@ -580,7 +975,7 @@ local function handle_incoming_request(msg)
     return
   end
   if method == "session/request_permission" then
-    reply_result(msg.id, handle_permission_request(msg.params))
+    dispatch_permission_request(msg.id, msg.params)
     return
   end
   reply_error(msg.id, -32601, "Method not supported by inkstone-nvim: " .. tostring(method))
@@ -716,7 +1111,8 @@ local function start_process()
       agent_capabilities = nil
       session_models = {}
       session_commands = {}
-      session_read_policy = {}
+      session_policies = {}
+      cancel_session_permissions(nil)
       session_cwds = {}
       reset_usage()
       if state ~= "stopped" then
@@ -1061,7 +1457,8 @@ function M.close_session(session_id, cb)
   session_models[session_id] = nil
   session_ctx_usage[session_id] = nil
   session_commands[session_id] = nil
-  session_read_policy[session_id] = nil
+  session_policies[session_id] = nil
+  cancel_session_permissions(session_id)
   session_cwds[session_id] = nil
   if state ~= "ready" or not job_id or job_id <= 0 then
     if cb then cb(nil) end
@@ -1106,11 +1503,16 @@ function M.set_session_policy(session_id, opts)
   if not session_id then
     return
   end
-  if opts and opts.allow_read_tools == true then
-    session_read_policy[session_id] = true
-  else
-    session_read_policy[session_id] = nil
+  if type(opts) ~= "table" then
+    session_policies[session_id] = nil
+    return
   end
+  local mode = opts.mode == "auto" and "auto" or (opts.mode == "agent" and "agent" or "ask")
+  session_policies[session_id] = {
+    allow_read_tools = opts.allow_read_tools == true or mode == "agent" or mode == "auto",
+    mode = mode,
+    on_permission = type(opts.on_permission) == "function" and opts.on_permission or nil,
+  }
 end
 
 function M.session_model(sid)
@@ -1220,6 +1622,9 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
     if turn.cancelled and not err and type(res) ~= "table" then
       res = { stopReason = "cancelled" }
     end
+    if turn.rejected_tools and #turn.rejected_tools > 0 then
+      metrics.rejected_tools = turn.rejected_tools
+    end
     local full_text = table.concat(turn.text, "")
     if opts.on_done then
       local ok, why = pcall(opts.on_done, err, full_text, res, metrics)
@@ -1280,6 +1685,7 @@ function M.cancel(session_id, opts)
       end
     end
   end
+  cancel_session_permissions(session_id)
   M.notify("session/cancel", { sessionId = session_id })
   notify_busy()
 end
@@ -1305,7 +1711,8 @@ function M.stop(opts)
   session_models = {}
   session_ctx_usage = {}
   session_commands = {}
-  session_read_policy = {}
+  session_policies = {}
+  cancel_session_permissions(nil)
   session_cwds = {}
   reset_usage()
   if id and id > 0 then
@@ -1319,6 +1726,10 @@ function M.stop(opts)
     pcall(vim.fn.jobstop, id)
   end
   fail_all_pending("ACP server stopped")
+end
+
+function M.teardown()
+  M.stop({ force = true })
 end
 
 function M.restart(cb)
@@ -1352,6 +1763,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
 })
 
 M._read_file_for_agent = read_file_for_agent
+M._classify_tool_risk = classify_tool_risk
 M._set_session_cwd_for_test = function(sid, cwd)
   if sid then
     session_cwds[sid] = cwd and platform.normalize(cwd) or nil

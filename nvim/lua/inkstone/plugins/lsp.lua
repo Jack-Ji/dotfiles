@@ -432,6 +432,108 @@ local function sync_bindings(buf, clients)
   owned[buf] = next(installed) and installed or nil
 end
 
+local function fit_diagnostic_float(fwin, fbuf, max_width)
+  if not fwin or not vim.api.nvim_win_is_valid(fwin) or not fbuf or not vim.api.nvim_buf_is_valid(fbuf) then
+    return
+  end
+  local cfg = vim.api.nvim_win_get_config(fwin)
+  if not cfg or cfg.relative == "" then
+    return
+  end
+  local border = cfg.border
+  local has_border = border ~= nil and border ~= "none" and border ~= ""
+  local border_v = has_border and 2 or 0
+  local border_h = has_border and 2 or 0
+
+  -- Horizontal fit based on actual display width (avoid premature wrapping on wide screens).
+  local lines = vim.api.nvim_buf_get_lines(fbuf, 0, -1, false)
+  local max_line_dw = 0
+  for _, line in ipairs(lines) do
+    local dw = vim.fn.strdisplaywidth(line)
+    if dw > max_line_dw then
+      max_line_dw = dw
+    end
+  end
+  local desired_w = math.max(1, math.min(max_width, max_line_dw))
+  local parent_valid = cfg.relative == "win" and cfg.win and vim.api.nvim_win_is_valid(cfg.win)
+  if parent_valid and cfg.width < desired_w and desired_w + border_h <= math.max(1, vim.o.columns - 2) then
+    local win_col = (vim.api.nvim_win_get_position(cfg.win)[2] or 0)
+    local cur_col = tonumber(cfg.col) or 0
+    if (cfg.anchor == "NW" or cfg.anchor == "SW") and win_col + cur_col + desired_w + border_h > vim.o.columns then
+      cfg.col = math.max(0, vim.o.columns - border_h - desired_w - win_col)
+    end
+    cfg.width = desired_w
+    pcall(vim.api.nvim_win_set_config, fwin, cfg)
+  end
+
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok and ui.apply_prose_wrap and vim.wo[fwin].wrap then
+    ui.apply_prose_wrap(fwin, fbuf)
+  end
+
+  -- Exact visual height fit via nvim_win_text_height (handles linebreak & CJK wrapping).
+  cfg = vim.api.nvim_win_get_config(fwin)
+  local ok_th, th_info = pcall(vim.api.nvim_win_text_height, fwin, {})
+  local needed_h = (ok_th and th_info and th_info.all) or vim.api.nvim_buf_line_count(fbuf)
+  local screen_bottom = math.max(1, vim.o.lines - vim.o.cmdheight - 1)
+  local win_row = (cfg.relative == "win" and cfg.win and vim.api.nvim_win_is_valid(cfg.win))
+    and (vim.api.nvim_win_get_position(cfg.win)[1] or 0)
+    or 0
+  local cur_row = tonumber(cfg.row) or 0
+  local anchor_row = win_row + cur_row
+  local anchor_changed = false
+  local avail_h
+  if cfg.anchor == "SW" or cfg.anchor == "SE" then
+    local avail_above = math.max(1, math.floor(anchor_row) - border_v)
+    local avail_below = math.max(1, screen_bottom - math.floor(anchor_row + 1) - border_v)
+    if needed_h > avail_above and avail_below > avail_above then
+      cfg.anchor = (cfg.anchor == "SW") and "NW" or "NE"
+      cfg.row = cur_row + 1
+      avail_h = avail_below
+      anchor_changed = true
+    else
+      avail_h = avail_above
+    end
+  else
+    local avail_below = math.max(1, screen_bottom - math.floor(anchor_row) - border_v)
+    local avail_above = math.max(1, math.floor(anchor_row - 1) - border_v)
+    if needed_h > avail_below and avail_above > avail_below then
+      cfg.anchor = (cfg.anchor == "NE") and "SE" or "SW"
+      cfg.row = math.max(0, cur_row - 1)
+      avail_h = avail_above
+      anchor_changed = true
+    else
+      avail_h = avail_below
+    end
+  end
+  local max_h = math.max(1, math.min(avail_h, math.max(8, math.floor(vim.o.lines * 0.6))))
+  local target_h = math.max(1, math.min(needed_h, max_h))
+  if target_h ~= cfg.height or anchor_changed then
+    cfg.height = target_h
+    pcall(vim.api.nvim_win_set_config, fwin, cfg)
+  end
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok and ui.update_scrollbar then
+    ui.update_scrollbar(fwin)
+  end
+end
+
+local function open_diagnostic_float(opts)
+  opts = opts or {}
+  local max_width = opts.max_width or math.min(96, math.max(36, vim.o.columns - 8))
+  local merged = vim.tbl_extend("keep", {
+    border = opts.border or "rounded",
+    max_width = max_width,
+  }, opts)
+  local fbuf, fwin = vim.diagnostic.open_float(merged)
+  if fwin and vim.api.nvim_win_is_valid(fwin) and fbuf and vim.api.nvim_buf_is_valid(fbuf) then
+    fit_diagnostic_float(fwin, fbuf, max_width)
+  end
+  return fbuf, fwin
+end
+
+M.open_diagnostic_float = open_diagnostic_float
+
 function M.teardown()
   inlay_meta_warned = {}
   for buf in pairs(owned) do sync_bindings(buf, {}) end
@@ -446,7 +548,7 @@ function M.setup()
     float = { border = "rounded", source = "if_many" },
     jump = {
       on_jump = function(_, bufnr)
-        vim.diagnostic.open_float({ bufnr = bufnr, scope = "cursor", focus = false })
+        open_diagnostic_float({ bufnr = bufnr, scope = "cursor", focus = false })
       end,
     },
     signs = {
@@ -463,12 +565,7 @@ function M.setup()
 
   -- Global diagnostic & float scroll bindings.
   vim.keymap.set("n", "<leader>d", function()
-    vim.diagnostic.open_float({
-      scope = "line",
-      focus = false,
-      border = "rounded",
-      max_width = math.min(80, math.max(30, vim.o.columns - 8)),
-    })
+    open_diagnostic_float({ scope = "line", focus = false })
   end, { desc = "Diagnostic: show line float" })
 
   -- Unified contextual float scrolling/panning (<M-h/j/k/l> for K hover, diagnostics, and preview floats; #151).

@@ -2040,9 +2040,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     title_pos = "left",
   })
   vim.wo[reason_win].winhighlight = whl
-  vim.wo[reason_win].wrap = true
-  vim.wo[reason_win].linebreak = true
-  vim.wo[reason_win].breakindent = true
+  ui.apply_prose_wrap(reason_win, nil, { breakindent = true })
   vim.wo[reason_win].scrolloff = 0
   vim.wo[reason_win].smoothscroll = true
   vim.w[reason_win].inkstone_scroll_hint = "Up/Down"
@@ -4293,9 +4291,7 @@ function M.list_suggestions(opts)
     title_pos = "center",
   })
   vim.wo[detail_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle,WinBar:NormalFloat,WinBarNC:NormalFloat"
-  vim.wo[detail_win].wrap = true
-  vim.wo[detail_win].linebreak = true
-  vim.wo[detail_win].breakindent = true
+  require("inkstone.plugins.ui").apply_prose_wrap(detail_win, nil, { breakindent = true })
   vim.wo[detail_win].scrolloff = 0
   vim.wo[detail_win].smoothscroll = true
   vim.w[detail_win].inkstone_scroll_hint = "Up/Down"

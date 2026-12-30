@@ -307,6 +307,113 @@ def main():
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                 continue
 
+            if "TRIGGER_SAFE_EXEC" in text or "TRIGGER_RISKY_EXEC" in text:
+                next_srv_id += 1
+                perm_id = next_srv_id
+                cmd_str = "rm -rf build" if "TRIGGER_RISKY_EXEC" in text else "odin test ."
+                label = "Risky exec" if "TRIGGER_RISKY_EXEC" in text else "Safe exec"
+                send({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "kind": "execute",
+                            "title": cmd_str,
+                            "rawInput": {"CommandLine": cmd_str},
+                        },
+                        "options": [
+                            {"optionId": "allow_always", "kind": "allow_always", "name": "Always"},
+                            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                            {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                        ],
+                    },
+                })
+                perm_resp = recv()
+                assert perm_resp and perm_resp.get("id") == perm_id
+                opt = perm_resp.get("result", {}).get("outcome", {}).get("optionId", "")
+                if opt in ("allow_once", "allow_always"):
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": f"{label} approved ({opt})"},
+                            },
+                        },
+                    })
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_AGENT_EDIT" in text or "TRIGGER_OUTSIDE_EDIT" in text:
+                next_srv_id += 1
+                perm_id = next_srv_id
+                cwd = sessions_db.get(sid, {}).get("cwd", "/tmp")
+                target_path = "/etc/hosts" if "TRIGGER_OUTSIDE_EDIT" in text else os.path.join(cwd, "bsp", "bsp.odin")
+                send({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {
+                            "kind": "edit",
+                            "title": "Edit " + os.path.basename(target_path),
+                            "locations": [{"path": target_path}],
+                        },
+                        "options": [
+                            {"optionId": "allow_always", "kind": "allow_always", "name": "Always"},
+                            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                            {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                        ],
+                    },
+                })
+                perm_resp = recv()
+                assert perm_resp and perm_resp.get("id") == perm_id
+                opt = perm_resp.get("result", {}).get("outcome", {}).get("optionId", "")
+                if opt in ("allow_once", "allow_always"):
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": f"Agent approved ({opt}) and edited {target_path}!"},
+                            },
+                        },
+                    })
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_REJECTED_EXEC" in text:
+                next_srv_id += 1
+                perm_id = next_srv_id
+                send({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sid,
+                        "toolCall": {"kind": "execute", "title": "Run shell command"},
+                        "options": [
+                            {"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+                            {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+                        ],
+                    },
+                })
+                perm_resp = recv()
+                assert perm_resp and perm_resp.get("id") == perm_id
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_EMPTY_REPLY" in text:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
             if "TRIGGER_CTX_OVERFLOW" in text:
                 if "Compacted conversation summary" in text:
                     send({"jsonrpc": "2.0", "method": "session/update", "params": {

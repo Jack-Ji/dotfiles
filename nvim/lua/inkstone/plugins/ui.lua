@@ -1048,7 +1048,11 @@ function M.float_win(lines, opts)
   local enter = opts.enter ~= false
   local win = vim.api.nvim_open_win(buf, enter, win_opts)
   vim.wo[win].winhighlight = M.float_winhighlight(layer, opts.title_hl)
-  vim.wo[win].wrap = opts.wrap == true
+  if opts.wrap == true then
+    M.apply_prose_wrap(win, buf)
+  else
+    vim.wo[win].wrap = false
+  end
   vim.wo[win].cursorline = opts.cursorline == true
 
   if enter then
@@ -1783,8 +1787,38 @@ function M.attach_readline(buf, opts)
     kill_range(ccol, target, ccol)
   end
   local function kill_to_bol()
-    local _, ccol, _, min_char = read_state()
-    kill_range(min_char, ccol, min_char)
+    local line, ccol, _, min_char, row = read_state()
+    if ccol > min_char then
+      kill_range(min_char, ccol, min_char)
+      return
+    end
+    -- On an empty line in a multiline input, delete the empty line (mirroring <C-k>; #168 #F2).
+    if line == "" and min_char == 0 then
+      local lcount = vim.api.nvim_buf_line_count(buf)
+      if lcount > 1 then
+        local target_row, target_col, target_line
+        if row > 1 then
+          target_row = row - 1
+          target_line = vim.api.nvim_buf_get_lines(buf, row - 2, row - 1, false)[1] or ""
+          target_col = #target_line
+        else
+          target_row = 1
+          target_line = vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] or ""
+          target_col = 0
+        end
+        readline_kill_ring = "\n"
+        push_rl_snap(capture_rl_snap())
+        rl_restoring = true
+        vim.api.nvim_buf_set_lines(buf, row - 1, row, false, {})
+        rl_restoring = false
+        rl_last_edit_kind = "readline"
+        pcall(vim.api.nvim_win_set_cursor, 0, { target_row, target_col })
+        rl_last_snap = capture_rl_snap()
+        if type(on_change) == "function" then
+          pcall(on_change, target_line)
+        end
+      end
+    end
   end
   local function kill_to_eol()
     local line, ccol, total, _, row = read_state()
@@ -1828,7 +1862,27 @@ function M.attach_readline(buf, opts)
       return
     end
     local line, ccol, total, _, row = read_state()
-    local new_line = slice(line, 0, ccol) .. readline_kill_ring .. slice(line, ccol, total - ccol)
+    local before = slice(line, 0, ccol)
+    local after = slice(line, ccol, total - ccol)
+    if readline_kill_ring:find("\n", 1, true) then
+      local inserted = before .. readline_kill_ring .. after
+      local new_lines = vim.split(inserted:gsub("\r\n", "\n"), "\n", { plain = true })
+      local prefix_lines = vim.split((before .. readline_kill_ring):gsub("\r\n", "\n"), "\n", { plain = true })
+      local end_row = row - 1 + #prefix_lines
+      local end_col = #(prefix_lines[#prefix_lines] or "")
+      push_rl_snap(capture_rl_snap())
+      rl_restoring = true
+      vim.api.nvim_buf_set_lines(buf, row - 1, row, false, new_lines)
+      rl_restoring = false
+      rl_last_edit_kind = "readline"
+      pcall(vim.api.nvim_win_set_cursor, 0, { end_row, end_col })
+      rl_last_snap = capture_rl_snap()
+      if type(on_change) == "function" then
+        pcall(on_change, new_lines[1] or "")
+      end
+      return
+    end
+    local new_line = before .. readline_kill_ring .. after
     apply_state(line, new_line, ccol + vim.fn.strchars(readline_kill_ring), row)
   end
   local function transpose()
@@ -1887,6 +1941,69 @@ function M.attach_readline(buf, opts)
       vim.keymap.set({ "i", "n" }, ukey, undo_readline, { buffer = buf, silent = true, nowait = true })
     end
   end
+end
+
+--- Detect whether a buffer or line list contains double-width characters (CJK, fullwidth).
+---@param buf_or_lines integer|string[]|nil
+---@return boolean
+function M.has_wide_chars(buf_or_lines)
+  local lines
+  if type(buf_or_lines) == "number" then
+    if not vim.api.nvim_buf_is_valid(buf_or_lines) then
+      return false
+    end
+    lines = vim.api.nvim_buf_get_lines(buf_or_lines, 0, 200, false)
+  elseif type(buf_or_lines) == "table" then
+    lines = buf_or_lines
+  else
+    return false
+  end
+  for _, line in ipairs(lines) do
+    if type(line) == "string" and vim.fn.strdisplaywidth(line) > vim.fn.strchars(line) then
+      return true
+    end
+  end
+  return false
+end
+
+--- Apply CJK-safe prose wrapping to a floating window (#169).
+--- Neovim's `linebreak = true` only breaks on ASCII `breakat` characters and causes severe
+--- premature wrapping on mixed Chinese+code text. Disable `linebreak` whenever `buf` is omitted
+--- (Chinese-first prose panes) or contains wide characters; keep it for pure-ASCII English text.
+---@param win integer
+---@param buf integer|string[]|nil
+---@param opts table|nil { breakindent = boolean|nil }
+function M.apply_prose_wrap(win, buf, opts)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  opts = opts or {}
+  local use_linebreak = buf ~= nil and not M.has_wide_chars(buf)
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = use_linebreak
+  if opts.breakindent ~= nil then
+    vim.wo[win].breakindent = opts.breakindent
+  else
+    vim.wo[win].breakindent = use_linebreak
+  end
+end
+
+--- Non-conflicting Vim Normal-mode editing & motion keys for floating input buffers (#168 #F1).
+---@return table<string, boolean>
+function M.input_edit_allow()
+  return {
+    h = true, j = true, l = true, ["0"] = true, ["$"] = true, ["^"] = true,
+    w = true, b = true, e = true, W = true, B = true, E = true,
+    f = true, t = true, T = true, [";"] = true, [","] = true, ["%"] = true,
+    i = true, I = true, a = true, A = true, o = true, O = true,
+    x = true, X = true, d = true, D = true, c = true, s = true,
+    p = true, P = true, y = true, Y = true, r = true, ["~"] = true,
+    v = true, V = true,
+    ["1"] = true, ["2"] = true, ["3"] = true, ["4"] = true, ["5"] = true,
+    ["6"] = true, ["7"] = true, ["8"] = true, ["9"] = true,
+    ['"'] = true, ["'"] = true, ["("] = true, [")"] = true,
+    ["["] = true, ["]"] = true, ["{"] = true, ["}"] = true, ["`"] = true,
+  }
 end
 
 local function install_ui_input()
@@ -1964,8 +2081,14 @@ local function install_ui_input()
       pcall(vim.api.nvim_win_set_cursor, win, { #init_lines, #last_l })
     end
 
-    M.lock_float_keys(buf, { mode = "strict" })
-    M.attach_readline(buf)
+    M.lock_float_keys(buf, { mode = "strict", allow = M.input_edit_allow() })
+    M.attach_readline(buf, {
+      on_change = type(opts.on_change) == "function" and function(line)
+        if not finished and vim.api.nvim_buf_is_valid(buf) then
+          pcall(opts.on_change, buf, win, line)
+        end
+      end or nil,
+    })
 
     local o = { buffer = buf, silent = true, nowait = true }
     for _, mkey in ipairs({ "<RightMouse>", "<MiddleMouse>", "<ScrollWheelUp>", "<ScrollWheelDown>" }) do
@@ -2033,12 +2156,11 @@ local function install_ui_input()
           end
         end,
       })
-      vim.api.nvim_create_autocmd("TextChangedI", {
+      vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
         group = ch_grp,
         buffer = buf,
         callback = function()
           if finished or not vim.api.nvim_buf_is_valid(buf) then return end
-          if vim.fn.mode(1):sub(1, 1) ~= "i" then return end
           local tick = vim.b[buf].changedtick or 0
           if tick == last_done_tick then return end
           local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
@@ -2046,8 +2168,6 @@ local function install_ui_input()
         end,
       })
     end
-    vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, o)
-    vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, o)
     if want_multiline then
       local function insert_newline()
         local pos = vim.api.nvim_win_get_cursor(win)
@@ -2198,7 +2318,7 @@ function M.confirm(prompt, opts, on_decision)
   end
 
   M.lock_float_keys(buf, { mode = "strict" })
-  local o = { buf = buf, silent = true, nowait = true }
+  local o = { buffer = buf, silent = true, nowait = true }
   local function move_row(delta)
     if not vim.api.nvim_win_is_valid(win) then return end
     local r = vim.api.nvim_win_get_cursor(win)[1]
@@ -2237,6 +2357,203 @@ function M.confirm(prompt, opts, on_decision)
     end,
   })
   return state
+end
+
+local active_choose = nil
+
+function M._active_choose()
+  if active_choose and active_choose.win and vim.api.nvim_win_is_valid(active_choose.win) then
+    return active_choose
+  end
+  return nil
+end
+
+local function wrap_detail_line(text, max_w)
+  local out = {}
+  local raw = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  for _, line in ipairs(vim.split(raw, "\n", { plain = true })) do
+    if line == "" then
+      out[#out + 1] = ""
+    elseif vim.fn.strdisplaywidth(line) <= max_w then
+      out[#out + 1] = line
+    else
+      local nchars = vim.fn.strchars(line)
+      local seg = ""
+      local seg_w = 0
+      for idx = 0, nchars - 1 do
+        local ch = vim.fn.strcharpart(line, idx, 1)
+        local cw = vim.fn.strdisplaywidth(ch)
+        if seg ~= "" and seg_w + cw > max_w then
+          out[#out + 1] = seg
+          seg = ch
+          seg_w = cw
+        else
+          seg = seg .. ch
+          seg_w = seg_w + cw
+        end
+      end
+      if seg ~= "" then
+        out[#out + 1] = seg
+      end
+    end
+  end
+  if #out == 0 then
+    out[1] = ""
+  end
+  return out
+end
+
+--- Open a compact modal selector popup with optional read-only detail lines.
+---@param prompt string
+---@param choices table[] list of { id = any, label = string }
+---@param opts table|nil { details = string[]|nil, zindex = integer|nil, cancel_id = any|nil }
+---@param on_choice fun(id: any)
+---@return fun() close_fn
+function M.choose(prompt, choices, opts, on_choice)
+  opts = opts or {}
+  choices = choices or {}
+  local origin_win = vim.api.nvim_get_current_win()
+  local was_insert = vim.fn.mode(1):sub(1, 1) == "i"
+  local title = vim.trim(tostring(prompt or "选择操作"):gsub("[\r\n]+", " "):gsub(":%s*$", ""))
+  local lines = {}
+  local hls = {}
+  local max_detail_w = math.max(36, math.min(math.floor(vim.o.columns * 0.72), 92))
+  for di, d in ipairs(opts.details or {}) do
+    local s = tostring(d or "")
+    local hl_group = "Comment"
+    if s:find("[!]", 1, true) then
+      hl_group = "WarningMsg"
+    elseif di == 1 then
+      hl_group = "NormalFloat"
+    end
+    for _, seg in ipairs(wrap_detail_line(s, max_detail_w)) do
+      local r0 = #lines
+      lines[#lines + 1] = " " .. seg
+      hls[#hls + 1] = { r0, 0, -1, hl_group }
+    end
+  end
+  if #lines > 0 then
+    lines[#lines + 1] = ""
+  end
+  local first_choice_row = #lines + 1
+  for i, c in ipairs(choices) do
+    local r0 = #lines
+    local label = tostring(c.label or c.id or ""):gsub("[\r\n]+", " ")
+    lines[#lines + 1] = string.format(" %d. %s", i, label)
+    hls[#hls + 1] = { r0, 0, 4, i == 1 and "Comment" or (i == 2 and "DiagnosticInfo" or "WarningMsg") }
+  end
+  local last_choice_row = #lines
+  local max_w = vim.fn.strdisplaywidth(title) + 4
+  for _, l in ipairs(lines) do
+    local dw = vim.fn.strdisplaywidth(l) + 2
+    if dw > max_w then
+      max_w = dw
+    end
+  end
+  local width = math.max(40, math.min(math.floor(vim.o.columns * 0.78), max_w + 4))
+  local max_h = math.max(4, math.floor(vim.o.lines * 0.6))
+  local height = math.min(max_h, math.max(1, #lines))
+  local buf, win = M.float_win(lines, {
+    title = title,
+    width = width,
+    height = height,
+    cursorline = true,
+    no_q_close = true,
+    zindex = opts.zindex or 160,
+    status_hints = {
+      label = "Choose",
+      normal = {
+        { "1-" .. tostring(math.min(9, #choices)), "选择" },
+        { "<CR>", "执行" },
+        { "q/<Esc>", "拒绝" },
+      },
+    },
+  })
+  local c_ns = vim.api.nvim_create_namespace("InkstoneChoose")
+  for _, h in ipairs(hls) do
+    M.add_hl(buf, c_ns, h[4], h[1], h[2], h[3])
+  end
+  pcall(vim.cmd.stopinsert)
+  pcall(vim.api.nvim_win_set_cursor, win, { first_choice_row, 0 })
+
+  local state = { win = win, buf = buf, choices = choices, first_choice_row = first_choice_row }
+  active_choose = state
+  local finished = false
+
+  local function finish(chosen_id)
+    if finished then
+      return
+    end
+    finished = true
+    if active_choose == state then
+      active_choose = nil
+    end
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+    if origin_win and vim.api.nvim_win_is_valid(origin_win) then
+      pcall(vim.api.nvim_set_current_win, origin_win)
+      if was_insert then
+        vim.schedule(function()
+          if vim.api.nvim_win_is_valid(origin_win) and vim.api.nvim_get_current_win() == origin_win then
+            pcall(vim.cmd.startinsert, { bang = true })
+          end
+        end)
+      end
+    end
+    if type(on_choice) == "function" then
+      pcall(on_choice, chosen_id)
+    end
+  end
+
+  M.lock_float_keys(buf, { mode = "strict" })
+  local o = { buffer = buf, silent = true, nowait = true }
+  local function move_row(delta)
+    if not vim.api.nvim_win_is_valid(win) or #choices == 0 then return end
+    local r = vim.api.nvim_win_get_cursor(win)[1]
+    local idx = r - first_choice_row
+    if idx < 0 or idx >= #choices then idx = 0 end
+    local nxt = first_choice_row + ((idx + delta) % #choices)
+    pcall(vim.api.nvim_win_set_cursor, win, { math.max(first_choice_row, math.min(last_choice_row, nxt)), 0 })
+  end
+  for _, k in ipairs({ "j", "<Down>", "<C-n>" }) do
+    vim.keymap.set("n", k, function() move_row(1) end, o)
+  end
+  for _, k in ipairs({ "k", "<Up>", "<C-p>" }) do
+    vim.keymap.set("n", k, function() move_row(-1) end, o)
+  end
+  for i = 1, math.min(9, #choices) do
+    local cid = choices[i].id
+    vim.keymap.set("n", tostring(i), function() finish(cid) end, o)
+  end
+  for _, k in ipairs({ "<CR>", "<Space>" }) do
+    vim.keymap.set("n", k, function()
+      local r = vim.api.nvim_win_get_cursor(win)[1]
+      local idx = r - first_choice_row + 1
+      local picked = choices[idx]
+      finish(picked and picked.id or opts.cancel_id)
+    end, o)
+  end
+  for _, k in ipairs({ "q", "<Esc>", "<C-c>" }) do
+    vim.keymap.set("n", k, function() finish(opts.cancel_id) end, o)
+  end
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      if active_choose == state then
+        active_choose = nil
+      end
+      vim.schedule(function()
+        if not finished then
+          finish(opts.cancel_id)
+        end
+      end)
+    end,
+  })
+  return function()
+    finish(opts.cancel_id)
+  end
 end
 
 M._active_confirm = function()

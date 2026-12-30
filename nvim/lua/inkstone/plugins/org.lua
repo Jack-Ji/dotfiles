@@ -922,7 +922,12 @@ local function date_input_validated(prompt, default_val, on_done, opts)
 
   local modal_id = (ok_ui and ui.push_modal) and ui.push_modal({ wins = { win }, primary_win = win, restore_insert = true }) or nil
   if ok_ui then
-    if type(ui.lock_float_keys) == "function" then ui.lock_float_keys(buf, { mode = "strict" }) end
+    if type(ui.lock_float_keys) == "function" then
+      ui.lock_float_keys(buf, {
+        mode = "strict",
+        allow = type(ui.input_edit_allow) == "function" and ui.input_edit_allow() or nil,
+      })
+    end
     if type(ui.attach_readline) == "function" then
       ui.attach_readline(buf, { on_change = update_validation_footer })
     end
@@ -1462,7 +1467,10 @@ function M.capture(opts)
       capture_state.modal_id = ui.push_modal({ wins = { win }, primary_win = win, restore_insert = true })
     end
     if type(ui.lock_float_keys) == "function" then
-      ui.lock_float_keys(buf, { mode = "strict" })
+      ui.lock_float_keys(buf, {
+        mode = "strict",
+        allow = type(ui.input_edit_allow) == "function" and ui.input_edit_allow() or nil,
+      })
     end
     if type(ui.attach_readline) == "function" then
       ui.attach_readline(buf)

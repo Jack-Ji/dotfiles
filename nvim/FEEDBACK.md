@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（诊断事件保留原始路径、错误、调用栈和建议标题，近期样本用于 AI 自诊）。
 
-- **更新时间**：2026-12-30 16:16:34
-- **累计会话**：191 次（上次 AI 分析：2026-12-30 14:05:11）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 255
+- **更新时间**：2026-12-31 00:03:33
+- **累计会话**：196 次（上次 AI 分析：2026-12-30 21:51:27）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 260
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待处理 Bug
@@ -21,13 +21,13 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `67ms` / 峰值 `103ms`（采样 20 次）
-- **AI 调用**：analyze=64 · review=4 · chat=42 · cancel=7 · parse_fail=9 · acp_err=7（平均耗时 `79228ms` / 峰值 `232991ms`）
+- **启动耗时**：平均 `66ms` / 峰值 `103ms`（采样 20 次）
+- **AI 调用**：analyze=77 · review=4 · chat=50 · cancel=7 · parse_fail=9 · acp_err=7（平均耗时 `128649ms` / 峰值 `360527ms`）
 - **AI 建议采纳**：采纳 3 (38%) · 回退 3 (38%) · 忽略 2 (25%)
-- **LSP**：attach=147 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x10)、`<Space><C-P>` (x4)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>;` (x3)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)
-- **模块错误分布**：`core` (x59)、`ui` (x35)、`lsp` (x10)、`ai` (x9)、`org` (x9)、`cursor` (x4)、`git` (x3)、`acp` (x1)
-- **高频功能使用**：`ai_list` (x114)、`ai_chat` (x102)、`ai_refactor` (x19)
+- **LSP**：attach=157 · 异常退出=0
+- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x10)、`<Space>;` (x5)、`<Space><C-P>` (x4)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)
+- **模块错误分布**：`core` (x60)、`ui` (x35)、`lsp` (x10)、`ai` (x9)、`org` (x9)、`cursor` (x4)、`git` (x3)、`acp` (x1)、`telemetry` (x1)
+- **高频功能使用**：`ai_chat` (x134)、`ai_list` (x127)、`ai_refactor` (x19)
 
 ## 已处理归档
 
@@ -1334,6 +1334,32 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#169` [2026-12-30 23:36:36] (`done`, 更新于 2026-12-31 00:03:33, `ft=odin`): <leader>al弹窗中的建议描述中会出现提前换行，影响阅读体验；看样子由中文字体导致的换行排版问题已经出现了不少次了。。。
+  - **处理说明**：根因是 Neovim `linebreak = true` 仅按 ASCII `breakat` 断行，在中英混排（如中文句前含 `` `func_name` `` 或空格）时会把整段中文当作不可拆单词提前换行（无头实测 116 列混排文本在 60 列窗口 `linebreak=true` 占 3 行、`linebreak=false` 占 2 行）。已做系统性治理：(1) 在 `ui.lua` 新增 `has_wide_chars()` 与 `apply_prose_wrap(win, buf, opts)` 统一管理正文折行浮窗（`ui.float_win` 自动按内容检测宽字符）；(2) 在 `ai.lua`（`<leader>al` `detail_win` 与 `<leader>ar` `reason_win`）与 `ai_chat.lua`（`transcript_win`）移除硬编码 `.linebreak = true` 改用 `ui.apply_prose_wrap(win, nil, { breakindent = true })`；(3) 在 `lsp.lua` `fit_diagnostic_float()` 回测高度前调用 `ui.apply_prose_wrap(fwin, fbuf)`（中文诊断关 `linebreak`，纯英文保留）；(4) 修复 `ai_chat.lua` `wrap_display_line()` 仅在避免拆断 ASCII token（`[%w_%-=%.:/]`）且前缀宽度 `>= 65%` 时回退至空格；(5) 同步 `DESIGN.md` 并在 `verify_feedback.lua` 加入回归测试与静态防回退检查（扫描 `lua/inkstone/plugins/*.lua` 确保零硬编码 `.linebreak = true`）。`./nvim/tests/run.sh` 全部 8 套回归通过。需执行 `:InkstoneReload` 后人工验收。
+  - **历史** [2026-12-30 23:36:36] 提出: <leader>al弹窗中的建议描述中会出现提前换行，影响阅读体验；看样子由中文字体导致的换行排版问题已经出现了不少次了。。。
+  - **历史** [2026-12-30 23:36:36] 修复: 根因是 Neovim `linebreak = true` 仅按 ASCII `breakat` 断行，在中英混排（如中文句前含 `` `func_name` `` 或空格）时会把整段中文当作不可拆单词提前换行（无头实测 116 列混排文本在 60 列窗口 `linebreak=true` 占 3 行、`linebreak=false` 占 2 行）。已做系统性治理：(1) 在 `ui.lua` 新增 `has_wide_chars()` 与 `apply_prose_wrap(win, buf, opts)` 统一管理正文折行浮窗（`ui.float_win` 自动按内容检测宽字符）；(2) 在 `ai.lua`（`<leader>al` `detail_win` 与 `<leader>ar` `reason_win`）与 `ai_chat.lua`（`transcript_win`）移除硬编码 `.linebreak = true` 改用 `ui.apply_prose_wrap(win, nil, { breakindent = true })`；(3) 在 `lsp.lua` `fit_diagnostic_float()` 回测高度前调用 `ui.apply_prose_wrap(fwin, fbuf)`（中文诊断关 `linebreak`，纯英文保留）；(4) 修复 `ai_chat.lua` `wrap_display_line()` 仅在避免拆断 ASCII token（`[%w_%-=%.:/]`）且前缀宽度 `>= 65%` 时回退至空格；(5) 同步 `DESIGN.md` 并在 `verify_feedback.lua` 加入回归测试与静态防回退检查（扫描 `lua/inkstone/plugins/*.lua` 确保零硬编码 `.linebreak = true`）。`./nvim/tests/run.sh` 全部 8 套回归通过。需执行 `:InkstoneReload` 后人工验收。
+- [x] `#168` [2026-12-30 21:17:19] (`done`, 更新于 2026-12-30 23:34:18, `ft=odin`): chat会话编辑体验不完整，不支持c-u删除从当前位置到行首所有字符，不排除还有其它问题
+  - **处理说明**：已在 `ai_chat.lua` 与 `ui.lua` 完整恢复 AI Chat 及其他输入框编辑体验：(1) 恢复 Insert `<C-u>` 删至行首、`<C-d>` 向右删除；(2) 修复 `ui.lua` `yank()` 多行 kill ring 崩溃；(3) 追问 `#F1` 抽取共享 `ui.input_edit_allow()`，统一应用至 `vim.ui.input`、`org.lua` 日期输入与 Quick Capture 并转发 `on_change`；(4) 追问 `#F2` 更新 `ui.lua` `kill_to_bol()`，在多行输入空行上按 Insert `<C-u>` 时删除当前空行（第 2 行起光标回上一行行尾，第 1 行时移至新第 1 行行首，存入 `"\n"` 到 kill ring、压入撤销栈并触发 `on_change` 同步窗口高度；单行空缓冲与非空行行首保持无操作）。同步更新 `DESIGN.md` 与 `verify_feedback.lua`；`./nvim/tests/run.sh` 全部 8 套回归通过。需执行 `:InkstoneReload` 后人工体验验收。
+  - **追问** [x] #F1 [2026-12-30 21:46:19] 其它编辑输入栏也同步检查一下
+    - **处理** [2026-12-30 21:57:00]：已审计全库 `attach_readline`/`vim.ui.input` 入口，抽取 `ui.input_edit_allow()` 统一应用至 `vim.ui.input`、`org.lua` 日期输入与 Quick Capture；`vim.ui.input` 补齐 Readline `on_change` 转发与 Normal `TextChanged` 监听并恢复原生 `i`/`a` 光标位置编辑，已通过 `verify_feedback.lua`（`vim.ui.input <C-u>+on_change` 与 Normal 编辑键）及 `verify_nvim.lua` 回归。
+  - **追问** [x] #F2 [2026-12-30 22:11:21] c-u如果应用在空行上，允许删除所在空行
+    - **处理** [2026-12-30 23:12:00]：已更新 `ui.lua` `kill_to_bol()`，在多行输入空行上执行 Insert `<C-u>` 会删除该空行、记录撤销快照、写入 `"\n"` 至 kill ring 并调用 `on_change` 同步高度（覆盖中间空行、末行空行、首行空行及非空行行首无操作回归测试）。
+- [x] `#166` [2026-12-30 20:58:54] (`done`, 更新于 2026-12-30 23:10:15, `ft=inkstone_help`): 用不同背景色区分chat模式（ask、agent、auto），颜色越鲜艳表明授权越多
+  - **处理说明**：按追问 `#F3` 收敛配色：移除刺眼的 `Agent`/`Auto` 窗口与气泡大面积背景染色，统一保持沉稳暗色背景（`NormalFloat` / `FloatBorder` / `InkstoneChatUserBg` / `InkstoneChatAssistantBg`），仅通过标题与 AI 名称前景色区分三档模式（`Ask` 蓝 `#7aa2f7` → `Agent` 琥珀 `#e5c07b` → `Auto` 珊瑚红 `#ff6b7d`）；同时将从 Chat 唤出的子弹窗（`S`/`F`/`C`/`M`/`<C-x>`/`<C-d>`）全部改为堆叠模式（`zindex` 层级 2+、`ui.push_modal`），不再关闭原对话窗口，关闭子弹窗后焦点自动回到原输入框。保留 `#F2`（Normal `<C-a>` 切模式）与文档同步。`./nvim/tests/run.sh` 全部 8 套回归通过。需执行 `:InkstoneReload` 后人工验收。
+  - **追问** [x] #F1 [2026-12-30 21:09:35] 气泡的颜色也跟随模式调整，从美学设计角度与背景色匹配度更高
+    - **处理** [2026-12-30 21:13:00]：已新增 `InkstoneChatAgent{User,Assistant}{Bg,Header}` 与 `InkstoneChatAuto{User,Assistant}{Bg,Header}` 同色系气泡高亮并在 `ai_chat.lua` `render_transcript()` 中经 `chat_bubble_hl()` 按模式切换，`verify_feedback.lua` 断言色度递增及动态 extmark 切换通过。（注：后续已按 `#F3` 收敛为仅保留标题与 AI 名称前景色区分。）
+  - **追问** [x] #F2 [2026-12-30 21:18:19] 模式切换快捷键改为c-a
+    - **处理** [2026-12-30 21:24:00]：已将 `transcript_buf` 与 `input_buf` Normal 模式切换快捷键改为 `<C-a>`，释放 `input_buf` Normal `A`，保留 Insert `<C-a>` 回到行首，已同步全部提示与文档并通过 `verify_feedback.lua` 测试。
+  - **追问** [x] #F3 [2026-12-30 21:44:52] 经过体验，背景色的变化太过扎眼，仅修改标题和AI名称的字体颜色就好；此外当从chat会话框中通过快捷键唤出其它弹框时，采用堆叠的形式，不要关闭原对话框
+    - **处理** [2026-12-30 21:57:00]：已收敛 `colors/inkstone.lua` 与 `ai_chat.lua` 为仅标题和 AI 名称前景色随模式变化；`S`/`F`/`C`/`M`/`<C-x>`/`<C-d>` 全部改为堆叠弹出（`zindex` 层级 2+），新增 `restore_chat_focus()` 保持原对话窗存活，并通过 `verify_feedback.lua` 断言（标题/AI 名称色与 `S`/`F`/`C` 堆叠恢复焦点）。
+- [x] `#167` [2026-12-30 21:14:35] (`done`, 更新于 2026-12-30 21:51:44, `ft=odin`): chat会话中注入的文件已经删除了（直接编辑删除了@XXXXX），但是F查看已注入文件列表还存在
+  - **处理说明**：已在 `ai_chat.lua` 新增 `prune_injected_files_after_turn()`：在撤回提问（Normal `u`）、会话加载（`hydrate_session`）与打开/刷新 `F` 面板时自动裁剪已失效轮次对应的文件记录（全部轮次撤回后同步清空 `rules_injected`/`injected_special`）；同时在 `F` 已注入文件列表新增 `d`/`<Del>` 手动移除当前条目（同步清理 `context_tray` 同路径文件并动态刷新标题数量），并在 `statusline.lua` 补齐 `{ "d", "移除" }` 提示。`./nvim/tests/run.sh` 全部 8 套回归通过。注：未发送的草稿内直接删 `@file` 本就不会进入 `injected_files`，已发送后需撤回或在 `F` 面板按 `d` 移除。需执行 `:InkstoneReload` 后人工验收。
+  - **历史** [2026-12-30 21:14:35] 提出: chat会话中注入的文件已经删除了（直接编辑删除了@XXXXX），但是F查看已注入文件列表还存在
+  - **历史** [2026-12-30 21:14:35] 修复: 已在 `ai_chat.lua` 新增 `prune_injected_files_after_turn()`：在撤回提问（Normal `u`）、会话加载（`hydrate_session`）与打开/刷新 `F` 面板时自动裁剪已失效轮次对应的文件记录（全部轮次撤回后同步清空 `rules_injected`/`injected_special`）；同时在 `F` 已注入文件列表新增 `d`/`<Del>` 手动移除当前条目（同步清理 `context_tray` 同路径文件并动态刷新标题数量），并在 `statusline.lua` 补齐 `{ "d", "移除" }` 提示。`./nvim/tests/run.sh` 全部 8 套回归通过。注：未发送的草稿内直接删 `@file` 本就不会进入 `injected_files`，已发送后需撤回或在 `F` 面板按 `d` 移除。需执行 `:InkstoneReload` 后人工验收。
+- [x] `#165` [2026-12-30 20:51:15] (`done`, 更新于 2026-12-30 21:08:15, `ft=odin`): 改进<leader>d预览窗口的大小自适应，当前经常出现少显示一行的情况
+  - **处理说明**：根因是 `vim.diagnostic.open_float` 在 `wrap=true` + `linebreak=true` 与中文双宽字符场景下按字符粗算高度，常比真实折行行数少 1 行。已在 `nvim/lua/inkstone/plugins/lsp.lua` 新增 `open_diagnostic_float()` / `fit_diagnostic_float()`，统一接管 `<leader>d` 与 `]d`/`[d` 跳转浮窗：先按真实显示宽度扩宽（上限 `min(96, columns-8)`），再用 `vim.api.nvim_win_text_height()` 回测实际折行视觉行数重设高度（空间不足时自动翻转上下锚点，超长诊断按可用视口高度封顶以保留 `<M-j>/<M-k>` 滚动）；同步更新 `DESIGN.md`。`./nvim/tests/run.sh` 全部 8 套回归通过（覆盖英文 `linebreak`、中文折行、多来源诊断精确高度及 30 行超长封顶）。需在 Odin/ols 实际诊断中执行 `:InkstoneReload` 后人工验收。
+  - **历史** [2026-12-30 20:51:15] 提出: 改进<leader>d预览窗口的大小自适应，当前经常出现少显示一行的情况
+  - **历史** [2026-12-30 20:51:15] 修复: 根因是 `vim.diagnostic.open_float` 在 `wrap=true` + `linebreak=true` 与中文双宽字符场景下按字符粗算高度，常比真实折行行数少 1 行。已在 `nvim/lua/inkstone/plugins/lsp.lua` 新增 `open_diagnostic_float()` / `fit_diagnostic_float()`，统一接管 `<leader>d` 与 `]d`/`[d` 跳转浮窗：先按真实显示宽度扩宽（上限 `min(96, columns-8)`），再用 `vim.api.nvim_win_text_height()` 回测实际折行视觉行数重设高度（空间不足时自动翻转上下锚点，超长诊断按可用视口高度封顶以保留 `<M-j>/<M-k>` 滚动）；同步更新 `DESIGN.md`。`./nvim/tests/run.sh` 全部 8 套回归通过（覆盖英文 `linebreak`、中文折行、多来源诊断精确高度及 30 行超长封顶）。需在 Odin/ols 实际诊断中执行 `:InkstoneReload` 后人工验收。
 - [x] `#164` [2026-12-30 16:09:28] (`done`, 更新于 2026-12-30 16:16:34, `ft=inkstone_help`): feedback中问题的Wontfix状态似乎没用，因为问题要么被删除，要么被解决了
   - **处理说明**：在 `telemetry.lua` 中全面移除 `wontfix`（`[-]`）状态，将反馈流转简化为三态：`open`（`[ ]`）、`review`（`[?]`）、`done`（`[x]`）。清理了 `export_markdown()`、`render_panel()`、进度统计、归档标题（`## 已处理归档`）、诊断提示词、`set_note_status()` 及状态栏提示（待处理 `x: 确认/完成`、归档 `x: 重开`）；在归档视图按 `x` 现在直接将 `done` 恢复为 `review`/`open`。已更新 `verify_telemetry.lua` 与 `DESIGN.md`，通过 `./nvim/tests/run.sh`。
   - **历史** [2026-12-30 16:09:28] 提出: feedback中问题的Wontfix状态似乎没用，因为问题要么被删除，要么被解决了

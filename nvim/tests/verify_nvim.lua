@@ -1119,7 +1119,7 @@ do
     string.format("multiline <BS> at col 0 joins line 2 onto line 1 (got %s) (#48 #F2)", vim.inspect(after_bs)))
   vim.api.nvim_buf_set_lines(jb, 0, -1, false, { "foo", "bar" })
   vim.api.nvim_win_set_cursor(jw, { 1, 0 })
-  vim.api.nvim_feedkeys("a" .. vim.api.nvim_replace_termcodes("<Del><Esc>", true, false, true), "mx", false)
+  vim.api.nvim_feedkeys("A" .. vim.api.nvim_replace_termcodes("<Del><Esc>", true, false, true), "mx", false)
   vim.wait(40, function() return bs_draft ~= nil end, 10)
   assert_ok(bs_draft == "foobar",
     string.format("multiline <Del> at EOL joins next line (got %q) (#48 #F2)", tostring(bs_draft)))

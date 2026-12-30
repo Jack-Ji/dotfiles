@@ -13,6 +13,109 @@ local MAX_PERSISTED_HISTORY = 100
 local DEFAULT_SESSION_TOKEN_LIMIT = 200000
 local DEFAULT_AUTO_COMPACT_PCT = 90
 
+local function normalize_chat_mode(m)
+  if m == "auto" then return "auto" end
+  if m == "agent" then return "agent" end
+  return "ask"
+end
+
+local function is_writable_mode(mode)
+  return mode == "agent" or mode == "auto"
+end
+
+local function mode_display_label(mode)
+  if mode == "auto" then return "Auto" end
+  if mode == "agent" then return "Agent" end
+  return "Ask"
+end
+
+local function default_chat_mode()
+  return normalize_chat_mode(vim.g.inkstone_ai_chat_default_mode)
+end
+
+local function refresh_workspace_buffers(root)
+  if type(root) ~= "string" or root == "" then return end
+  local norm_root = platform.normalize(root)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" and not vim.bo[b].modified then
+      local bname = vim.api.nvim_buf_get_name(b)
+      if bname ~= "" and platform.relative_to(platform.normalize(bname), norm_root) ~= nil then
+        pcall(vim.api.nvim_buf_call, b, function()
+          pcall(vim.cmd, "silent! checktime")
+        end)
+      end
+    end
+  end
+end
+
+local function apply_session_policy(sess, sid)
+  if not sess or not sid or sid == "" then return end
+  if is_writable_mode(sess.mode) then
+    acp.set_session_policy(sid, {
+      allow_read_tools = true,
+      mode = sess.mode,
+      on_permission = function(req, decide)
+        local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+        if not ui_ok or type(ui.choose) ~= "function" then
+          decide("reject")
+          return nil
+        end
+        local title_text = tostring(req.title or ""):gsub("\r\n", " "):gsub("[\r\n]", " ")
+        title_text = vim.trim(title_text)
+        if vim.fn.strchars(title_text) > 180 then
+          title_text = vim.fn.strcharpart(title_text, 0, 177) .. "..."
+        end
+        local details = {
+          string.format("工具: %s%s", tostring(req.kind or "tool"), (title_text ~= "") and (" (" .. title_text .. ")") or ""),
+        }
+        if type(req.paths) == "table" and #req.paths > 0 then
+          local shown = {}
+          for i = 1, math.min(3, #req.paths) do
+            shown[i] = req.paths[i]
+          end
+          if #req.paths > 3 then
+            shown[#shown + 1] = string.format("...(+%d)", #req.paths - 3)
+          end
+          details[#details + 1] = "路径: " .. table.concat(shown, ", ")
+        end
+        if req.outside_workspace then
+          details[#details + 1] = "[!] 风险拦截: 该操作目标位于当前工程根目录之外，仅允许单次审批或拒绝"
+        elseif req.risky then
+          details[#details + 1] = string.format("[!] 风险拦截: %s，仅允许单次审批或拒绝", tostring(req.risk_reason or "高危操作"))
+        elseif req.cwd and req.cwd ~= "" then
+          details[#details + 1] = "工程: " .. req.cwd
+        end
+        local choices = {
+          { id = "reject", label = "拒绝" },
+          { id = "allow_once", label = "允许一次" },
+        }
+        if req.mode == "agent" and not req.outside_workspace and not req.risky then
+          choices[#choices + 1] = { id = "switch_auto", label = "切换为 Auto 模式 (自动放行工程内常规操作)" }
+        end
+        local popup_title = req.mode == "auto" and "AI Chat Auto 风险审批" or "AI Chat Agent 权限审批"
+        return ui.choose(popup_title, choices, {
+          details = details,
+          zindex = 160,
+          cancel_id = "reject",
+        }, function(picked)
+          if picked == "switch_auto" and not req.outside_workspace and not req.risky then
+            sess.mode = "auto"
+            sess.updated_at = os.time()
+            decide("switch_auto")
+            vim.schedule(function()
+              M.set_mode("auto", sess)
+            end)
+          else
+            decide(picked or "reject")
+          end
+        end)
+      end,
+    })
+  else
+    acp.set_session_policy(sid, { allow_read_tools = true, mode = "ask" })
+  end
+end
+
 local function auto_compact_threshold_pct()
   if vim.g.inkstone_ai_auto_compact_pct == false then
     return nil
@@ -189,15 +292,29 @@ local function wrap_display_line(line, max_w)
       end
     end
     local cut = lo
-    -- Prefer breaking at a space when one exists in the second half of the chunk.
+    -- Only pull back to a space when avoiding splitting an ASCII word mid-token (#169).
+    -- In mixed CJK+code text, pulling back to spaces leaves premature empty right margins.
     local chunk = vim.fn.strcharpart(line, idx, cut)
-    local last_space = chunk:match(".*()%s")
-    if last_space and last_space > math.floor(#chunk * 0.45) then
-      local trimmed = chunk:sub(1, last_space - 1)
-      local sp_chars = vim.fn.strchars(chunk:sub(1, last_space))
-      if sp_chars > 0 and trimmed ~= "" then
-        out[#out + 1] = trimmed
-        idx = idx + sp_chars
+    local prev_ch = vim.fn.strcharpart(line, idx + cut - 1, 1)
+    local next_ch = vim.fn.strcharpart(line, idx + cut, 1)
+    local splits_ascii_word = prev_ch:match("^[%w_%-=%.:/]$") ~= nil and next_ch:match("^[%w_%-=%.:/]$") ~= nil
+    if splits_ascii_word then
+      local last_space = chunk:match(".*()%s")
+      if last_space then
+        local trimmed = chunk:sub(1, last_space - 1)
+        if trimmed ~= "" and vim.fn.strdisplaywidth(trimmed) >= math.floor(max_w * 0.65) then
+          local sp_chars = vim.fn.strchars(chunk:sub(1, last_space))
+          if sp_chars > 0 then
+            out[#out + 1] = trimmed
+            idx = idx + sp_chars
+          else
+            out[#out + 1] = chunk
+            idx = idx + cut
+          end
+        else
+          out[#out + 1] = chunk
+          idx = idx + cut
+        end
       else
         out[#out + 1] = chunk
         idx = idx + cut
@@ -272,6 +389,8 @@ local function make_session(cwd, ctx, model_id)
     acp_attached = false,
     model_id = default_m,
     model_custom = false,
+    mode = default_chat_mode(),
+    active_tool = nil,
     rules_injected = false,
     org_hash = nil,
     ctx_used = nil,
@@ -392,6 +511,7 @@ local function serialize_session(s)
     acp_sid = s.acp_sid,
     model_id = s.model_id,
     model_custom = s.model_custom == true,
+    mode = normalize_chat_mode(s.mode),
     rules_injected = s.rules_injected == true,
     ctx_used = tonumber(s.ctx_used),
     ctx_size = tonumber(s.ctx_size),
@@ -464,7 +584,7 @@ local function hydrate_session(raw, fallback_cwd)
     next_session_id = id + 1
     state.next_session_id = next_session_id
   end
-  return {
+  local sess = {
     id = id,
     title = type(raw.title) == "string" and raw.title or ("Session #" .. id),
     custom_title = raw.custom_title == true,
@@ -475,6 +595,8 @@ local function hydrate_session(raw, fallback_cwd)
     acp_attached = false,
     model_id = (type(raw.model_id) == "string" and raw.model_id ~= "") and raw.model_id or nil,
     model_custom = raw.model_custom == true,
+    mode = normalize_chat_mode(raw.mode),
+    active_tool = nil,
     rules_injected = raw.rules_injected == true,
     ctx_used = (tonumber(raw.ctx_used) and tonumber(raw.ctx_used) >= 0) and math.floor(tonumber(raw.ctx_used)) or nil,
     ctx_size = (tonumber(raw.ctx_size) and tonumber(raw.ctx_size) >= 4000) and math.floor(tonumber(raw.ctx_size)) or nil,
@@ -500,6 +622,26 @@ local function hydrate_session(raw, fallback_cwd)
     in_flight_turns = 0,
     unread_reply = false,
   }
+  local max_turn = count_user_turns(hist)
+  local kept_files, kept_map = {}, {}
+  for _, entry in ipairs(sess.injected_files) do
+    local new_turns, new_set = {}, {}
+    for _, tn in ipairs(entry.turns or {}) do
+      if (tonumber(tn) or 0) <= max_turn then
+        new_set[tn] = true
+        new_turns[#new_turns + 1] = tn
+      end
+    end
+    if #new_turns > 0 then
+      entry.turns = new_turns
+      entry.turns_set = new_set
+      kept_files[#kept_files + 1] = entry
+      kept_map[platform.path_key(entry.path)] = entry
+    end
+  end
+  sess.injected_files = kept_files
+  sess.injected_files_map = kept_map
+  return sess
 end
 
 local session_writers = {}
@@ -748,6 +890,40 @@ local function record_injected_file(sess, info)
   end
 end
 
+local function prune_injected_files_after_turn(sess, max_valid_turn)
+  if not sess or type(sess.injected_files) ~= "table" then
+    return false
+  end
+  local max_t = math.max(0, tonumber(max_valid_turn) or 0)
+  local kept, kept_map = {}, {}
+  local changed = false
+  for _, entry in ipairs(sess.injected_files) do
+    local new_turns, new_set = {}, {}
+    for _, tn in ipairs(entry.turns or {}) do
+      local n = tonumber(tn) or 0
+      if n > 0 and n <= max_t then
+        new_set[n] = true
+        new_turns[#new_turns + 1] = n
+      else
+        changed = true
+      end
+    end
+    if #new_turns > 0 then
+      entry.turns = new_turns
+      entry.turns_set = new_set
+      kept[#kept + 1] = entry
+      kept_map[platform.path_key(entry.path)] = entry
+    else
+      changed = true
+    end
+  end
+  if changed then
+    sess.injected_files = kept
+    sess.injected_files_map = kept_map
+  end
+  return changed
+end
+
 local function save_draft()
   if input_buf and vim.api.nvim_buf_is_valid(input_buf) then
     local sess = ensure_current_session()
@@ -947,10 +1123,11 @@ end
 local function build_header_title()
   local sess = ensure_current_session()
   local short = session_model_label(sess)
+  local mode_lbl = mode_display_label(sess.mode)
   local tstats = M._session_token_stats(sess)
   local prefix = tstats.estimated == false and "" or "~"
   local parts = {
-    string.format("AI Chat #%d (%d/%d) [%s]", sess.id, active_idx, #sessions, short),
+    string.format("AI Chat #%d (%d/%d) [%s | %s]", sess.id, active_idx, #sessions, mode_lbl, short),
     string.format("%s%s/%s (%d%%)", prefix, format_tok(tstats.tokens), format_tok(tstats.limit), tstats.pct),
   }
   if sess.active_context and sess.active_context.rel_path then
@@ -974,11 +1151,13 @@ local function build_header_title()
 end
 
 local function build_input_title()
+  local sess = ensure_current_session()
+  local mlbl = mode_display_label(sess and sess.mode or "ask")
   local mode = vim.fn.mode(1)
   if input_win and vim.api.nvim_win_is_valid(input_win) and vim.api.nvim_get_current_win() == input_win and mode:sub(1, 1) == "i" then
-    return " > Ask [INSERT] "
+    return string.format(" > %s [INSERT] ", mlbl)
   end
-  return " > Ask "
+  return string.format(" > %s ", mlbl)
 end
 
 local function build_context_footer(sess, max_w)
@@ -1008,19 +1187,42 @@ local function build_context_footer(sess, max_w)
     end
   end
 
+  local mode_prefix = is_writable_mode(sess.mode) and ("[" .. mode_display_label(sess.mode) .. "] ") or ""
   local text
   if #sess.injected_special > 0 then
-    text = " 已注入上下文: " .. table.concat(sess.injected_special, " · ")
+    text = " " .. mode_prefix .. "已注入上下文: " .. table.concat(sess.injected_special, " · ")
     if #pending > 0 then
       text = text .. " · 待注入: " .. table.concat(pending, " · ")
     end
     text = text .. " "
   elseif #pending > 0 then
-    text = " 已注入上下文: (暂无) · 待注入: " .. table.concat(pending, " · ") .. " "
+    text = " " .. mode_prefix .. "已注入上下文: (暂无) · 待注入: " .. table.concat(pending, " · ") .. " "
   else
-    text = " 已注入上下文: (暂无 · 按 C 配置 Context Tray) "
+    text = " " .. mode_prefix .. "已注入上下文: (暂无 · 按 C 配置 Context Tray) "
   end
   return fit_width(text, math.max(16, max_w - 2))
+end
+
+local function chat_bubble_hl(mode, is_user)
+  if is_user then
+    return "InkstoneChatUserHeader", "InkstoneChatUserBg"
+  end
+  if mode == "auto" then
+    return "InkstoneChatAutoAssistantHeader", "InkstoneChatAssistantBg"
+  elseif mode == "agent" then
+    return "InkstoneChatAgentAssistantHeader", "InkstoneChatAssistantBg"
+  end
+  return "InkstoneChatAssistantHeader", "InkstoneChatAssistantBg"
+end
+
+local function apply_chat_mode_chrome(sess)
+  local p = "InkstoneChat" .. mode_display_label(sess and sess.mode or "ask")
+  if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
+    vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:" .. p .. "Title,FloatFooter:FloatFooter"
+  end
+  if input_win and vim.api.nvim_win_is_valid(input_win) then
+    vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:" .. p .. "Prompt,FloatFooter:FloatFooter"
+  end
 end
 
 local function update_input_chrome()
@@ -1065,7 +1267,7 @@ local function render_transcript(scroll_to_end)
       "- 默认以 **Normal** 模式打开；按 `i` / `a` / `/` 进入输入（完整 Bash Readline 编辑，`<C-x>` 插入 `@file`）",
       "- `S` 管理全部会话（创建/切换/删除）· `N` 新建会话（保留旧会话及各自草稿）· `F` 查看当前会话已注入文件",
       "- `<Tab>` 切换历史区与输入区 · `<M-h/j/k/l>` 滚动历史 · `<CR>` / `gf` 跳转到 `path:line`",
-      "- `C` 勾选注入项（Context Tray）· `M` 切换模型（`<Esc>` 返回对话）· `q` 隐藏保留历史与草稿",
+      "- `C` 勾选注入项（Context Tray）· `M` 切换模型 · `<C-a>` 切换 Ask（只读）/ Agent（审批）/ Auto（自动放行）· `q` 隐藏",
     }
   else
     for i, turn in ipairs(history) do
@@ -1091,7 +1293,8 @@ local function render_transcript(scroll_to_end)
         local label = turn.model and ("AI (" .. turn.model .. ")") or "AI"
         header = "◆ " .. label
       end
-      local body = (turn.text and turn.text ~= "") and turn.text or (streaming and i == #history and "Thinking..." or "")
+      local thinking_lbl = (sess.active_tool and sess.active_tool ~= "") and ("Thinking... [" .. sess.active_tool .. "]") or "Thinking..."
+      local body = (turn.text and turn.text ~= "") and turn.text or (streaming and i == #history and thinking_lbl or "")
       local raw_lines = vim.split(body:gsub("\r\n", "\n"), "\n", { plain = true })
 
       local wrapped = {}
@@ -1116,8 +1319,7 @@ local function render_transcript(scroll_to_end)
       local min_bw = is_user and 16 or 20
       local bw = math.min(math.max(min_bw, win_w - 2), math.max(min_bw, max_content_dw + 2))
       local left_pad = is_user and string.rep(" ", math.max(0, win_w - bw - 1)) or ""
-      local hdr_hl = is_user and "InkstoneChatUserHeader" or "InkstoneChatAssistantHeader"
-      local body_hl = is_user and "InkstoneChatUserBg" or "InkstoneChatAssistantBg"
+      local hdr_hl, body_hl = chat_bubble_hl(sess.mode, is_user)
 
       local function emit_row(content, hl_group)
         local dw = vim.fn.strdisplaywidth(content)
@@ -1165,6 +1367,7 @@ local function render_transcript(scroll_to_end)
       ui.update_scrollbar(transcript_win)
     end
   end
+  apply_chat_mode_chrome(sess)
   update_input_chrome()
 end
 
@@ -1172,6 +1375,38 @@ function M.refresh_ui()
   if is_open() then
     render_transcript(false)
   end
+end
+
+local function restore_chat_focus(opts)
+  if not is_open() then
+    return false
+  end
+  opts = opts or {}
+  if opts.prefill ~= nil then
+    ensure_current_session().draft = opts.prefill
+    sync_input_draft()
+  end
+  render_transcript(opts.scroll_to_end == true)
+  if input_win and vim.api.nvim_win_is_valid(input_win) then
+    vim.api.nvim_set_current_win(input_win)
+    if opts.prefill ~= nil and input_buf and vim.api.nvim_buf_is_valid(input_buf) then
+      local lcount = math.max(1, vim.api.nvim_buf_line_count(input_buf))
+      local last_l = vim.api.nvim_buf_get_lines(input_buf, lcount - 1, lcount, false)[1] or ""
+      pcall(vim.api.nvim_win_set_cursor, input_win, { lcount, #last_l })
+    end
+  end
+  if opts.start_insert then
+    if #vim.api.nvim_list_uis() > 0 then
+      vim.schedule(function()
+        if is_open() and input_win and vim.api.nvim_win_is_valid(input_win) and vim.api.nvim_get_current_win() == input_win then
+          pcall(vim.cmd.startinsert, { bang = true })
+        end
+      end)
+    end
+  else
+    pcall(vim.cmd.stopinsert)
+  end
+  return true
 end
 
 local function close_win_pair(restore_origin, opts)
@@ -1563,6 +1798,7 @@ function M.fork_session(idx, cb)
   local cwd = root_for_ctx(src)
   local forked = make_session(cwd, src.active_context, src.model_id)
   forked.model_custom = src.model_custom == true
+  forked.mode = normalize_chat_mode(src.mode)
   forked.rules_injected = src.rules_injected == true
   forked.ctx_used = tonumber(src.ctx_used)
   forked.ctx_size = tonumber(src.ctx_size)
@@ -1606,7 +1842,7 @@ function M.fork_session(idx, cb)
         if not err and new_sid then
           forked.acp_sid = new_sid
           forked.acp_attached = true
-          acp.set_session_policy(new_sid, { allow_read_tools = true })
+          apply_session_policy(forked, new_sid)
           finish_fork(nil)
         else
           finish_fork(err)
@@ -1682,7 +1918,7 @@ function M.import_remote_session(remote_item, cb)
         sessions[#sessions + 1] = nsess
         active_idx = #sessions
         sync_runtime_state()
-        acp.set_session_policy(remote_item.id, { allow_read_tools = true })
+        acp.set_session_policy(remote_item.id, { allow_read_tools = true, mode = nsess.mode })
         save_workspace_sessions(loaded_cwd or cwd)
         if is_open() then
           sync_input_draft()
@@ -1861,7 +2097,7 @@ local function render_sessions_manager(st)
         active = (real_idx == active_idx) and "●" or " ",
         id = "#" .. tostring(s.id),
         title = fit_chars(s.title, 30),
-        model = "[" .. tostring(session_model_label(s)) .. "]",
+        model = "[" .. (is_writable_mode(s.mode) and (mode_display_label(s.mode) .. "|") or "") .. tostring(session_model_label(s)) .. "]",
         tok = string.format("%s%s(%d%%)", tstats.estimated == false and "" or "~", format_tok(tstats.tokens), tstats.pct),
         turns = tostring(turns) .. "t",
         time = s.created_at or "",
@@ -1984,6 +2220,8 @@ function M.open_sessions_manager(opts)
 
   local width = math.min(132, math.max(40, math.min(76, vim.o.columns - 8)))
   local height = math.min(22, math.max(10, #sessions + 7))
+  local layer = (type(ui.float_depth) == "function") and math.max(2, ui.float_depth() + 1) or 2
+  local zindex = tonumber(opts.zindex) or (50 + layer * 10)
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
     width = width,
@@ -1992,10 +2230,11 @@ function M.open_sessions_manager(opts)
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
     style = "minimal",
     border = "rounded",
+    zindex = zindex,
     title = " AI Chat Sessions ",
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = ui.float_winhighlight(2)
+  vim.wo[win].winhighlight = ui.float_winhighlight(layer)
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 
@@ -2039,6 +2278,8 @@ function M.open_sessions_manager(opts)
     local cb = close_sessions_manager()
     if cb then
       pcall(cb)
+    elseif is_open() then
+      restore_chat_focus({ start_insert = false, scroll_to_end = true })
     elseif do_reopen then
       M.open({ focus = "input", keep_context = true, start_insert = false })
     end
@@ -2144,7 +2385,9 @@ function M.open_sessions_manager(opts)
       loading = true,
       on_choice = function(choice)
         M.import_remote_session(choice.remote, function()
-          M.open({ focus = "input", keep_context = true, start_insert = false })
+          if not restore_chat_focus({ start_insert = false, scroll_to_end = true }) then
+            M.open({ focus = "input", keep_context = true, start_insert = false })
+          end
         end)
       end,
       on_cancel = function()
@@ -2263,6 +2506,9 @@ local function render_files_viewer(st)
     return
   end
   local sess = ensure_current_session()
+  if prune_injected_files_after_turn(sess, count_user_turns(sess.history)) then
+    save_workspace_sessions(loaded_cwd or sess.cwd)
+  end
   local items = sess.injected_files or {}
   local total_chars = 0
   for _, it in ipairs(items) do
@@ -2298,6 +2544,10 @@ local function render_files_viewer(st)
   vim.bo[st.buf].modifiable = false
 
   if st.win and vim.api.nvim_win_is_valid(st.win) then
+    pcall(vim.api.nvim_win_set_config, st.win, {
+      title = string.format(" AI Chat #%d — 已注入文件 (%d) ", sess.id, #items),
+      title_pos = "center",
+    })
     local row = (#items > 0) and (2 + st.cursor) or 3
     pcall(vim.api.nvim_win_set_cursor, st.win, { row, 0 })
     local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
@@ -2324,6 +2574,8 @@ function M.open_files_viewer(opts)
   local items = sess.injected_files or {}
   local width = math.min(92, math.max(64, vim.o.columns - 8))
   local height = math.min(20, math.max(8, #items + 5))
+  local layer = (type(ui.float_depth) == "function") and math.max(2, ui.float_depth() + 1) or 2
+  local zindex = tonumber(opts.zindex) or (50 + layer * 10)
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
     width = width,
@@ -2332,10 +2584,11 @@ function M.open_files_viewer(opts)
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
     style = "minimal",
     border = "rounded",
+    zindex = zindex,
     title = string.format(" AI Chat #%d — 已注入文件 (%d) ", sess.id, #items),
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = ui.float_winhighlight(2)
+  vim.wo[win].winhighlight = ui.float_winhighlight(layer)
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 
@@ -2361,6 +2614,8 @@ function M.open_files_viewer(opts)
     local cb = close_files_viewer()
     if cb then
       pcall(cb)
+    elseif is_open() then
+      restore_chat_focus({ start_insert = false })
     elseif do_reopen then
       M.open({ focus = "input", keep_context = true, start_insert = false })
     end
@@ -2382,6 +2637,9 @@ function M.open_files_viewer(opts)
       return
     end
     close_files_viewer()
+    if is_open() then
+      close_win_pair(true)
+    end
     vim.cmd("normal! m'")
     local key = platform.path_key(target.path)
     local found_buf = nil
@@ -2409,6 +2667,39 @@ function M.open_files_viewer(opts)
     vim.cmd("normal! zz")
   end
 
+  local function remove_selected()
+    local cur_sess = ensure_current_session()
+    local cur_items = cur_sess.injected_files or {}
+    local target = cur_items[st.cursor]
+    if not target then
+      return
+    end
+    local key = target.path and platform.path_key(target.path) or nil
+    table.remove(cur_items, st.cursor)
+    if key and cur_sess.injected_files_map then
+      cur_sess.injected_files_map[key] = nil
+    end
+    if key and type(cur_sess.context_tray) == "table" then
+      local kept_tray = {}
+      for _, ti in ipairs(cur_sess.context_tray) do
+        local ti_key = (ti.kind == "file" and type(ti.path) == "string") and platform.path_key(ti.path) or nil
+        if not (ti_key and ti_key == key) then
+          kept_tray[#kept_tray + 1] = ti
+        end
+      end
+      cur_sess.context_tray = kept_tray
+    end
+    if st.cursor > #cur_items then
+      st.cursor = math.max(1, #cur_items)
+    end
+    cur_sess.updated_at = os.time()
+    save_workspace_sessions(loaded_cwd or cur_sess.cwd)
+    render_files_viewer(st)
+    if is_open() then
+      render_transcript(false)
+    end
+  end
+
   local o = { buffer = buf, silent = true, nowait = true }
   vim.keymap.set("n", "q", function() finish(st.reopen_chat) end, o)
   vim.keymap.set("n", "<Esc>", function() finish(st.reopen_chat) end, o)
@@ -2419,6 +2710,8 @@ function M.open_files_viewer(opts)
   vim.keymap.set("n", "k", function() move(-1) end, o)
   vim.keymap.set("n", "<Up>", function() move(-1) end, o)
   vim.keymap.set("n", "<C-p>", function() move(-1) end, o)
+  vim.keymap.set("n", "d", remove_selected, o)
+  vim.keymap.set("n", "<Del>", remove_selected, o)
   vim.keymap.set("n", "<CR>", jump_selected, o)
 
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -2818,13 +3111,23 @@ function M.send(question, opts)
         })
       end
     end
-    local parts = {
-      "You are a senior software engineer inside Neovim. Answer concisely in Chinese.",
-      "You may use read-only file/search tools to inspect related code when helpful, but do NOT edit files or run mutating commands.",
-      "When citing code locations, prefer `path:line` format so the user can jump directly.",
-      "",
-      "Question: " .. question,
-    }
+    local parts = is_writable_mode(target_sess.mode)
+      and {
+        target_sess.mode == "auto"
+          and "You are a senior software engineer inside Neovim working in Agent (Auto) mode for the current project."
+          or "You are a senior software engineer inside Neovim working in Agent mode for the current project.",
+        "You may inspect files, create or edit files inside the project root, and run relevant commands/tests when requested by the user. Keep all modifications inside the project root.",
+        "Answer concisely in Chinese and cite `path:line` locations when relevant.",
+        "",
+        "Question: " .. question,
+      }
+      or {
+        "You are a senior software engineer inside Neovim. Answer concisely in Chinese.",
+        "You may use read-only file/search tools to inspect related code when helpful, but do NOT edit files or run mutating commands.",
+        "When citing code locations, prefer `path:line` format so the user can jump directly.",
+        "",
+        "Question: " .. question,
+      }
     if bundle and bundle.text ~= "" then
       parts[#parts + 1] = "\n--- Context Bundle ---\n" .. bundle.text
     end
@@ -2860,7 +3163,7 @@ function M.send(question, opts)
       end
       target_sess.rules_injected = true
       target_sess.updated_at = os.time()
-      acp.set_session_policy(sid, { allow_read_tools = true })
+      apply_session_policy(target_sess, sid)
       local used_compact_pre = false
       if not recap_text or recap_text == "" then
         local pre = pending_compact_preamble(target_sess)
@@ -2890,6 +3193,28 @@ function M.send(question, opts)
             end
             return
           end
+          if kind == "tool_call" and type(upd) == "table" then
+            local tkind = type(upd.kind) == "string" and upd.kind or "tool"
+            local ttitle = type(upd.title) == "string" and upd.title or ""
+            target_sess.active_tool = ttitle ~= "" and (tkind .. ": " .. ttitle) or tkind
+            vim.schedule(function()
+              if is_open() and ensure_current_session() == target_sess then
+                render_transcript(false)
+              end
+            end)
+            return
+          end
+          if kind == "tool_call_update" and type(upd) == "table" then
+            if upd.status == "completed" or upd.status == "failed" then
+              target_sess.active_tool = nil
+              if is_writable_mode(target_sess.mode) then
+                vim.schedule(function()
+                  refresh_workspace_buffers(root)
+                end)
+              end
+            end
+            return
+          end
           if kind ~= "agent_message_chunk" or chunk == "" then
             return
           end
@@ -2903,7 +3228,7 @@ function M.send(question, opts)
             end
           end)
         end,
-        on_done = function(perr, full_text, res)
+        on_done = function(perr, full_text, res, metrics)
           if obsolete() then return end
           local is_cancelled = (my_seq <= (tonumber(target_sess.cancel_seq) or 0)) or (type(res) == "table" and res.stopReason == "cancelled")
           if not is_cancelled and perr and not is_retry and is_context_limit_error(perr) then
@@ -2950,8 +3275,14 @@ function M.send(question, opts)
             return
           end
           finish_turn()
+          target_sess.active_tool = nil
           target_sess.updated_at = os.time()
           sync_session_ctx_usage(target_sess, sid, nil)
+          if is_writable_mode(target_sess.mode) then
+            vim.schedule(function()
+              refresh_workspace_buffers(root)
+            end)
+          end
           if is_cancelled then
             record_chat_telemetry({ cancelled = true })
           elseif perr then
@@ -2969,8 +3300,38 @@ function M.send(question, opts)
             elseif perr then
               target_sess.history[reply_idx].text = (acc ~= "" and (acc .. "\n\n") or "")
                 .. "Error: " .. tostring(perr.message or perr)
-            elseif acc == "" and full_text and full_text ~= "" then
-              target_sess.history[reply_idx].text = full_text
+            else
+              local final_text = (acc ~= "" and acc) or (full_text or "")
+              if vim.trim(final_text) ~= "" then
+                target_sess.history[reply_idx].text = final_text
+              elseif type(metrics) == "table" and type(metrics.rejected_tools) == "table" and #metrics.rejected_tools > 0 then
+                local seen_t, labels = {}, {}
+                for _, tlabel in ipairs(metrics.rejected_tools) do
+                  if not seen_t[tlabel] then
+                    seen_t[tlabel] = true
+                    labels[#labels + 1] = tlabel
+                    if #labels >= 3 then break end
+                  end
+                end
+                if is_writable_mode(target_sess.mode) then
+                  target_sess.history[reply_idx].text = string.format(
+                    "(已拒绝工具操作 [%s]，本次回合已中止；可按 u 撤回或补充说明后继续)",
+                    table.concat(labels, ", ")
+                  )
+                else
+                  target_sess.history[reply_idx].text = string.format(
+                    "(当前会话处于 Ask 只读模式，不允许修改文件或执行命令，已拒绝上一个请求中的 [%s] 操作；可按 <C-a> 切换至 Agent 模式（再按一次为 Auto 模式）后按 u 撤回重试)",
+                    table.concat(labels, ", ")
+                  )
+                end
+              elseif acp.supports_agent_policy ~= true then
+                target_sess.history[reply_idx].text = "(当前 ACP 模块版本过旧，尚未支持 Agent 权限策略；请执行 :InkstoneReload 后按 u 撤回重试)"
+              else
+                target_sess.history[reply_idx].text = string.format(
+                  "(未收到模型回复，stopReason=%s；可按 u 撤回重试或按 M 切换模型)",
+                  tostring(type(res) == "table" and res.stopReason or "empty")
+                )
+              end
             end
             target_sess.history[reply_idx].model = session_model_label(target_sess)
           end
@@ -3050,7 +3411,7 @@ end
 
 local function attach_file_inline(saved_text)
   local root = root_for_ctx()
-  close_win_pair(false, { skip_stopinsert = true })
+  save_draft()
   vim.schedule(function()
     require("inkstone.plugins.picker").files({
       title = "Insert @file (<Tab>: 多选, <CR>: 确认)",
@@ -3079,10 +3440,14 @@ local function attach_file_inline(saved_text)
         if next_text ~= "" and not next_text:match("%s$") then
           next_text = next_text .. " "
         end
-        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = next_text })
+        if not restore_chat_focus({ prefill = next_text, start_insert = true }) then
+          M.open({ focus = "input", keep_context = true, start_insert = true, prefill = next_text })
+        end
       end,
       on_cancel = function()
-        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = saved_text or "" })
+        if not restore_chat_focus({ prefill = saved_text or "", start_insert = true }) then
+          M.open({ focus = "input", keep_context = true, start_insert = true, prefill = saved_text or "" })
+        end
       end,
     })
   end)
@@ -3090,14 +3455,16 @@ end
 
 local function attach_dir_inline(saved_text)
   local root = root_for_ctx()
-  close_win_pair(false, { skip_stopinsert = true })
+  save_draft()
   vim.schedule(function()
     local reopened = false
     local function reopen(text)
       if reopened then return end
       reopened = true
       vim.schedule(function()
-        M.open({ focus = "input", keep_context = true, start_insert = true, prefill = text })
+        if not restore_chat_focus({ prefill = text, start_insert = true }) then
+          M.open({ focus = "input", keep_context = true, start_insert = true, prefill = text })
+        end
       end)
     end
     require("inkstone.plugins.picker").directories({
@@ -3193,6 +3560,7 @@ function M.open(opts)
       { "F", "文件" },
       { "C", "上下文" },
       { "M", "模型" },
+      { "<C-a>", "模式" },
       { "q", "隐藏" },
     },
   }
@@ -3209,6 +3577,7 @@ function M.open(opts)
       { "F", "文件" },
       { "C", "上下文" },
       { "M", "模型" },
+      { "<C-a>", "模式" },
       { "<C-x>", "@file" },
       { "<C-d>", "@dir" },
       { "q", "隐藏" },
@@ -3216,10 +3585,8 @@ function M.open(opts)
     insert = {
       { "<CR>", "发送" },
       { "<M-CR>", "换行" },
-      { "<C-u>", "撤回" },
       { "<C-p>/<C-n>", "历史" },
       { "<C-x>", "@file" },
-      { "<C-d>", "@dir" },
       { "<M-h/j/k/l>", "滚历史" },
       { "<Esc>", "Normal" },
     },
@@ -3242,13 +3609,12 @@ function M.open(opts)
     height = transcript_h,
     style = "minimal",
     border = "rounded",
+    zindex = 50,
     title = build_header_title(),
     title_pos = "center",
   })
-  vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
-  vim.wo[transcript_win].wrap = true
-  vim.wo[transcript_win].linebreak = true
-  vim.wo[transcript_win].breakindent = true
+  local ui = require("inkstone.plugins.ui")
+  ui.apply_prose_wrap(transcript_win, nil, { breakindent = true })
   vim.w[transcript_win].inkstone_scroll_hint = "<M-h/j/k/l>"
 
   local focus_input = opts.focus ~= "transcript"
@@ -3260,18 +3626,18 @@ function M.open(opts)
     height = input_h,
     style = "minimal",
     border = "rounded",
+    zindex = 50,
     title = build_input_title(),
     title_pos = "left",
     footer = { { build_context_footer(sess, total_w), "FloatFooter" } },
     footer_pos = "left",
   })
-  vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+  apply_chat_mode_chrome(sess)
 
   if not focus_input and vim.api.nvim_win_is_valid(transcript_win) then
     vim.api.nvim_set_current_win(transcript_win)
   end
 
-  local ui = require("inkstone.plugins.ui")
   if type(ui.push_modal) == "function" then
     chat_modal_id = ui.push_modal({
       wins = { transcript_win, input_win },
@@ -3284,9 +3650,11 @@ function M.open(opts)
   if type(ui.attach_panel_scroll) == "function" then
     ui.attach_panel_scroll(transcript_buf)
   end
-  ui.lock_float_keys(input_buf, { mode = "strict" })
+  ui.lock_float_keys(input_buf, {
+    mode = "strict",
+    allow = type(ui.input_edit_allow) == "function" and ui.input_edit_allow() or nil,
+  })
   ui.attach_readline(input_buf, {
-    skip = { ["<C-u>"] = true },
     on_change = function()
       sync_input_height()
       save_draft()
@@ -3392,8 +3760,9 @@ function M.open(opts)
   local function focus_input_insert()
     if input_win and vim.api.nvim_win_is_valid(input_win) then
       vim.api.nvim_set_current_win(input_win)
-      local line = vim.api.nvim_buf_get_lines(input_buf, 0, 1, false)[1] or ""
-      pcall(vim.api.nvim_win_set_cursor, input_win, { 1, #line })
+      local lcount = math.max(1, vim.api.nvim_buf_line_count(input_buf))
+      local last_line = vim.api.nvim_buf_get_lines(input_buf, lcount - 1, lcount, false)[1] or ""
+      pcall(vim.api.nvim_win_set_cursor, input_win, { lcount, #last_line })
       vim.cmd.startinsert({ bang = true })
     end
   end
@@ -3415,7 +3784,7 @@ function M.open(opts)
   local function open_tray_action()
     local cur_sess = ensure_current_session()
     cur_sess.context_tray = cur_sess.context_tray or {}
-    close_win_pair(false)
+    save_draft()
     ai_context.open_tray({
       bufnr = cur_sess.active_context and cur_sess.active_context.bufnr or nil,
       root = root_for_ctx(cur_sess),
@@ -3424,24 +3793,29 @@ function M.open(opts)
       session_label = "Session #" .. tostring(cur_sess.id),
       on_change = function()
         save_workspace_sessions(loaded_cwd or cur_sess.cwd)
+        if is_open() then render_transcript(false) end
       end,
       on_close = function()
-        M.open({ focus = "input", keep_context = true, start_insert = false })
+        if not restore_chat_focus({ start_insert = false }) then
+          M.open({ focus = "input", keep_context = true, start_insert = false })
+        end
       end,
     })
   end
 
   local function open_files_action()
-    close_win_pair(false)
+    save_draft()
     M.open_files_viewer({ reopen_chat = true })
   end
 
   local function switch_model_action()
     local target_sess = ensure_current_session()
     local function reopen_chat()
-      M.open({ focus = "input", keep_context = true, start_insert = false })
+      if not restore_chat_focus({ start_insert = false }) then
+        M.open({ focus = "input", keep_context = true, start_insert = false })
+      end
     end
-    close_win_pair(false)
+    save_draft()
     if host and host.select_model then
       host.select_model({
         current_model = session_model_id(target_sess),
@@ -3483,7 +3857,7 @@ function M.open(opts)
   end
 
   local function open_sessions_action()
-    close_win_pair(false)
+    save_draft()
     M.open_sessions_manager({ reopen_chat = true })
   end
 
@@ -3500,13 +3874,12 @@ function M.open(opts)
       end
     end, o)
     vim.keymap.set("n", "<Tab>", toggle_focus, o)
-    vim.keymap.set("n", "i", focus_input_insert, o)
-    vim.keymap.set("n", "a", focus_input_insert, o)
     vim.keymap.set("n", "/", focus_input_insert, o)
     vim.keymap.set("n", "N", function() M.new_session() end, o)
     vim.keymap.set("n", "S", open_sessions_action, o)
     vim.keymap.set("n", "F", open_files_action, o)
     vim.keymap.set("n", "M", switch_model_action, o)
+    vim.keymap.set("n", "<C-a>", function() M.toggle_mode() end, o)
     vim.keymap.set("n", "C", open_tray_action, o)
     vim.keymap.set("n", "u", function() M.recall_last_message() end, o)
   end
@@ -3549,7 +3922,6 @@ function M.open(opts)
   end
   vim.keymap.set("i", "<M-CR>", insert_input_newline, io_opts)
   vim.keymap.set("i", "<A-CR>", insert_input_newline, io_opts)
-  vim.keymap.set("i", "<C-u>", function() M.recall_last_message() end, io_opts)
   vim.keymap.set({ "i", "n" }, "<CR>", submit_input, io_opts)
   vim.keymap.set({ "i", "n" }, "<C-p>", function() move_or_step_history(-1) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_or_step_history(1) end, io_opts)
@@ -3584,12 +3956,22 @@ function M.open(opts)
     local line = table.concat(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), "\n")
     attach_file_inline(line)
   end, io_opts)
-  vim.keymap.set({ "i", "n" }, "<C-d>", function()
+  vim.keymap.set("n", "<C-d>", function()
     local line = table.concat(vim.api.nvim_buf_get_lines(input_buf, 0, -1, false), "\n")
     attach_dir_inline(line)
   end, io_opts)
-  -- Normal mode: pressing k / <Up> in the input bar enters the transcript at its bottom line (#57).
+  -- Normal mode: k / <Up> moves up within multiline input, entering transcript bottom only from row 1 (#57 / #168).
   local function focus_transcript_bottom()
+    if input_win and vim.api.nvim_win_is_valid(input_win) then
+      local cur = vim.api.nvim_win_get_cursor(input_win)
+      if cur[1] > 1 then
+        local target_row = cur[1] - 1
+        local target_line = vim.api.nvim_buf_get_lines(input_buf, target_row - 1, target_row, false)[1] or ""
+        local max_col = math.max(0, #target_line - 1)
+        pcall(vim.api.nvim_win_set_cursor, input_win, { target_row, math.min(cur[2], max_col) })
+        return
+      end
+    end
     if transcript_win and vim.api.nvim_win_is_valid(transcript_win) and transcript_buf and vim.api.nvim_buf_is_valid(transcript_buf) then
       local last = math.max(1, vim.api.nvim_buf_line_count(transcript_buf))
       vim.api.nvim_set_current_win(transcript_win)
@@ -3600,6 +3982,8 @@ function M.open(opts)
   vim.keymap.set("n", "<Up>", focus_transcript_bottom, io_opts)
 
   local to_opts = { buffer = transcript_buf, silent = true, nowait = true }
+  vim.keymap.set("n", "i", focus_input_insert, to_opts)
+  vim.keymap.set("n", "a", focus_input_insert, to_opts)
   vim.keymap.set("n", "<CR>", jump_from_transcript, to_opts)
   vim.keymap.set("n", "gf", jump_from_transcript, to_opts)
   local function transcript_down()
@@ -3630,6 +4014,7 @@ function M.open(opts)
       hist_idx = nil
       hist_stash = ""
       hist_applied_tick = nil
+      sync_input_height()
       save_draft()
     end,
   })
@@ -3679,6 +4064,11 @@ end
 
 function M.setup(bridge)
   host = bridge
+  if type(acp.status) == "function" and acp.status().state ~= "ready" then
+    for _, s in ipairs(sessions) do
+      s.acp_attached = false
+    end
+  end
   -- Re-bind keymaps on already-open chat windows after :InkstoneReload.
   if is_open() then
     vim.schedule(function()
@@ -3715,6 +4105,43 @@ function M.clear_unread_reply()
   end
 end
 
+function M.set_mode(mode, target_sess)
+  local sess = target_sess or ensure_current_session()
+  if not sess then return nil end
+  local next_mode = normalize_chat_mode(mode)
+  sess.mode = next_mode
+  sess.updated_at = os.time()
+  if sess.acp_sid and sess.acp_attached then
+    apply_session_policy(sess, sess.acp_sid)
+  end
+  save_workspace_sessions(loaded_cwd or sess.cwd)
+  if is_open() and ensure_current_session() == sess then
+    render_transcript(false)
+  end
+  return next_mode
+end
+
+function M.toggle_mode(target_sess)
+  local sess = target_sess or ensure_current_session()
+  if not sess then return nil end
+  local cur = normalize_chat_mode(sess.mode)
+  local next_mode = (cur == "ask" and "agent") or (cur == "agent" and "auto") or "ask"
+  M.set_mode(next_mode, sess)
+  local msg
+  if next_mode == "agent" then
+    msg = string.format("[AI Chat #%d] 已切换为 Agent 审批模式（写文件/执行命令逐次确认）", sess.id)
+  elseif next_mode == "auto" then
+    msg = string.format("[AI Chat #%d] 已切换为 Auto 自动模式（工程内常规操作自动放行，高危/越界操作仍需确认）", sess.id)
+  else
+    msg = string.format("[AI Chat #%d] 已切换为 Ask 只读模式（仅允许读取工程文件）", sess.id)
+  end
+  if is_writable_mode(next_mode) and acp.supports_agent_policy ~= true then
+    msg = msg .. "（检测到旧版 ACP 模块，请先执行 :InkstoneReload）"
+  end
+  pcall(vim.api.nvim_echo, { { msg, is_writable_mode(next_mode) and "WarningMsg" or "DiagnosticInfo" } }, false, {})
+  return next_mode
+end
+
 --- Recall the last sent user question back into the input box (#126).
 ---@return string|nil recalled_text
 function M.recall_last_message()
@@ -3736,7 +4163,9 @@ function M.recall_last_message()
   local reply = sess.history[last_user_idx + 1]
   if reply and reply.role == "assistant" then
     local rtxt = vim.trim(reply.text or "")
-    if rtxt ~= "" and rtxt ~= "(已取消)" and not rtxt:match("^Error:") then
+    if rtxt ~= "" and rtxt ~= "(已取消)" and not rtxt:match("^Error:")
+      and not rtxt:match("^%(AI 尝试执行") and not rtxt:match("^%(已拒绝工具操作") and not rtxt:match("^%(未收到模型回复")
+      and not rtxt:match("^%(当前会话处于 Ask") and not rtxt:match("^%(当前 ACP 模块") then
       pcall(vim.api.nvim_echo, { { "[AI] 该请求已收到回复，无法撤回", "WarningMsg" } }, false, {})
       return nil
     end
@@ -3744,9 +4173,16 @@ function M.recall_last_message()
   if sess.streaming then
     M.cancel(sess)
   end
+  local recalled_turn = count_user_turns(sess.history, last_user_idx)
   local recalled = sess.history[last_user_idx].text or ""
   for i = #sess.history, last_user_idx, -1 do
     table.remove(sess.history, i)
+  end
+  prune_injected_files_after_turn(sess, recalled_turn - 1)
+  if #sess.history == 0 then
+    sess.rules_injected = false
+    sess.injected_special = {}
+    sess.injected_special_set = {}
   end
   -- Detach ACP sid so the next turn rebuilds context from remaining local history without the recalled turn.
   sess.acp_attached = false
@@ -3805,6 +4241,7 @@ M.get_footer_text = function() return build_context_footer(ensure_current_sessio
 M._sessions_ui = function() return sessions_ui end
 M._files_ui = function() return files_ui end
 M._chat_ns = chat_ns
+M._wrap_display_line = wrap_display_line
 M._store_path = store_path_for
 M._store_dir = store_dir
 M.get_state = function()
@@ -3851,6 +4288,7 @@ M.get_state = function()
     active_session_id = sess.id,
     active_acp_sid = sess.acp_sid,
     active_model = session_model_id(sess),
+    mode = normalize_chat_mode(sess.mode),
     draft = sess.draft or "",
     history_count = #sess.history,
     history = vim.deepcopy(sess.history),

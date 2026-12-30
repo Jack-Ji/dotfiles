@@ -70,7 +70,7 @@
 | `<leader>af` | 预览并应用光标处的 AI 修复 |
 | `<leader>al` | 多文件四窗格 AI 建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
 | `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
-| `<leader>ac`（n/v） | 多会话持久对话（`S` 会话 · `N` 新建 · `F` 文件 · `C` Tray（`d` 切换 diff） · `M` 模型 · `<C-x>` 多选 `@file`） |
+| `<leader>ac`（n/v） | 多会话持久对话（`<C-a>` 模式 · `S` 会话 · `N` 新建 · `F` 文件（`d` 移除） · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
 | `<leader>am` / `:AI model` | 切换模型（按 ACP 后端顺序列出，`*` 标记当前模型） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
@@ -178,6 +178,7 @@ vim.g.inkstone_ai_debounce_ms = 3000                 -- 自动分析基础等待
 vim.g.inkstone_ai_context_budget = 200000            -- AI 上下文预算（字符数）
 -- vim.g.inkstone_ai_session_token_limit = 200000    -- Chat 会话 token 警戒上限（未设时跟随 ACP 上报窗口）
 -- vim.g.inkstone_ai_auto_compact_pct = 90           -- Chat 达上下文占比阈值时自动压缩（0/false 关闭）
+-- vim.g.inkstone_ai_chat_default_mode = "ask"       -- AI Chat 新会话默认模式：ask（只读）/ agent（审批读写）/ auto（自动放行常规操作）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_ai_org_context = true                 -- 自动注入工程 Org 与 :INKSTONE-AI: 偏好
 vim.g.inkstone_ai_org_max_chars = 3000               -- Org 上下文上限（字符数）

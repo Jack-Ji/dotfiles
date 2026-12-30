@@ -130,6 +130,7 @@ local function setup_plugin_tracked(short_name, mod, cfg)
 end
 
 local function register_reload_command()
+  local completion_modules = vim.list_extend({ "acp" }, reloadable_modules)
   vim.api.nvim_create_user_command("InkstoneReload", function(args)
     require("inkstone").reload(args.args ~= "" and args.args or nil)
   end, {
@@ -137,7 +138,7 @@ local function register_reload_command()
     complete = function(arg_lead)
       return vim.tbl_filter(function(s)
         return s:sub(1, #arg_lead) == arg_lead
-      end, reloadable_modules)
+      end, completion_modules)
     end,
     desc = "Hot-reload Inkstone plugin modules, prune stale commands, and reload colorscheme",
   })
@@ -169,13 +170,26 @@ end
 function M._reload_impl(target)
   cleanup_legacy_cursor_anim()
   local is_full = not (type(target) == "string" and vim.trim(target) ~= "")
-  local list = is_full and reloadable_modules or { vim.trim(target) }
+  local list = is_full and vim.deepcopy(reloadable_modules) or { vim.trim(target) }
   local configs = _G._inkstone_plugin_options or {}
-  if not is_full and list[1]:match("^ai_") then
+  local skipped_busy_acp = false
+  if is_full then
+    local old_acp = package.loaded["inkstone.plugins.acp"]
+    local acp_busy = type(old_acp) == "table" and type(old_acp.is_busy) == "function" and old_acp.is_busy()
+    if acp_busy then
+      skipped_busy_acp = true
+    elseif configs["acp"] ~= false then
+      table.insert(list, 1, "acp")
+    end
+  elseif list[1] == "acp" then
+    for _, dep in ipairs({ "telemetry", "ai_chat", "ai", "org" }) do
+      list[#list + 1] = dep
+    end
+  elseif list[1]:match("^ai_") then
     if list[1] == "ai_app_server" then list[#list + 1] = "ai_quota" end
     if list[1] == "ai_context" then list[#list + 1] = "ai_chat" end
     list[#list + 1] = "ai"
-  elseif not is_full and (list[1] == "org_parser" or list[1] == "org_sync") then
+  elseif list[1] == "org_parser" or list[1] == "org_sync" then
     list[#list + 1] = "org"
   end
   list = vim.tbl_filter(function(name) return configs[name] ~= false end, list)
@@ -268,6 +282,9 @@ function M._reload_impl(target)
     return false
   end
   local msg = "[InkstoneReload] reloaded: " .. table.concat(reloaded, ", ")
+  if skipped_busy_acp then
+    msg = msg .. " (skipped busy acp)"
+  end
   if #pruned > 0 then
     msg = msg .. string.format(" (pruned %d stale cmd: %s)", #pruned, table.concat(pruned, ", "))
   end

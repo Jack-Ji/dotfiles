@@ -2013,6 +2013,8 @@ function M.open_tray(opts)
   local title = opts.session_label
     and string.format(" AI Context Tray (%s) ", opts.session_label)
     or " AI Context Tray (直接勾选注入项) "
+  local layer = (type(ui.float_depth) == "function") and math.max(2, ui.float_depth() + 1) or 2
+  local zindex = tonumber(opts.zindex) or (50 + layer * 10)
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
     width = width,
@@ -2021,10 +2023,11 @@ function M.open_tray(opts)
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
     style = "minimal",
     border = "rounded",
+    zindex = zindex,
     title = title,
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = ui.float_winhighlight(2)
+  vim.wo[win].winhighlight = ui.float_winhighlight(layer)
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 

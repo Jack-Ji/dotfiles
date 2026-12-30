@@ -786,6 +786,467 @@ local function verify()
     end
     chat.hide()
   end
+
+  -- #165: <leader>d diagnostic float sizes to exact visual text height (linebreak + CJK + multi-source) and caps oversized floats
+  do
+    for _, w in ipairs(api.nvim_list_wins()) do
+      local c = api.nvim_win_get_config(w)
+      if not c or c.relative == "" then
+        api.nvim_set_current_win(w)
+        break
+      end
+    end
+    local lsp_mod = require("inkstone.plugins.lsp")
+    local dbuf = api.nvim_create_buf(false, true)
+    api.nvim_set_current_buf(dbuf)
+    api.nvim_buf_set_lines(dbuf, 0, -1, false, { "x := 1", "y := 2", "z := 3" })
+    local dns1 = api.nvim_create_namespace("TestDiag165Ols")
+    local dns2 = api.nvim_create_namespace("TestDiag165Ai")
+    local cases = {
+      {
+        name = "English linebreak wrap",
+        diags1 = { { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, source = "ols",
+          message = "Cannot assign value of type `^bsp.Node` to `bsp.Node` in function call `build_tree_recursive` because pointer dereference is required here." } },
+        diags2 = {},
+      },
+      {
+        name = "CJK wrap",
+        diags1 = { { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, source = "ols",
+          message = "建议使用更清晰的结构体字段命名以提升可读性，并在解析二进制头时检查越界长度，避免 slice 切片触发运行时 panic（参见 bsp/parser.odin:142）。" } },
+        diags2 = {},
+      },
+      {
+        name = "multi-source",
+        diags1 = { { lnum = 0, col = 0, severity = vim.diagnostic.severity.ERROR, source = "ols",
+          message = "Undeclared name: build_bsp_tree_node_recursive_helper_function in package main" } },
+        diags2 = { { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, source = "InkstoneAi",
+          message = "建议检查指针是否为空，并在解引用前添加边界判断，避免空指针崩溃。" } },
+      },
+    }
+    for _, c in ipairs(cases) do
+      vim.diagnostic.reset(dns1, dbuf)
+      vim.diagnostic.reset(dns2, dbuf)
+      if #c.diags1 > 0 then vim.diagnostic.set(dns1, dbuf, c.diags1) end
+      if #c.diags2 > 0 then vim.diagnostic.set(dns2, dbuf, c.diags2) end
+      local _, fwin = lsp_mod.open_diagnostic_float({ scope = "line", focus = false })
+      local wh = fwin and api.nvim_win_is_valid(fwin) and api.nvim_win_get_height(fwin) or -1
+      local th = fwin and api.nvim_win_is_valid(fwin) and api.nvim_win_text_height(fwin, {}).all or -2
+      check(wh == th and wh > 0,
+        string.format("diagnostic float matches exact visual height for %s (win_h=%d text_h=%d) (#165)", c.name, wh, th))
+      if fwin and api.nvim_win_is_valid(fwin) then pcall(api.nvim_win_close, fwin, true) end
+    end
+    local big_lines = {}
+    for i = 1, 30 do big_lines[i] = "Line " .. i .. ": diagnostic detail for scroll cap" end
+    vim.diagnostic.reset(dns1, dbuf)
+    vim.diagnostic.reset(dns2, dbuf)
+    vim.diagnostic.set(dns1, dbuf, {
+      { lnum = 0, col = 0, severity = vim.diagnostic.severity.INFO, source = "ols", message = table.concat(big_lines, "\n") },
+    })
+    local _, bfwin = lsp_mod.open_diagnostic_float({ scope = "line", focus = false })
+    local bwh = bfwin and api.nvim_win_is_valid(bfwin) and api.nvim_win_get_height(bfwin) or -1
+    local bth = bfwin and api.nvim_win_is_valid(bfwin) and api.nvim_win_text_height(bfwin, {}).all or -1
+    check(bwh > 0 and bwh < bth and bwh <= vim.o.lines,
+      string.format("oversized diagnostic float caps height for scrolling (win_h=%d text_h=%d lines=%d) (#165)", bwh, bth, vim.o.lines))
+    if bfwin and api.nvim_win_is_valid(bfwin) then pcall(api.nvim_win_close, bfwin, true) end
+    vim.diagnostic.reset(dns1, dbuf)
+    vim.diagnostic.reset(dns2, dbuf)
+    pcall(api.nvim_buf_delete, dbuf, { force = true })
+  end
+
+  -- #166 #F3: AI Chat distinguishes Ask -> Agent -> Auto via title & AI name foregrounds only (calm unified backgrounds) + stacked sub-popups
+  do
+    local function fg_hex(hl_name)
+      local hl = api.nvim_get_hl(0, { name = hl_name, link = false })
+      return hl and hl.fg or nil
+    end
+    local function bg_hex(hl_name)
+      local hl = api.nvim_get_hl(0, { name = hl_name, link = false })
+      return hl and hl.bg or nil
+    end
+    for _, name in ipairs({
+      "InkstoneChatAskTitle", "InkstoneChatAskPrompt",
+      "InkstoneChatAgentTitle", "InkstoneChatAgentPrompt", "InkstoneChatAgentAssistantHeader",
+      "InkstoneChatAutoTitle", "InkstoneChatAutoPrompt", "InkstoneChatAutoAssistantHeader",
+    }) do
+      local hl = api.nvim_get_hl(0, { name = name, link = false })
+      check(hl and hl.fg ~= nil and hl.bg ~= nil,
+        string.format("highlight group defined with fg+bg: %s (#166 #F3)", name))
+    end
+    check(bg_hex("InkstoneChatAskTitle") == bg_hex("InkstoneChatAgentTitle")
+      and bg_hex("InkstoneChatAgentTitle") == bg_hex("InkstoneChatAutoTitle")
+      and fg_hex("InkstoneChatAskTitle") ~= fg_hex("InkstoneChatAgentTitle")
+      and fg_hex("InkstoneChatAgentTitle") ~= fg_hex("InkstoneChatAutoTitle")
+      and fg_hex("InkstoneChatAssistantHeader") ~= fg_hex("InkstoneChatAgentAssistantHeader")
+      and fg_hex("InkstoneChatAgentAssistantHeader") ~= fg_hex("InkstoneChatAutoAssistantHeader"),
+      "Ask/Agent/Auto share uniform dark bg with distinct title & AI-name fg (#166 #F3)")
+
+    local chat = require("inkstone.plugins.ai_chat")
+    chat.open({ force = true })
+    local tw0, iw0 = chat.get_transcript_win(), chat.get_input_win()
+    local function win_hl_pair()
+      local tw = chat.get_transcript_win()
+      local iw = chat.get_input_win()
+      return (tw and vim.wo[tw].winhighlight or ""), (iw and vim.wo[iw].winhighlight or "")
+    end
+    local raw_cs = _G._inkstone_ai_chat_state
+    local cur_cs = raw_cs and raw_cs.sessions and raw_cs.sessions[raw_cs.active_idx]
+    local saved_hist = cur_cs and vim.deepcopy(cur_cs.history) or {}
+    if cur_cs then
+      cur_cs.history = {
+        { role = "user", text = "hello bubble" },
+        { role = "assistant", text = "hi bubble" },
+      }
+    end
+    local function bubble_hls()
+      local tb = chat.get_transcript_buf()
+      local set = {}
+      if tb and api.nvim_buf_is_valid(tb) then
+        for _, em in ipairs(api.nvim_buf_get_extmarks(tb, chat._chat_ns, 0, -1, { details = true })) do
+          if em[4] and em[4].hl_group then set[em[4].hl_group] = true end
+        end
+      end
+      return set
+    end
+
+    chat.set_mode("ask")
+    local t1, i1 = win_hl_pair()
+    local h_ask = bubble_hls()
+    check(t1:find("NormalFloat:NormalFloat", 1, true) ~= nil and t1:find("InkstoneChatAskTitle", 1, true) ~= nil
+      and i1:find("InkstoneChatAskPrompt", 1, true) ~= nil
+      and h_ask.InkstoneChatUserBg and h_ask.InkstoneChatAssistantBg and h_ask.InkstoneChatAssistantHeader,
+      string.format("Ask mode keeps unified bg with Ask title & header fg (t=%s i=%s) (#166 #F3)", t1, i1))
+
+    chat.toggle_mode()
+    local t2, i2 = win_hl_pair()
+    local h_ag = bubble_hls()
+    check(t2:find("NormalFloat:NormalFloat", 1, true) ~= nil and t2:find("InkstoneChatAgentTitle", 1, true) ~= nil
+      and i2:find("InkstoneChatAgentPrompt", 1, true) ~= nil
+      and h_ag.InkstoneChatUserBg and h_ag.InkstoneChatAssistantBg and h_ag.InkstoneChatAgentAssistantHeader,
+      string.format("Agent mode keeps unified bg with amber title & AI header fg (t=%s i=%s) (#166 #F3)", t2, i2))
+
+    chat.toggle_mode()
+    local t3, i3 = win_hl_pair()
+    local h_au = bubble_hls()
+    check(t3:find("NormalFloat:NormalFloat", 1, true) ~= nil and t3:find("InkstoneChatAutoTitle", 1, true) ~= nil
+      and i3:find("InkstoneChatAutoPrompt", 1, true) ~= nil
+      and h_au.InkstoneChatUserBg and h_au.InkstoneChatAssistantBg and h_au.InkstoneChatAutoAssistantHeader,
+      string.format("Auto mode keeps unified bg with vivid coral title & AI header fg (t=%s i=%s) (#166 #F3)", t3, i3))
+
+    chat.toggle_mode()
+    local t4, i4 = win_hl_pair()
+    check(t4:find("InkstoneChatAskTitle", 1, true) ~= nil and i4:find("InkstoneChatAskPrompt", 1, true) ~= nil,
+      string.format("chat windows restore Ask title highlight on cycle wrap (t=%s i=%s) (#166 #F3)", t4, i4))
+
+    -- Stacked sub-popups keep Chat windows open underneath (#166 #F3)
+    local ib0 = chat.get_input_buf()
+    local s_map = api.nvim_buf_call(ib0, function() return vim.fn.maparg("S", "n", false, true) end)
+    if type(s_map.callback) == "function" then s_map.callback() end
+    local sui = chat._sessions_ui()
+    local sz = (sui and sui.win and api.nvim_win_is_valid(sui.win)) and (api.nvim_win_get_config(sui.win).zindex or 0) or 0
+    check(sui ~= nil and api.nvim_win_is_valid(tw0) and api.nvim_win_is_valid(iw0) and sz > 50,
+      string.format("S sessions popup stacks over open Chat (tw_valid=%s iw_valid=%s z=%d) (#166 #F3)",
+        tostring(api.nvim_win_is_valid(tw0)), tostring(api.nvim_win_is_valid(iw0)), sz))
+    if sui and sui.buf then
+      local sq = api.nvim_buf_call(sui.buf, function() return vim.fn.maparg("q", "n", false, true) end)
+      if type(sq.callback) == "function" then sq.callback() end
+    end
+    check(api.nvim_win_is_valid(iw0) and api.nvim_get_current_win() == iw0,
+      "closing stacked S popup restores focus to original Chat input_win (#166 #F3)")
+
+    local f_map = api.nvim_buf_call(ib0, function() return vim.fn.maparg("F", "n", false, true) end)
+    if type(f_map.callback) == "function" then f_map.callback() end
+    local fui = chat._files_ui()
+    local fz = (fui and fui.win and api.nvim_win_is_valid(fui.win)) and (api.nvim_win_get_config(fui.win).zindex or 0) or 0
+    check(fui ~= nil and api.nvim_win_is_valid(tw0) and api.nvim_win_is_valid(iw0) and fz > 50,
+      string.format("F files popup stacks over open Chat (tw_valid=%s iw_valid=%s z=%d) (#166 #F3)",
+        tostring(api.nvim_win_is_valid(tw0)), tostring(api.nvim_win_is_valid(iw0)), fz))
+    if fui and fui.buf then
+      local fq = api.nvim_buf_call(fui.buf, function() return vim.fn.maparg("q", "n", false, true) end)
+      if type(fq.callback) == "function" then fq.callback() end
+    end
+    check(api.nvim_win_is_valid(iw0) and api.nvim_get_current_win() == iw0,
+      "closing stacked F popup restores focus to original Chat input_win (#166 #F3)")
+
+    local c_map = api.nvim_buf_call(ib0, function() return vim.fn.maparg("C", "n", false, true) end)
+    if type(c_map.callback) == "function" then c_map.callback() end
+    local ctx_mod = require("inkstone.plugins.ai_context")
+    local tui = ctx_mod._tray_state and ctx_mod._tray_state() or nil
+    local cz = (tui and tui.win and api.nvim_win_is_valid(tui.win)) and (api.nvim_win_get_config(tui.win).zindex or 0) or 0
+    check(tui ~= nil and api.nvim_win_is_valid(tw0) and api.nvim_win_is_valid(iw0) and cz > 50,
+      string.format("C context tray stacks over open Chat (tw_valid=%s iw_valid=%s z=%d) (#166 #F3)",
+        tostring(api.nvim_win_is_valid(tw0)), tostring(api.nvim_win_is_valid(iw0)), cz))
+    if tui and tui.buf then
+      local cq = api.nvim_buf_call(tui.buf, function() return vim.fn.maparg("q", "n", false, true) end)
+      if type(cq.callback) == "function" then cq.callback() end
+    end
+    check(api.nvim_win_is_valid(iw0) and api.nvim_get_current_win() == iw0,
+      "closing stacked C tray restores focus to original Chat input_win (#166 #F3)")
+
+    if cur_cs then cur_cs.history = saved_hist end
+    chat.hide()
+  end
+
+  -- #168 #F1: vim.ui.input & Org capture share Normal-mode Vim editing and forward Readline edits to on_change
+  do
+    local changes = {}
+    vim.ui.input({
+      prompt = "Edit168: ",
+      default = "alpha beta",
+      on_change = function(_, _, text) changes[#changes + 1] = text end,
+    }, function() end)
+    local uibuf = api.nvim_get_current_buf()
+    local uiwin = api.nvim_get_current_win()
+    local u_cu = api.nvim_buf_call(uibuf, function() return vim.fn.maparg("<C-u>", "i", false, true) end)
+    local u_sp = api.nvim_buf_call(uibuf, function() return vim.fn.maparg("<Space>", "n", false, true) end)
+    local u_co = api.nvim_buf_call(uibuf, function() return vim.fn.maparg(":", "n", false, true) end)
+    local u_d = api.nvim_buf_call(uibuf, function() return vim.fn.maparg("d", "n", false, true) end)
+    local u_i = api.nvim_buf_call(uibuf, function() return vim.fn.maparg("i", "n", false, true) end)
+    api.nvim_win_set_cursor(uiwin, { 1, 6 })
+    if type(u_cu.callback) == "function" then u_cu.callback() end
+    local after_u = api.nvim_buf_get_lines(uibuf, 0, 1, false)[1] or ""
+    check(after_u == "beta" and #changes >= 1 and changes[#changes] == "beta"
+      and u_sp.rhs == "<Nop>" and u_co.rhs == "<Nop>"
+      and (not u_d or u_d.rhs ~= "<Nop>") and (not u_i or u_i.callback == nil),
+      string.format("vim.ui.input supports <C-u>+on_change & Normal edit keys (got=%q changes=%d) (#168 #F1)",
+        after_u, #changes))
+    pcall(api.nvim_win_close, uiwin, true)
+    vim.wait(30, function() return false end)
+  end
+
+  -- #166 #F2, #167, #168: <C-a> mode toggle, injected_files pruning & manual removal, full readline/Vim editing in input_buf
+  do
+    local chat = require("inkstone.plugins.ai_chat")
+    chat.open({ force = true, focus = "input", start_insert = false })
+    local tw = chat.get_transcript_win()
+    local tb = chat.get_transcript_buf()
+    local iw = chat.get_input_win()
+    local ib = chat.get_input_buf()
+
+    -- #166 #F2: Normal <C-a> cycles mode on both input_buf and transcript_buf; Normal A is free for Vim append
+    chat.set_mode("ask")
+    local ca_in = api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-a>", "n", false, true) end)
+    local ca_tr = api.nvim_buf_call(tb, function() return vim.fn.maparg("<C-a>", "n", false, true) end)
+    local A_in = api.nvim_buf_call(ib, function() return vim.fn.maparg("A", "n", false, true) end)
+    local ca_ins = api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-a>", "i", false, true) end)
+    check(type(ca_in.callback) == "function" and type(ca_tr.callback) == "function"
+      and (not A_in or A_in.callback == nil) and type(ca_ins.callback) == "function",
+      "Normal <C-a> toggles mode on both panes, Normal A unlocked, Insert <C-a> stays BOL (#166 #F2)")
+    ca_in.callback()
+    local m_after_in = chat.get_state().mode
+    ca_tr.callback()
+    local m_after_tr = chat.get_state().mode
+    ca_in.callback()
+    local m_after_wrap = chat.get_state().mode
+    check(m_after_in == "agent" and m_after_tr == "auto" and m_after_wrap == "ask",
+      string.format("Normal <C-a> cycles ask->agent->auto->ask (%s,%s,%s) (#166 #F2)",
+        tostring(m_after_in), tostring(m_after_tr), tostring(m_after_wrap)))
+
+    -- #168: Insert <C-u> (kill_to_bol), <C-y> (yank including multiline), <C-d> (delete_next_char)
+    api.nvim_set_current_win(iw)
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "hello 世界 tail" })
+    api.nvim_win_set_cursor(iw, { 1, #"hello 世界 " })
+    local cu_i = api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-u>", "i", false, true) end)
+    local cy_i = api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-y>", "i", false, true) end)
+    local cd_i = api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-d>", "i", false, true) end)
+    local ck_i = api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-k>", "i", false, true) end)
+    cu_i.callback()
+    local after_cu = api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    cy_i.callback()
+    local after_cy = api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    api.nvim_win_set_cursor(iw, { 1, 0 })
+    cd_i.callback()
+    local after_cd = api.nvim_buf_get_lines(ib, 0, 1, false)[1]
+    check(after_cu == "tail" and after_cy == "hello 世界 tail" and after_cd == "ello 世界 tail",
+      string.format("Insert <C-u>/<C-y>/<C-d> work on mixed ASCII+CJK (cu=%q cy=%q cd=%q) (#168)",
+        after_cu, after_cy, after_cd))
+
+    -- #168: <C-k> at EOL joining lines followed by <C-y> does NOT crash with newline error
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "", "row2" })
+    api.nvim_win_set_cursor(iw, { 1, 0 })
+    ck_i.callback()
+    local ok_ym, ym_err = pcall(cy_i.callback)
+    local ym_lines = api.nvim_buf_get_lines(ib, 0, -1, false)
+    check(ok_ym and #ym_lines == 2 and ym_lines[1] == "" and ym_lines[2] == "row2",
+      string.format("Insert <C-y> safely yanks newline kill ring (ok=%s err=%s lines=%d got=%s) (#168)",
+        tostring(ok_ym), tostring(ym_err), #ym_lines, vim.inspect(ym_lines)))
+
+    -- #168 #F2: Insert <C-u> on an empty line in multiline input deletes the empty line
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "line1", "", "line3" })
+    api.nvim_win_set_cursor(iw, { 2, 0 })
+    cu_i.callback()
+    local mid_lines = api.nvim_buf_get_lines(ib, 0, -1, false)
+    local mid_cur = api.nvim_win_get_cursor(iw)
+    check(#mid_lines == 2 and mid_lines[1] == "line1" and mid_lines[2] == "line3"
+      and mid_cur[1] == 1 and mid_cur[2] >= 4,
+      string.format("Insert <C-u> deletes empty middle line (lines=%s cur=%s) (#168 #F2)",
+        vim.inspect(mid_lines), vim.inspect(mid_cur)))
+
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "line1", "" })
+    api.nvim_win_set_cursor(iw, { 2, 0 })
+    cu_i.callback()
+    local last_lines = api.nvim_buf_get_lines(ib, 0, -1, false)
+    local last_cur = api.nvim_win_get_cursor(iw)
+    check(#last_lines == 1 and last_lines[1] == "line1"
+      and last_cur[1] == 1 and last_cur[2] >= 4 and api.nvim_win_get_height(iw) == 1,
+      string.format("Insert <C-u> deletes empty last line & shrinks height (lines=%s cur=%s h=%d) (#168 #F2)",
+        vim.inspect(last_lines), vim.inspect(last_cur), api.nvim_win_get_height(iw)))
+
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "", "line2" })
+    api.nvim_win_set_cursor(iw, { 1, 0 })
+    cu_i.callback()
+    local first_lines = api.nvim_buf_get_lines(ib, 0, -1, false)
+    local first_cur = api.nvim_win_get_cursor(iw)
+    check(#first_lines == 1 and first_lines[1] == "line2"
+      and first_cur[1] == 1 and first_cur[2] == 0 and api.nvim_win_get_height(iw) == 1,
+      string.format("Insert <C-u> deletes empty first line & shrinks height (lines=%s cur=%s h=%d) (#168 #F2)",
+        vim.inspect(first_lines), vim.inspect(first_cur), api.nvim_win_get_height(iw)))
+
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "keep", "line2" })
+    api.nvim_win_set_cursor(iw, { 2, 0 })
+    cu_i.callback()
+    local noop_lines = api.nvim_buf_get_lines(ib, 0, -1, false)
+    check(#noop_lines == 2 and noop_lines[1] == "keep" and noop_lines[2] == "line2",
+      "Insert <C-u> at col 0 of non-empty line is a no-op (#168 #F2)")
+
+    -- #168: Normal-mode editing unlocked while <Space> and : stay blocked; multiline k stays inside input_buf
+    local sp_n = api.nvim_buf_call(ib, function() return vim.fn.maparg("<Space>", "n", false, true) end)
+    local co_n = api.nvim_buf_call(ib, function() return vim.fn.maparg(":", "n", false, true) end)
+    local d_n = api.nvim_buf_call(ib, function() return vim.fn.maparg("d", "n", false, true) end)
+    check(sp_n.rhs == "<Nop>" and co_n.rhs == "<Nop>" and (not d_n or d_n.rhs ~= "<Nop>"),
+      "input_buf unlocks Normal edit keys while keeping <Space> and : locked (#168)")
+    local k_n = api.nvim_buf_call(ib, function() return vim.fn.maparg("k", "n", false, true) end)
+    api.nvim_buf_set_lines(ib, 0, -1, false, { "first", "second" })
+    api.nvim_win_set_cursor(iw, { 2, 2 })
+    k_n.callback()
+    local stayed_in_input = api.nvim_get_current_win() == iw and api.nvim_win_get_cursor(iw)[1] == 1
+    k_n.callback()
+    local jumped_to_tr = api.nvim_get_current_win() == tw
+    check(stayed_in_input and jumped_to_tr,
+      string.format("multiline Normal k moves row2->row1 before jumping to transcript (stay=%s jump=%s) (#168)",
+        tostring(stayed_in_input), tostring(jumped_to_tr)))
+    chat.hide()
+
+    -- #167: recalling a turn prunes orphaned injected_files; F viewer supports d to remove
+    local raw_cs = _G._inkstone_ai_chat_state
+    local cur_cs = raw_cs and raw_cs.sessions and raw_cs.sessions[raw_cs.active_idx]
+    local saved_h = vim.deepcopy(cur_cs.history)
+    local saved_f = vim.deepcopy(cur_cs.injected_files)
+    local saved_fm = vim.deepcopy(cur_cs.injected_files_map)
+    cur_cs.history = {
+      { role = "user", text = "@orphan.odin explain" },
+      { role = "assistant", text = "" },
+    }
+    cur_cs.injected_files = {
+      { path = "/tmp/orphan.odin", rel = "orphan.odin", range = "full", start_line = 1, source = "@file", chars = 100, turns = { 1 }, turns_set = { [1] = true } },
+    }
+    cur_cs.injected_files_map = { ["/tmp/orphan.odin"] = cur_cs.injected_files[1] }
+    chat.recall_last_message()
+    check(#cur_cs.injected_files == 0 and next(cur_cs.injected_files_map) == nil,
+      "recalling unreplied turn prunes its injected_files entry (#167)")
+
+    -- Manual removal via d inside F viewer
+    cur_cs.history = { { role = "user", text = "hi" }, { role = "assistant", text = "ok" } }
+    cur_cs.injected_files = {
+      { path = "/tmp/keep_a.odin", rel = "keep_a.odin", range = "full", start_line = 1, source = "@file", chars = 50, turns = { 1 }, turns_set = { [1] = true } },
+      { path = "/tmp/keep_b.odin", rel = "keep_b.odin", range = "full", start_line = 1, source = "@file", chars = 50, turns = { 1 }, turns_set = { [1] = true } },
+    }
+    cur_cs.injected_files_map = {
+      ["/tmp/keep_a.odin"] = cur_cs.injected_files[1],
+      ["/tmp/keep_b.odin"] = cur_cs.injected_files[2],
+    }
+    local f_ui = chat.open_files_viewer({ reopen_chat = false })
+    local fd_map = api.nvim_buf_call(f_ui.buf, function() return vim.fn.maparg("d", "n", false, true) end)
+    if type(fd_map.callback) == "function" then fd_map.callback() end
+    check(#cur_cs.injected_files == 1 and cur_cs.injected_files[1].rel == "keep_b.odin",
+      "pressing d in F viewer removes selected injected file (#167)")
+    if f_ui.win and api.nvim_win_is_valid(f_ui.win) then pcall(api.nvim_win_close, f_ui.win, true) end
+    cur_cs.history = saved_h
+    cur_cs.injected_files = saved_f
+    cur_cs.injected_files_map = saved_fm
+  end
+
+  -- #169: CJK-safe prose wrapping (no premature wrapping from linebreak=true or space pullback)
+  do
+    local ai_mod = require("inkstone.plugins.ai")
+    local chat_mod = require("inkstone.plugins.ai_chat")
+    local lsp_mod = require("inkstone.plugins.lsp")
+    local ui_mod = require("inkstone.plugins.ui")
+
+    -- 1) <leader>al detail_win disables linebreak & wraps mixed CJK+code densely
+    local sbuf = api.nvim_create_buf(false, true)
+    api.nvim_set_current_buf(sbuf)
+    api.nvim_buf_set_lines(sbuf, 0, -1, false, { "x := 1", "y := 2" })
+    local sample_msg = "建议检查 `build_bsp_node` 之后如果指针为空直接返回错误，避免在递归构建阶段解引用空指针导致运行时崩溃并影响渲染管线。"
+    local bst = ai_mod._get_buf_state(sbuf)
+    bst.suggestions = {
+      { line = 1, end_line = 1, severity = "warn", category = "bug", title = "空指针检查", message = sample_msg },
+    }
+    ai_mod.list_suggestions({ bufnr = sbuf })
+    local pop = ai_mod._suggestions_popup()
+    local dw = pop and pop.detail_win
+    local dw_valid = dw and api.nvim_win_is_valid(dw)
+    local dw_w = dw_valid and api.nvim_win_get_width(dw) or 60
+    local dw_th = dw_valid and api.nvim_win_text_height(dw, { start_row = 0, end_row = 0 }).all or 99
+    local expected_lines = math.ceil(vim.fn.strdisplaywidth(sample_msg) / math.max(1, dw_w))
+    check(dw_valid and vim.wo[dw].wrap == true and vim.wo[dw].linebreak == false and dw_th <= expected_lines,
+      string.format("<leader>al detail_win disables linebreak & avoids premature CJK wrap (lb=%s th=%d exp<=%d w=%d) (#169)",
+        tostring(dw_valid and vim.wo[dw].linebreak), dw_th, expected_lines, dw_w))
+    if ai_mod._close_suggestions_popup then ai_mod._close_suggestions_popup() end
+    pcall(api.nvim_buf_delete, sbuf, { force = true })
+
+    -- 2) ai_chat transcript_win disables linebreak & wrap_display_line keeps mixed CJK lines dense
+    chat_mod.open({ force = true, focus = "input", start_insert = false })
+    local ctw = chat_mod.get_transcript_win()
+    check(ctw ~= nil and api.nvim_win_is_valid(ctw) and vim.wo[ctw].linebreak == false,
+      "ai_chat transcript_win disables linebreak for CJK prose (#169)")
+    chat_mod.hide()
+    local wrapped = chat_mod._wrap_display_line(sample_msg, 60)
+    local w0 = wrapped[1] and vim.fn.strdisplaywidth(wrapped[1]) or 0
+    check(#wrapped == 2 and w0 >= 56,
+      string.format("wrap_display_line wraps mixed CJK+code densely without premature space break (n=%d first_w=%d) (#169)",
+        #wrapped, w0))
+
+    -- 3) <leader>d diagnostic float disables linebreak for CJK and keeps it for pure English
+    local dbuf = api.nvim_create_buf(false, true)
+    api.nvim_set_current_buf(dbuf)
+    api.nvim_buf_set_lines(dbuf, 0, -1, false, { "x := 1" })
+    local dns = vim.api.nvim_create_namespace("TestDiag169")
+    vim.diagnostic.set(dns, dbuf, {
+      { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, source = "ols", message = sample_msg },
+    })
+    local _, cjk_win = lsp_mod.open_diagnostic_float({ scope = "line", focus = false })
+    check(cjk_win and api.nvim_win_is_valid(cjk_win) and vim.wo[cjk_win].linebreak == false,
+      "diagnostic float disables linebreak for CJK message (#169)")
+    if cjk_win and api.nvim_win_is_valid(cjk_win) then pcall(api.nvim_win_close, cjk_win, true) end
+    vim.diagnostic.reset(dns, dbuf)
+    vim.diagnostic.set(dns, dbuf, {
+      { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, source = "ols",
+        message = "Cannot assign value of type `^bsp.Node` to `bsp.Node` because dereference is required." },
+    })
+    local _, eng_win = lsp_mod.open_diagnostic_float({ scope = "line", focus = false })
+    check(eng_win and api.nvim_win_is_valid(eng_win) and vim.wo[eng_win].linebreak == true,
+      "diagnostic float preserves linebreak for pure ASCII English message (#169)")
+    if eng_win and api.nvim_win_is_valid(eng_win) then pcall(api.nvim_win_close, eng_win, true) end
+    vim.diagnostic.reset(dns, dbuf)
+    pcall(api.nvim_buf_delete, dbuf, { force = true })
+
+    -- 4) Systemic guard: zero hardcoded `.linebreak = true` in Inkstone plugins
+    local plugin_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":h:h") .. "/lua/inkstone/plugins"
+    local offenders = {}
+    for _, fname in ipairs(vim.fn.readdir(plugin_dir)) do
+      if fname:match("%.lua$") then
+        local fpath = plugin_dir .. "/" .. fname
+        for lnum, line in ipairs(vim.fn.readfile(fpath)) do
+          if line:match("%.linebreak%s*=%s*true") then
+            offenders[#offenders + 1] = fname .. ":" .. tostring(lnum)
+          end
+        end
+      end
+    end
+    check(#offenders == 0 and type(ui_mod.apply_prose_wrap) == "function",
+      string.format("no hardcoded .linebreak = true in inkstone plugins (offenders=%s) (#169)",
+        table.concat(offenders, ", ")))
+  end
 end
 local ok, err = xpcall(verify, debug.traceback)
 if not ok then io.stderr:write(err .. "\n"); vim.cmd("cquit 1") end
