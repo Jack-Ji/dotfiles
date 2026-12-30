@@ -177,6 +177,7 @@ vim.g.inkstone_ai_debounce_ms = 3000                 -- 自动分析基础等待
 -- vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon" -- 默认模型（Orchestrator），设为 "" 跟随后端，可用 <leader>am 切换
 vim.g.inkstone_ai_context_budget = 200000            -- AI 上下文预算（字符数）
 -- vim.g.inkstone_ai_session_token_limit = 200000    -- Chat 会话 token 警戒上限（未设时跟随 ACP 上报窗口）
+-- vim.g.inkstone_ai_auto_compact_pct = 90           -- Chat 达上下文占比阈值时自动压缩（0/false 关闭）
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_ai_org_context = true                 -- 自动注入工程 Org 与 :INKSTONE-AI: 偏好
 vim.g.inkstone_ai_org_max_chars = 3000               -- Org 上下文上限（字符数）

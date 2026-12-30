@@ -805,6 +805,83 @@ for line in sys.stdin:
   vim.fn.delete(dir, "rf")
 end
 
+-- #152: stale large anchor_offset, shrinking output, and WinResized keep input bar anchored at bottom.
+do
+  local old_cmd = vim.g.inkstone_dev_cmd
+  vim.g.inkstone_dev_cmd = { "sh", "-c", "cat" }
+  agent_term_after.stop({ force = true })
+  local b, w = agent_term_after.open({ enter = false })
+  local lines = {}
+  for i = 1, 60 do lines[i] = "LINE_" .. i end
+  vim.fn.chansend(agent_term_after._state().job_id, table.concat(lines, "\n") .. "\n")
+  vim.wait(1500, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("LINE_60", 1, true) ~= nil
+  end, 20)
+  -- Inject a huge stale anchor_offset and reopen via hide/open -> must clamp to max_top.
+  _G._inkstone_agent_term_state.anchor_offset = 500
+  agent_term_after.hide()
+  _, w = agent_term_after.open({ enter = false })
+  local tot = vim.api.nvim_buf_line_count(b)
+  local wh = vim.api.nvim_win_get_height(w)
+  local expected_top = math.max(1, tot - wh + 1)
+  local actual_top = vim.fn.line("w0", w)
+  check(actual_top == expected_top and _G._inkstone_agent_term_state.follow == true,
+    string.format("stale anchor_offset clamped to max_top on reopen (top=%d want=%d) (#152)", actual_top, expected_top))
+
+  -- Simulate WinResized while following -> re-anchors topline to max_top without blank tail.
+  vim.api.nvim_win_call(w, function()
+    vim.fn.winrestview({ topline = math.max(1, expected_top - 5) })
+  end)
+  vim.api.nvim_exec_autocmds("WinResized", {})
+  vim.wait(120, function() return vim.fn.line("w0", w) == expected_top end, 15)
+  check(vim.fn.line("w0", w) == expected_top,
+    string.format("WinResized re-anchors Dev viewport to bottom (top=%d want=%d) (#152)", vim.fn.line("w0", w), expected_top))
+
+  -- Simulate /btw dismissal leaving 15 blank trailing rows below the prompt line (#152 #F1).
+  local btw_cmd = "for i in $(seq 1 40); do echo BTW_$i; done; printf 'INPUT_BAR> '; printf '\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\033[15A'; sleep 5"
+  vim.g.inkstone_dev_cmd = { "sh", "-c", btw_cmd }
+  agent_term_after.stop({ force = true })
+  local b_btw, w_btw = agent_term_after.open({ enter = false })
+  vim.wait(1500, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b_btw, 0, -1, false), "\n"):find("INPUT_BAR>", 1, true) ~= nil
+  end, 20)
+  vim.wait(150, function() return false end)
+  local btw_lines = vim.api.nvim_buf_get_lines(b_btw, 0, -1, false)
+  local btw_last_ne = 1
+  for i = #btw_lines, 1, -1 do
+    if vim.trim(btw_lines[i]) ~= "" then btw_last_ne = i; break end
+  end
+  local btw_bot = vim.fn.line("w$", w_btw)
+  check(btw_bot == btw_last_ne,
+    string.format("/btw trailing blank rows trimmed from Dev viewport bottom (bot=%d last_ne=%d total=%d) (#152 #F1)",
+      btw_bot, btw_last_ne, #btw_lines))
+
+  -- #152 #F2: After /btw dismissal, Normal-mode gg -> G must snap back to btw_last_ne without blank tail.
+  vim.api.nvim_set_current_win(w_btw)
+  vim.api.nvim_feedkeys("gg", "mx", false)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b_btw })
+  check(agent_term_after._state().follow == false, "gg in Dev pauses follow (#152 #F2)")
+  vim.api.nvim_feedkeys("G", "mx", false)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b_btw })
+  local bot_after_G = vim.fn.line("w$", w_btw)
+  local cur_after_G = vim.api.nvim_win_get_cursor(w_btw)[1]
+  check(agent_term_after._state().follow == true and bot_after_G == btw_last_ne and cur_after_G == btw_last_ne,
+    string.format("gg -> G after /btw snaps to last_ne with zero blank tail (follow=%s bot=%d cur=%d want=%d) (#152 #F2)",
+      tostring(agent_term_after._state().follow), bot_after_G, cur_after_G, btw_last_ne))
+
+  -- #152 #F3: Entering Terminal mode after gg -> G compacts trailing blank rows via height bounce.
+  vim.api.nvim_exec_autocmds("TermEnter", { buffer = b_btw })
+  vim.wait(100, function() return false end)
+  local btw_after_t = vim.api.nvim_buf_get_lines(b_btw, 0, -1, false)
+  local btw_bot_t = vim.fn.line("w$", w_btw)
+  check(btw_bot_t <= btw_last_ne + 1,
+    string.format("TermEnter after gg -> G keeps input bar anchored without blank tail (bot=%d ne=%d tot=%d) (#152 #F3)",
+      btw_bot_t, btw_last_ne, #btw_after_t))
+
+  agent_term_after.stop({ force = true })
+  vim.g.inkstone_dev_cmd = old_cmd
+end
+
 -- Clean shutdown so no child process holds stdio open; force stop must return quickly (#51)
 local t_stop0 = vim.uv.hrtime()
 agent_term_after.stop({ force = true })

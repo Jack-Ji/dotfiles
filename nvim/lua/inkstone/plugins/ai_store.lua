@@ -339,6 +339,21 @@ function M.save_workspace(root)
   return ok
 end
 
+function M.get_all_file_records(root)
+  local ws = M.load_workspace(root)
+  local out = {}
+  for _, rec in pairs(ws.files or {}) do
+    if type(rec) == "table" and type(rec.path) == "string" and rec.path ~= ""
+      and type(rec.suggestions) == "table" and #rec.suggestions > 0 then
+      out[#out + 1] = rec
+    end
+  end
+  table.sort(out, function(a, b)
+    return (tonumber(a.updated_at) or 0) > (tonumber(b.updated_at) or 0)
+  end)
+  return out
+end
+
 function M.get_file_record(root, abs_path)
   if not abs_path or abs_path == "" then
     return nil

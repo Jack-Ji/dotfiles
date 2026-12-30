@@ -528,6 +528,264 @@ local function verify()
     _G._inkstone_telemetry_orig_notify = orig_notify
     lsp._reset_inlay_hint_throttle()
   end
+
+  -- #151 #F1: unfocused float title defaults to <M-h/j/k/l> (including wide wrap=false overflow),
+  -- while focused float defaults to <C-f>/<C-b>.
+  do
+    local ui_mod = require("inkstone.plugins.ui")
+    local function flat_title(w)
+      local t = api.nvim_win_get_config(w).title
+      if type(t) == "string" then return t end
+      if type(t) == "table" then
+        local out = {}
+        for _, ch in ipairs(t) do out[#out + 1] = tostring(ch[1] or "") end
+        return table.concat(out, "")
+      end
+      return ""
+    end
+    local b_wide = api.nvim_create_buf(false, true)
+    api.nvim_buf_set_lines(b_wide, 0, -1, false, { string.rep("x", 90) })
+    local w_wide = api.nvim_open_win(b_wide, false, {
+      relative = "editor", row = 2, col = 2, width = 30, height = 3,
+      style = "minimal", border = "rounded", title = " Hover ",
+    })
+    vim.wo[w_wide].wrap = false
+    ui_mod.update_scrollbar(w_wide)
+    check(flat_title(w_wide):find("<M-h/j/k/l>", 1, true) ~= nil,
+      "unfocused wide wrap=false float shows <M-h/j/k/l> in title (#151 #F1, got=" .. flat_title(w_wide) .. ")")
+    pcall(api.nvim_win_close, w_wide, true)
+    pcall(api.nvim_buf_delete, b_wide, { force = true })
+
+    local b_tall = api.nvim_create_buf(false, true)
+    local tall_lines = {}
+    for i = 1, 20 do tall_lines[i] = "line " .. i end
+    api.nvim_buf_set_lines(b_tall, 0, -1, false, tall_lines)
+    local w_tall = api.nvim_open_win(b_tall, false, {
+      relative = "editor", row = 2, col = 2, width = 30, height = 5,
+      style = "minimal", border = "rounded", title = " Hover ",
+    })
+    ui_mod.update_scrollbar(w_tall)
+    check(flat_title(w_tall):find("<M-h/j/k/l>", 1, true) ~= nil,
+      "unfocused tall float defaults to <M-h/j/k/l> in title (#151 #F1, got=" .. flat_title(w_tall) .. ")")
+    api.nvim_set_current_win(w_tall)
+    ui_mod.update_scrollbar(w_tall)
+    check(flat_title(w_tall):find("<C-f>/<C-b>", 1, true) ~= nil,
+      "focused tall float defaults to <C-f>/<C-b> in title (#151 #F1, got=" .. flat_title(w_tall) .. ")")
+    pcall(api.nvim_win_close, w_tall, true)
+    pcall(api.nvim_buf_delete, b_tall, { force = true })
+  end
+
+  -- #149: statusline shortcut hints omit trivial standard Vim motions (j/k, gg/G, h/j/k/l)
+  do
+    local stl = require("inkstone.plugins.statusline")
+    local tel = require("inkstone.plugins.telemetry")
+    tel.open_panel()
+    local fb_win = api.nvim_get_current_win()
+    local fb_buf = api.nvim_get_current_buf()
+    assert(vim.bo[fb_buf].filetype == "inkstone_help" and vim.api.nvim_win_is_valid(fb_win))
+    local fb_hints = vim.b[fb_buf].inkstone_status_hints
+    local fb_str = vim.inspect(fb_hints and fb_hints.hints or {})
+    check(fb_str:find("<C-d>", 1, true) ~= nil and fb_str:find("后台解决", 1, true) ~= nil,
+      "Feedback panel statusline advertises <C-d> background Dev shortcut (#148)")
+    check(not fb_str:find('"j/k"', 1, true) and not fb_str:find('"gg/G"', 1, true),
+      "Feedback panel statusline omits trivial j/k and gg/G hints (#149)")
+
+    -- #148: <C-d> in Feedback panel prompts secondary confirmation before launching background Dev
+    local orig_fb_path = vim.g.inkstone_feedback_path
+    local tmp_fb = vim.fn.tempname() .. "_FEEDBACK.md"
+    vim.g.inkstone_feedback_path = tmp_fb
+    tel.add_note("test background dev fix note")
+    local ui_mod = require("inkstone.plugins.ui")
+    local agent_term = require("inkstone.plugins.agent_term")
+    local orig_confirm = ui_mod.confirm
+    local orig_send_all = agent_term.send_feedback_all
+    local confirm_seen = nil
+    local sent_items = nil
+    agent_term.send_feedback_all = function(items)
+      sent_items = items
+      return true
+    end
+    -- First cancel via confirmation callback
+    ui_mod.confirm = function(title, opts, cb)
+      confirm_seen = { title = title, opts = opts }
+      cb(false)
+    end
+    api.nvim_set_current_win(fb_win)
+    api.nvim_feedkeys(vim.keycode("<C-d>"), "mx", false)
+    check(confirm_seen ~= nil and confirm_seen.title:find("InkstoneDev", 1, true) ~= nil and sent_items == nil,
+      "Feedback <C-d> asks confirmation and respects cancel (#148)")
+    -- Then confirm
+    ui_mod.confirm = function(_, _, cb) cb(true) end
+    api.nvim_feedkeys(vim.keycode("<C-d>"), "mx", false)
+    check(type(sent_items) == "table" and #sent_items >= 1,
+      "Feedback <C-d> calls agent_term.send_feedback_all when confirmed (#148)")
+    ui_mod.confirm = orig_confirm
+    agent_term.send_feedback_all = orig_send_all
+    pcall(api.nvim_win_close, fb_win, true)
+    vim.g.inkstone_feedback_path = orig_fb_path
+    pcall(vim.fn.delete, tmp_fb)
+
+    -- Check common context_providers omit j/k and gg/G
+    local orig_cols = vim.o.columns
+    vim.o.columns = 200
+    for _, ft in ipairs({ "inkstone_blame", "inkstone_ai_context", "inkstone_help", "qf" }) do
+      local tmpb = api.nvim_create_buf(false, true)
+      vim.bo[tmpb].filetype = ft
+      local old_b = api.nvim_get_current_buf()
+      api.nvim_set_current_buf(tmpb)
+      local rendered = stl.render()
+      api.nvim_set_current_buf(old_b)
+      pcall(api.nvim_buf_delete, tmpb, { force = true })
+      check(not rendered:find("j/k", 1, true) and not rendered:find("gg/G", 1, true),
+        ft .. " statusline omits trivial j/k and gg/G hints (#149)")
+    end
+    vim.o.columns = orig_cols
+
+    -- #148: agent_term.send_feedback_all runs in background without opening a split window
+    local old_dev_cmd = vim.g.inkstone_dev_cmd
+    local old_dev_cwd = vim.g.inkstone_dev_cwd
+    vim.g.inkstone_dev_cmd = { "sh", "-c", "sleep 5" }
+    vim.g.inkstone_dev_cwd = vim.fn.getcwd()
+    agent_term.stop({ force = true })
+    local wins_before = #api.nvim_list_wins()
+    local ok_bg = agent_term.send_feedback_all({
+      { kind = "note", item = { id = 999, text = "bg check" } },
+    })
+    check(ok_bg == true and #api.nvim_list_wins() == wins_before and agent_term.is_busy() == true,
+      "agent_term.send_feedback_all launches in background without opening split (#148)")
+    agent_term.stop({ force = true })
+    vim.g.inkstone_dev_cmd = old_dev_cmd
+    vim.g.inkstone_dev_cwd = old_dev_cwd
+
+    -- #151/#160: wrapped prose float keeps wrap=true on <M-l>, shows <M-j>/<M-k>, and never duplicates title hints.
+    local hbuf = api.nvim_create_buf(false, true)
+    vim.bo[hbuf].buftype = "nofile"
+    vim.bo[hbuf].filetype = "markdown"
+    local hlines = {}
+    for i = 1, 20 do hlines[i] = string.format("line %02d %s", i, string.rep("abcdefgh ", 10)) end
+    api.nvim_buf_set_lines(hbuf, 0, -1, false, hlines)
+    local hwin = api.nvim_open_win(hbuf, false, {
+      relative = "editor", row = 2, col = 2, width = 30, height = 6, style = "minimal", border = "rounded",
+      title = " Detail ",
+    })
+    vim.wo[hwin].wrap = true
+    local ui_mod = require("inkstone.plugins.ui")
+    ui_mod.update_scrollbar(hwin)
+    local main_win = api.nvim_get_current_win()
+    local main_cur = api.nvim_win_get_cursor(main_win)
+    api.nvim_feedkeys(vim.keycode("<M-l>"), "mx", false)
+    local left_prose = api.nvim_win_call(hwin, function() return vim.fn.winsaveview().leftcol end)
+    local wrap_prose = vim.wo[hwin].wrap
+    api.nvim_feedkeys(vim.keycode("<M-j>"), "mx", false)
+    local top_after = api.nvim_win_call(hwin, function() return vim.fn.winsaveview().topline end)
+    ui_mod.update_scrollbar(hwin)
+    local ht = api.nvim_win_get_config(hwin).title
+    local ht_str = type(ht) == "string" and ht or ""
+    if type(ht) == "table" then
+      local p = {}
+      for _, ch in ipairs(ht) do p[#p + 1] = tostring(ch[1] or "") end
+      ht_str = table.concat(p, "")
+    end
+    local _, hint_cnt = ht_str:gsub("<M%-j>/<M%-k>", "")
+    check(wrap_prose == true and left_prose == 0 and top_after > 1 and hint_cnt == 1
+      and vim.deep_equal(api.nvim_win_get_cursor(main_win), main_cur),
+      string.format("wrapped prose float preserves wrap, scrolls vertically, and avoids duplicate hints (wrap=%s left=%d top=%d title=%q) (#160)",
+        tostring(wrap_prose), left_prose, top_after, ht_str))
+    pcall(api.nvim_win_close, hwin, true)
+    pcall(api.nvim_buf_delete, hbuf, { force = true })
+
+    -- #160: wrapped markdown float with fenced code block DOES auto-unwrap on <M-l>,
+    -- and restores wrap=true when panning back to leftcol=0 with <M-h>.
+    local cbuf = api.nvim_create_buf(false, true)
+    vim.bo[cbuf].buftype = "nofile"
+    vim.bo[cbuf].filetype = "markdown"
+    api.nvim_buf_set_lines(cbuf, 0, -1, false, { "```lua", "local x = '" .. string.rep("abcdefgh", 12) .. "'", "```" })
+    local cwin = api.nvim_open_win(cbuf, false, {
+      relative = "editor", row = 2, col = 2, width = 30, height = 5, style = "minimal", border = "rounded",
+      title = " Code ",
+    })
+    vim.wo[cwin].wrap = true
+    ui_mod.update_scrollbar(cwin)
+    api.nvim_feedkeys(vim.keycode("<M-l>"), "mx", false)
+    local c_left = api.nvim_win_call(cwin, function() return vim.fn.winsaveview().leftcol end)
+    local c_unwrapped = vim.wo[cwin].wrap == false
+    ui_mod.update_scrollbar(cwin)
+    local ct = api.nvim_win_get_config(cwin).title
+    local ct_str = type(ct) == "string" and ct or ""
+    if type(ct) == "table" then
+      local p = {}
+      for _, ch in ipairs(ct) do p[#p + 1] = tostring(ch[1] or "") end
+      ct_str = table.concat(p, "")
+    end
+    local _, c_hint_cnt = ct_str:gsub("<M%-h/j/k/l>", "")
+    api.nvim_feedkeys(vim.keycode("<M-h>"), "mx", false)
+    local c_back = api.nvim_win_call(cwin, function() return vim.fn.winsaveview().leftcol end)
+    check(c_unwrapped and c_left == 8 and c_back == 0 and vim.wo[cwin].wrap == true and c_hint_cnt == 1,
+      string.format("markdown fenced code unwraps on <M-l>, re-wraps on <M-h>, single hint (unw=%s left=%d back=%d wrap=%s hints=%d title=%q) (#160)",
+        tostring(c_unwrapped), c_left, c_back, tostring(vim.wo[cwin].wrap), c_hint_cnt, ct_str))
+    pcall(api.nvim_win_close, cwin, true)
+    pcall(api.nvim_buf_delete, cbuf, { force = true })
+
+    -- #151 #F2: pan_float works when cursor is on a short line (virtualedit="all")
+    -- and counts inline virt_text gutter width.
+    local pbuf = api.nvim_create_buf(false, true)
+    api.nvim_buf_set_lines(pbuf, 0, -1, false, { "", string.rep("w", 120) })
+    local pns = api.nvim_create_namespace("TestPanInlineGutter")
+    api.nvim_buf_set_extmark(pbuf, pns, 1, 0, {
+      virt_text = { { "  123 | ", "LineNr" } },
+      virt_text_pos = "inline",
+    })
+    local pwin = api.nvim_open_win(pbuf, false, {
+      relative = "editor", row = 3, col = 3, width = 30, height = 4, style = "minimal", border = "rounded",
+    })
+    vim.wo[pwin].wrap = false
+    local left_short = ui_mod.pan_float(pwin, 8)
+    local left_end = ui_mod.pan_float(pwin, 200)
+    local left_zero = ui_mod.pan_float(pwin, -300)
+    check(left_short == 8 and left_end >= 98 and left_zero == 0 and vim.wo[pwin].wrap == false,
+      string.format("pan_float pans on short cursor line with inline gutter (step=%d end=%d back=%d wrap=%s) (#151 #F2)",
+        left_short, left_end, left_zero, tostring(vim.wo[pwin].wrap)))
+    pcall(api.nvim_win_close, pwin, true)
+    pcall(api.nvim_buf_delete, pbuf, { force = true })
+    -- #151 #F2: ui.input supports on_pan_ref (<M-h>/<M-l>) for Follow-up pinned reference float.
+    local pan_calls = {}
+    vim.ui.input({
+      prompt = "PanRef: ",
+      on_pan_ref = function(d) pan_calls[#pan_calls + 1] = d end,
+    }, function() end)
+    local ibuf = api.nvim_get_current_buf()
+    local m_h = api.nvim_buf_call(ibuf, function() return vim.fn.maparg("<M-h>", "i", false, true) end)
+    local m_l = api.nvim_buf_call(ibuf, function() return vim.fn.maparg("<M-l>", "i", false, true) end)
+    if type(m_h.callback) == "function" then m_h.callback() end
+    if type(m_l.callback) == "function" then m_l.callback() end
+    check(#pan_calls == 2 and pan_calls[1] == -8 and pan_calls[2] == 8,
+      "ui.input on_pan_ref invokes horizontal pan callbacks (#151 #F2)")
+    pcall(vim.cmd, "stopinsert")
+    pcall(api.nvim_feedkeys, api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
+
+    -- #151 #F2: ai_chat transcript advertises <M-h/j/k/l> and pans horizontally from input_buf.
+    local chat = require("inkstone.plugins.ai_chat")
+    chat.open({ force = true })
+    local cst = chat.get_state()
+    if cst and cst.transcript_win and api.nvim_win_is_valid(cst.transcript_win) then
+      local tbuf = api.nvim_win_get_buf(cst.transcript_win)
+      vim.bo[tbuf].modifiable = true
+      api.nvim_buf_set_lines(tbuf, 0, -1, false, { "", string.rep("z", 160) })
+      vim.bo[tbuf].modifiable = false
+      local t_hint = vim.w[cst.transcript_win].inkstone_scroll_hint
+      local ib = api.nvim_win_get_buf(cst.input_win)
+      local cm_l = api.nvim_buf_call(ib, function() return vim.fn.maparg("<M-l>", "n", false, true) end)
+      local cm_h = api.nvim_buf_call(ib, function() return vim.fn.maparg("<M-h>", "n", false, true) end)
+      if type(cm_l.callback) == "function" then cm_l.callback() end
+      local c_left = api.nvim_win_call(cst.transcript_win, function() return vim.fn.winsaveview().leftcol end)
+      if type(cm_h.callback) == "function" then cm_h.callback() end
+      local c_back = api.nvim_win_call(cst.transcript_win, function() return vim.fn.winsaveview().leftcol end)
+      check(t_hint == "<M-h/j/k/l>" and c_left == 8 and c_back == 0,
+        string.format("ai_chat transcript advertises <M-h/j/k/l> and pans (hint=%s left=%d back=%d) (#151 #F2)",
+          tostring(t_hint), c_left, c_back))
+    end
+    chat.hide()
+  end
 end
 local ok, err = xpcall(verify, debug.traceback)
 if not ok then io.stderr:write(err .. "\n"); vim.cmd("cquit 1") end

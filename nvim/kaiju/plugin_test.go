@@ -220,6 +220,120 @@ return id`, &jid); err != nil {
 	})
 }
 
+func TestCmdlineEditingModeAllowsChineseInput(t *testing.T) {
+	exe, err := findNvim()
+	if err != nil {
+		if os.Getenv("KAIJU_NVIM") != "" {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
+	w := Workspace{cols: 80, rows: 25}
+	args := []string{"--embed", "--clean", "-i", "NONE", "-n"}
+	if err := w.attach(exe, t.TempDir(), os.Environ(), args); err != nil {
+		t.Fatal(err)
+	}
+	defer w.client.Close()
+	wait := func(desc string, f func() bool) {
+		t.Helper()
+		for range 300 {
+			if f() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for %s", desc)
+	}
+	if _, err := w.client.Input("/"); err != nil {
+		t.Fatal(err)
+	}
+	wait("cmdline editing mode", func() bool {
+		w.grid.Lock()
+		defer w.grid.Unlock()
+		return w.grid.editing
+	})
+	w.paste("中文")
+	wait("pasted Chinese text in cmdline", func() bool {
+		var cmd string
+		if err := w.client.ExecLua(`return vim.fn.getcmdline()`, &cmd); err != nil {
+			return false
+		}
+		return strings.Contains(cmd, "中文")
+	})
+	if _, err := w.client.Input("<Esc>"); err != nil {
+		t.Fatal(err)
+	}
+	wait("exit cmdline editing mode", func() bool {
+		w.grid.Lock()
+		defer w.grid.Unlock()
+		return !w.grid.editing
+	})
+}
+
+func TestUnsavedChangesIgnoresTerminalAndScratchBuffers(t *testing.T) {
+	exe, err := findNvim()
+	if err != nil {
+		if os.Getenv("KAIJU_NVIM") != "" {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(filePath, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := Workspace{cols: 80, rows: 25}
+	args := []string{"--embed", "--clean", "-i", "NONE", "-n"}
+	if err := w.attach(exe, dir, os.Environ(), args); err != nil {
+		t.Fatal(err)
+	}
+	defer w.client.Close()
+	wait := func(desc string, f func() bool) {
+		t.Helper()
+		for range 300 {
+			if f() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timeout waiting for %s", desc)
+	}
+	// Terminal buffer and modified nofile scratch buffer must NOT report unsaved changes.
+	if err := w.client.ExecLua(`
+		local sb = vim.api.nvim_create_buf(true, true)
+		vim.bo[sb].buftype = "nofile"
+		vim.api.nvim_buf_set_lines(sb, 0, -1, false, { "scratch" })
+		vim.bo[sb].modified = true
+		local tb = vim.api.nvim_create_buf(true, true)
+		vim.api.nvim_buf_call(tb, function()
+			vim.fn.jobstart({ "sh", "-c", "sleep 5" }, { term = true })
+		end)
+		vim.cmd("doautocmd OptionSet modified")
+	`, nil); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if items := w.UnsavedChanges(); len(items) != 0 {
+		t.Fatalf("expected no unsaved changes for scratch/terminal buffers, got %+v", items)
+	}
+	// Editing a real listed file reports its basename.
+	if err := w.client.ExecLua(`local p = ...; vim.cmd("edit " .. vim.fn.fnameescape(p)); vim.api.nvim_buf_set_lines(0, 0, 1, false, { "package main // dirty" })`, nil, filePath); err != nil {
+		t.Fatal(err)
+	}
+	wait("dirty real file reported", func() bool {
+		items := w.UnsavedChanges()
+		return len(items) == 1 && strings.Contains(items[0].Name, "main.go")
+	})
+	// Saving clears UnsavedChanges.
+	if err := w.client.Command("write"); err != nil {
+		t.Fatal(err)
+	}
+	wait("saved real file clears dirty state", func() bool {
+		return len(w.UnsavedChanges()) == 0
+	})
+}
+
 func TestShutdownFlushesAndExitsCleanly(t *testing.T) {
 	exe, err := findNvim()
 	if err != nil {

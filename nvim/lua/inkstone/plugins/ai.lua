@@ -67,6 +67,14 @@ local function stop_quota_job()
     pcall(job.kill, job, "sigkill")
   end
 end
+local function stop_quota_countdown_timer()
+  local t = _G._inkstone_ai_quota_cd_timer
+  _G._inkstone_ai_quota_cd_timer = nil
+  if t and not t:is_closing() then
+    pcall(function() t:stop(); t:close() end)
+  end
+end
+stop_quota_countdown_timer()
 stop_quota_job() -- Cancel the previous module's query on hot reload.
 local quota_cache = {
   state = "idle", -- idle | loading | ready | error
@@ -432,6 +440,61 @@ function M.active_quota_pct()
     return nil
   end
   return ai_quota.remaining_pct(quota_cache.groups, acp.models().current or preferred_model)
+end
+
+function M.active_quota_reset_at()
+  if quota_cache.state ~= "ready" or #quota_cache.groups == 0 then
+    return nil
+  end
+  local rem, reset_at = ai_quota.active_quota_info(quota_cache.groups, acp.models().current or preferred_model)
+  if rem == 0 then
+    return reset_at
+  end
+  return nil
+end
+
+local last_exhausted_refetch = 0
+local function sync_quota_countdown_timer()
+  if _G._inkstone_ai_gen ~= ai_module_gen then
+    stop_quota_countdown_timer()
+    return
+  end
+  local pct = M.active_quota_pct()
+  local reset_at = pct == 0 and M.active_quota_reset_at() or nil
+  if not reset_at or not config.auto or is_suspended or #vim.api.nvim_list_uis() == 0 then
+    stop_quota_countdown_timer()
+    return
+  end
+  local rem = reset_at - os.time()
+  local interval = (rem > 0 and rem <= 60) and 1000 or 30000
+  local t = _G._inkstone_ai_quota_cd_timer
+  if t and not t:is_closing() then
+    return
+  end
+  t = vim.uv.new_timer()
+  if not t then
+    return
+  end
+  _G._inkstone_ai_quota_cd_timer = t
+  t:start(interval, interval, vim.schedule_wrap(function()
+    if _G._inkstone_ai_gen ~= ai_module_gen then
+      stop_quota_countdown_timer()
+      return
+    end
+    local cur_pct = M.active_quota_pct()
+    local cur_ra = cur_pct == 0 and M.active_quota_reset_at() or nil
+    if not cur_ra then
+      stop_quota_countdown_timer()
+      refresh_statusline()
+      return
+    end
+    local now = os.time()
+    if now >= cur_ra and (now - last_exhausted_refetch) >= 30 and fetch_quota and quota_cache.state ~= "loading" then
+      last_exhausted_refetch = now
+      fetch_quota(true)
+    end
+    refresh_statusline()
+  end))
 end
 
 --- 5-tier green-to-red highlight group for remaining quota percentage.
@@ -1654,8 +1717,6 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
       label = "DIFF",
       hints = {
         { "<CR>/a", "应用" },
-        { "h/j/k/l", "移动" },
-        { "gg/G", "首/尾" },
         { "<C-d/u>", "翻页" },
         { "q/<Esc>", "关闭" },
       },
@@ -1940,12 +2001,11 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   local status_hints = {
     label = "REFACTOR",
     hints = {
-      { "j/k", "选块" },
       { "y/<CR>", "批准" },
       { "u", "回退" },
       { "A/U", "全应用/回退" },
       { "Up/Down", "滚思路" },
-      { "<M-j>/<M-k>", "滚Diff" },
+      { "<M-h/j/k/l>", "滚Diff" },
       { "q/<Esc>", "退出" },
     },
   }
@@ -1983,6 +2043,8 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   vim.wo[reason_win].wrap = true
   vim.wo[reason_win].linebreak = true
   vim.wo[reason_win].breakindent = true
+  vim.wo[reason_win].scrolloff = 0
+  vim.wo[reason_win].smoothscroll = true
   vim.w[reason_win].inkstone_scroll_hint = "Up/Down"
 
   local list_win = vim.api.nvim_open_win(list_buf, true, {
@@ -2011,14 +2073,14 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     border = "rounded",
     focusable = false,
     zindex = zbase,
-    title = " 代码 Diff 预览 ",
+    title = { { " Diff 预览 ", "FloatTitle" }, { "<M-h/j/k/l> ", "FloatFooter" } },
     title_pos = "left",
   })
   vim.wo[diff_win].winhighlight = whl
-  vim.wo[diff_win].wrap = true
+  vim.wo[diff_win].wrap = false
   vim.wo[diff_win].linebreak = false
   vim.wo[diff_win].breakindent = false
-  vim.w[diff_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+  vim.w[diff_win].inkstone_scroll_hint = false
 
   local modal_id = (type(ui.push_modal) == "function")
     and ui.push_modal({ wins = { list_win, reason_win, diff_win }, primary_win = list_win, restore_insert = false })
@@ -2305,15 +2367,31 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     end
 
     write_ro_buf(diff_buf, lines, hls)
-    local title_prefix = " 代码 Diff 预览 | "
+    local title_prefix = " Diff 预览 | "
+    local title_keys = "<M-h/j/k/l> "
     local title_suffix = string.format(":%d (#%d/%d) %s ", h.cur_start, cur_hunk, #hunks, badge)
-    local title_path = truncate_path_left(h_file, math.max(10, right_w - vim.fn.strdisplaywidth(title_prefix) - vim.fn.strdisplaywidth(title_suffix) - 2))
+    local avail_path = math.max(
+      10,
+      right_w
+        - vim.fn.strdisplaywidth(title_prefix)
+        - vim.fn.strdisplaywidth(title_suffix)
+        - vim.fn.strdisplaywidth(title_keys)
+        - 2
+    )
+    local title_path = truncate_path_left(h_file, avail_path)
     pcall(vim.api.nvim_win_set_config, diff_win, {
-      title = title_prefix .. title_path .. title_suffix,
+      title = {
+        { title_prefix .. title_path .. title_suffix, "FloatTitle" },
+        { title_keys, "FloatFooter" },
+      },
       title_pos = "left",
     })
     pcall(vim.api.nvim_win_set_cursor, diff_win, { 1, 0 })
+    pcall(vim.api.nvim_win_call, diff_win, function()
+      vim.fn.winrestview({ leftcol = 0 })
+    end)
     ui.update_scrollbar(diff_win)
+    ui.pan_float(diff_win, 0)
   end
 
   local function render(jump_to_cur)
@@ -2431,17 +2509,45 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   end
 
   local function scroll_win_lines(target_win, delta)
-    if not target_win or not vim.api.nvim_win_is_valid(target_win) then
+    if not target_win or not vim.api.nvim_win_is_valid(target_win) or not delta or delta == 0 then
       return
     end
     pcall(vim.api.nvim_win_call, target_win, function()
       local b = vim.api.nvim_win_get_buf(target_win)
-      local total = vim.api.nvim_buf_line_count(b)
-      local wh = vim.api.nvim_win_get_height(target_win)
-      local v = vim.fn.winsaveview()
-      local max_top = math.max(1, total - math.max(1, math.floor(wh / 2)) + 1)
-      local next_top = math.max(1, math.min(max_top, (v.topline or 1) + delta))
-      vim.fn.winrestview({ topline = next_top, lnum = next_top, col = 0 })
+      local total = math.max(1, vim.api.nvim_buf_line_count(b))
+      local wh = math.max(1, vim.api.nvim_win_get_height(target_win))
+      local winbar_h = (vim.wo[target_win].winbar or "") ~= "" and 1 or 0
+      local text_wh = math.max(1, wh - winbar_h)
+      if vim.wo[target_win].wrap and vim.wo[target_win].smoothscroll and vim.api.nvim_win_text_height then
+        local width = math.max(1, vim.api.nvim_win_get_width(target_win))
+        local ok_all, all_info = pcall(vim.api.nvim_win_text_height, target_win, {})
+        local total_vis = (ok_all and all_info and all_info.all) or total
+        local max_scrolled = math.max(0, total_vis - text_wh)
+        if delta > 0 then
+          local view = vim.fn.winsaveview()
+          local cur_top = view.topline or 1
+          local top_rows = 0
+          if cur_top > 1 then
+            local ok_t, t_info = pcall(vim.api.nvim_win_text_height, target_win, { start_row = 0, end_row = cur_top - 2 })
+            top_rows = (ok_t and t_info and t_info.all) or (cur_top - 1)
+          end
+          local skip_rows = math.ceil((view.skipcol or 0) / width)
+          local cur_scrolled = top_rows + skip_rows
+          local step = math.min(delta, math.max(0, max_scrolled - cur_scrolled))
+          if step > 0 then
+            local ce = vim.api.nvim_replace_termcodes("<C-e>", true, false, true)
+            vim.cmd("normal! " .. tostring(step) .. ce)
+          end
+        else
+          local cy = vim.api.nvim_replace_termcodes("<C-y>", true, false, true)
+          vim.cmd("normal! " .. tostring(math.abs(delta)) .. cy)
+        end
+      else
+        local v = vim.fn.winsaveview()
+        local max_top = math.max(1, total - math.max(1, math.floor(text_wh / 2)) + 1)
+        local next_top = math.max(1, math.min(max_top, (v.topline or 1) + delta))
+        vim.fn.winrestview({ topline = next_top, lnum = next_top, col = 0 })
+      end
     end)
     ui.update_scrollbar(target_win)
   end
@@ -2490,6 +2596,10 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   vim.keymap.set("n", "<A-j>", function() scroll_diff(1) end, o)
   vim.keymap.set("n", "<M-k>", function() scroll_diff(-1) end, o)
   vim.keymap.set("n", "<A-k>", function() scroll_diff(-1) end, o)
+  vim.keymap.set("n", "<M-h>", function() ui.pan_float(diff_win, -8) end, o)
+  vim.keymap.set("n", "<A-h>", function() ui.pan_float(diff_win, -8) end, o)
+  vim.keymap.set("n", "<M-l>", function() ui.pan_float(diff_win, 8) end, o)
+  vim.keymap.set("n", "<A-l>", function() ui.pan_float(diff_win, 8) end, o)
   vim.keymap.set("n", "q", confirm_exit, o)
   vim.keymap.set("n", "<Esc>", confirm_exit, o)
 
@@ -3372,12 +3482,38 @@ local function update_prompt_title(p)
   end
 end
 
+local function esc_winbar(s)
+  return tostring(s or ""):gsub("[\r\n\t]+", " "):gsub("%%", "%%%%")
+end
+
+local function truncate_display(s, max_w)
+  s = tostring(s or ""):gsub("[\r\n\t]+", " ")
+  if max_w <= 3 or vim.fn.strdisplaywidth(s) <= max_w then
+    return s
+  end
+  local target = max_w - 3
+  local chars = vim.fn.strchars(s)
+  local lo, hi = 0, chars
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if vim.fn.strdisplaywidth(vim.fn.strcharpart(s, 0, mid)) <= target then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return vim.fn.strcharpart(s, 0, lo) .. "..."
+end
+
 local function render_popup_detail(p, rec)
   if not p.detail_buf or not vim.api.nvim_buf_is_valid(p.detail_buf) then
     return
   end
   vim.api.nvim_buf_clear_namespace(p.detail_buf, popup_ns, 0, -1)
   if not rec then
+    if p.detail_win and vim.api.nvim_win_is_valid(p.detail_win) then
+      vim.wo[p.detail_win].winbar = ""
+    end
     vim.bo[p.detail_buf].modifiable = true
     vim.api.nvim_buf_set_lines(p.detail_buf, 0, -1, false, {
       #p.records == 0 and "  (all suggestions resolved)" or "  (no matching suggestion)",
@@ -3389,17 +3525,31 @@ local function render_popup_detail(p, rec)
 
   local f = rec.finding
   local sev_text, sev_hl = severity_label_upper(f.severity)
-  local range_text = f.line == f.end_line
-    and string.format("(L%d)", f.line)
-    or string.format("(L%d–L%d)", f.line, f.end_line)
+  local line_tag = f.line == f.end_line
+    and ("L" .. tostring(f.line))
+    or string.format("L%d-L%d", f.line, f.end_line)
+  local range_text = string.format("(%s)", line_tag)
+  local pane_w = p.left_w or 40
   if p.multi_file and rec.target and rec.target.rel_path then
-    range_text = string.format("(%s:%s)", rec.target.rel_path, f.line == f.end_line and ("L" .. f.line) or string.format("L%d–L%d", f.line, f.end_line))
+    local full_range = string.format("(%s:%s)", rec.target.rel_path, line_tag)
+    local max_rw = math.max(16, math.floor(pane_w * 0.45))
+    if vim.fn.strdisplaywidth(full_range) > max_rw then
+      range_text = "(" .. truncate_display(rec.target.rel_path, math.max(8, max_rw - #line_tag - 3)) .. ":" .. line_tag .. ")"
+    else
+      range_text = full_range
+    end
   end
-  local badge = string.format("[%s · %s]", sev_text, f.category)
-  local header = string.format("%s %s  %s", badge, f.title, range_text)
-  local sep = string.rep("─", math.max(10, p.left_w))
+  local badge = string.format("[%s | %s]", sev_text, f.category)
+  local title_avail = math.max(8, pane_w - vim.fn.strdisplaywidth(badge) - vim.fn.strdisplaywidth(range_text) - 3)
+  local title_shown = truncate_display(f.title, title_avail)
+  if p.detail_win and vim.api.nvim_win_is_valid(p.detail_win) then
+    vim.wo[p.detail_win].winbar = string.format(
+      "%%#%s#%s %%#Title#%s%%=%%#LineNr#%s%%*",
+      sev_hl, esc_winbar(badge), esc_winbar(title_shown), esc_winbar(range_text)
+    )
+  end
 
-  local lines = { header, sep }
+  local lines = {}
   local msg_text = f.message ~= "" and f.message or "(no detail message)"
   for _, ml in ipairs(vim.split(msg_text:gsub("\r\n", "\n"), "\n", { plain = true })) do
     lines[#lines + 1] = ml
@@ -3441,15 +3591,7 @@ local function render_popup_detail(p, rec)
   vim.api.nvim_buf_set_lines(p.detail_buf, 0, -1, false, lines)
   vim.bo[p.detail_buf].modifiable = false
 
-  local badge_end = #badge
-  local title_start = badge_end + 1
-  local title_end = title_start + #f.title
-  local range_start = #header - #range_text
   local ui_hl = require("inkstone.plugins.ui")
-  ui_hl.add_hl(p.detail_buf, popup_ns, sev_hl, 0, 0, badge_end)
-  ui_hl.add_hl(p.detail_buf, popup_ns, "Title", 0, title_start, title_end)
-  ui_hl.add_hl(p.detail_buf, popup_ns, "LineNr", 0, range_start, #header)
-  ui_hl.add_hl(p.detail_buf, popup_ns, "LineNr", 1, 0, -1)
   if status_row then
     ui_hl.add_hl(p.detail_buf, popup_ns, "InkstoneGitAdd", status_row, 0, -1)
   end
@@ -3459,7 +3601,9 @@ local function render_popup_detail(p, rec)
   ui_hl.add_hl(p.detail_buf, popup_ns, "FloatFooter", footer_row, 0, -1)
 
   if p.detail_win and vim.api.nvim_win_is_valid(p.detail_win) then
-    pcall(vim.api.nvim_win_set_cursor, p.detail_win, { 1, 0 })
+    pcall(vim.api.nvim_win_call, p.detail_win, function()
+      vim.fn.winrestview({ topline = 1, lnum = 1, col = 0, skipcol = 0 })
+    end)
     local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
     if ui_ok then
       ui.update_scrollbar(p.detail_win)
@@ -3477,7 +3621,10 @@ local function apply_popup_preview(p, rec)
     vim.bo[p.preview_buf].modifiable = true
     vim.api.nvim_buf_set_lines(p.preview_buf, 0, -1, false, { "" })
     vim.bo[p.preview_buf].modifiable = false
-    pcall(vim.api.nvim_win_set_config, p.preview_win, { title = " Code Preview ", title_pos = "center" })
+    pcall(vim.api.nvim_win_set_config, p.preview_win, {
+      title = { { " Code Preview ", "FloatTitle" }, { "<M-h/j/k/l> ", "FloatFooter" } },
+      title_pos = "center",
+    })
     return
   end
 
@@ -3509,15 +3656,27 @@ local function apply_popup_preview(p, rec)
     pcall(vim.api.nvim_buf_set_extmark, p.preview_buf, popup_ns, i - 1, 0, opts)
   end
 
-  pcall(vim.api.nvim_win_set_config, p.preview_win, { title = cache.title, title_pos = "center" })
+  local p_keys = "<M-h/j/k/l> "
+  local base_title = cache.title or " Code Preview "
+  local p_width = vim.api.nvim_win_get_width(p.preview_win)
+  local max_base = math.max(12, p_width - vim.fn.strdisplaywidth(p_keys) - 2)
+  if vim.fn.strdisplaywidth(base_title) > max_base then
+    base_title = truncate_path_left(base_title, max_base)
+  end
+  pcall(vim.api.nvim_win_set_config, p.preview_win, {
+    title = { { base_title, "FloatTitle" }, { p_keys, "FloatFooter" } },
+    title_pos = "center",
+  })
   local target_row = math.max(1, math.min(#cache.lines, cache.focus_row or 1))
   pcall(vim.api.nvim_win_set_cursor, p.preview_win, { target_row, 0 })
   vim.api.nvim_win_call(p.preview_win, function()
+    vim.fn.winrestview({ lnum = target_row, col = 0, coladd = 0, leftcol = 0 })
     vim.cmd("normal! zz")
   end)
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.update_scrollbar(p.preview_win)
+    ui.pan_float(p.preview_win, 0)
   end
 end
 
@@ -3627,17 +3786,75 @@ local function render_popup_list(p)
   update_popup_selection_views(p)
 end
 
-local function collect_scope_findings(bufnr, scope)
+local function recover_buf_diagnostics(bufnr)
+  bufnr = resolve_bufnr(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return 0
+  end
+  local diags = vim.diagnostic.get(bufnr, { namespace = diag_ns })
+  if #diags == 0 then
+    return 0
+  end
+  local s = get_state(bufnr)
+  local seen = {}
+  for _, f in ipairs(s.suggestions) do
+    seen[string.format("%d:%d:%s", f.line, f.end_line, f.title or "")] = true
+  end
+  local bname = vim.api.nvim_buf_get_name(bufnr)
+  local abs_path = bname ~= "" and platform.normalize(bname) or nil
+  local recovered = 0
+  for _, d in ipairs(diags) do
+    local f
+    if type(d.user_data) == "table" and (d.user_data.title or d.user_data.message) then
+      f = vim.deepcopy(d.user_data)
+      f.line = math.max(1, tonumber(f.line) or ((d.lnum or 0) + 1))
+      f.end_line = math.max(f.line, tonumber(f.end_line) or ((d.end_lnum or d.lnum or 0) + 1))
+      f.severity = tonumber(f.severity) or d.severity or vim.diagnostic.severity.HINT
+    else
+      local l1 = (d.lnum or 0) + 1
+      local l2 = math.max(l1, (d.end_lnum or d.lnum or 0) + 1)
+      local raw_msg = tostring(d.message or "AI Suggestion")
+      local title = vim.trim(raw_msg:match("^([^\n]+)") or raw_msg)
+      f = {
+        file = abs_path,
+        line = l1,
+        end_line = l2,
+        severity = d.severity or vim.diagnostic.severity.HINT,
+        severity_label = "hint",
+        category = "suggestion",
+        title = title,
+        message = raw_msg,
+        accepted = false,
+      }
+    end
+    local dk = string.format("%d:%d:%s", f.line, f.end_line, f.title or "")
+    if not seen[dk] then
+      seen[dk] = true
+      s.suggestions[#s.suggestions + 1] = f
+      recovered = recovered + 1
+    end
+  end
+  return recovered
+end
+
+local function collect_scope_findings(bufnr, scope, collect_opts)
+  collect_opts = collect_opts or {}
   local out = {}
   local seen = {}
-  local root = review_findings.root or find_root(bufnr)
+  local buf_root = find_root(bufnr)
   local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
   local bkey = bname ~= "" and platform.path_key(bname) or nil
+  local ws_root = review_findings.root
+  local ws_matches = ws_root ~= nil and (
+    platform.path_key(ws_root) == platform.path_key(buf_root)
+    or (bname ~= "" and in_workspace(bname, ws_root))
+  )
+  local scope_root = ws_matches and ws_root or buf_root
 
-  local function push_item(f, default_b)
-    if not in_workspace(f.file, root) then return end
-    local target = resolve_finding_target(f, default_b, root)
-    target.root = root
+  local function push_item(f, default_b, item_root)
+    if item_root and not in_workspace(f.file, item_root) then return end
+    local target = resolve_finding_target(f, default_b, item_root)
+    target.root = item_root
     local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
     local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
     if seen[dk] then
@@ -3648,27 +3865,32 @@ local function collect_scope_findings(bufnr, scope)
   end
 
   local s = get_state(bufnr)
+  local self_root = (bname ~= "" and buf_root) or nil
   if scope == "buffer" then
     for i, f in ipairs(s.suggestions) do
-      local target = resolve_finding_target(f, bufnr, root)
+      local target = resolve_finding_target(f, bufnr, self_root)
+      target.root = self_root
       local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
       seen[string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")] = true
       out[#out + 1] = { finding = f, target = target, buf_idx = i }
     end
-    if bkey then
+    if bkey and ws_root then
       for _, f in ipairs(review_findings.items) do
         if f.file and platform.path_key(f.file) == bkey then
-          push_item(f, bufnr)
+          push_item(f, bufnr, ws_root)
         end
       end
     end
   else
-    -- Workspace scope: include review_findings + any loaded buf_state suggestions
-    for _, f in ipairs(review_findings.items) do
-      push_item(f, bufnr)
+    -- Workspace scope: include review_findings + loaded buf_state suggestions + persisted store files
+    if ws_matches or collect_opts.any_loaded then
+      for _, f in ipairs(review_findings.items) do
+        push_item(f, bufnr, ws_root or scope_root)
+      end
     end
     for i, f in ipairs(s.suggestions) do
-      local target = resolve_finding_target(f, bufnr, root)
+      local target = resolve_finding_target(f, bufnr, self_root)
+      target.root = self_root
       local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
       local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
       if not seen[dk] then
@@ -3676,27 +3898,51 @@ local function collect_scope_findings(bufnr, scope)
         out[#out + 1] = { finding = f, target = target, buf_idx = i }
       end
     end
+    local loaded_keys = {}
+    if bkey then loaded_keys[bkey] = true end
     for b, bs in pairs(buf_state) do
       if b ~= bufnr and vim.api.nvim_buf_is_valid(b) then
-        for i, f in ipairs(bs.suggestions) do
-          local target = resolve_finding_target(f, b, root)
-          local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
-          local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
-          if not seen[dk] then
-            seen[dk] = true
-            out[#out + 1] = { finding = f, target = target, buf_idx = i }
+        local ob_name = vim.api.nvim_buf_get_name(b)
+        if ob_name ~= "" then
+          loaded_keys[platform.path_key(ob_name)] = true
+        end
+        local ob_root = find_root(b)
+        local in_scope = collect_opts.any_loaded
+          or (ob_name ~= "" and (platform.path_key(ob_root) == platform.path_key(scope_root) or in_workspace(ob_name, scope_root)))
+        if in_scope then
+          local item_root = (ob_name ~= "" and ob_root) or nil
+          for i, f in ipairs(bs.suggestions) do
+            local target = resolve_finding_target(f, b, item_root)
+            target.root = item_root
+            local tkey = target.path and platform.path_key(target.path) or ("buf:" .. tostring(target.bufnr))
+            local dk = string.format("%s:%d:%d:%s", tkey, f.line, f.end_line, f.title or "")
+            if not seen[dk] then
+              seen[dk] = true
+              out[#out + 1] = { finding = f, target = target, buf_idx = i }
+            end
+          end
+        end
+      end
+    end
+    local store_recs = ai_store.get_all_file_records(scope_root)
+    for _, rec in ipairs(store_recs) do
+      local fkey = platform.path_key(rec.path)
+      if not loaded_keys[fkey] and in_workspace(rec.path, scope_root) then
+        local flines = load_lines_for_path(rec.path, nil)
+        if flines then
+          local valid = ai_store.validate_restored_findings(rec.suggestions, flines)
+          for _, f in ipairs(valid) do
+            if not f.file or f.file == "" then
+              f = vim.deepcopy(f)
+              f.file = rec.path
+            end
+            push_item(f, nil, scope_root)
           end
         end
       end
     end
   end
 
-  if scope == "all" then
-    out = vim.tbl_filter(function(entry)
-      entry.target.root = root
-      return in_workspace(entry.target.path, root)
-    end, out)
-  end
   local file_set = {}
   for _, entry in ipairs(out) do
     file_set[entry.target.rel_path or ""] = true
@@ -3704,34 +3950,76 @@ local function collect_scope_findings(bufnr, scope)
   return out, vim.tbl_count(file_set) > 1
 end
 
+local function format_compact_loc(rel_path, line_num, max_w)
+  local limit = max_w or 26
+  local suffix = ":" .. tostring(line_num)
+  local path_w = math.max(6, limit - vim.fn.strdisplaywidth(suffix))
+  local p = tostring(rel_path or "")
+  if vim.fn.strdisplaywidth(p) <= path_w then
+    return p .. suffix
+  end
+  local norm = p:gsub("\\", "/")
+  local parts = vim.split(norm, "/", { plain = true })
+  local base = parts[#parts] or norm
+  local acc = base
+  for idx = #parts - 1, 1, -1 do
+    local cand = ".../" .. parts[idx] .. "/" .. acc
+    if vim.fn.strdisplaywidth(cand) <= path_w then
+      acc = parts[idx] .. "/" .. acc
+    else
+      break
+    end
+  end
+  local out = ".../" .. acc
+  if vim.fn.strdisplaywidth(out) <= path_w then
+    return out .. suffix
+  end
+  -- Even ".../<base>" is too long; preserve filename suffix first.
+  local trimmed = base
+  while vim.fn.strdisplaywidth("..." .. trimmed) > path_w and vim.fn.strchars(trimmed) > 1 do
+    trimmed = vim.fn.strcharpart(trimmed, 1)
+  end
+  return "..." .. trimmed .. suffix
+end
+
 local function build_popup_records(entries, version, multi_file)
   local records = {}
+  local meta = {}
+  local loc_w = multi_file and 0 or 5
+  local cat_w = 0
   for i, entry in ipairs(entries or {}) do
     local f = entry.finding
     local target = entry.target
     local loc_str
     if multi_file and target and target.rel_path then
-      local short_rel = target.rel_path
-      if vim.fn.strdisplaywidth(short_rel) > 22 then
-        while vim.fn.strdisplaywidth(short_rel) > 19 do short_rel = vim.fn.strcharpart(short_rel, 1) end
-        short_rel = "..." .. short_rel
-      end
-      loc_str = string.format("%s:%d", short_rel, f.line)
+      loc_str = format_compact_loc(target.rel_path, f.line, 26)
     else
-      loc_str = string.format("L%-4d", f.line)
+      loc_str = "L" .. tostring(f.line)
     end
-    local list_line
-    local search_tag
+    local cat_tag = "[" .. tostring(f.category or "note") .. "]"
+    local lw = vim.fn.strdisplaywidth(loc_str)
+    local cw = vim.fn.strdisplaywidth(cat_tag)
+    if lw > loc_w then loc_w = lw end
+    if cw > cat_w then cat_w = cw end
+    meta[i] = { loc = loc_str, loc_dw = lw, cat = cat_tag, cat_dw = cw }
+  end
+  for i, entry in ipairs(entries or {}) do
+    local f = entry.finding
+    local target = entry.target
+    local m = meta[i]
+    local loc_pad = string.rep(" ", math.max(0, loc_w - m.loc_dw))
+    local cat_pad = string.rep(" ", math.max(0, cat_w - m.cat_dw))
+    local lead = f.accepted and "✓" or " "
+    local tail_tag = ""
+    local search_tag = ""
     if f.accepted then
-      list_line = string.format("✓ %s [%-8s] %s [APPLIED]", loc_str, f.category, f.title)
+      tail_tag = " [APPLIED]"
       search_tag = "applied accepted"
     elseif f.suggestion then
-      list_line = string.format("  %s [%-8s] %s [FIX]", loc_str, f.category, f.title)
+      tail_tag = " [FIX]"
       search_tag = "fix"
-    else
-      list_line = string.format("  %s [%-8s] %s", loc_str, f.category, f.title)
-      search_tag = ""
     end
+    local list_line = string.format("%s %s%s %s%s %s%s", lead, m.loc, loc_pad, m.cat, cat_pad, f.title, tail_tag)
     local search_lower = table.concat({
       (multi_file and target and target.rel_path) or "",
       tostring(f.line),
@@ -3819,14 +4107,48 @@ local function filter_popup(p, query, keep_cursor)
 end
 
 local function scroll_win_by(win, buf, delta)
-  if not win or not vim.api.nvim_win_is_valid(win) then
+  if not win or not vim.api.nvim_win_is_valid(win) or not delta or delta == 0 then
     return
   end
-  vim.api.nvim_win_call(win, function()
-    local view = vim.fn.winsaveview()
-    view.topline = math.max(1, view.topline + delta)
-    view.lnum = math.max(1, math.min(vim.api.nvim_buf_line_count(buf), view.lnum + delta))
-    vim.fn.winrestview(view)
+  buf = buf or vim.api.nvim_win_get_buf(win)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  pcall(vim.api.nvim_win_call, win, function()
+    local total = math.max(1, vim.api.nvim_buf_line_count(buf))
+    local wh = math.max(1, vim.api.nvim_win_get_height(win))
+    local winbar_h = (vim.wo[win].winbar or "") ~= "" and 1 or 0
+    local text_wh = math.max(1, wh - winbar_h)
+    if vim.wo[win].wrap and vim.wo[win].smoothscroll and vim.api.nvim_win_text_height then
+      local width = math.max(1, vim.api.nvim_win_get_width(win))
+      local ok_all, all_info = pcall(vim.api.nvim_win_text_height, win, {})
+      local total_vis = (ok_all and all_info and all_info.all) or total
+      local max_scrolled = math.max(0, total_vis - text_wh)
+      if delta > 0 then
+        local view = vim.fn.winsaveview()
+        local cur_top = view.topline or 1
+        local top_rows = 0
+        if cur_top > 1 then
+          local ok_t, t_info = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = cur_top - 2 })
+          top_rows = (ok_t and t_info and t_info.all) or (cur_top - 1)
+        end
+        local skip_rows = math.ceil((view.skipcol or 0) / width)
+        local cur_scrolled = top_rows + skip_rows
+        local step = math.min(delta, math.max(0, max_scrolled - cur_scrolled))
+        if step > 0 then
+          local ce = vim.api.nvim_replace_termcodes("<C-e>", true, false, true)
+          vim.cmd("normal! " .. tostring(step) .. ce)
+        end
+      else
+        local cy = vim.api.nvim_replace_termcodes("<C-y>", true, false, true)
+        vim.cmd("normal! " .. tostring(math.abs(delta)) .. cy)
+      end
+    else
+      local view = vim.fn.winsaveview()
+      local max_top = math.max(1, total - math.max(1, math.floor(text_wh / 2)) + 1)
+      local next_top = math.max(1, math.min(max_top, (view.topline or 1) + delta))
+      vim.fn.winrestview({ topline = next_top, lnum = next_top, col = 0 })
+    end
   end)
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
@@ -3838,25 +4160,53 @@ function M.list_suggestions(opts)
   opts = opts or {}
   telemetry_call("record_feature", "ai_list")
   local bufnr = vim.api.nvim_get_current_buf()
+  local buf_root = find_root(bufnr)
+  local bname = vim.api.nvim_buf_get_name(bufnr)
   restore_buf_from_store(bufnr)
-  ensure_review_loaded(find_root(bufnr))
+  recover_buf_diagnostics(bufnr)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if b ~= bufnr and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" then
+      recover_buf_diagnostics(b)
+    end
+  end
+  ensure_review_loaded(buf_root)
   local s = get_state(bufnr)
-  local has_ws = #review_findings.items > 0
+  local ws_matches_buf = #review_findings.items > 0 and (
+    not review_findings.root
+    or platform.path_key(review_findings.root) == platform.path_key(buf_root)
+    or (bname ~= "" and in_workspace(bname, review_findings.root))
+  )
   local scope = opts.scope
   if not scope then
-    if has_ws or (#s.suggestions == 0 and select(2, pending_counts(bufnr)) > 0) then
+    if ws_matches_buf then
       scope = "all"
-    else
+    elseif #s.suggestions > 0 then
       scope = "buffer"
+    else
+      scope = "all"
     end
   end
   local entries, multi_file = collect_scope_findings(bufnr, scope)
-  if #entries == 0 and scope == "buffer" and has_ws then
-    scope = "all"
-    entries, multi_file = collect_scope_findings(bufnr, scope)
+  if #entries == 0 and scope == "all" then
+    entries, multi_file = collect_scope_findings(bufnr, "buffer")
+    if #entries > 0 then
+      scope = "buffer"
+    else
+      entries, multi_file = collect_scope_findings(bufnr, "all", { any_loaded = true })
+    end
+  elseif #entries == 0 and scope == "buffer" then
+    entries, multi_file = collect_scope_findings(bufnr, "all")
+    if #entries > 0 then
+      scope = "all"
+    else
+      entries, multi_file = collect_scope_findings(bufnr, "all", { any_loaded = true })
+      if #entries > 0 then
+        scope = "all"
+      end
+    end
   end
   if #entries == 0 then
-    vim.notify("No AI suggestions for current buffer.", vim.log.levels.INFO)
+    vim.notify("No AI suggestions in current buffer or workspace.", vim.log.levels.INFO)
     return
   end
 
@@ -3887,8 +4237,9 @@ function M.list_suggestions(opts)
   vim.b[prompt_buf].inkstone_status_hints = {
     label = "AI Suggestions",
     normal = {
-      { "gg/G", "首尾" },
       { "<C-n>/<C-p>", "选" },
+      { "<Up>/<Down>", "滚说明" },
+      { "<M-h/j/k/l>", "预览" },
       { "Y/y", "应用" },
       { "U/u", "回退" },
       { "D/d", "删" },
@@ -3899,7 +4250,8 @@ function M.list_suggestions(opts)
     },
     insert = {
       { "<C-n>/<C-p>", "选" },
-      { "<M-j>/<M-k>", "预览" },
+      { "<Up>/<Down>", "滚说明" },
+      { "<M-h/j/k/l>", "预览" },
       { "<Esc>", "操作态" },
     },
   }
@@ -3940,11 +4292,13 @@ function M.list_suggestions(opts)
     title = " Suggestion Detail ",
     title_pos = "center",
   })
-  vim.wo[detail_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[detail_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle,WinBar:NormalFloat,WinBarNC:NormalFloat"
   vim.wo[detail_win].wrap = true
   vim.wo[detail_win].linebreak = true
   vim.wo[detail_win].breakindent = true
-  vim.w[detail_win].inkstone_scroll_hint = "<M-n>/<M-p>"
+  vim.wo[detail_win].scrolloff = 0
+  vim.wo[detail_win].smoothscroll = true
+  vim.w[detail_win].inkstone_scroll_hint = "Up/Down"
 
   local preview_buf, preview_win
   if show_preview then
@@ -3961,14 +4315,15 @@ function M.list_suggestions(opts)
       height = list_h + detail_h + 5,
       style = "minimal",
       border = "rounded",
-      title = " Code Preview ",
+      title = { { " Code Preview ", "FloatTitle" }, { "<M-h/j/k/l> ", "FloatFooter" } },
       title_pos = "center",
     })
     vim.wo[preview_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
     vim.wo[preview_win].number = false
     vim.wo[preview_win].signcolumn = "no"
     vim.wo[preview_win].wrap = false
-    vim.w[preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+    vim.wo[preview_win].scrolloff = 0
+    vim.w[preview_win].inkstone_scroll_hint = false
   end
 
   local prompt_win = vim.api.nvim_open_win(prompt_buf, true, {
@@ -4226,17 +4581,25 @@ function M.list_suggestions(opts)
   vim.keymap.set("i", "<Esc>", "<C-\\><C-n>", o)
 
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_selection(1) end, o)
-  vim.keymap.set({ "i", "n" }, "<Down>", function() move_selection(1) end, o)
   vim.keymap.set({ "i", "n" }, "<Tab>", function() move_selection(1) end, o)
   vim.keymap.set("n", "j", function() move_selection(1) end, o)
 
   vim.keymap.set({ "i", "n" }, "<C-p>", function() move_selection(-1) end, o)
-  vim.keymap.set({ "i", "n" }, "<Up>", function() move_selection(-1) end, o)
   vim.keymap.set({ "i", "n" }, "<S-Tab>", function() move_selection(-1) end, o)
   vim.keymap.set("n", "k", function() move_selection(-1) end, o)
 
   local function scroll_preview(delta)
     scroll_win_by(p.preview_win, p.preview_buf, delta)
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok and p.preview_win then
+      ui.pan_float(p.preview_win, 0)
+    end
+  end
+  local function pan_preview(delta)
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok and p.preview_win then
+      ui.pan_float(p.preview_win, delta)
+    end
   end
   local function scroll_detail(delta)
     scroll_win_by(p.detail_win, p.detail_buf, delta)
@@ -4250,6 +4613,10 @@ function M.list_suggestions(opts)
   }
   if preview_win then panes[preview_win] = function(dir) scroll_preview(dir * 3) end end
   require("inkstone.plugins.ui").attach_pane_mouse(prompt_buf, panes)
+  vim.keymap.set({ "i", "n" }, "<M-h>", function() pan_preview(-8) end, o)
+  vim.keymap.set({ "i", "n" }, "<A-h>", function() pan_preview(-8) end, o)
+  vim.keymap.set({ "i", "n" }, "<M-l>", function() pan_preview(8) end, o)
+  vim.keymap.set({ "i", "n" }, "<A-l>", function() pan_preview(8) end, o)
   vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_preview(8) end, o)
   vim.keymap.set({ "i", "n" }, "<A-j>", function() scroll_preview(8) end, o)
   vim.keymap.set({ "i", "n" }, "<PageDown>", function() scroll_preview(8) end, o)
@@ -4262,10 +4629,12 @@ function M.list_suggestions(opts)
 
   vim.keymap.set({ "i", "n" }, "<M-n>", function() scroll_detail(4) end, o)
   vim.keymap.set({ "i", "n" }, "<A-n>", function() scroll_detail(4) end, o)
+  vim.keymap.set({ "i", "n" }, "<Down>", function() scroll_detail(3) end, o)
   vim.keymap.set({ "i", "n" }, "<S-Down>", function() scroll_detail(4) end, o)
 
   vim.keymap.set({ "i", "n" }, "<M-p>", function() scroll_detail(-4) end, o)
   vim.keymap.set({ "i", "n" }, "<A-p>", function() scroll_detail(-4) end, o)
+  vim.keymap.set({ "i", "n" }, "<Up>", function() scroll_detail(-3) end, o)
   vim.keymap.set({ "i", "n" }, "<S-Up>", function() scroll_detail(-4) end, o)
 
   vim.keymap.set("n", "<CR>", function()
@@ -5149,6 +5518,7 @@ fetch_quota = function(force)
       quota_cache.groups = groups
       quota_cache.fetched_at = os.time()
       quota_cache.updated_str = os.date("%H:%M:%S")
+      sync_quota_countdown_timer()
       if source.tracks_health and service_health.state == "offline" and acp.status().state ~= "error" then
         service_health.state = "ok"
         service_health.reason = nil
@@ -5220,6 +5590,13 @@ function M.status_badge(bufnr)
   local pct = M.active_quota_pct()
   if pct ~= nil then
     local pct_str = tostring(pct) .. "%"
+    if pct == 0 then
+      local reset_at = M.active_quota_reset_at()
+      if reset_at then
+        local cd = (reset_at <= os.time()) and "reset" or ai_quota.format_countdown(reset_at)
+        pct_str = "0%(" .. cd .. ")"
+      end
+    end
     local q_hl = M.quota_pct_hl(pct)
     local open_part = short and ("AI(" .. short .. ":") or "AI("
     local close_part = ")" .. (count_str or "")
@@ -5240,6 +5617,7 @@ function M.status_badge(bufnr)
 end
 
 function M.teardown()
+  stop_quota_countdown_timer()
   for _, s in pairs(buf_state) do
     s.timer = stop_timer(s.timer)
     s.edited_at = nil

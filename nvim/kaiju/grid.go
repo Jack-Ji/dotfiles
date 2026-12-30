@@ -125,7 +125,8 @@ func (g *grid) redraw(events ...[]any) {
 			case "mode_change":
 				g.mode = num(a[1])
 				g.resetCursor()
-				g.editing = a[0] == "insert" || a[0] == "replace" || a[0] == "vreplace" || a[0] == "terminal"
+				g.editing = a[0] == "insert" || a[0] == "replace" || a[0] == "vreplace" || a[0] == "terminal" ||
+					a[0] == "cmdline_normal" || a[0] == "cmdline_insert" || a[0] == "cmdline_replace"
 			case "flush":
 				g.ready = true
 			case "default_colors_set":

@@ -7,10 +7,17 @@ local function check_discovery()
   local function press(keys) api.nvim_feedkeys(vim.keycode(keys), "mx", false) end
   assert(vim.fn.exists(":Kaiji") == 0)
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju ", "cmdline"), names))
-  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju info ", "cmdline"), {}), "no 2nd-arg completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju info ", "cmdline"), {}), "no 2nd-arg completion for info")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build ", "cmdline"), { "debug", "release" }), "build mode completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju play r", "cmdline"), { "release" }), "play mode prefix completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build release ", "cmdline"), {}), "no 3rd-arg completion")
   local hints = status._cmdline_context_spec("Kaiju ")
   assert(hints.label == ":Kaiju" and hints.hints[1][1] == "info(默认)")
   assert(#status._cmdline_context_spec("Kaiju p").hints == 2)
+  local build_hints = status._cmdline_context_spec("Kaiju build ")
+  assert(build_hints.label == ":Kaiju build" and build_hints.hints[1][1] == "debug(默认)" and build_hints.hints[2][1] == "release")
+  local play_r = status._cmdline_context_spec("Kaiju play r")
+  assert(play_r.label == ":Kaiju play" and #play_r.hints == 1 and play_r.hints[1][1] == "release")
   press("<Space>:")
   local st = assert(picker._active(), "missing command palette")
   local function query(s)
@@ -20,9 +27,14 @@ local function check_discovery()
   end
   assert(query("kaiju"):find("Kaiju", 1, true) and #st.filtered == 1 and st.filtered[1].exec == "Kaiju")
   local expanded = query("kaiju ")
-  assert(#st.filtered == #names)
+  assert(#st.filtered == #names + 4, "expected 7 subcommands + 4 build/play modes, got " .. tostring(#st.filtered))
   for _, sub in ipairs(names) do assert(expanded:find("Kaiju " .. sub, 1, true), sub) end
   assert(query("kj val"):find("Kaiju validate", 1, true))
+  local build_modes = query("kaiju build ")
+  assert(#st.filtered == 2 and build_modes:find("Kaiju build debug", 1, true) and build_modes:find("Kaiju build release", 1, true))
+  assert(query("kj b r"):find("Kaiju build release", 1, true))
+  local play_modes = query("kaiju play ")
+  assert(#st.filtered == 2 and play_modes:find("Kaiju play debug", 1, true) and play_modes:find("Kaiju play release", 1, true))
   picker.close()
   press("<Space>?")
   local buf = api.nvim_get_current_buf()
@@ -229,10 +241,31 @@ local function test()
   run_cmds = {}
   vim.cmd("Kaiju build")
   assert(vim.wait(1000, function() return #run_cmds == 1 and #notifies > 0 end))
-  assert(run_cmds[1]:match("^return actions%.run%("), "must return actions.run: " .. tostring(run_cmds[1]))
+  assert(run_cmds[1] == 'return actions.run("editor.build",{mode="debug"})', "default build must use debug mode: " .. tostring(run_cmds[1]))
   assert(last_notify().msg:find("task-42", 1, true), last_notify().msg)
   assert(last_notify().msg:find("unsaved project buffer", 1, true), last_notify().msg)
   vim.api.nvim_buf_delete(dirty_buf, { force = true })
+
+  -- :Kaiju build release / :Kaiju play release / invalid mode rejection.
+  clear_notifies()
+  run_cmds = {}
+  vim.cmd("Kaiju build release")
+  assert(vim.wait(1000, function() return #run_cmds == 1 and #notifies > 0 end))
+  assert(run_cmds[1] == 'return actions.run("editor.build",{mode="release"})', "build release mismatch: " .. tostring(run_cmds[1]))
+  assert(last_notify().msg:find("build %(release%)", 1, false), last_notify().msg)
+
+  clear_notifies()
+  run_cmds = {}
+  vim.cmd("Kaiju play release")
+  assert(vim.wait(1000, function() return #run_cmds == 1 and #notifies > 0 end))
+  assert(run_cmds[1] == 'return actions.run("editor.buildAndRun",{mode="release"})', "play release mismatch: " .. tostring(run_cmds[1]))
+  assert(last_notify().msg:find("play %(release%)", 1, false), last_notify().msg)
+
+  clear_notifies()
+  run_cmds = {}
+  vim.cmd("Kaiju build bogus")
+  vim.wait(50)
+  assert(#run_cmds == 0 and last_notify().msg:find("debug|release", 1, true) ~= nil, "invalid build mode must fail locally")
 
   -- willSave = true: Cancel does not run action.
   can_run_res = { ok = true, data = { willSave = true } }
@@ -514,11 +547,21 @@ local function test()
 
     local function sync_wait(force)
       local result
-      assert(mod.sync_upstream({
+      local started = mod.sync_upstream({
         force = force,
         cb = function(res) result = res end,
-      }) ~= nil or result ~= nil)
+      })
+      if started == true and result == nil then
+        assert(mod.is_syncing() == true, "expected is_syncing() == true while sync_upstream is in flight (#147)")
+        local busy_stl = status.render()
+        assert(busy_stl:find("KaijuSync", 1, true) and busy_stl:find("InkstoneKaijuSyncBusy", 1, true),
+          "expected KaijuSync spinner pill while syncing (#147): " .. busy_stl)
+        assert(status._spinner_running() == true, "expected statusline spinner running during KaijuSync (#147)")
+      end
+      assert(started ~= nil or result ~= nil)
       assert(vim.wait(10000, function() return result ~= nil end), "sync_upstream timed out")
+      assert(mod.is_syncing() == false, "expected is_syncing() == false after sync_upstream finished (#147)")
+      assert(not status.render():find("KaijuSync", 1, true), "expected KaijuSync pill cleared after sync (#147)")
       return result
     end
 
@@ -578,10 +621,11 @@ local function test()
     assert(r5.status == "pulled" and r5.relevant == true, vim.inspect(r5))
     assert(git_run(local_repo, { "rev-parse", "HEAD" }) == h_plug)
     local fb5 = read_fb()
-    local _, count5 = fb5:gsub("Kaiju 上游接口/MCP 更新待适配", "")
-    assert(count5 == 1, "expected single updated open insight, got " .. count5 .. "\n" .. fb5)
-    assert(fb5:find("[P1]", 1, true), fb5)
-    assert(fb5:find(h_unrel:sub(1, 7) .. ".." .. h_plug:sub(1, 7), 1, true), fb5)
+    local open_sec5 = fb5:match("## 体验改进建议\n(.-)\n## [^#]") or fb5
+    local _, count5 = open_sec5:gsub("Kaiju 上游接口/MCP 更新待适配", "")
+    assert(count5 == 1, "expected single updated open insight, got " .. count5 .. "\n" .. open_sec5)
+    assert(open_sec5:find("[P1]", 1, true), open_sec5)
+    assert(open_sec5:find(h_unrel:sub(1, 7) .. ".." .. h_plug:sub(1, 7), 1, true), open_sec5)
 
     -- 6. Dirty tracked file prevents auto-pull (fetched_dirty) yet still records upstream diff.
     vim.fn.writefile({ "package editor", "// local dirty" }, local_repo .. "/src/editor/editor_mcp.go")
@@ -598,6 +642,34 @@ local function test()
     vim.g.inkstone_kaiju_auto_sync = orig_auto
     pcall(vim.fn.delete, sync_state)
     vim.fn.delete(base, "rf")
+  end
+
+  -- #150: nested nvim inside a terminal (NVIM set) must not inherit legacy KAIJU_EMBEDDED=1.
+  do
+    local orig_emb = vim.g.inkstone_kaiju_embedded
+    local orig_env = vim.env.KAIJU_EMBEDDED
+    local orig_nvim = vim.env.NVIM
+    local orig_auto = vim.g.inkstone_kaiju_auto_sync
+    vim.g.inkstone_kaiju_auto_sync = false
+    vim.g.inkstone_kaiju_embedded = false
+    vim.env.KAIJU_EMBEDDED = "1"
+    vim.env.NVIM = "/tmp/parent.sock"
+    mod.setup()
+    assert(not mod.is_embedded() and vim.env.KAIJU_EMBEDDED == nil, "nested nvim with NVIM set must not enable embedded mode (#150)")
+    vim.env.KAIJU_EMBEDDED = "1"
+    vim.env.NVIM = nil
+    mod.setup()
+    assert(mod.is_embedded() and vim.env.KAIJU_EMBEDDED == nil, "legacy root embedded nvim enables embedded mode and clears env (#150)")
+    pcall(vim.keymap.del, "c", "<CR>")
+    pcall(vim.keymap.del, "n", "ZZ")
+    pcall(vim.keymap.del, "n", "ZQ")
+    for _, lhs in ipairs({ "<C-w>q", "<C-w><C-q>", "<C-w>c", "<C-w><C-c>" }) do
+      pcall(vim.keymap.del, "n", lhs)
+    end
+    vim.g.inkstone_kaiju_embedded = orig_emb
+    vim.env.KAIJU_EMBEDDED = orig_env
+    vim.env.NVIM = orig_nvim
+    vim.g.inkstone_kaiju_auto_sync = orig_auto
   end
 
   vim.fn.delete(root, "rf")

@@ -3,13 +3,13 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local function format_reset_time(iso)
+local function parse_iso_epoch(iso)
   if type(iso) ~= "string" or iso == "" then
-    return ""
+    return nil
   end
   local y, m, d, H, M, S = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
   if not y then
-    return iso
+    return nil
   end
   local now = os.time()
   local local_t = os.date("*t", now)
@@ -25,9 +25,20 @@ local function format_reset_time(iso)
     sec = tonumber(S),
   })
   if not utc_epoch then
+    return nil
+  end
+  return utc_epoch + offset
+end
+
+local function format_reset_time(iso)
+  if type(iso) ~= "string" or iso == "" then
+    return ""
+  end
+  local epoch = parse_iso_epoch(iso)
+  if not epoch then
     return iso
   end
-  return os.date("%Y-%m-%d %H:%M", utc_epoch + offset)
+  return os.date("%Y-%m-%d %H:%M", epoch)
 end
 
 function M.parse_usage(stdout)
@@ -66,6 +77,7 @@ function M.parse_usage(stdout)
                 used_pct = used_pct,
                 remaining_pct = rem_pct,
                 reset = format_reset_time(b.reset_time),
+                reset_at = parse_iso_epoch(b.reset_time),
               }
             end
           end
@@ -93,6 +105,7 @@ function M.parse_usage(stdout)
           used_pct = 100 - rem_pct,
           remaining_pct = rem_pct,
           reset = format_reset_time(reset_iso),
+          reset_at = parse_iso_epoch(reset_iso),
         }
       end
     end
@@ -130,6 +143,7 @@ function M.parse_limits(result)
           used_pct = used,
           remaining_pct = 100 - used,
           reset = type(w.resetsAt) == "number" and os.date("%Y-%m-%d %H:%M", w.resetsAt) or "",
+          reset_at = type(w.resetsAt) == "number" and w.resetsAt or nil,
         }
       end
     end
@@ -189,17 +203,48 @@ local function quota_groups_for_model(groups, model_id)
   return #filtered > 0 and filtered or groups
 end
 
-function M.remaining_pct(groups, model_id)
+function M.active_quota_info(groups, model_id)
   local min_rem = nil
+  local exhausted_reset_at = nil
   for _, g in ipairs(quota_groups_for_model(groups, model_id)) do
     for _, b in ipairs(g.buckets or {}) do
       local rem = tonumber(b.remaining_pct)
-      if rem and (min_rem == nil or rem < min_rem) then
-        min_rem = rem
+      if rem then
+        if min_rem == nil or rem < min_rem then
+          min_rem = rem
+        end
+        if rem == 0 then
+          local ra = tonumber(b.reset_at)
+          if ra and (exhausted_reset_at == nil or ra > exhausted_reset_at) then
+            exhausted_reset_at = ra
+          end
+        end
       end
     end
   end
+  if min_rem ~= 0 then
+    exhausted_reset_at = nil
+  end
+  return min_rem, exhausted_reset_at
+end
+
+function M.remaining_pct(groups, model_id)
+  local min_rem = M.active_quota_info(groups, model_id)
   return min_rem
+end
+
+function M.format_countdown(reset_at, now)
+  local rem = math.floor((tonumber(reset_at) or 0) - (now or os.time()))
+  if rem <= 0 then
+    return "0m"
+  elseif rem >= 86400 then
+    return string.format("%dd%dh", math.floor(rem / 86400), math.floor((rem % 86400) / 3600))
+  elseif rem >= 3600 then
+    return string.format("%dh%dm", math.floor(rem / 3600), math.floor((rem % 3600) / 60))
+  elseif rem >= 60 then
+    return string.format("%dm", math.floor(rem / 60))
+  end
+  return string.format("%ds", rem)
 end
 
 local function query_usage(cmd, timeout, done)

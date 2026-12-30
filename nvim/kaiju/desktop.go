@@ -64,13 +64,23 @@ func findNvim() (string, error) {
 
 // Ensure the embedded editor and any subprocesses can find the same Neovim.
 func childEnv(exe string) []string {
-	env := os.Environ()
-	for i, s := range env {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+1)
+	foundPath := false
+	for _, s := range raw {
 		key, old, ok := strings.Cut(s, "=")
-		if ok && (key == "PATH" || runtime.GOOS == "windows" && strings.EqualFold(key, "PATH")) {
-			env[i] = key + "=" + filepath.Dir(exe) + string(os.PathListSeparator) + old
-			return env
+		if ok && key == "KAIJU_EMBEDDED" {
+			continue
 		}
+		if ok && (key == "PATH" || runtime.GOOS == "windows" && strings.EqualFold(key, "PATH")) {
+			env = append(env, key+"="+filepath.Dir(exe)+string(os.PathListSeparator)+old)
+			foundPath = true
+			continue
+		}
+		env = append(env, s)
 	}
-	return append(env, "PATH="+filepath.Dir(exe))
+	if !foundPath {
+		env = append(env, "PATH="+filepath.Dir(exe))
+	}
+	return env
 }

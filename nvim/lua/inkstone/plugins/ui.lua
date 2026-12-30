@@ -408,6 +408,59 @@ local function title_to_text(title)
   return ""
 end
 
+local function line_rendered_width(buf, row0, text)
+  local w = vim.fn.strdisplaywidth(text or "")
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    local ok, marks = pcall(vim.api.nvim_buf_get_extmarks, buf, -1, { row0, 0 }, { row0, -1 }, {
+      details = true,
+      type = "virt_text",
+    })
+    if ok and type(marks) == "table" then
+      for _, m in ipairs(marks) do
+        local det = m[4]
+        if type(det) == "table" and det.virt_text_pos == "inline" and type(det.virt_text) == "table" then
+          for _, chunk in ipairs(det.virt_text) do
+            w = w + vim.fn.strdisplaywidth(tostring(chunk[1] or ""))
+          end
+        end
+      end
+    end
+  end
+  return w
+end
+
+local function is_prose_ft(ft)
+  return ft == "" or ft == "text" or ft == "markdown" or ft == "inkstone_help" or ft == "inkstone_feedback"
+end
+
+local function has_structured_wide_line(buf, start_row, end_row, width)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  local ft = vim.bo[buf].filetype or ""
+  local s_row = math.max(0, start_row or 0)
+  local e_row = math.min(vim.api.nvim_buf_line_count(buf), end_row or 0)
+  if e_row <= s_row then
+    return false
+  end
+  local all_lines = vim.api.nvim_buf_get_lines(buf, 0, e_row, false)
+  local in_fence = false
+  for r = 1, e_row do
+    local line = all_lines[r] or ""
+    if line:match("^%s*```") or line:match("^%s*~~~") then
+      in_fence = not in_fence
+    elseif r - 1 >= s_row then
+      local w = line_rendered_width(buf, r - 1, line)
+      if w > width then
+        if in_fence or line:match("^%s*|.*|%s*$") or not is_prose_ft(ft) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
 local function update_scroll_hint(win, cfg, width, top, show)
   if top ~= 1 then
     return
@@ -417,7 +470,15 @@ local function update_scroll_hint(win, cfg, width, top, show)
     return
   end
   if hint == nil then
-    hint = "<C-f>/<C-b>"
+    local focused = (win == vim.api.nvim_get_current_win())
+    if focused then
+      hint = "<C-f>/<C-b>"
+    else
+      local buf = vim.api.nvim_win_get_buf(win)
+      local can_pan = (not vim.wo[win].wrap)
+        or has_structured_wide_line(buf, 0, math.min(200, vim.api.nvim_buf_line_count(buf)), width)
+      hint = can_pan and "<M-h/j/k/l>" or "<M-j>/<M-k>"
+    end
   end
 
   local cur_text = title_to_text(cfg.title)
@@ -434,6 +495,9 @@ local function update_scroll_hint(win, cfg, width, top, show)
 
   if show then
     local base_text = title_to_text(state.base_title)
+    if base_text:find(hint, 1, true) then
+      return
+    end
     local new_title, new_pos, new_text
     if base_text == "" then
       local label = " " .. hint .. " "
@@ -443,7 +507,7 @@ local function update_scroll_hint(win, cfg, width, top, show)
         new_text = label
       end
     else
-      local suffix = "· " .. hint .. " "
+      local suffix = " | " .. hint .. " "
       local combined_text = base_text .. suffix
       if vim.fn.strdisplaywidth(combined_text) <= width - 2 then
         local chunks = {}
@@ -492,7 +556,43 @@ local function float_sig(win)
   local h = vim.api.nvim_win_get_height(win)
   local w0 = vim.fn.line("w0", win)
   local tick = vim.b[buf].changedtick or 0
-  return string.format("%d:%d:%d:%d:%d:%d", wpos[1], wpos[2], w, h, w0, tick)
+  local focused = (win == vim.api.nvim_get_current_win()) and 1 or 0
+  local wrap = vim.wo[win].wrap and 1 or 0
+  local winbar_h = (vim.wo[win].winbar or "") ~= "" and 1 or 0
+  local skipcol = 0
+  if vim.wo[win].wrap and vim.wo[win].smoothscroll then
+    pcall(vim.api.nvim_win_call, win, function()
+      skipcol = vim.fn.winsaveview().skipcol or 0
+    end)
+  end
+  return string.format("%d:%d:%d:%d:%d:%d:%d:%d:%d:%d", wpos[1], wpos[2], w, h, w0, tick, focused, wrap, winbar_h, skipcol)
+end
+
+local function has_horizontal_overflow(win, buf, width)
+  if not win or not vim.api.nvim_win_is_valid(win) or vim.wo[win].wrap then
+    return false
+  end
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  local line_count = vim.api.nvim_buf_line_count(buf)
+  if line_count <= 0 then
+    return false
+  end
+  local start_row = 0
+  local end_row = line_count
+  if line_count > 200 then
+    local top_line = math.max(1, vim.fn.line("w0", win))
+    start_row = math.max(0, top_line - 101)
+    end_row = math.min(line_count, start_row + 200)
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, start_row, end_row, false)
+  for idx, line in ipairs(lines) do
+    if line_rendered_width(buf, start_row + idx - 1, line) > width then
+      return true
+    end
+  end
+  return false
 end
 
 --- Close a window safely even when invoked under textlock (CompleteChanged / CompleteDonePre).
@@ -511,6 +611,17 @@ function M.close_win_safe(win)
   end)
 end
 
+local function close_scrollbar_overlay(parent_win)
+  if not parent_win then
+    return
+  end
+  local entry = scrollbars[parent_win]
+  scrollbars[parent_win] = nil
+  if entry and entry.win then
+    M.close_win_safe(entry.win)
+  end
+end
+
 ---@param parent_win integer|nil
 function M.close_scrollbar(parent_win)
   if not parent_win then
@@ -518,11 +629,7 @@ function M.close_scrollbar(parent_win)
   end
   checked_sig[parent_win] = nil
   title_state[parent_win] = nil
-  local entry = scrollbars[parent_win]
-  scrollbars[parent_win] = nil
-  if entry and entry.win then
-    M.close_win_safe(entry.win)
-  end
+  close_scrollbar_overlay(parent_win)
 end
 
 local function sweep_orphaned_scrollbars()
@@ -619,6 +726,16 @@ local function visual_line_metrics(win, buf)
           scrolled = top_info.all
         end
       end
+      if vim.wo[win].smoothscroll then
+        local skipcol = 0
+        pcall(vim.api.nvim_win_call, win, function()
+          skipcol = vim.fn.winsaveview().skipcol or 0
+        end)
+        if skipcol > 0 then
+          local w = math.max(1, vim.api.nvim_win_get_width(win))
+          scrolled = math.min(all_info.all, scrolled + math.ceil(skipcol / w))
+        end
+      end
       return all_info.all, scrolled
     end
   end
@@ -650,9 +767,16 @@ function M.update_scrollbar(win)
 
   local total, scrolled = visual_line_metrics(win, buf)
   local top, right, left = border_offsets(cfg.border)
-  if total <= height then
-    update_scroll_hint(win, cfg, width, top, false)
-    M.close_scrollbar(win)
+  local winbar_h = (vim.wo[win].winbar or "") ~= "" and 1 or 0
+  local text_h = math.max(1, height - winbar_h)
+  if total <= text_h then
+    local h_overflow = has_horizontal_overflow(win, buf, width)
+    update_scroll_hint(win, cfg, width, top, h_overflow)
+    if h_overflow then
+      close_scrollbar_overlay(win)
+    else
+      M.close_scrollbar(win)
+    end
     checked_sig[win] = float_sig(win)
     return nil
   end
@@ -661,10 +785,10 @@ function M.update_scrollbar(win)
   -- Neovim resolves NE/SW/SE anchor flips on the second update_screen pass;
   -- the decoration provider below re-syncs automatically when wpos changes.
   local wpos = vim.api.nvim_win_get_position(win)
-  local sbar_row = math.max(0, math.min(wpos[1] + top, math.max(0, vim.o.lines - 1)))
+  local sbar_row = math.max(0, math.min(wpos[1] + top + winbar_h, math.max(0, vim.o.lines - 1)))
   local sbar_col = right == 1 and (wpos[2] + left + width) or (wpos[2] + left + width - 1)
   sbar_col = math.max(0, math.min(sbar_col, math.max(0, vim.o.columns - 1)))
-  local sbar_height = math.min(height, math.max(1, vim.o.lines - sbar_row))
+  local sbar_height = math.min(text_h, math.max(1, vim.o.lines - sbar_row))
   if sbar_height < 2 then
     update_scroll_hint(win, cfg, width, top, false)
     M.close_scrollbar(win)
@@ -673,7 +797,7 @@ function M.update_scrollbar(win)
   end
 
   local thumb_h = math.max(1, math.min(sbar_height - 1, math.floor(sbar_height * sbar_height / total + 0.5)))
-  local max_scroll = math.max(1, total - height)
+  local max_scroll = math.max(1, total - text_h)
   local ratio = math.max(0, math.min(1, scrolled / max_scroll))
   local thumb_start = math.floor(ratio * (sbar_height - thumb_h) + 0.5)
   local zindex = (cfg.zindex or 50) + 1
@@ -1071,7 +1195,106 @@ function M.page_scroll(win, dir, half, count)
   end)
   if ok then
     M.update_scrollbar(win)
+    if vim.api.nvim_win_get_config(win).relative ~= "" then
+      M.pan_float(win, 0)
+    end
   end
+end
+
+--- Pan a floating preview/help window horizontally by display columns and draw a bottom scrollbar footer.
+--- When delta ~= 0 on a wrapped float whose visible line overflows, unwrap it so horizontal pan works on K hover docs too.
+---@param win integer|nil
+---@param delta integer|nil
+---@return integer leftcol
+function M.pan_float(win, delta)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return 0
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return 0
+  end
+  local result_left = 0
+  local unwrapped = false
+  pcall(vim.api.nvim_win_call, win, function()
+    local info = vim.fn.getwininfo(win)[1]
+    if not info then return end
+    local width = math.max(1, info.width - info.textoff)
+    local longest = width
+    local end_line = math.min(
+      vim.api.nvim_buf_line_count(buf),
+      info.topline - 1 + math.max(vim.api.nvim_win_get_height(win), info.botline - info.topline + 1)
+    )
+    local vis_lines = vim.api.nvim_buf_get_lines(buf, info.topline - 1, end_line, false)
+    for idx, line in ipairs(vis_lines) do
+      longest = math.max(longest, line_rendered_width(buf, info.topline - 1 + idx - 1, line))
+    end
+    local limit = longest - width
+    if vim.wo[win].wrap then
+      local can_unwrap = delta and delta ~= 0 and limit > 0
+        and has_structured_wide_line(buf, info.topline - 1, end_line, width)
+      if can_unwrap then
+        vim.wo[win].wrap = false
+        vim.w[win].inkstone_auto_unwrapped = true
+        unwrapped = true
+      else
+        if vim.w[win].inkstone_pan_bar then
+          pcall(vim.api.nvim_win_set_config, win, { footer = "" })
+          vim.w[win].inkstone_pan_bar = nil
+        end
+        return
+      end
+    end
+    if delta and delta ~= 0 then
+      vim.wo[win].sidescrolloff = 0
+      vim.wo[win].virtualedit = "all"
+    end
+    local left = vim.fn.winsaveview().leftcol
+    local step = math.max(0, math.min(limit, left + (delta or 0))) - left
+    if step ~= 0 then
+      vim.cmd("normal! " .. math.abs(step) .. (step > 0 and "zl" or "zh"))
+      left = vim.fn.winsaveview().leftcol
+    end
+    if vim.w[win].inkstone_auto_unwrapped == true and delta and delta < 0 and left == 0 then
+      vim.wo[win].wrap = true
+      vim.w[win].inkstone_auto_unwrapped = nil
+      if vim.w[win].inkstone_pan_bar then
+        pcall(vim.api.nvim_win_set_config, win, { footer = "" })
+        vim.w[win].inkstone_pan_bar = nil
+      end
+      unwrapped = true
+      result_left = 0
+      return
+    end
+    result_left = left
+    if limit == 0 then
+      if vim.w[win].inkstone_pan_bar then
+        pcall(vim.api.nvim_win_set_config, win, { footer = "" })
+        vim.w[win].inkstone_pan_bar = nil
+      end
+      return
+    end
+    local track = math.max(2, info.width - 2)
+    local thumb = math.max(1, math.floor(track * width / longest))
+    local start = math.floor((track - thumb) * math.min(left, limit) / limit + 0.5)
+    local sig = string.format("%d:%d:%d", track, thumb, start)
+    if vim.w[win].inkstone_pan_bar == sig then
+      return
+    end
+    local footer = {}
+    local function segment(char, count, hl)
+      if count > 0 then footer[#footer + 1] = { char:rep(count), hl } end
+    end
+    segment("-", start, "InkstoneFloatSbar")
+    segment("=", thumb, "InkstoneFloatThumb")
+    segment("-", track - start - thumb, "InkstoneFloatSbar")
+    pcall(vim.api.nvim_win_set_config, win, { footer = footer, footer_pos = "center" })
+    vim.w[win].inkstone_pan_bar = sig
+  end)
+  if unwrapped then
+    M.update_scrollbar(win)
+  end
+  return result_left
 end
 
 --- Scroll a float/panel window cleanly to its last line with zero blank tail (`#95` #F3).
@@ -1097,6 +1320,9 @@ function M.scroll_to_bottom(win)
   end)
   if ok then
     M.update_scrollbar(win)
+    if vim.api.nvim_win_get_config(win).relative ~= "" then
+      M.pan_float(win, 0)
+    end
   end
 end
 
@@ -1140,8 +1366,8 @@ function M.attach_pane_mouse(buf, panes)
   end
 end
 
---- Attach unified Normal-mode <M-j>/<M-k> scrolling (and optional <Esc> dismiss-first)
---- for an associated preview/detail float (`#93`, `#95` #F1).
+--- Attach unified Normal-mode <M-h/j/k/l> scrolling/panning (and optional <Esc> dismiss-first)
+--- for an associated preview/detail float (`#93`, `#95` #F1, `#151`).
 ---@param buf integer
 ---@param get_preview_win fun(): integer|nil
 ---@param close_preview_fn fun()|nil
@@ -1155,6 +1381,14 @@ function M.attach_preview_scroll(buf, get_preview_win, close_preview_fn)
       local pwin = get_preview_win()
       if pwin and vim.api.nvim_win_is_valid(pwin) then
         M.page_scroll(pwin, sk[2], true)
+      end
+    end, o)
+  end
+  for _, pk in ipairs({ { "<M-h>", -8 }, { "<A-h>", -8 }, { "<M-l>", 8 }, { "<A-l>", 8 } }) do
+    vim.keymap.set("n", pk[1], function()
+      local pwin = get_preview_win()
+      if pwin and vim.api.nvim_win_is_valid(pwin) then
+        M.pan_float(pwin, pk[2])
       end
     end, o)
   end
@@ -1765,6 +1999,18 @@ local function install_ui_input()
         end, o)
       end
     end
+    if type(opts.on_pan_ref) == "function" then
+      for _, key in ipairs({ "<M-h>", "<A-h>" }) do
+        vim.keymap.set({ "i", "n" }, key, function()
+          pcall(opts.on_pan_ref, -8)
+        end, o)
+      end
+      for _, key in ipairs({ "<M-l>", "<A-l>" }) do
+        vim.keymap.set({ "i", "n" }, key, function()
+          pcall(opts.on_pan_ref, 8)
+        end, o)
+      end
+    end
     if want_wrap then
       vim.keymap.set("i", "<C-n>", "<C-o>gj", o)
       vim.keymap.set("i", "<C-p>", "<C-o>gk", o)
@@ -1900,7 +2146,6 @@ function M.confirm(prompt, opts, on_decision)
     status_hints = {
       label = "Confirm",
       normal = {
-        { "j/k", "切换" },
         { "1", "取消" },
         { "2", "确认" },
         { "<CR>", "执行" },
@@ -2498,7 +2743,6 @@ function M.show_keymaps_help(opts)
         label = "Commands",
         hints = {
           { "<Tab>/1", "快捷键" },
-          { "j/k", "滚动" },
           { "<C-f>/<C-b>", "翻页" },
           { "q", "关闭" },
         },
@@ -2507,7 +2751,6 @@ function M.show_keymaps_help(opts)
         label = "Keymaps",
         hints = {
           { "<Tab>/c", "命令表" },
-          { "j/k", "滚动" },
           { "<C-f>/<C-b>", "翻页" },
           { "q", "关闭" },
         },

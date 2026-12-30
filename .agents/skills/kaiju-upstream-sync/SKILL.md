@@ -47,12 +47,17 @@ Inkstone companion plugin (`nvim/kaiju/`) and Neovim integration
      user-facing commands change (keep every line in `nvim/KAIJU.md` `<= 200`
      chars and display width).
 
-4. **Verify and sync installed plugin**
+4. **Verify, sync plugin, and rebuild Kaiju Editor**
    - Run Go tests using a temporary `GOWORK` file in `/tmp` (do not leave an
      untracked `nvim/kaiju/go.work`):
      `go -C nvim/kaiju test -v -tags=editor,debug,rawsrc,filedrop ./...`
    - Run the isolated regression suite: `./nvim/tests/run.sh`.
    - Sync updated plugin sources: `./nvim/install.sh --kaiju`.
+   - Rebuild the Kaiju Editor binary (`kaijuengine.com` / `kaijuengine.com.exe`)
+     with enabled local Go plugins embedded using the cross-platform pure-Go
+     helper (Linux, macOS, Windows; supports `-dry-run`; keeps the Kaiju source
+     repo git-clean):
+     `go run .agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.go`
 
 5. **Update `nvim/FEEDBACK.md` and notify user**
    - Move the handled `Kaiju 上游` entry to `## 待确认验收` with `[?]` and

@@ -214,40 +214,7 @@ end
 local function pan_preview(s, delta)
   local win = s.preview_win
   if not win or not vim.api.nvim_win_is_valid(win) then return end
-  vim.api.nvim_win_call(win, function()
-    local info = vim.fn.getwininfo(win)[1]
-    local width = math.max(1, info.width - info.textoff)
-    local longest = width
-    for _, line in ipairs(vim.api.nvim_buf_get_lines(s.preview_buf, info.topline - 1, info.botline, false)) do
-      longest = math.max(longest, vim.fn.strdisplaywidth(line))
-    end
-    local limit = longest - width
-    local left = vim.fn.winsaveview().leftcol
-    local step = math.max(0, math.min(limit, left + (delta or 0))) - left
-    if step ~= 0 then
-      vim.cmd("normal! " .. math.abs(step) .. (step > 0 and "zl" or "zh"))
-      left = vim.fn.winsaveview().leftcol
-    end
-    if limit == 0 then
-      if s.pan_bar then vim.api.nvim_win_set_config(win, { footer = "" }) end
-      s.pan_bar = nil
-      return
-    end
-    local track = math.max(2, info.width - 2)
-    local thumb = math.max(1, math.floor(track * width / longest))
-    local start = math.floor((track - thumb) * math.min(left, limit) / limit + 0.5)
-    local sig = string.format("%d:%d:%d", track, thumb, start)
-    if s.pan_bar == sig then return end
-    local footer = {}
-    local function segment(char, count, hl)
-      if count > 0 then footer[#footer + 1] = { char:rep(count), hl } end
-    end
-    segment("-", start, "InkstoneFloatSbar")
-    segment("=", thumb, "InkstoneFloatThumb")
-    segment("-", track - start - thumb, "InkstoneFloatSbar")
-    vim.api.nvim_win_set_config(win, { footer = footer, footer_pos = "center" })
-    s.pan_bar = sig
-  end)
+  require("inkstone.plugins.ui").pan_float(win, delta)
 end
 
 local function update_preview(s)
@@ -578,7 +545,7 @@ function M.open(spec)
   local preview_keys = "<M-h/j/k/l>"
   local can_split = not spec.multi and not spec.on_choice and not spec.on_choices
   local picker_ins = { { "<C-n>/<C-p>", "选" } }
-  local picker_norm = { { "j/k", "选" } }
+  local picker_norm = {}
   if spec.multi then
     picker_ins[#picker_ins + 1] = { "<Tab>", "多选" }
     picker_norm[#picker_norm + 1] = { "<Space>", "多选" }
@@ -1840,7 +1807,6 @@ function M.select(items, opts, on_choice)
       status_hints = {
         label = "Select",
         normal = {
-          { "j/k", "选" },
           { "1-9", "快选" },
           { "<CR>", "确认" },
           { "q/<Esc>", "取消" },

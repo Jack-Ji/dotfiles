@@ -125,6 +125,19 @@ def main():
                     },
                 },
             })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            {"name": "compact", "description": "Compact the conversation now."}
+                        ],
+                    },
+                },
+            })
         elif method == "session/resume":
             sid = params.get("sessionId")
             if sid not in sessions_db:
@@ -284,6 +297,46 @@ def main():
             sid = params.get("sessionId", "mock-sess-1")
             prompt_blocks = params.get("prompt") or []
             text = "".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
+
+            if text.strip() == "/compact":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 8000, "size": 200000}}})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": "Compacted summary: preserved key decisions."}}}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "TRIGGER_CTX_OVERFLOW" in text:
+                if "Compacted conversation summary" in text:
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 14000, "size": 200000}}})
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk",
+                                                     "content": {"type": "text", "text": "Recovered after auto-compact!"}}}})
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                else:
+                    send({"jsonrpc": "2.0", "id": mid, "error": {
+                        "code": -32000,
+                        "message": "Prompt exceeds maximum context length (200000 tokens)"
+                    }})
+                continue
+
+            if "Question: TRIGGER_HIGH_CTX" in text:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "usage_update", "used": 186000, "size": 200000}}})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": "High context reply."}}}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
+
+            if "总结到目前为止的对话上下文" in text:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": "模型摘要：已保留核心结论与文件路径。"}}}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                continue
 
             if text.startswith("METRICS_TEST_"):
                 if text.endswith("FIRST"):

@@ -3,6 +3,7 @@ local platform = require("inkstone.core.platform")
 local M = {}
 
 local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "sync" }
+local BUILD_MODES = { "debug", "release" }
 local PROBE_TIMEOUT_MS = 4000
 local ACTION_TIMEOUT_MS = 15000
 local REFRESH_INTERVAL_MS = 15000
@@ -29,7 +30,7 @@ local aux_fts = {
 }
 
 function M.is_embedded()
-  return vim.g.inkstone_kaiju_embedded == true or vim.env.KAIJU_EMBEDDED == "1"
+  return vim.g.inkstone_kaiju_embedded == true
 end
 
 local quit_cmd_map = {
@@ -187,6 +188,7 @@ local schedule_embedded_sync
 
 function M.enable_embedded()
   vim.g.inkstone_kaiju_embedded = true
+  vim.env.KAIJU_EMBEDDED = nil
   vim.keymap.set("c", "<CR>", function()
     if vim.fn.getcmdtype() ~= ":" then
       return "<CR>"
@@ -508,6 +510,18 @@ local function sync_mode_label(mode)
   return "ff-only pull 受阻，仅 fetch"
 end
 
+local function notify_sync_activity()
+  local stl = package.loaded["inkstone.plugins.statusline"]
+  if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
+    pcall(stl.notify_activity_change)
+  end
+  pcall(vim.cmd, "redrawstatus")
+end
+
+function M.is_syncing()
+  return sync_in_flight == true
+end
+
 function M.sync_upstream(opts)
   opts = opts or {}
   local force = opts.force == true
@@ -537,9 +551,13 @@ function M.sync_upstream(opts)
     end
   end
   sync_in_flight = true
+  notify_sync_activity()
   local run_gen = teardown_gen
   local function done(res)
-    if run_gen == teardown_gen then sync_in_flight = false end
+    if run_gen == teardown_gen then
+      sync_in_flight = false
+      notify_sync_activity()
+    end
     user_cb(res)
   end
   run_git(repo, { "rev-parse", "HEAD" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_head, head_out, head_err)
@@ -853,6 +871,7 @@ function M.teardown()
   stop_timer()
   stop_sync_timer()
   sync_in_flight = false
+  notify_sync_activity()
   close_result_win()
   active_root = nil
   state = nil
@@ -1018,10 +1037,21 @@ local function show_action_result(sub, data, cfg)
   vim.notify(msg, vim.log.levels.INFO)
 end
 
-dispatch = function(sub)
+dispatch = function(raw_args)
   local commands = subcommands()
-  if sub == "" then sub = commands[1] end
+  local parts = vim.split(vim.trim(tostring(raw_args or "")), "%s+", { trimempty = true })
+  local sub = parts[1] or commands[1]
+  local mode = parts[2]
   if not vim.tbl_contains(commands, sub) then
+    return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
+  end
+  local is_build = (sub == "build" or sub == "play")
+  if is_build then
+    if #parts > 2 or (mode and not vim.tbl_contains(BUILD_MODES, mode)) then
+      return notify_err("Usage: :Kaiju " .. sub .. " [debug|release]")
+    end
+    mode = mode or "debug"
+  elseif #parts > 1 then
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
   end
   if sub == "sync" then
@@ -1032,7 +1062,8 @@ dispatch = function(sub)
   if not cfg then
     return notify_err(config_error_message(reason))
   end
-  pcall(vim.api.nvim_echo, { { "[Kaiju] Running " .. sub .. "...", "Comment" } }, false, {})
+  local label = is_build and (sub .. " (" .. mode .. ")") or sub
+  pcall(vim.api.nvim_echo, { { "[Kaiju] Running " .. label .. "...", "Comment" } }, false, {})
   connect(cfg, function(session, err)
     if not session then return notify_err(err, cfg.token) end
     if sub == "info" then return show_float(sub, session, cfg.token) end
@@ -1049,7 +1080,11 @@ dispatch = function(sub)
       end)
     end
     local request = string.format("%q", actions[sub])
-    if sub == "playtest" then request = request .. ',{profile="default"}' end
+    if sub == "playtest" then
+      request = request .. ',{profile="default"}'
+    elseif is_build then
+      request = request .. string.format(',{mode=%q}', mode)
+    end
     run(cfg, { "eval", "return actions.can_run(" .. request .. ")" }, function(plan, problem)
       local result = plan and plan.value
       if not result or not result.ok then
@@ -1058,7 +1093,7 @@ dispatch = function(sub)
       local function launch()
         run(cfg, { "eval", "return actions.run(" .. request .. ")" }, function(data, run_err)
           if run_err then return notify_err(run_err, cfg.token) end
-          show_action_result(sub, data, cfg)
+          show_action_result(label, data, cfg)
         end)
       end
       if result.data and result.data.willSave then
@@ -1108,20 +1143,36 @@ function M.setup()
     callback = M.teardown,
   })
   M.refresh()
-  if M.is_embedded() then
+  local legacy_embedded = vim.env.KAIJU_EMBEDDED == "1"
+  if legacy_embedded then
+    vim.env.KAIJU_EMBEDDED = nil
+  end
+  if M.is_embedded() or (legacy_embedded and (not vim.env.NVIM or vim.env.NVIM == "")) then
     M.enable_embedded()
   end
   vim.api.nvim_create_user_command("Kaiju", function(args)
     dispatch(vim.trim(args.args or ""))
   end, {
-    nargs = "?",
+    nargs = "*",
     complete = function(lead, cmdline, cursorpos)
       local before = (cmdline or ""):sub(1, cursorpos or #(cmdline or ""))
       local rest = before:gsub("^%s*:?%s*Kaiju%s*", "")
-      if rest:find("%s") then return {} end
-      return vim.tbl_filter(function(s)
-        return s:sub(1, #lead) == lead
-      end, subcommands())
+      local trailing = rest:match("%s$") ~= nil
+      local tokens = vim.split(vim.trim(rest), "%s+", { trimempty = true })
+      if #tokens == 0 or (#tokens == 1 and not trailing) then
+        return vim.tbl_filter(function(s)
+          return s:sub(1, #lead) == lead
+        end, subcommands())
+      end
+      if (#tokens == 1 and trailing) or (#tokens == 2 and not trailing) then
+        if tokens[1] == "build" or tokens[1] == "play" then
+          return vim.tbl_filter(function(m)
+            return m:sub(1, #lead) == lead
+          end, BUILD_MODES)
+        end
+        return {}
+      end
+      return {}
     end,
     desc = "Inspect, validate, build or play the current Kaiju project",
   })

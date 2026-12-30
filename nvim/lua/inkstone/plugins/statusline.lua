@@ -220,6 +220,7 @@ local function query_ai_activity()
   local ai_mod = package.loaded["inkstone.plugins.ai"]
   local org_mod = package.loaded["inkstone.plugins.org"]
   local osync = package.loaded["inkstone.plugins.org_sync"]
+  local kaiju_mod = package.loaded["inkstone.plugins.kaiju"]
   local tel = package.loaded["inkstone.plugins.telemetry"]
   local dev_busy = type(at) == "table" and type(at.is_busy) == "function" and at.is_busy() == true
   local chat_busy = type(ac) == "table" and type(ac.is_busy) == "function" and ac.is_busy() == true
@@ -227,6 +228,7 @@ local function query_ai_activity()
     or (type(org_mod) == "table" and type(org_mod.is_ai_busy) == "function" and org_mod.is_ai_busy() == true)
   local fb_busy = type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
   local org_sync_busy = type(osync) == "table" and type(osync.is_syncing) == "function" and osync.is_syncing() == true
+  local kaiju_sync_busy = type(kaiju_mod) == "table" and type(kaiju_mod.is_syncing) == "function" and kaiju_mod.is_syncing() == true
   local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
   local chat_unread = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply() == true
   local tel_panel_open = type(tel) == "table" and type(tel.is_panel_open) == "function" and tel.is_panel_open() == true
@@ -247,6 +249,7 @@ local function query_ai_activity()
     analyse_busy = analyse_busy,
     fb_busy = fb_busy,
     org_sync_busy = org_sync_busy,
+    kaiju_sync_busy = kaiju_sync_busy,
     dev_unread = dev_unread,
     chat_unread = chat_unread,
     open_bugs = open_bugs,
@@ -256,7 +259,7 @@ local function query_ai_activity()
 end
 
 local function activity_has_spinner(q)
-  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy or q.org_sync_busy
+  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy or q.org_sync_busy or q.kaiju_sync_busy
 end
 
 local function activity_has_blink(q)
@@ -348,6 +351,10 @@ local function ai_activity_pills()
   if q.org_sync_busy then
     local idx = ((spinner_idx + 4) % #spinner_frames) + 1
     pills[#pills + 1] = { text = spinner_frames[idx] .. " OrgSync", hl = "InkstoneOrgSyncBusy" }
+  end
+  if q.kaiju_sync_busy then
+    local idx = ((spinner_idx + 6) % #spinner_frames) + 1
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " KaijuSync", hl = "InkstoneKaijuSyncBusy" }
   end
   local show_dev_u = q.dev_unread and not q.dev_busy
   local show_chat_u = q.chat_unread and not q.chat_busy
@@ -481,7 +488,6 @@ local context_providers = {
   inkstone_blame = {
     label = "Blame",
     hints = {
-      { "j/k", "浏览" },
       { "<C-f>/<C-b>", "翻页" },
       { "q", "关闭" },
     },
@@ -509,8 +515,6 @@ local context_providers = {
   inkstone_ai_context = {
     label = "AI Context",
     hints = {
-      { "j/k", "条目" },
-      { "gg/G", "首尾" },
       { "<Space>/<CR>", "勾选" },
       { "A", "全选" },
       { "b/d/s/r/w/t/o", "快选" },
@@ -521,7 +525,6 @@ local context_providers = {
   inkstone_help = {
     label = "Help",
     hints = {
-      { "j/k", "滚动" },
       { "<C-f>/<C-b>", "翻页" },
       { "q", "关闭" },
     },
@@ -530,7 +533,6 @@ local context_providers = {
     label = "Quickfix",
     hints = {
       { "<CR>", "跳转" },
-      { "j/k", "浏览" },
       { "q", "关闭" },
     },
   },
@@ -763,8 +765,24 @@ local cmd_hints = {
       { "info", "查看编辑器 MCP 会话", default = true },
       { "selection", "查看 Stage 选中实体" },
       { "validate", "校验工程" },
-      { "build", "构建调试版本" },
-      { "play", "构建并运行工程入口" },
+      {
+        "build",
+        "构建工程（默认 debug）",
+        usage = "build [debug|release]",
+        sub = {
+          { "debug", "构建调试版本", default = true },
+          { "release", "构建发布版本" },
+        },
+      },
+      {
+        "play",
+        "构建并运行（默认 debug）",
+        usage = "play [debug|release]",
+        sub = {
+          { "debug", "构建并运行调试版本", default = true },
+          { "release", "构建并运行发布版本" },
+        },
+      },
       { "playtest", "运行默认 Playtest" },
       { "sync", "同步 Kaiju 源码并检查接口" },
     },

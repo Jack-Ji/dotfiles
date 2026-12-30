@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（诊断事件保留原始路径、错误、调用栈和建议标题，近期样本用于 AI 自诊）。
 
-- **更新时间**：2026-12-29 20:15:59
-- **累计会话**：183 次（上次 AI 分析：2026-12-29 20:15:59）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 237｜暂不处理 0
+- **更新时间**：2026-12-30 16:16:34
+- **累计会话**：191 次（上次 AI 分析：2026-12-30 14:05:11）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 255
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待处理 Bug
@@ -21,15 +21,27 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `64ms` / 峰值 `104ms`（采样 20 次）
-- **AI 调用**：analyze=52 · review=4 · chat=40 · cancel=5 · parse_fail=9 · acp_err=4（平均耗时 `35748ms` / 峰值 `185608ms`）
+- **启动耗时**：平均 `67ms` / 峰值 `103ms`（采样 20 次）
+- **AI 调用**：analyze=64 · review=4 · chat=42 · cancel=7 · parse_fail=9 · acp_err=7（平均耗时 `79228ms` / 峰值 `232991ms`）
 - **AI 建议采纳**：采纳 3 (38%) · 回退 3 (38%) · 忽略 2 (25%)
-- **LSP**：attach=126 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x9)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>;` (x3)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)、`<Space>:` (x2)
+- **LSP**：attach=147 · 异常退出=0
+- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x10)、`<Space><C-P>` (x4)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>;` (x3)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)
 - **模块错误分布**：`core` (x59)、`ui` (x35)、`lsp` (x10)、`ai` (x9)、`org` (x9)、`cursor` (x4)、`git` (x3)、`acp` (x1)
-- **高频功能使用**：`ai_chat` (x96)、`ai_list` (x79)、`ai_refactor` (x15)
+- **高频功能使用**：`ai_list` (x114)、`ai_chat` (x102)、`ai_refactor` (x19)
 
-## 已处理 / 暂不处理归档
+## 已处理归档
+
+### [x] #128 [P1] `kaiju` Kaiju 上游接口/MCP 更新待适配 (868fe30..373037f)
+- **依据**：已自动 git pull --ff-only（+49 commits，868fe30..373037f）；Plugin/API: src/editor/editor.go, src/editor/editor_workspace/common_workspace/tooltip.go, src/editor/editor_workspace/settings_workspace/inspector.go, src/editor/editor_workspace/settings_workspace/settings_workspace.go, src/editor/editor_workspace/settings_workspace/ui_scale.go, src/engine/ui/input.go, ...(+7)；Commits: 373037f66 Merge pull request #989 from Jsewill/fix/update-linked-poses, 5b20a9a55 Merge pull request #992 from Jsewill/feature/linux-rv64-dynlib, fe125280d Merge master into Linux RISC-V dynlib support, 75417afa7 Merge pull request #1000 from Jsewill/perf/spatial-resolve, 1eff63e26 Merge pull request #990 from Jsewill/fix/motion-image-alpha, ...(+7)
+- **原因分析**：本地 Kaiju 源码已快进更新，上游改动涉及 MCP 或 Go 插件/输入接口，请复核 Inkstone 适配。
+- **建议方案**：使用 kaiju-upstream-sync 技能核对变更并适配 nvim/kaiju/ 与 nvim/lua/inkstone/plugins/kaiju.lua，跑完 Go/Lua 回归后执行 ./nvim/install.sh --kaiju 并在 Kaiju 编辑器中重编译。
+  - **处理说明**：已核对 `868fe30..373037f` 上游全部变更：无 MCP 或插件接口破坏性改动；已移除 POSIX 专属的 `rebuild_kaiju_editor.sh`，替换为跨平台纯 Go 工具 `.agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.go`（零 bash/python/cp 依赖，支持 Linux/macOS/Windows 插件目录与 `.exe` 运行中原子替换，`go.mod` `replace` 路径使用 `strconv.Quote` 兼容空格与盘符），已通过 `go vet` 及带空格插件路径 `-dry-run` 测试，并同步更新 `SKILL.md` 第 4 步。
+- **追问记录**：
+  - [x] #F1 [2026-12-30 09:06:49] 没有自动编译更新kaijuengine.com；后续将其作为同步处理工作的一部分
+    - 处理 [2026-12-30 10:25:00]：新增重编译脚本自动将已启用原生 Go 插件打包编入 `kaijuengine.com`（保持 Kaiju 仓库干净），并写入 `kaiju-upstream-sync/SKILL.md` 标准流程；本次已重新编译更新 `/home/jack/dev/kaiju/kaijuengine.com`。
+  - [x] #F2 [2026-12-30 10:47:28] 没有充分考虑跨平台，该sh脚本是否适用于非linux系统？
+    - 处理 [2026-12-30 10:55:00]：已移除 POSIX 专属的 `rebuild_kaiju_editor.sh`，替换为跨平台纯 Go 工具 `.agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.go`，通过 `go vet` 与 `-dry-run` 校验。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2026-12-30 11:12:35
 
 ### [x] #127 [P2] `lsp` gopls 缺少包元数据时连续弹出 InlayHint 错误
 - **依据**：53 秒内 Kaiju 工程的 build/editor.go、build/generator.go、main.ed.dbg.go、main.ed.sources.go 分别触发一次 getting file for InlayHint: no package metadata。gopls 累计附着 32 次，异常退出 0 次。
@@ -1322,6 +1334,84 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#164` [2026-12-30 16:09:28] (`done`, 更新于 2026-12-30 16:16:34, `ft=inkstone_help`): feedback中问题的Wontfix状态似乎没用，因为问题要么被删除，要么被解决了
+  - **处理说明**：在 `telemetry.lua` 中全面移除 `wontfix`（`[-]`）状态，将反馈流转简化为三态：`open`（`[ ]`）、`review`（`[?]`）、`done`（`[x]`）。清理了 `export_markdown()`、`render_panel()`、进度统计、归档标题（`## 已处理归档`）、诊断提示词、`set_note_status()` 及状态栏提示（待处理 `x: 确认/完成`、归档 `x: 重开`）；在归档视图按 `x` 现在直接将 `done` 恢复为 `review`/`open`。已更新 `verify_telemetry.lua` 与 `DESIGN.md`，通过 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 16:09:28] 提出: feedback中问题的Wontfix状态似乎没用，因为问题要么被删除，要么被解决了
+  - **历史** [2026-12-30 16:09:28] 修复: 在 `telemetry.lua` 中全面移除 `wontfix`（`[-]`）状态，将反馈流转简化为三态：`open`（`[ ]`）、`review`（`[?]`）、`done`（`[x]`）。清理了 `export_markdown()`、`render_panel()`、进度统计、归档标题（`## 已处理归档`）、诊断提示词、`set_note_status()` 及状态栏提示（待处理 `x: 确认/完成`、归档 `x: 重开`）；在归档视图按 `x` 现在直接将 `done` 恢复为 `review`/`open`。已更新 `verify_telemetry.lua` 与 `DESIGN.md`，通过 `./nvim/tests/run.sh`。
+- [x] `#159` [2026-12-30 12:21:15] (`done`, 更新于 2026-12-30 16:10:11, `ft=inkstone_help`): ai建议内容较多时，<leader>al唤出的建议窗口应允许up/down滚动查看建议说明（与<leader>ar代码重构交互的体验相接近）
+  - **处理说明**：在 `ai.lua` 将建议标题（`[SEV | category] Title  (range)`）移入 `detail_win` 固定 `winbar`（`WinBar:NormalFloat,WinBarNC:NormalFloat`，支持 `%` 转义与宽度截断），保留 `smoothscroll = true` / `scrolloff = 0` 并按 `text_wh = wh - winbar_h` 计算滚动范围；在 `ui.lua` 的 `float_sig()` 与 `update_scrollbar()` 中计入 `winbar_h` 与 `skipcol`，滚动条自标题下方开始对齐。已在 `verify_ai.lua` 补齐 `#159 #F1`/`#F2` 回归断言并通过 `./nvim/tests/run.sh`。
+  - **追问** [x] #F1 [2026-12-30 15:54:40] 我刚刚在建议弹窗中查看了src/velet/gameplay.go L161行的ai建议，Up/Down似乎没有生效
+    - **处理** [2026-12-30 16:03:00]：根因为真实建议详情通常仅约 5–6 个逻辑行（说明为单行超长自动换行），原 `max_top` 按逻辑行数计算导致 `max_top = 1` 无法滚动。现已改为 `smoothscroll = true` 按视觉行滚动并同步滚动条 `skipcol`，回归验证 `v1=3/52 v2=3/208 v3=1/0 cur=1->1`。
+  - **追问** [x] #F2 [2026-12-30 16:06:30] 滚动时应保持建议的标题固定不动
+    - **处理** [2026-12-30 16:09:00]：已将建议标题移入 `detail_win` 固定 `winbar`（与浮窗背景一致、正文不再重复渲染标题），并同步调整 `text_wh` 与滚动条偏移；回归验证 `lc=3 wh=11 th=33 v1=1/156 v2=1/312 v3=1/0` 且滚动期间 `winbar` 恒定、`%` 转义正常。
+- [x] `#152` [2026-12-30 10:48:16] (`done`, 更新于 2026-12-30 15:58:32, `ft=inkstone_help`): dev会话中的输入栏没有保持在最下方
+  - **处理说明**：修复 `agent_term.lua` 在 `/btw` 关闭后 Normal 模式 `gg -> G` 及再次进入终端插入模式时底部出现空白的根因：除 `effective_bottom(buf)` 与 `CursorMoved` 恢复 `follow = true` 外，新增 `compact_trailing_blanks()` 在 `TermEnter` 时对 `libvterm` 执行纯高度 split 抖动以裁剪末尾空行并触发 scrollback 下拉。已通过真实 PTY（`gg -> G -> i`）及 `verify_agent_term.lua` / `./nvim/tests/run.sh` 验证。
+  - **追问** [x] #F1 [2026-12-30 11:29:52] 在dev中使用/btw交流过后，输入栏下方会留出大量空白
+    - **处理** [2026-12-30 11:46:00]：新增 `effective_bottom(buf)` 裁掉末尾 `>= 2` 行连续空白并统一用于锚定与钳制，回归验证 `w$` 紧贴 `INPUT_BAR>` 且无尾部留白。
+  - **追问** [x] #F2 [2026-12-30 12:00:35] 仍然有问题，/btw交流完并关闭其子区后，回到normal模式，gg然后再G，仍会看到下方出现大量空白空间
+    - **处理** [2026-12-30 12:02:00]：`CursorMoved` 在 `pos[1] >= last` 时优先恢复 `follow = true` 并立即 `snap_to_bottom()`，不再停留在 `effective_bottom` 之后的空白行；已补齐 `gg -> G` 回归验证通过。
+  - **追问** [x] #F3 [2026-12-30 12:09:55] 还是上回的步骤，`gg - >G`然后再进入插入模式，大量空白又会出现
+    - **处理** [2026-12-30 14:28:00]：新增 `compact_trailing_blanks()`（仅调整高度、保持列宽不变，带 `500ms` 冷却与重入保护）在 `TermEnter` 时裁剪 `libvterm` 尾部空行；真实 PTY 复现 `gg -> G -> i` 后输入栏紧贴底部，已通过 `verify_agent_term.lua`。
+- [x] `#157` [2026-12-30 11:57:15] (`done`, 更新于 2026-12-30 15:56:29, `ft=inkstone_help`): 为:Kaiju build/play新增的可选构建模式没有在命令搜索弹窗中进行自动补全；后续新加命令时要记得进行这个检查
+  - **处理说明**：在 `statusline.lua` 的 `cmd_hints.Kaiju` 中为 `build` 与 `play` 补充嵌套 `sub` 定义（`debug` 默认 / `release`），使 Command Palette（`<leader>:`）、命令行状态栏提示与 `<leader>?` Commands 速查表同步自动展开与模糊补全（如 `kaiju build `、`kj b r`、`kaiju play `）；已精简命令说明文字为“构建工程（默认 debug）”“构建并运行（默认 debug）”；已在 `AGENTS.md` 固化同步维护规范，并通过 `verify_kaiju.lua` 及 `./nvim/tests/run.sh`。
+  - **追问** [x] #F1 [2026-12-30 12:05:54] 进一步调整命令说明文字，无需列出debug|release，说明默认为debug
+    - **处理** [2026-12-30 14:28:00]：已将 `statusline.lua` `cmd_hints.Kaiju` 的 `build`/`play` 说明精简为“构建工程（默认 debug）”和“构建并运行（默认 debug）”，保留嵌套 `sub` 自动补全。
+- [x] `#158` [2026-12-30 12:15:21] (`done`, 更新于 2026-12-30 15:55:51, `ft=inkstone_help`): 当ai配额用尽后，在状态栏给出重置倒计时
+  - **处理说明**：在 `ai_quota.lua` 新增 `parse_iso_epoch()`、`reset_at` 解析、`active_quota_info()` 及 `format_countdown()`（纯 ASCII `1d1h`/`1h2m`/`3m`/`45s`/`0m`）；在 `ai.lua` 新增纯内存倒计时定时器与到期节流刷新，当当前模型配额为 `0%` 时状态栏显示 `0%(<countdown>)` 或 `0%(reset)`。已通过 `verify_ai.lua` 及 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 12:15:21] 提出: 当ai配额用尽后，在状态栏给出重置倒计时
+  - **历史** [2026-12-30 12:15:21] 修复: 在 `ai_quota.lua` 新增 `parse_iso_epoch()`、`reset_at` 解析、`active_quota_info()` 及 `format_countdown()`（纯 ASCII `1d1h`/`1h2m`/`3m`/`45s`/`0m`）；在 `ai.lua` 新增纯内存倒计时定时器与到期节流刷新，当当前模型配额为 `0%` 时状态栏显示 `0%(<countdown>)` 或 `0%(reset)`。已通过 `verify_ai.lua` 及 `./nvim/tests/run.sh`。
+- [x] `#160` [2026-12-30 12:26:09] (`done`, 更新于 2026-12-30 15:49:32, `ft=inkstone_help`): <leader>d查看ai建议详情时，建议较长会自动换行，此时敲击M-l会导致自动换行消失，且标题部分会出现多个重复的按键说明；该体验不好，文字描述的自动换行应保持，M-l适合查看换行后难以阅读的内容（比如代码、markdown表格等）；其它预览窗口也同理
+  - **处理说明**：在 `ui.lua` 新增 `has_structured_wide_line()` 与 `close_scrollbar_overlay()`，并加重复提示防护：纯文字自动换行浮窗（如 `<leader>d` 诊断详情）保持 `wrap = true` 且标题默认提示 `<M-j>/<M-k>`；仅代码块、Markdown 表格及代码文件类型在 `<M-l>` 时取消换行横向查看并在 `<M-h>` 回到 `leftcol == 0` 时自动恢复换行。已通过 `verify_feedback.lua` 及 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 12:26:09] 提出: <leader>d查看ai建议详情时，建议较长会自动换行，此时敲击M-l会导致自动换行消失，且标题部分会出现多个重复的按键说明；该体验不好，文字描述的自动换行应保持，M-l适合查看换行后难以阅读的内容（比如代码、markdown表格等）；其它预览窗口也同理
+  - **历史** [2026-12-30 12:26:09] 修复: 在 `ui.lua` 新增 `has_structured_wide_line()` 与 `close_scrollbar_overlay()`，并加重复提示防护：纯文字自动换行浮窗（如 `<leader>d` 诊断详情）保持 `wrap = true` 且标题默认提示 `<M-j>/<M-k>`；仅代码块、Markdown 表格及代码文件类型在 `<M-l>` 时取消换行横向查看并在 `<M-h>` 回到 `leftcol == 0` 时自动恢复换行。已通过 `verify_feedback.lua` 及 `./nvim/tests/run.sh`。
+- [x] `#162` [2026-12-30 13:03:37] (`done`, 更新于 2026-12-30 15:47:47, `ft=inkstone_help`): ai建议列表S切换至全局时没有列对齐，导致阅读体验下降；如果文件路径较长，可在对齐时考虑优先给出文件名并省略部分路径前缀；另外建议的类型描述`[xxxx]`应在括号外填充空格进行列对齐，不要在括号内填充
+  - **处理说明**：在 `ai.lua` 新增 `format_compact_loc()`（优先保留文件名与行号，省略前导目录为 `.../dir/file.lua:line`）并重写 `build_popup_records()` 为两遍显示宽度对齐，`[category]` 紧凑包裹且仅在括号外填充空格对齐。已补充 `verify_ai.lua` 回归断言并通过 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 13:03:37] 提出: ai建议列表S切换至全局时没有列对齐，导致阅读体验下降；如果文件路径较长，可在对齐时考虑优先给出文件名并省略部分路径前缀；另外建议的类型描述`[xxxx]`应在括号外填充空格进行列对齐，不要在括号内填充
+  - **历史** [2026-12-30 13:03:37] 修复: 在 `ai.lua` 新增 `format_compact_loc()`（优先保留文件名与行号，省略前导目录为 `.../dir/file.lua:line`）并重写 `build_popup_records()` 为两遍显示宽度对齐，`[category]` 紧凑包裹且仅在括号外填充空格对齐。已补充 `verify_ai.lua` 回归断言并通过 `./nvim/tests/run.sh`。
+- [x] `#161` [2026-12-30 12:36:12] (`done`, 更新于 2026-12-30 15:47:00, `ft=inkstone_help`): 关闭kaiju时，kaiju editor总是会提醒inkstone工作区可能有尚未保存的数据，可否提供更准确的判断？
+  - **处理说明**：在 `nvim/kaiju/plugin.go` 将脏状态检测限定为真实文件缓冲区（`buflisted=1, bufmodified=1, buftype==""`），监听 `BufUnload/BufDelete/BufWipeout/BufWritePost/TextChanged/TextChangedI` 与 `OptionSet modified`，忽略 `:InkstoneDev` 终端、`nofile` 及临时缓冲区，并在 `UnsavedChanges()` 中回报具体脏文件名。`nvim/kaiju` Go 测试通过（`0.571s`），已执行 `./nvim/install.sh --kaiju` 并通过 `rebuild_kaiju_editor.go` 重新编译 `/home/jack/dev/kaiju/kaijuengine.com`。
+  - **历史** [2026-12-30 12:36:12] 提出: 关闭kaiju时，kaiju editor总是会提醒inkstone工作区可能有尚未保存的数据，可否提供更准确的判断？
+  - **历史** [2026-12-30 12:36:12] 修复: 在 `nvim/kaiju/plugin.go` 将脏状态检测限定为真实文件缓冲区（`buflisted=1, bufmodified=1, buftype==""`），监听 `BufUnload/BufDelete/BufWipeout/BufWritePost/TextChanged/TextChangedI` 与 `OptionSet modified`，忽略 `:InkstoneDev` 终端、`nofile` 及临时缓冲区，并在 `UnsavedChanges()` 中回报具体脏文件名。`nvim/kaiju` Go 测试通过（`0.571s`），已执行 `./nvim/install.sh --kaiju` 并通过 `rebuild_kaiju_editor.go` 重新编译 `/home/jack/dev/kaiju/kaijuengine.com`。
+- [x] `#163` [2026-12-30 14:30:06] (`done`, 更新于 2026-12-30 15:42:46, `ft=inkstone_agent_term`): 当ai chat会话达到上下文上限时，自动compact会话
+  - **处理说明**：在 `acp.lua` 新增按会话跟踪 `available_commands_update` 并导出 `session_has_command()`；在 `ai_chat.lua` 实现三段式自动压缩（默认阈值 `vim.g.inkstone_ai_auto_compact_pct = 90`）：回合结束后、发送前等待/触发（带 `last_compacted_user_turns` 防循环保护）、及上下文超限错误（排除配额/限流）时自动重试一次。优先调用后端原生 `/compact`（保留 `acp_sid`），不可用或压缩未降阈值时摘要并轮转至新 ACP 会话；压缩状态随会话持久化并在转录区渲染 `system` 分隔提示。已补充 `mock_acp.py` 与 `verify_ai.lua` 回归覆盖（6 项断言全部通过），同步更新 `DESIGN.md` 与 `README.md`，通过 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 14:30:06] 提出: 当ai chat会话达到上下文上限时，自动compact会话
+  - **历史** [2026-12-30 14:30:06] 修复: 在 `acp.lua` 新增按会话跟踪 `available_commands_update` 并导出 `session_has_command()`；在 `ai_chat.lua` 实现三段式自动压缩（默认阈值 `vim.g.inkstone_ai_auto_compact_pct = 90`）：回合结束后、发送前等待/触发（带 `last_compacted_user_turns` 防循环保护）、及上下文超限错误（排除配额/限流）时自动重试一次。优先调用后端原生 `/compact`（保留 `acp_sid`），不可用或压缩未降阈值时摘要并轮转至新 ACP 会话；压缩状态随会话持久化并在转录区渲染 `system` 分隔提示。已补充 `mock_acp.py` 与 `verify_ai.lua` 回归覆盖（6 项断言全部通过），同步更新 `DESIGN.md` 与 `README.md`，通过 `./nvim/tests/run.sh`。
+- [x] `#148` [2026-12-30 08:45:44] (`done`, 更新于 2026-12-30 12:13:59, `ft=inkstone_help`): feedback面板增加c-d快捷键，用于一键后台启动dev会话分析解决所有当前feedback中遗留问题，需要二次确认
+  - **处理说明**：修复 `agent_term.lua` 两处根因：① 冷启动 `agy` 时不再依赖首帧 `on_lines` 后 `chansend` 竞态提交，改为直接通过原生 `agy -c -i <prompt>`（`--prompt-interactive`）注入初始提示并立即激活 `Dev` 状态栏动画；② `:InkstoneReload` 热重载后归一 `ready_for_input`/`tui_mode`（避免旧会话长期 `nil` 卡死 `pending_sends`），并将已有 TUI 会话回车延迟提高到 `250ms`（保留 `codex` 多行排队语义）。已通过 `verify_agent_term.lua` 冷启动 `-c -i` 与热重载恢复回归及全量 `./nvim/tests/run.sh`。
+  - **追问** [x] #F1 [2026-12-30 09:18:57] 实现不完整，c-d没有正常启动分析，仅将分析内容加到了dev会话输入栏中
+    - **处理** [2026-12-30 10:25:00]：增加 `ready_for_input` 队列、单行化提示与正文/`\r` 分开发送。
+  - **追问** [x] #F2 [2026-12-30 10:45:13] dev会话仍然未启动分析工作
+    - **处理** [2026-12-30 10:55:00]：改为冷启动 `agy -c -i <prompt>` 原生注入，并修复热重载后 `ready_for_input`/`tui_mode` 为 `nil` 导致 `pending_sends` 永久挂起的问题，已补齐回归并验证通过。
+- [x] `#155` [2026-12-30 11:36:05] (`done`, 更新于 2026-12-30 11:53:00, `ft=inkstone_help`): inkstone作为kaiju插件运行时，通过/搜索文字时无法输入中文
+  - **处理说明**：在 `nvim/kaiju/grid.go` 的 `mode_change` 中将 `g.editing` 扩展为包含 Neovim 命令行模式（`cmdline_normal`、`cmdline_insert`、`cmdline_replace`），同步更新 `nvim/KAIJU.md`；在 `nvim/kaiju/plugin_test.go` 新增 `TestCmdlineEditingModeAllowsChineseInput` 并通过 Go 测试（`0.247s`），已执行 `./nvim/install.sh --kaiju` 并通过 `rebuild_kaiju_editor.go` 重新编译更新 `/home/jack/dev/kaiju/kaijuengine.com`。
+  - **历史** [2026-12-30 11:36:05] 提出: inkstone作为kaiju插件运行时，通过/搜索文字时无法输入中文
+  - **历史** [2026-12-30 11:36:05] 修复: 在 `nvim/kaiju/grid.go` 的 `mode_change` 中将 `g.editing` 扩展为包含 Neovim 命令行模式（`cmdline_normal`、`cmdline_insert`、`cmdline_replace`），同步更新 `nvim/KAIJU.md`；在 `nvim/kaiju/plugin_test.go` 新增 `TestCmdlineEditingModeAllowsChineseInput` 并通过 Go 测试（`0.247s`），已执行 `./nvim/install.sh --kaiju` 并通过 `rebuild_kaiju_editor.go` 重新编译更新 `/home/jack/dev/kaiju/kaijuengine.com`。
+- [x] `#156` [2026-12-30 11:38:23] (`done`, 更新于 2026-12-30 11:52:31, `ft=inkstone_help`): 归档的feedback条目未按归档时间进行倒排序，比如刚刚归档的#148跑到了归档列表的中间去
+  - **处理说明**：在 `telemetry.lua` 归档视图（`<Tab>`）将已归档的 `insight` 与 `note` 合并为统一列表，严格按 `updated_at`（归档/更新时间）倒序渲染（同秒按 ID 倒序），避免新归档笔记排在全部旧归档 `insight` 之后；`export_markdown()` 的 `### 已归档体验笔记` 小节结构保持不变以兼容 `FEEDBACK.md` 往返解析。已在 `verify_telemetry.lua` 补齐“新归档笔记排在旧归档改进项上方”回归断言并通过 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 11:38:23] 提出: 归档的feedback条目未按归档时间进行倒排序，比如刚刚归档的#148跑到了归档列表的中间去
+  - **历史** [2026-12-30 11:38:23] 修复: 在 `telemetry.lua` 归档视图（`<Tab>`）将已归档的 `insight` 与 `note` 合并为统一列表，严格按 `updated_at`（归档/更新时间）倒序渲染（同秒按 ID 倒序），避免新归档笔记排在全部旧归档 `insight` 之后；`export_markdown()` 的 `### 已归档体验笔记` 小节结构保持不变以兼容 `FEEDBACK.md` 往返解析。已在 `verify_telemetry.lua` 补齐“新归档笔记排在旧归档改进项上方”回归断言并通过 `./nvim/tests/run.sh`。
+- [x] `#151` [2026-12-30 09:11:38] (`done`, 更新于 2026-12-30 11:45:08, `ft=inkstone_help`): ai建议的diff预览浮窗缺少M-h/l横向滚动支持；包括K帮助文档也调整为通过M-h/j/k/l进行滚动阅读；将该交互作为上下文预览窗口的标准交互方式
+  - **处理说明**：全面审计并修复全部上下文浮窗的 `<M-h/j/k/l>`（尤其是左右横移）：① 修复 `ui.lua` 中 `scroll_to_bottom` 内误嵌套重复定义 `M.pan_float` 的缺陷；② `ui.pan_float()` 自动设置 `virtualedit="all"` / `sidescrolloff=0`、计入 `inline` `virt_text` 行号列宽度、补全 `botline` 读取范围（解决未重绘 `wrap=true` 浮窗首次横移无效）并在自动解除折行后同步刷新滚动条；③ `ui.input()` 新增 `on_pan_ref` 并接入 `telemetry.lua` Follow-up 固定参考浮窗；④ `ai_chat.lua` 历史记录区补齐 `<M-h>/<M-l>` 与 `<M-h/j/k/l>` 提示；⑤ `ai.lua` 建议列表 Normal 状态栏补齐 `<M-h/j/k/l>`、`lsp.lua` `find_lsp_float()` 扩展识别 `nowrite` / `previewwindow`。已在 `verify_feedback.lua` 补齐短行+行内 gutter 横移与 `on_pan_ref` 回归并通过 `./nvim/tests/run.sh`。
+  - **追问** [x] #F1 [2026-12-30 10:38:19] 窗口标题的按键说明也需要同步更新一下
+    - **处理** [2026-12-30 10:55:00]：已统一同步 `ui.lua`、`completion.lua`、`ai.lua` 与 `telemetry.lua` 浮窗标题按键提示为 `<M-h/j/k/l>` 并通过全量回归验证。
+  - **追问** [x] #F2 [2026-12-30 11:13:50] 是否已确认所有上下文窗口已经完整适配了M-h/j/k/l滚动？尤其是左右滚动？
+    - **处理** [2026-12-30 11:22:00]：已逐窗审计并修复 `ui.pan_float`（`virtualedit="all"`、行内 gutter 宽度、未重绘 `botline`、去除嵌套重复定义）、Follow-up `on_pan_ref`、`ai_chat` 历史区 `<M-h>/<M-l>` 及 `lsp.lua` `nowrite`/`previewwindow`，通过全量回归验证。
+- [x] `#154` [2026-12-30 11:10:49] (`done`, 更新于 2026-12-30 11:29:10, `ft=inkstone_help`): <leader>al有时无法正常弹出，虽然编辑缓冲区明显有ai提示说明；另外如果当前缓冲区没有提示，但是其它缓冲区或者文件有，会影响弹出吗？
+  - **处理说明**：已修复 `ai.lua` 两处根因并补充 `ai_store.get_all_file_records(root)`：① 打开 `<leader>al` 前先从 `InkstoneAi` 命名空间恢复实时诊断（覆盖 `:InkstoneReload` 或未落盘导致 `buf_state` 为空但编辑区仍有提示的场景）；② 按当前缓冲区根目录判断 `review_findings` 归属，避免其他工作区根的 `review_findings` 误遮蔽当前缓冲区。跨缓冲区行为说明：当前缓冲区有建议时优先展示当前缓冲区（可按 `S` 切换全范围）；当前缓冲区为空时，自动依次回退到同工作区 `review_findings`、其他已加载缓冲区、已持久化工作区文件（`ai_store`），以及兜底其他已打开缓冲区的建议（不会因为当前缓冲区没有提示而无法弹出）。已在 `verify_ai.lua` 补齐三组回归断言并通过 `./nvim/tests/run.sh`。
+  - **历史** [2026-12-30 11:10:49] 提出: <leader>al有时无法正常弹出，虽然编辑缓冲区明显有ai提示说明；另外如果当前缓冲区没有提示，但是其它缓冲区或者文件有，会影响弹出吗？
+  - **历史** [2026-12-30 11:10:49] 修复: 已修复 `ai.lua` 两处根因并补充 `ai_store.get_all_file_records(root)`：① 打开 `<leader>al` 前先从 `InkstoneAi` 命名空间恢复实时诊断（覆盖 `:InkstoneReload` 或未落盘导致 `buf_state` 为空但编辑区仍有提示的场景）；② 按当前缓冲区根目录判断 `review_findings` 归属，避免其他工作区根的 `review_findings` 误遮蔽当前缓冲区。跨缓冲区行为说明：当前缓冲区有建议时优先展示当前缓冲区（可按 `S` 切换全范围）；当前缓冲区为空时，自动依次回退到同工作区 `review_findings`、其他已加载缓冲区、已持久化工作区文件（`ai_store`），以及兜底其他已打开缓冲区的建议（不会因为当前缓冲区没有提示而无法弹出）。已在 `verify_ai.lua` 补齐三组回归断言并通过 `./nvim/tests/run.sh`。
+- [x] `#150` [2026-12-30 09:03:55] (`done`, 更新于 2026-12-30 10:40:20, `ft=inkstone_help`): 在kaiju插件中打开的term子窗口中打开的nvim也被误认为是插件中运行，无法正常退出
+  - **处理说明**：`nvim/kaiju/plugin.go` 不再向子进程注入 `KAIJU_EMBEDDED=1`（仅通过 RPC 在根嵌入实例设置 `vim.g.inkstone_kaiju_embedded = true`），`desktop.go` 过滤继承的 `KAIJU_EMBEDDED`；`kaiju.lua` 仅以 `vim.g.inkstone_kaiju_embedded == true` 判断嵌入模式，并对旧二进制残留的 `KAIJU_EMBEDDED=1` 立即清空且在 `NVIM` 环境变量存在（终端嵌套子 `nvim`）时拒绝启用末窗保护。已补齐 `verify_kaiju.lua` 回归断言。
+  - **历史** [2026-12-30 09:03:55] 提出: 在kaiju插件中打开的term子窗口中打开的nvim也被误认为是插件中运行，无法正常退出
+  - **历史** [2026-12-30 09:03:55] 修复: `nvim/kaiju/plugin.go` 不再向子进程注入 `KAIJU_EMBEDDED=1`（仅通过 RPC 在根嵌入实例设置 `vim.g.inkstone_kaiju_embedded = true`），`desktop.go` 过滤继承的 `KAIJU_EMBEDDED`；`kaiju.lua` 仅以 `vim.g.inkstone_kaiju_embedded == true` 判断嵌入模式，并对旧二进制残留的 `KAIJU_EMBEDDED=1` 立即清空且在 `NVIM` 环境变量存在（终端嵌套子 `nvim`）时拒绝启用末窗保护。已补齐 `verify_kaiju.lua` 回归断言。
+- [x] `#147` [2026-12-30 08:43:26] (`done`, 更新于 2026-12-30 09:16:51, `ft=inkstone_help`): 状态栏缺少Kaiju sync动画提示；注意后台活动均需在状态栏有相应的动画提示，可将其作为设计准则
+  - **处理说明**：在 `inkstone.lua` 新增 `InkstoneKaijuSyncBusy`，在 `kaiju.lua` 暴露 `is_syncing()` 并在启动/结束/清理时调用 `statusline.notify_activity_change()`，在 `statusline.lua` 的 `query_ai_activity()`/`ai_activity_pills()` 接入错相 `KaijuSync` 旋转动画；已将该准则写入 `AGENTS.md` 与 `nvim/DESIGN.md`，并在 `verify_kaiju.lua` 补齐动画显示与清理断言。
+  - **历史** [2026-12-30 08:43:26] 提出: 状态栏缺少Kaiju sync动画提示；注意后台活动均需在状态栏有相应的动画提示，可将其作为设计准则
+  - **历史** [2026-12-30 08:43:26] 修复: 在 `inkstone.lua` 新增 `InkstoneKaijuSyncBusy`，在 `kaiju.lua` 暴露 `is_syncing()` 并在启动/结束/清理时调用 `statusline.notify_activity_change()`，在 `statusline.lua` 的 `query_ai_activity()`/`ai_activity_pills()` 接入错相 `KaijuSync` 旋转动画；已将该准则写入 `AGENTS.md` 与 `nvim/DESIGN.md`，并在 `verify_kaiju.lua` 补齐动画显示与清理断言。
+- [x] `#149` [2026-12-30 08:49:10] (`done`, 更新于 2026-12-30 09:07:25, `ft=inkstone_help`): 状态栏中不用再额外浪费空间说明j/k、gg/G移动这样的常规按键
+  - **处理说明**：清理 `statusline.lua`、`telemetry.lua`、`org.lua`、`picker.lua`、`ai_chat.lua`、`ui.lua`、`ai.lua` 状态栏提示中的常规移动键（`j/k`、`gg/G`、`h/j/k/l`），保留 `Up/Down` 滚相邻窗、`<M-h/j/k/l>` 滚预览、`<C-n>/<C-p>` 与 `<C-f>/<C-b>` 等非平凡快捷键；已将精简原则写入 `AGENTS.md` 并在 `verify_feedback.lua` 补齐断言。
+  - **历史** [2026-12-30 08:49:10] 提出: 状态栏中不用再额外浪费空间说明j/k、gg/G移动这样的常规按键
+  - **历史** [2026-12-30 08:49:10] 修复: 清理 `statusline.lua`、`telemetry.lua`、`org.lua`、`picker.lua`、`ai_chat.lua`、`ui.lua`、`ai.lua` 状态栏提示中的常规移动键（`j/k`、`gg/G`、`h/j/k/l`），保留 `Up/Down` 滚相邻窗、`<M-h/j/k/l>` 滚预览、`<C-n>/<C-p>` 与 `<C-f>/<C-b>` 等非平凡快捷键；已将精简原则写入 `AGENTS.md` 并在 `verify_feedback.lua` 补齐断言。
 - [x] `#146` [2026-12-28 12:13:56] (`done`, 更新于 2026-12-28 19:54:32, `ft=inkstone_help`): telemetry数据来源无需考虑脱敏，优先考虑修复、改进效果
   - **处理说明**：关联 #123。后续诊断样本不再脱敏，已同步采集、自诊及文档，并验证路径和原始错误可回读。
   - **历史** [2026-12-28 12:13:56] 提出: telemetry数据来源无需考虑脱敏，优先考虑修复、改进效果

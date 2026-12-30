@@ -1920,8 +1920,6 @@ local function agenda_status_hints()
     label = is_arch and "Org Archive" or "Org Agenda",
     hints = is_arch
       and {
-        { "j/k", "条目" },
-        { "gg/G", "首尾" },
         { "<CR>", "跳" },
         { "u", "恢复" },
         { "D", "删除" },
@@ -1932,8 +1930,6 @@ local function agenda_status_hints()
         { "q", "关" },
       }
       or {
-        { "j/k", "条目" },
-        { "gg/G", "首尾" },
         { "<CR>", "跳" },
         { "t", "状态" },
         { "p", "优" },
@@ -2233,7 +2229,7 @@ local function show_agenda_preview(force)
     vim.wo[agenda_state.preview_win].linebreak = false
     vim.wo[agenda_state.preview_win].breakindent = false
   end
-  vim.w[agenda_state.preview_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+  vim.w[agenda_state.preview_win].inkstone_scroll_hint = "<M-h/j/k/l>"
   pcall(vim.api.nvim_win_set_cursor, agenda_state.preview_win, { 1, 0 })
   agenda_state.preview_row = row
   agenda_state.preview_forced = force == true

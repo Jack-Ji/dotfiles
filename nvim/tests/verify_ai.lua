@@ -569,8 +569,14 @@ if pop then
       "uu restored editor diagnostics back to 2")
     ai._apply_popup_preview_now(still_pop)
     local rcfg = vim.api.nvim_win_get_config(still_pop.preview_win)
-    local rtitle = type(rcfg.title) == "string" and rcfg.title or (type(rcfg.title) == "table" and rcfg.title[1][1] or "")
-    check(rtitle:find("Diff Preview", 1, true) ~= nil, "uu switched preview back to Diff Preview (got '" .. rtitle .. "')")
+    local rtitle = type(rcfg.title) == "string" and rcfg.title or ""
+    if type(rcfg.title) == "table" then
+      local parts = {}
+      for _, c in ipairs(rcfg.title) do parts[#parts + 1] = tostring(c[1] or "") end
+      rtitle = table.concat(parts, "")
+    end
+    check(rtitle:find("Diff Preview", 1, true) ~= nil and rtitle:find("<M-h/j/k/l>", 1, true) ~= nil,
+      "uu switched preview back to Diff Preview with <M-h/j/k/l> title hint (got '" .. rtitle .. "')")
 
     -- Test immediate Y apply -> immediate U revert
     send("Y")
@@ -2569,6 +2575,321 @@ end)()
   check(timed_out and type(to_err) == "table" and to_err.code == -32001,
     "11: RPC request times out with -32001 when agent does not respond (got " .. vim.inspect(to_err) .. ")")
   vim.g.inkstone_acp_request_timeout_ms = prev_to
+end)()
+
+-- #154: <leader>al recovers live InkstoneAi diagnostics when buf_state is cleared,
+-- keeps current buffer findings even when review_findings belongs to another root,
+-- and falls back to other loaded buffers / workspace files when current buffer has none.
+do
+  local dir_a = vim.fn.tempname()
+  local dir_b = vim.fn.tempname()
+  vim.fn.mkdir(dir_a .. "/.git", "p", 0x1ed)
+  vim.fn.mkdir(dir_b .. "/.git", "p", 0x1ed)
+  local file_a = dir_a .. "/a.lua"
+  local file_b = dir_b .. "/b.lua"
+  local file_a2 = dir_a .. "/a2.lua"
+  vim.fn.writefile({ "local x = 1", "return x" }, file_a)
+  vim.fn.writefile({ "local y = 2", "return y" }, file_b)
+  vim.fn.writefile({ "local z = 3", "return z" }, file_a2)
+
+  local ba = vim.fn.bufadd(file_a)
+  vim.fn.bufload(ba)
+  vim.api.nvim_set_current_buf(ba)
+  -- Put a raw diagnostic into InkstoneAi namespace with NO buf_state entry.
+  ai._reset_runtime_for_test(ba, dir_a)
+  vim.diagnostic.set(ai._diag_ns, ba, {
+    { lnum = 0, end_lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, message = "Recovered AI hint" },
+  }, {})
+  ai.list_suggestions()
+  local rec_pop = ai._suggestions_popup()
+  check(rec_pop ~= nil and #rec_pop.filtered == 1 and rec_pop.filtered[1].finding.title:find("Recovered AI hint", 1, true) ~= nil,
+    "#154: <leader>al recovers visible InkstoneAi diagnostics when buf_state was empty")
+  ai._close_suggestions_popup()
+
+  -- Cross-buffer fallback: current buffer ba has 0 findings, bb in dir_b has 1 finding.
+  local bb = vim.fn.bufadd(file_b)
+  vim.fn.bufload(bb)
+  ai._reset_runtime_for_test(nil, dir_a)
+  vim.diagnostic.reset(ai._diag_ns, ba)
+  vim.diagnostic.set(ai._diag_ns, bb, {
+    { lnum = 0, end_lnum = 0, col = 0, severity = vim.diagnostic.severity.HINT, message = "Other buffer hint" },
+  }, {})
+  vim.api.nvim_set_current_buf(ba)
+  ai.list_suggestions()
+  local cross_pop = ai._suggestions_popup()
+  check(cross_pop ~= nil and #cross_pop.filtered == 1 and cross_pop.filtered[1].finding.title:find("Other buffer hint", 1, true) ~= nil,
+    "#154: <leader>al falls back to another open buffer's AI hint when current buffer has none")
+  ai._close_suggestions_popup()
+
+  -- Persisted file in same workspace (unloaded a2.lua) is discovered when current buffer ba has none.
+  vim.diagnostic.reset(ai._diag_ns, bb)
+  ai._reset_runtime_for_test(nil, dir_b)
+  local a2_lines = { "local z = 3", "return z" }
+  local sf = { file = file_a2, line = 1, end_line = 1, severity = vim.diagnostic.severity.WARN, category = "bug", title = "Stored file hint", message = "msg" }
+  astore.stamp_snippet_hash(sf, a2_lines)
+  astore.set_file_record(dir_a, file_a2, astore.lines_hash(a2_lines), { sf })
+  vim.api.nvim_set_current_buf(ba)
+  ai.list_suggestions()
+  local store_pop = ai._suggestions_popup()
+  check(store_pop ~= nil and #store_pop.filtered == 1 and store_pop.filtered[1].finding.title == "Stored file hint",
+    "#154: <leader>al discovers persisted workspace file hints when current buffer has none")
+  ai._close_suggestions_popup()
+
+  pcall(vim.api.nvim_buf_delete, ba, { force = true })
+  pcall(vim.api.nvim_buf_delete, bb, { force = true })
+  vim.fn.delete(dir_a, "rf")
+  vim.fn.delete(dir_b, "rf")
+end
+
+-- #158: Quota reset countdown formatting and status_badge 0%(countdown) display.
+(function()
+  local aq = require("inkstone.plugins.ai_quota")
+  local now = 1700000000
+  local iso_future = os.date("!%Y-%m-%dT%H:%M:%SZ", now + 2 * 3600 + 15 * 60)
+  local parsed = aq.parse_usage(vim.json.encode({
+    command = {
+      data = {
+        groups = {
+          { name = "Gemini", buckets = { { window = "5h", remaining_fraction = 0, reset_time = iso_future } } },
+        },
+      },
+    },
+  }))
+  check(parsed ~= nil and parsed[1].buckets[1].reset_at ~= nil
+    and math.abs(parsed[1].buckets[1].reset_at - (now + 2 * 3600 + 15 * 60)) <= 2,
+    "#158: ai_quota.parse_usage extracts reset_at epoch")
+  local rem0, ra0 = aq.active_quota_info(parsed, "gemini-pro")
+  check(rem0 == 0 and ra0 == parsed[1].buckets[1].reset_at,
+    "#158: active_quota_info returns 0 and blocking reset_at")
+  check(aq.format_countdown(now + 90061, now) == "1d1h"
+    and aq.format_countdown(now + 3720, now) == "1h2m"
+    and aq.format_countdown(now + 180, now) == "3m"
+    and aq.format_countdown(now + 45, now) == "45s"
+    and aq.format_countdown(now - 10, now) == "0m",
+    "#158: format_countdown renders compact pure-ASCII durations")
+end)()
+
+-- #159/#162: <leader>al <Up>/<Down> scrolls detail_win without moving list selection;
+-- multi-file list aligns columns with filename preserved & padding OUTSIDE [category] brackets.
+;(function()
+  local dir_a = vim.fn.tempname()
+  vim.fn.mkdir(dir_a .. "/deep/nested/sub/dir", "p", 0x1ed)
+  vim.fn.mkdir(dir_a .. "/.git", "p", 0x1ed)
+  local f1 = dir_a .. "/a.lua"
+  local f2 = dir_a .. "/deep/nested/sub/dir/very_long_target.lua"
+  vim.fn.writefile({ "local a = 1", "local b = 2" }, f1)
+  vim.fn.writefile({ "local c = 3", "local d = 4" }, f2)
+  local b1 = vim.fn.bufadd(f1); vim.fn.bufload(b1)
+  local b2 = vim.fn.bufadd(f2); vim.fn.bufload(b2)
+  ai._reset_runtime_for_test(nil, dir_a)
+  local long_msg = {}
+  for i = 1, 40 do long_msg[i] = "Detail explanation line " .. i end
+  vim.diagnostic.set(ai._diag_ns, b1, {
+    { lnum = 0, end_lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN,
+      user_data = { file = f1, line = 1, end_line = 1, severity = vim.diagnostic.severity.WARN, category = "bug", title = "Short cat", message = table.concat(long_msg, "\n") } },
+  }, {})
+  vim.diagnostic.set(ai._diag_ns, b2, {
+    { lnum = 0, end_lnum = 0, col = 0, severity = vim.diagnostic.severity.ERROR,
+      user_data = { file = f2, line = 1, end_line = 1, severity = vim.diagnostic.severity.ERROR, category = "security", title = "Long cat", message = "sec detail" } },
+  }, {})
+  vim.api.nvim_set_current_buf(b1)
+  ai.list_suggestions({ scope = "all" })
+  local ap = ai._suggestions_popup()
+  check(ap ~= nil and vim.w[ap.detail_win].inkstone_scroll_hint == "Up/Down",
+    "#159: detail_win advertises Up/Down scroll hint")
+  -- Ensure the long-detail item ("Short cat") is selected before testing <Down>/<Up>.
+  for idx, rec in ipairs(ap.filtered) do
+    if rec.finding.title == "Short cat" then
+      while ap.cursor < idx do vim.api.nvim_feedkeys("j", "mx", false) end
+      while ap.cursor > idx do vim.api.nvim_feedkeys("k", "mx", false) end
+      break
+    end
+  end
+  vim.wait(100, function() return vim.api.nvim_buf_line_count(ap.detail_buf) >= 20 end, 10)
+  local cur_before = ap.cursor
+  local top_before = vim.fn.line("w0", ap.detail_win)
+  vim.api.nvim_feedkeys(vim.keycode("<Down>"), "mx", false)
+  local top_down = vim.fn.line("w0", ap.detail_win)
+  vim.api.nvim_feedkeys(vim.keycode("<Up>"), "mx", false)
+  local top_up = vim.fn.line("w0", ap.detail_win)
+  check(ap.cursor == cur_before and top_down > top_before and top_up < top_down,
+    string.format("#159: <Down>/<Up> scrolls detail_win without moving cursor (lc=%d cur %d->%d top %d->%d->%d)",
+      vim.api.nvim_buf_line_count(ap.detail_buf), cur_before, ap.cursor, top_before, top_down, top_up))
+  -- Check #162 alignment & outer-bracket padding.
+  local list_lines = vim.api.nvim_buf_get_lines(ap.list_buf, 0, -1, false)
+  local l_bug, l_sec
+  for _, l in ipairs(list_lines) do
+    if l:find("Short cat", 1, true) then l_bug = l end
+    if l:find("Long cat", 1, true) then l_sec = l end
+  end
+  local bug_col = l_bug and l_bug:find("[bug]", 1, true)
+  local sec_col = l_sec and l_sec:find("[security]", 1, true)
+  local t1_col = l_bug and l_bug:find("Short cat", 1, true)
+  local t2_col = l_sec and l_sec:find("Long cat", 1, true)
+  check(l_bug ~= nil and l_sec ~= nil
+    and bug_col == sec_col and t1_col == t2_col
+    and l_bug:find("[bug]", 1, true) ~= nil
+    and l_sec:find("very_long_target.lua:1", 1, true) ~= nil,
+    string.format("#162: global list aligns [category] & titles with outer padding (bug=%q sec=%q)",
+      tostring(l_bug), tostring(l_sec)))
+  ai._close_suggestions_popup()
+  -- #159 #F1: single long wrapped Chinese paragraph (few logical lines, tall visual height)
+  -- must scroll visually with <Down>/<Up> without moving list selection.
+  local long_para = string.rep("这是一段非常长的中文AI建议详细说明，用于模拟单行自动换行后超出详情窗高度的场景。", 20)
+  ai._reset_runtime_for_test(b1, dir_a)
+  vim.diagnostic.reset(ai._diag_ns, b1)
+  vim.diagnostic.set(ai._diag_ns, b1, {
+    { lnum = 0, end_lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN,
+      user_data = { file = f1, line = 1, end_line = 1, severity = vim.diagnostic.severity.WARN, category = "bug", title = "Wrapped 100% para", message = long_para } },
+  }, {})
+  vim.api.nvim_set_current_buf(b1)
+  ai.list_suggestions({ scope = "buffer" })
+  local ap2 = ai._suggestions_popup()
+  local wh2 = vim.api.nvim_win_get_height(ap2.detail_win)
+  local lc2 = vim.api.nvim_buf_line_count(ap2.detail_buf)
+  local th2 = vim.api.nvim_win_text_height(ap2.detail_win, {}).all
+  local cur2 = ap2.cursor
+  local wb_before = vim.wo[ap2.detail_win].winbar or ""
+  local body2 = table.concat(vim.api.nvim_buf_get_lines(ap2.detail_buf, 0, -1, false), "\n")
+  local function detail_view()
+    local res
+    vim.api.nvim_win_call(ap2.detail_win, function() res = vim.fn.winsaveview() end)
+    return res
+  end
+  vim.api.nvim_feedkeys(vim.keycode("<Down>"), "mx", false)
+  local v1 = detail_view()
+  vim.api.nvim_feedkeys(vim.keycode("<Down>"), "mx", false)
+  local v2 = detail_view()
+  local wb_after = vim.wo[ap2.detail_win].winbar or ""
+  local p1 = v1.topline * 10000 + v1.skipcol
+  local p2 = v2.topline * 10000 + v2.skipcol
+  vim.api.nvim_feedkeys(vim.keycode("<Up>"), "mx", false)
+  vim.api.nvim_feedkeys(vim.keycode("<Up>"), "mx", false)
+  local v3 = detail_view()
+  check(lc2 <= wh2 and th2 > wh2 and ap2.cursor == cur2 and p1 > 10000 and p2 > p1 and v3.topline == 1 and v3.skipcol == 0,
+    string.format("#159 #F1: <Down>/<Up> smooth-scrolls wrapped paragraph (lc=%d wh=%d th=%d v1=%d/%d v2=%d/%d v3=%d/%d cur=%d->%d)",
+      lc2, wh2, th2, v1.topline, v1.skipcol, v2.topline, v2.skipcol, v3.topline, v3.skipcol, cur2, ap2.cursor))
+  check(wb_before:find("[WARN | bug]", 1, true) ~= nil
+    and wb_before:find("Wrapped 100%% para", 1, true) ~= nil
+    and wb_before:find("(L1)", 1, true) ~= nil
+    and wb_after == wb_before
+    and body2:find("Wrapped 100% para", 1, true) == nil,
+    string.format("#159 #F2: detail_win pins escaped title in winbar while scrolling (wb=%q)", wb_before))
+  ai._close_suggestions_popup()
+  pcall(vim.api.nvim_buf_delete, b1, { force = true })
+  pcall(vim.api.nvim_buf_delete, b2, { force = true })
+  vim.fn.delete(dir_a, "rf")
+end)()
+
+-- #163: Auto-compact AI Chat session at context limit (native /compact, rotate fallback, overflow recovery, persistence)
+;(function()
+  local saved_compact_pct = vim.g.inkstone_ai_auto_compact_pct
+  local saved_lim = vim.g.inkstone_ai_session_token_limit
+  vim.g.inkstone_ai_auto_compact_pct = 90
+  vim.g.inkstone_ai_session_token_limit = 200000
+  local cdir = vim.fn.tempname()
+  vim.fn.mkdir(cdir .. "/.git", "p", 0x1ed)
+  local cfile = cdir .. "/chat_compact.lua"
+  vim.fn.writefile({ "local x = 1" }, cfile)
+  local cbuf = vim.fn.bufadd(cfile); vim.fn.bufload(cbuf)
+  vim.api.nvim_set_current_buf(cbuf)
+  chat.reload_workspace(cdir)
+  chat.new_session({ force = true, cwd = cdir, quiet = true })
+
+  -- 1) Native /compact post-turn auto-compact
+  chat.send("TRIGGER_HIGH_CTX first question")
+  local ok1 = vim.wait(4000, function()
+    local st = chat.get_state()
+    return (not st.streaming) and (not st.compacting) and st.compact_count == 1
+  end, 50)
+  local st1 = chat.get_state()
+  local sid1 = st1.active_acp_sid
+  local has_notice = false
+  for _, h in ipairs(st1.history or {}) do
+    if h.role == "system" and tostring(h.text):find("已自动压缩上下文", 1, true) then
+      has_notice = true
+      break
+    end
+  end
+  local usage1 = sid1 and acp.session_context_usage(sid1) or nil
+  check(ok1 and sid1 ~= nil and acp.session_has_command(sid1, "compact")
+    and usage1 ~= nil and usage1.used == 8000 and has_notice,
+    string.format("#163: native /compact auto-compacts post-turn & preserves sid (ok=%s sid=%s count=%d used=%s notice=%s)",
+      tostring(ok1), tostring(sid1), st1.compact_count or 0, tostring(usage1 and usage1.used), tostring(has_notice)))
+
+  -- 2) Fallback session-rotation auto-compact when backend lacks /compact
+  acp._set_session_commands_for_test(sid1, {})
+  vim.g.inkstone_ai_session_token_limit = 4000
+  chat.send("Next turn after fallback rotation")
+  local ok2 = vim.wait(4000, function()
+    local st = chat.get_state()
+    return (not st.streaming) and (not st.compacting) and st.compact_count == 2
+      and st.active_acp_sid == nil
+  end, 50)
+  local st2 = chat.get_state()
+  check(ok2 and type(st2.compact_summary) == "string" and st2.compact_summary:find("模型摘要", 1, true) ~= nil,
+    string.format("#163: fallback rotates session with summary when /compact unavailable (ok=%s sid1=%s sid2=%s sum=%q)",
+      tostring(ok2), tostring(sid1), tostring(st2.active_acp_sid), tostring(st2.compact_summary)))
+
+  -- Verify next turn opens a fresh session & injects compacted summary
+  vim.g.inkstone_ai_session_token_limit = 200000
+  chat.send("Follow-up after fallback rotation")
+  local ok2b = vim.wait(4000, function()
+    local st = chat.get_state()
+    return (not st.streaming) and (not st.compacting) and st.active_acp_sid ~= nil and st.active_acp_sid ~= sid1
+  end, 50)
+  local st2b = chat.get_state()
+  local sid2 = st2b.active_acp_sid
+  check(ok2b, string.format("#163: follow-up opens new ACP session (ok=%s sid1=%s sid2=%s)",
+    tostring(ok2b), tostring(sid1), tostring(sid2)))
+
+  -- 3) Reactive context-overflow recovery on a session with no pending compact summary
+  chat.send("TRIGGER_CTX_OVERFLOW retry me")
+  local ok3 = vim.wait(4000, function()
+    local st = chat.get_state()
+    if st.streaming or st.compacting then return false end
+    for _, h in ipairs(st.history or {}) do
+      if h.role == "assistant" and tostring(h.text):find("Recovered after auto-compact!", 1, true) then
+        return true
+      end
+    end
+    return false
+  end, 50)
+  local st3 = chat.get_state()
+  check(ok3 and st3.active_acp_sid ~= nil and st3.active_acp_sid ~= sid2 and st3.compact_count >= 3,
+    string.format("#163: context overflow triggers auto-compact rotate & retry (ok=%s sid2=%s sid3=%s count=%d)",
+      tostring(ok3), tostring(sid2), tostring(st3.active_acp_sid), st3.compact_count or 0))
+
+  -- 4) Persistence across reload_workspace + local estimation excludes compacted turns
+  chat.flush()
+  chat.reload_workspace(cdir)
+  local st4 = chat.get_state()
+  check(st4.compact_count == st3.compact_count and st4.compacted_upto == st3.compacted_upto
+    and st4.compact_summary == st3.compact_summary,
+    string.format("#163: compact metadata persists across reload (count=%d/%d upto=%d/%d)",
+      st4.compact_count or 0, st3.compact_count or 0, st4.compacted_upto or 0, st3.compacted_upto or 0))
+
+  local mock_s = {
+    history = {
+      { role = "user", text = string.rep("old ", 1000) },
+      { role = "assistant", text = string.rep("reply ", 1000) },
+      { role = "system", text = "已自动压缩上下文" },
+      { role = "user", text = "recent short question" },
+    },
+    compacted_upto = 3,
+    compact_summary = "tiny summary",
+    injected_files = { { chars = 40000, turns = { 1 } } },
+  }
+  local est_after = chat._session_token_stats(mock_s)
+  check(est_after.estimated == true and est_after.tokens < 500,
+    string.format("#163: local token estimation excludes compacted turns & old files (tokens=%d)", est_after.tokens))
+
+  chat.hide()
+  chat.clear_persisted_store(cdir)
+  pcall(vim.api.nvim_buf_delete, cbuf, { force = true })
+  vim.fn.delete(cdir, "rf")
+  vim.g.inkstone_ai_auto_compact_pct = saved_compact_pct
+  vim.g.inkstone_ai_session_token_limit = saved_lim
 end)()
 
 -- :AI! clear clears all findings AND dismissed fingerprints

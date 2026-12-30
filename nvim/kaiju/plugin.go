@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,6 +48,8 @@ type Workspace struct {
 	view            *ui.Image
 	cols, rows, top int
 	changed, exited *atomic.Bool
+	dirtyMu         sync.Mutex
+	dirtyFiles      []string
 	active          bool
 	mouse           mouseTrack
 	onCloseID       events.Id
@@ -108,7 +112,7 @@ func (w *Workspace) start() error {
 	if err != nil {
 		return err
 	}
-	env := append(childEnv(exe), "KAIJU_EDITOR="+editorPath, "KAIJU_PROJECT="+root, "KAIJU_MCP_TOKEN=", "KAIJU_EMBEDDED=1")
+	env := append(childEnv(exe), "KAIJU_EDITOR="+editorPath, "KAIJU_PROJECT="+root, "KAIJU_MCP_TOKEN=")
 	w.defaultFile = ""
 	if fs.Exists("src/game.go") {
 		w.defaultFile = "src/game.go"
@@ -136,7 +140,30 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 	changed, exited := new(atomic.Bool), new(atomic.Bool)
 	w.changed, w.exited = changed, exited
 	if err = v.RegisterHandler("redraw", w.grid.redraw); err == nil {
-		err = v.RegisterHandler("inkstone_changed", func(dirty bool) { changed.Store(dirty) })
+		err = v.RegisterHandler("inkstone_changed", func(raw any) {
+			switch val := raw.(type) {
+			case bool:
+				changed.Store(val)
+				w.dirtyMu.Lock()
+				if val {
+					w.dirtyFiles = []string{"Inkstone buffers"}
+				} else {
+					w.dirtyFiles = nil
+				}
+				w.dirtyMu.Unlock()
+			case []any:
+				files := make([]string, 0, len(val))
+				for _, item := range val {
+					if s, ok := item.(string); ok && s != "" {
+						files = append(files, s)
+					}
+				}
+				w.dirtyMu.Lock()
+				w.dirtyFiles = files
+				w.dirtyMu.Unlock()
+				changed.Store(len(files) > 0)
+			}
+		})
 	}
 	if err != nil {
 		v.Close()
@@ -166,9 +193,17 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
    pcall(vim.cmd.edit, default_file)
  end
  local function report()
-   vim.rpcnotify(channel,"inkstone_changed",#vim.fn.getbufinfo({bufmodified=1})>0)
+   local names = {}
+   for _, info in ipairs(vim.fn.getbufinfo({buflisted=1, bufmodified=1})) do
+     local b = info.bufnr
+     if vim.api.nvim_buf_is_valid(b) and vim.bo[b].buftype == "" then
+       names[#names + 1] = info.name ~= "" and vim.fn.fnamemodify(info.name, ":t") or "[No Name]"
+     end
+   end
+   vim.rpcnotify(channel,"inkstone_changed",names)
  end
- vim.api.nvim_create_autocmd({"BufUnload","BufDelete","BufWritePost","TextChanged","TextChangedI"}, {callback=vim.schedule_wrap(report)})
+ vim.api.nvim_create_autocmd({"BufUnload","BufDelete","BufWipeout","BufWritePost","TextChanged","TextChangedI"}, {callback=vim.schedule_wrap(report)})
+ vim.api.nvim_create_autocmd("OptionSet", {pattern="modified", callback=vim.schedule_wrap(report)})
  report()`, nil, v.ChannelID(), root, w.defaultFile)
 	}
 	if err != nil {
@@ -269,11 +304,39 @@ func (w *Workspace) Shutdown() {
 }
 
 func (w *Workspace) UnsavedChanges() []editor_workspace.PendingChange {
-	if w.client == nil || w.exited.Load() || !w.changed.Load() {
+	if w.client == nil || w.exited.Load() {
+		return nil
+	}
+	w.dirtyMu.Lock()
+	files := append([]string(nil), w.dirtyFiles...)
+	w.dirtyMu.Unlock()
+	if len(files) == 0 {
 		return nil
 	}
 	v := w.client
-	return []editor_workspace.PendingChange{{Name: "Inkstone buffers", Save: func(done func(error)) { done(v.Command("wall")) }}}
+	label := strings.Join(files, ", ")
+	return []editor_workspace.PendingChange{{Name: label, Save: func(done func(error)) {
+		if err := v.Command("wall"); err != nil {
+			done(err)
+			return
+		}
+		var unnamed int
+		if err := v.ExecLua(`local n = 0
+for _, info in ipairs(vim.fn.getbufinfo({buflisted=1, bufmodified=1})) do
+  if vim.api.nvim_buf_is_valid(info.bufnr) and vim.bo[info.bufnr].buftype == "" and info.name == "" then
+    n = n + 1
+  end
+end
+return n`, &unnamed); err != nil {
+			done(err)
+			return
+		}
+		if unnamed > 0 {
+			done(fmt.Errorf("%d unnamed buffer(s) still have unsaved changes", unnamed))
+			return
+		}
+		done(nil)
+	}}}
 }
 
 func (w *Workspace) Update(float64) {

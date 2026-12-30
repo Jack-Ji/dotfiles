@@ -45,6 +45,8 @@ if term_state.tui_mode == nil then
 end
 local snap_pending = false
 local internal_snap = false
+local compacting_term = false
+local last_compact_ms = 0
 
 local function resolve_realpath(p)
   if not p or p == "" then
@@ -435,22 +437,42 @@ schedule_activity_idle = function(buf)
   end))
 end
 
+local function effective_bottom(buf)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return 1
+  end
+  local total = math.max(1, vim.api.nvim_buf_line_count(buf))
+  local scan_start = math.max(0, total - 160)
+  local tail = vim.api.nvim_buf_get_lines(buf, scan_start, total, false)
+  for i = #tail, 1, -1 do
+    if vim.trim(tail[i]) ~= "" then
+      local last_ne = scan_start + i
+      if total - last_ne >= 2 then
+        return last_ne
+      end
+      return total
+    end
+  end
+  return total
+end
+
 local function snap_to_bottom()
   if not is_buf_valid() or not is_win_open() then
     return
   end
-  local last = math.max(1, vim.api.nvim_buf_line_count(term_state.buf))
+  local last = effective_bottom(term_state.buf)
   local offset = tonumber(term_state.anchor_offset) or 0
-  local target_lnum = math.max(1, last - offset)
-  local line = vim.api.nvim_buf_get_lines(term_state.buf, target_lnum - 1, target_lnum, false)[1] or ""
-  local target_col = math.min(tonumber(term_state.anchor_col) or 0, math.max(0, #line - 1))
 
   internal_snap = true
   pcall(function()
-    term_state.anchor_lnum = target_lnum
     vim.api.nvim_win_call(term_state.win, function()
       local win_h = vim.api.nvim_win_get_height(0)
       local next_top = math.max(1, last - win_h + 1)
+      local target_lnum = math.max(next_top, math.min(last, last - offset))
+      local line = vim.api.nvim_buf_get_lines(term_state.buf, target_lnum - 1, target_lnum, false)[1] or ""
+      local target_col = math.min(tonumber(term_state.anchor_col) or 0, math.max(0, #line - 1))
+      term_state.anchor_lnum = target_lnum
+      term_state.anchor_offset = math.max(0, last - target_lnum)
       vim.fn.winrestview({
         lnum = target_lnum,
         col = target_col,
@@ -464,13 +486,93 @@ local function snap_to_bottom()
   internal_snap = false
 end
 
+local function clamp_term_bottom()
+  if not is_buf_valid() or not is_win_open() then
+    return
+  end
+  internal_snap = true
+  pcall(vim.api.nvim_win_call, term_state.win, function()
+    local last = effective_bottom(term_state.buf)
+    local win_h = vim.api.nvim_win_get_height(term_state.win)
+    local max_top = math.max(1, last - win_h + 1)
+    if vim.fn.line("w0") ~= max_top then
+      vim.fn.winrestview({ topline = max_top, leftcol = 0 })
+    end
+    term_state.last_line_count = last
+    term_state.last_topline = vim.fn.line("w0")
+  end)
+  internal_snap = false
+end
+
+-- Height-only split bounce trims libvterm's trailing blank rows left by /btw
+-- overlays and lets sb_popline pull the input bar back to the bottom row in t-mode.
+local function compact_trailing_blanks()
+  if compacting_term or not is_buf_valid() or not is_win_open() then
+    return false
+  end
+  local now = vim.uv.now()
+  if (now - last_compact_ms) < 500 then
+    return false
+  end
+  local buf = term_state.buf
+  local win = term_state.win
+  local total = math.max(1, vim.api.nvim_buf_line_count(buf))
+  local last_ne = effective_bottom(buf)
+  local win_h = vim.api.nvim_win_get_height(win)
+  local blanks = total - last_ne
+  if total <= win_h or blanks < 2 or win_h < 6 then
+    return false
+  end
+  local shrink = math.min(blanks, win_h - 4)
+  if shrink < 1 then
+    return false
+  end
+  compacting_term = true
+  last_compact_ms = now
+  internal_snap = true
+  local tmpb = nil
+  local tmpw = nil
+  pcall(function()
+    tmpb = vim.api.nvim_create_buf(false, true)
+    vim.bo[tmpb].bufhidden = "wipe"
+    vim.b[tmpb].inkstone_no_scrollbar = true
+    tmpw = vim.api.nvim_open_win(tmpb, false, {
+      split = "below",
+      win = win,
+      height = shrink,
+      noautocmd = true,
+    })
+    pcall(vim.cmd, "redraw")
+  end)
+  if tmpw and vim.api.nvim_win_is_valid(tmpw) then
+    pcall(vim.api.nvim_win_close, tmpw, true)
+  end
+  if tmpb and vim.api.nvim_buf_is_valid(tmpb) then
+    pcall(vim.api.nvim_buf_delete, tmpb, { force = true })
+  end
+  pcall(vim.cmd, "redraw")
+  if is_win_open() and is_buf_valid() then
+    local last = effective_bottom(buf)
+    term_state.last_line_count = last
+    term_state.last_topline = vim.fn.line("w0", win)
+  end
+  internal_snap = false
+  compacting_term = false
+  return true
+end
+
 -- CursorMoved can arrive after the output timer, and Ctrl-Y can move only
 -- the viewport. Compare to the last anchored view, not the growing line count.
 local function moved_up()
   local win = term_state.win
-  if not term_state.anchor_lnum then return false end
-  return vim.api.nvim_win_get_cursor(win)[1] < term_state.anchor_lnum
-    or vim.fn.line("w0", win) < term_state.last_topline
+  if not term_state.anchor_lnum or not is_buf_valid() then return false end
+  local last = effective_bottom(term_state.buf)
+  local win_h = vim.api.nvim_win_get_height(win)
+  local max_top = math.max(1, last - win_h + 1)
+  local ref_lnum = math.min(term_state.anchor_lnum, last)
+  local ref_top = math.min(term_state.last_topline or max_top, max_top)
+  return vim.api.nvim_win_get_cursor(win)[1] < ref_lnum
+    or vim.fn.line("w0", win) < ref_top
 end
 
 local function can_auto_snap()
@@ -511,7 +613,7 @@ end
 local function is_viewport_at_bottom(win, buf)
   local at_bottom = true
   pcall(vim.api.nvim_win_call, win, function()
-    local last = math.max(1, vim.api.nvim_buf_line_count(buf))
+    local last = effective_bottom(buf)
     local win_h = vim.api.nvim_win_get_height(0)
     local top = vim.fn.line("w0")
     local max_top = math.max(1, last - win_h + 1)
@@ -524,12 +626,14 @@ local function record_input_anchor(buf)
   if not is_win_open() or vim.api.nvim_get_current_win() ~= term_state.win then
     return
   end
-  local last = math.max(1, vim.api.nvim_buf_line_count(buf))
+  local last = effective_bottom(buf)
   local pos = vim.api.nvim_win_get_cursor(term_state.win)
+  local win_h = vim.api.nvim_win_get_height(term_state.win)
   if is_viewport_at_bottom(term_state.win, buf) then
-    term_state.anchor_offset = math.max(0, last - pos[1])
+    local raw_off = math.min(math.max(0, win_h - 1), math.max(0, last - pos[1]))
+    term_state.anchor_offset = raw_off
     term_state.anchor_col = pos[2]
-    term_state.anchor_lnum = pos[1]
+    term_state.anchor_lnum = math.min(pos[1], last)
     pcall(vim.api.nvim_win_call, term_state.win, function()
       term_state.last_line_count = last
       term_state.last_topline = vim.fn.line("w0")
@@ -579,6 +683,14 @@ local function setup_term_buf(buf)
     callback = function()
       term_state.in_term_mode = true
       term_state.follow = true
+      if is_win_open() and is_buf_valid() then
+        local total = vim.api.nvim_buf_line_count(buf)
+        local win_h = vim.api.nvim_win_get_height(term_state.win)
+        if total > win_h and (total - effective_bottom(buf)) >= 2 then
+          compact_trailing_blanks()
+        end
+      end
+      clamp_term_bottom()
     end,
   })
   vim.api.nvim_create_autocmd("TermLeave", {
@@ -587,6 +699,19 @@ local function setup_term_buf(buf)
     callback = function()
       term_state.in_term_mode = false
       record_input_anchor(buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = fgrp,
+    callback = function()
+      if not is_win_open() or term_state.follow == false then
+        return
+      end
+      if term_state.in_term_mode then
+        clamp_term_bottom()
+      else
+        schedule_snap_to_bottom()
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
@@ -599,13 +724,23 @@ local function setup_term_buf(buf)
       if not is_win_open() or vim.api.nvim_get_current_win() ~= term_state.win then
         return
       end
-      local last = math.max(1, vim.api.nvim_buf_line_count(buf))
+      local last = effective_bottom(buf)
       local pos = vim.api.nvim_win_get_cursor(term_state.win)
+      local win_h = vim.api.nvim_win_get_height(term_state.win)
+      local max_top = math.max(1, last - win_h + 1)
       local cur_top = vim.fn.line("w0", term_state.win)
       local shrank = last < (term_state.last_line_count or last)
       term_state.last_line_count = last
-      local bottom = cur_top + vim.api.nvim_win_get_height(term_state.win) > last
-      if pos[1] == last or (term_state.follow and bottom and (shrank or not moved_up())) then
+      if pos[1] >= last then
+        term_state.follow = true
+        term_state.anchor_offset = 0
+      end
+      if term_state.follow and (cur_top > max_top or pos[1] > last) then
+        snap_to_bottom()
+        return
+      end
+      local bottom = cur_top + win_h > last
+      if pos[1] >= last or (term_state.follow and bottom and (shrank or not moved_up())) then
         term_state.follow = true
         term_state.anchor_lnum = pos[1]
         term_state.anchor_col = pos[2]
@@ -713,6 +848,19 @@ local function setup_term_buf(buf)
         end
       end
       if not is_win_open() then
+        return
+      end
+      if term_state.in_term_mode then
+        local last = effective_bottom(buf)
+        local win_h = vim.api.nvim_win_get_height(term_state.win)
+        local max_top = math.max(1, last - win_h + 1)
+        if vim.fn.line("w0", term_state.win) > max_top then
+          vim.schedule(function()
+            if buf == term_state.buf and is_win_open() and term_state.in_term_mode then
+              clamp_term_bottom()
+            end
+          end)
+        end
         return
       end
       if snap_pending or not term_state.follow then
@@ -997,9 +1145,18 @@ function M.open(opts)
       end
     else
       open_right_split(term_state.buf, enter)
-      if term_state.follow ~= false then
-        snap_to_bottom()
-      end
+      term_state.anchor_offset = 0
+      term_state.follow = true
+      snap_to_bottom()
+      vim.defer_fn(function()
+        if is_buf_valid() and is_win_open() and term_state.follow ~= false then
+          if term_state.in_term_mode then
+            clamp_term_bottom()
+          else
+            snap_to_bottom()
+          end
+        end
+      end, 120)
       if enter and #vim.api.nvim_list_uis() > 0 then
         pcall(vim.cmd, "startinsert")
       end

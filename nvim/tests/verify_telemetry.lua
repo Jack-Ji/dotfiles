@@ -146,8 +146,9 @@ for _, req_hg in ipairs({
 end
 
 local panel_text = table.concat(vim.api.nvim_buf_get_lines(pbuf, 0, -1, false), "\n")
-check(panel_text:find("Progress: Open 3 (bug 1 · imp 1 · note 1) | Review 0 | Done 0 | Wontfix 0 (0% resolved)", 1, true) ~= nil,
-  "panel displays Progress repair-progress summary line")
+check(panel_text:find("Progress: Open 3 (bug 1 · imp 1 · note 1) | Review 0 | Done 0 (0% resolved)", 1, true) ~= nil
+  and panel_text:find("Wontfix", 1, true) == nil,
+  "panel displays Progress repair-progress summary line without Wontfix (#164)")
 check(panel_text:find("Keys:", 1, true) == nil, "panel omits redundant header Keys: line (#52)")
 check(panel_text:find("✎ Open Notes (1)", 1, true) ~= nil and panel_text:find("[ ] #1 ", 1, true) ~= nil,
   "panel displays open note with [ ] checkbox")
@@ -197,7 +198,7 @@ end
 check(done_bug ~= nil and done_bug.status == "done", "pressing 'x' in panel marked bug insight as done")
 
 local md_after_done = vim.fn.filereadable(fb_path) == 1 and table.concat(vim.fn.readfile(fb_path), "\n") or ""
-check(md_after_done:find("## 已处理 / 暂不处理归档", 1, true) ~= nil
+check(md_after_done:find("## 已处理归档", 1, true) ~= nil
   and md_after_done:find("### [x]", 1, true) ~= nil,
   "FEEDBACK.md updated automatically to archive done bug")
 
@@ -272,21 +273,13 @@ check(imp_after and imp_after.status == "open" and (imp_after.seen_count or 1) =
 check(imp_after and imp_after.evidence:find("note=0", 1, true) ~= nil,
   "re-analyze skipped done note in diagnostic prompt (evidence=" .. tostring(imp_after and imp_after.evidence) .. ")")
 
--- Switch to archived view to cycle done -> wontfix -> open -> done
+-- Switch to archived view: pressing 'x' directly reopens done -> review/open (#164/#78)
+check(tel.set_note_status(1, "wontfix") == false, "set_note_status rejects removed wontfix status (#164)")
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local nrow_done = find_panel_row("光标跳转有点卡")
 vim.api.nvim_win_set_cursor(pwin, { nrow_done, 0 })
 vim.api.nvim_feedkeys("x", "tx", false)
-local nrow_wf, line_wf = find_panel_row("光标跳转有点卡")
-check(tel._state().notes[1].status == "wontfix" and line_wf and line_wf:find("[-] #1 [note]", 1, true) ~= nil,
-  "second 'x' on archived note cycled status to wontfix with [-]")
-local md_note_wf = table.concat(vim.fn.readfile(fb_path), "\n")
-check(md_note_wf:find("- [-] `#1`", 1, true) ~= nil and md_note_wf:find("暂不处理 1", 1, true) ~= nil,
-  "FEEDBACK.md updated wontfix note with [-] and progress count")
-
-vim.api.nvim_win_set_cursor(pwin, { nrow_wf, 0 })
-vim.api.nvim_feedkeys("x", "tx", false)
-check(tel._state().notes[1].status == "review", "third 'x' on archived note with resolution restored it to review (#78)")
+check(tel._state().notes[1].status == "review", "pressing 'x' on archived note with resolution restored it directly to review (#164/#78)")
 
 -- Switch back to active view and mark note done again before persistence test
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
@@ -452,8 +445,8 @@ if pw2 and target_r then
     local cur_sr = (sp and sp.row and sp.row > 0) and (sp.row - 1) or (pw_pos[1] + 1 + (target_r - vim.fn.line("w0", pw2)))
     check(cur_sr < pv_pos[1] or cur_sr > (pv_pos[1] + pv_h + 1),
       "K detail preview float does not cover cursor screen row (#68/#92)")
-    check(vim.w[pv].inkstone_scroll_hint == "<M-j>/<M-k>",
-      "K detail preview float uses <M-j>/<M-k> scroll hint (#93/#94)")
+    check(vim.w[pv].inkstone_scroll_hint == "<M-h/j/k/l>",
+      "K detail preview float uses <M-h/j/k/l> scroll hint (#93/#94/#151)")
     local k_txt = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(pv), 0, -1, false), "\n")
     check(k_txt:find("按 x / <CR> 确认归档", 1, true) == nil,
       "K detail preview float omits inapplicable archive/followup footer (#95 #F1)")
@@ -500,7 +493,7 @@ if pw2 and target_r then
   end
   check(tel._preview_pinned() and pv_pinned ~= nil and pv_txt:find("已修复长笔记自动预览与位置避让", 1, true) ~= nil,
     "pressing f pins reference preview showing original issue and resolution (#5/#66)")
-  check(pv_pinned ~= nil and vim.w[pv_pinned].inkstone_scroll_hint == "<M-j>/<M-k>" and pv_title:find("<C-f>/<C-b>", 1, true) == nil,
+  check(pv_pinned ~= nil and vim.w[pv_pinned].inkstone_scroll_hint == "<M-h/j/k/l>" and pv_title:find("<C-f>/<C-b>", 1, true) == nil,
     "follow-up reference float omits spurious <C-f>/<C-b> hint (#94, title=" .. vim.inspect(pv_title) .. ")")
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "tx", false)
   vim.wait(100, function() return not tel._preview_pinned() end, 10)
@@ -663,9 +656,9 @@ vim.g.inkstone_telemetry_auto_analyze = false
 local linked_note_obj = tel.add_note("测试重复关联问题")
 local linked_nid = linked_note_obj and linked_note_obj.id
 local prompt_txt = tel._build_diagnostic_prompt()
-check(prompt_txt:find("review, done, or wontfix", 1, true) ~= nil
+check(prompt_txt:find("review or done", 1, true) ~= nil
   and prompt_txt:find("related_note_ids", 1, true) ~= nil,
-  "diagnostic prompt instructs skipping review/done/wontfix and using related_note_ids (#27)")
+  "diagnostic prompt instructs skipping review/done and using related_note_ids (#27/#164)")
 local parsed_rel, ok_rel = tel._parse_insights(vim.json.encode({
   {
     kind = "improvement",
@@ -1614,6 +1607,34 @@ do
   tel.record_error("core", "v:errmsg: " .. body, { source = "v_errmsg" })
   check(event.meta.propagation and event.meta.propagation[1].source == "v_errmsg"
     and event.msg:find("file.lua:7", 1, true), "short v:errmsg joins the full messages traceback (#125)")
+end
+
+-- #156: Archived view interleaves insights and notes strictly by archive time descending.
+do
+  local st = tel._state()
+  local now_t = os.time()
+  st.insights[#st.insights + 1] = {
+    id = 9901, kind = "improvement", priority = "P1", module = "kaiju",
+    title = "较早归档的改进项", evidence = "", detail = "", suggestion = "",
+    status = "done", seen_count = 1, created_at = now_t - 300, updated_at = now_t - 100,
+  }
+  st.notes[#st.notes + 1] = {
+    id = 9902, text = "刚刚归档的新笔记", ft = "lua", model = "test", lsp = {},
+    ts = now_t - 500, updated_at = now_t, status = "done",
+  }
+  tel.export_markdown()
+  tel.open_panel()
+  local pb_s = tel._panel_buf()
+  local pw_s = tel._panel_win()
+  if not tel._show_archived() then
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+  end
+  local r_note = find_row_in(pb_s, "刚刚归档的新笔记")
+  local r_ins = find_row_in(pb_s, "较早归档的改进项")
+  check(r_note ~= nil and r_ins ~= nil and r_note < r_ins,
+    string.format("archived view sorts newer note above older insight (#156, note_row=%s ins_row=%s)",
+      tostring(r_note), tostring(r_ins)))
+  pcall(vim.api.nvim_win_close, pw_s, true)
 end
 
 -- 9. Full clear (:InkstoneFeedback! clear)

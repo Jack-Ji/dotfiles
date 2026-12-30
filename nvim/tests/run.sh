@@ -18,6 +18,7 @@ export XDG_CONFIG_HOME="${TMP_XDG}/config"
 export XDG_STATE_HOME="${TMP_XDG}/state"
 export XDG_DATA_HOME="${TMP_XDG}/data"
 export XDG_CACHE_HOME="${TMP_XDG}/cache"
+unset KAIJU_EMBEDDED KAIJU_EDITOR KAIJU_PROJECT KAIJU_MCP_TOKEN KAIJU_MCP_PORT
 
 SUITES=(
   verify_nvim.lua

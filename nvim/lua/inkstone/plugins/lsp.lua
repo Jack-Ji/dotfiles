@@ -176,7 +176,7 @@ local function organize_imports(bufnr)
   end
 end
 
-local function scroll_lsp_float(direction)
+local function find_lsp_float()
   local cur_win = vim.api.nvim_get_current_win()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     if win ~= cur_win and vim.api.nvim_win_is_valid(win) then
@@ -188,32 +188,52 @@ local function scroll_lsp_float(direction)
           and vim.b[buf].inkstone_modal_backdrop ~= true
         then
           local ft = vim.bo[buf].filetype
-          if vim.bo[buf].buftype == "nofile" or ft == "markdown" or ft == "" then
-            local h = vim.api.nvim_win_get_height(win)
-            local line_count = vim.api.nvim_win_text_height and vim.api.nvim_win_text_height(win, {}).all
-              or vim.api.nvim_buf_line_count(buf)
-            if line_count > h then
-              local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-              if ui_ok and type(ui.page_scroll) == "function" then
-                ui.page_scroll(win, direction, true)
-              else
-                vim.api.nvim_win_call(win, function()
-                  local key = direction > 0 and "<C-d>" or "<C-u>"
-                  vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
-                end)
-                if ui_ok then
-                  ui.update_scrollbar(win)
-                end
-              end
-            end
-            -- Consume <C-f>/<C-b> whenever a preview float is open so the editing buffer never scrolls.
-            return true
+          local bt = vim.bo[buf].buftype
+          if bt == "nofile" or bt == "nowrite" or vim.wo[win].previewwindow or ft == "markdown" or ft == "" then
+            return win, buf
           end
         end
       end
     end
   end
-  return false
+  return nil, nil
+end
+
+local function scroll_lsp_float(direction)
+  local win, buf = find_lsp_float()
+  if not win then
+    return false
+  end
+  local h = vim.api.nvim_win_get_height(win)
+  local line_count = vim.api.nvim_win_text_height and vim.api.nvim_win_text_height(win, {}).all
+    or vim.api.nvim_buf_line_count(buf)
+  if line_count > h then
+    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+    if ui_ok and type(ui.page_scroll) == "function" then
+      ui.page_scroll(win, direction, true)
+    else
+      vim.api.nvim_win_call(win, function()
+        local key = direction > 0 and "<C-d>" or "<C-u>"
+        vim.cmd("normal! " .. vim.api.nvim_replace_termcodes(key, true, false, true))
+      end)
+      if ui_ok then
+        ui.update_scrollbar(win)
+      end
+    end
+  end
+  return true
+end
+
+local function pan_lsp_float(delta)
+  local win = find_lsp_float()
+  if not win then
+    return false
+  end
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok and type(ui.pan_float) == "function" then
+    ui.pan_float(win, delta)
+  end
+  return true
 end
 
 local INLAY_META_COOLDOWN_SEC = 300
@@ -451,17 +471,21 @@ function M.setup()
     })
   end, { desc = "Diagnostic: show line float" })
 
-  -- Smart float scrolling (globally available for hover, diagnostic, and preview floats).
-  vim.keymap.set("n", "<C-f>", function()
-    if not scroll_lsp_float(1) then
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-f>", true, false, true), "n", false)
-    end
-  end, { silent = true, desc = "Scroll floating preview down or page down" })
-  vim.keymap.set("n", "<C-b>", function()
-    if not scroll_lsp_float(-1) then
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-b>", true, false, true), "n", false)
-    end
-  end, { silent = true, desc = "Scroll floating preview up or page up" })
+  -- Unified contextual float scrolling/panning (<M-h/j/k/l> for K hover, diagnostics, and preview floats; #151).
+  for _, sk in ipairs({ { "<M-j>", 1 }, { "<A-j>", 1 }, { "<M-k>", -1 }, { "<A-k>", -1 } }) do
+    vim.keymap.set("n", sk[1], function()
+      if not scroll_lsp_float(sk[2]) then
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(sk[1], true, false, true), "n", false)
+      end
+    end, { silent = true, desc = "Scroll floating hover/preview vertically" })
+  end
+  for _, pk in ipairs({ { "<M-h>", -8 }, { "<A-h>", -8 }, { "<M-l>", 8 }, { "<A-l>", 8 } }) do
+    vim.keymap.set("n", pk[1], function()
+      if not pan_lsp_float(pk[2]) then
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(pk[1], true, false, true), "n", false)
+      end
+    end, { silent = true, desc = "Pan floating hover/preview horizontally" })
+  end
 
   vim.api.nvim_create_autocmd("LspAttach", {
     group = group,

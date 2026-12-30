@@ -11,6 +11,66 @@ local M = {}
 local MAX_PERSISTED_SESSIONS = 30
 local MAX_PERSISTED_HISTORY = 100
 local DEFAULT_SESSION_TOKEN_LIMIT = 200000
+local DEFAULT_AUTO_COMPACT_PCT = 90
+
+local function auto_compact_threshold_pct()
+  if vim.g.inkstone_ai_auto_compact_pct == false then
+    return nil
+  end
+  local raw = vim.g.inkstone_ai_auto_compact_pct
+  if raw == nil then
+    return DEFAULT_AUTO_COMPACT_PCT
+  end
+  local n = tonumber(raw)
+  if not n or n <= 0 then
+    return nil
+  end
+  return math.max(50, math.min(100, math.floor(n)))
+end
+
+local function count_user_turns(history, max_idx)
+  if type(history) ~= "table" then
+    return 0
+  end
+  local limit = max_idx and math.min(#history, max_idx) or #history
+  local n = 0
+  for i = 1, limit do
+    local t = history[i]
+    if t and t.role == "user" then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+local function is_context_limit_error(err)
+  local msg = tostring(type(err) == "table" and (err.message or err.error or "") or err):lower()
+  if msg == "" or msg:find("quota", 1, true) or msg:find("rate limit", 1, true) or msg:find("429", 1, true) then
+    return false
+  end
+  local patterns = {
+    "context.*length",
+    "context.*limit",
+    "context.*window",
+    "context.*exceed",
+    "context.*full",
+    "context.*overflow",
+    "maximum.*context",
+    "max.*tokens",
+    "token.*limit",
+    "too many tokens",
+    "prompt.*too long",
+    "input.*too long",
+    "request.*too large",
+    "exceeds.*maximum",
+  }
+  for _, pat in ipairs(patterns) do
+    if msg:find(pat) then
+      return true
+    end
+  end
+  return false
+end
 
 local function report_service_health(err, ok_opts)
   local ai_mod = package.loaded["inkstone.plugins.ai"]
@@ -216,6 +276,14 @@ local function make_session(cwd, ctx, model_id)
     org_hash = nil,
     ctx_used = nil,
     ctx_size = nil,
+    compacted_upto = 0,
+    compact_summary = nil,
+    compact_injected = false,
+    compact_count = 0,
+    last_compacted_user_turns = 0,
+    compacting = false,
+    compact_seq = 0,
+    _compact_waiters = nil,
     injected_special = {},
     injected_special_set = {},
     injected_files = {},
@@ -232,9 +300,18 @@ local function make_session(cwd, ctx, model_id)
   }
 end
 
+local function session_exists(target_sess)
+  for _, s in ipairs(sessions) do
+    if s == target_sess then
+      return true
+    end
+  end
+  return false
+end
+
 local function any_session_streaming()
   for _, s in ipairs(sessions) do
-    if s.streaming == true or (tonumber(s.in_flight_turns) or 0) > 0 then
+    if s.streaming == true or s.compacting == true or (tonumber(s.in_flight_turns) or 0) > 0 then
       return true
     end
   end
@@ -318,6 +395,11 @@ local function serialize_session(s)
     rules_injected = s.rules_injected == true,
     ctx_used = tonumber(s.ctx_used),
     ctx_size = tonumber(s.ctx_size),
+    compacted_upto = math.max(0, (tonumber(s.compacted_upto) or 0) - (start_i - 1)),
+    compact_summary = s.compact_summary,
+    compact_injected = s.compact_injected == true,
+    compact_count = math.max(0, tonumber(s.compact_count) or 0),
+    last_compacted_user_turns = math.max(0, tonumber(s.last_compacted_user_turns) or 0),
     injected_special = vim.deepcopy(s.injected_special or {}),
     injected_files = files,
     context_tray = vim.deepcopy(s.context_tray or {}),
@@ -367,7 +449,7 @@ local function hydrate_session(raw, fallback_cwd)
   local hist = {}
   if type(raw.history) == "table" then
     for _, t in ipairs(raw.history) do
-      if type(t) == "table" and (t.role == "user" or t.role == "assistant") then
+      if type(t) == "table" and (t.role == "user" or t.role == "assistant" or t.role == "system") then
         hist[#hist + 1] = {
           role = t.role,
           text = tostring(t.text or ""),
@@ -396,6 +478,14 @@ local function hydrate_session(raw, fallback_cwd)
     rules_injected = raw.rules_injected == true,
     ctx_used = (tonumber(raw.ctx_used) and tonumber(raw.ctx_used) >= 0) and math.floor(tonumber(raw.ctx_used)) or nil,
     ctx_size = (tonumber(raw.ctx_size) and tonumber(raw.ctx_size) >= 4000) and math.floor(tonumber(raw.ctx_size)) or nil,
+    compacted_upto = math.max(0, math.min(#hist, tonumber(raw.compacted_upto) or 0)),
+    compact_summary = (type(raw.compact_summary) == "string" and raw.compact_summary ~= "") and raw.compact_summary or nil,
+    compact_injected = raw.compact_injected == true,
+    compact_count = math.max(0, tonumber(raw.compact_count) or 0),
+    last_compacted_user_turns = math.max(0, tonumber(raw.last_compacted_user_turns) or 0),
+    compacting = false,
+    compact_seq = 0,
+    _compact_waiters = nil,
     injected_special = special,
     injected_special_set = special_set,
     injected_files = files,
@@ -503,7 +593,60 @@ local function load_workspace_sessions(cwd, opts)
   sync_runtime_state()
 end
 
-local function build_local_recap(history)
+local function build_compact_recap(sess, max_idx)
+  if type(sess) ~= "table" then
+    return nil
+  end
+  local history = sess.history or {}
+  local end_i = max_idx and math.min(#history, max_idx) or #history
+  local parts = {}
+  if type(sess.compact_summary) == "string" and vim.trim(sess.compact_summary) ~= "" then
+    parts[#parts + 1] = "Previous summary:\n" .. ai_context.clamp_text(vim.trim(sess.compact_summary), 1600)
+  end
+  local files = sess.injected_files or {}
+  if #files > 0 then
+    local flist = {}
+    for _, f in ipairs(files) do
+      flist[#flist + 1] = string.format("%s (%s)", tostring(f.rel or f.path), tostring(f.range or "full"))
+    end
+    parts[#parts + 1] = "Referenced files: " .. table.concat(flist, ", ")
+  end
+  local msgs = {}
+  for i = end_i, 1, -1 do
+    local t = history[i]
+    if t and t.role ~= "system" and t.text and t.text ~= "" then
+      local who = t.role == "user" and "User" or "Assistant"
+      msgs[#msgs + 1] = string.format("%s: %s", who, ai_context.clamp_text(t.text, 600))
+      if #msgs >= 6 then
+        break
+      end
+    end
+  end
+  if #msgs > 0 then
+    local ordered = {}
+    for i = #msgs, 1, -1 do
+      ordered[#ordered + 1] = msgs[i]
+    end
+    parts[#parts + 1] = "Recent turns:\n" .. table.concat(ordered, "\n\n")
+  end
+  if #parts == 0 then
+    return nil
+  end
+  return ai_context.clamp_text(table.concat(parts, "\n\n"), 4000)
+end
+
+local function pending_compact_preamble(sess)
+  if sess and type(sess.compact_summary) == "string" and vim.trim(sess.compact_summary) ~= "" and not sess.compact_injected then
+    return "Compacted conversation summary (continue seamlessly from this context):\n" .. vim.trim(sess.compact_summary)
+  end
+  return nil
+end
+
+local function build_local_recap(history, sess)
+  local pre = pending_compact_preamble(sess)
+  if pre then
+    return pre
+  end
   if type(history) ~= "table" or #history <= 2 then
     return nil
   end
@@ -513,7 +656,7 @@ local function build_local_recap(history)
   local parts = {}
   for i = start_i, end_i do
     local t = history[i]
-    if t and t.text and t.text ~= "" then
+    if t and t.role ~= "system" and t.text and t.text ~= "" then
       local who = t.role == "user" and "User" or "Assistant"
       parts[#parts + 1] = string.format("%s: %s", who, ai_context.clamp_text(t.text, 800))
     end
@@ -755,13 +898,33 @@ function M._session_token_stats(sess)
     tokens = math.floor(reported_used)
     estimated = false
   else
+    local hist = sess.history or {}
+    local upto = math.max(0, math.min(#hist, tonumber(sess.compacted_upto) or 0))
     local est = 0
-    for _, t in ipairs(sess.history or {}) do
-      est = est + ai_context.estimate_text_tokens(t.text or "")
+    for i = upto + 1, #hist do
+      local t = hist[i]
+      if t and t.role ~= "system" then
+        est = est + ai_context.estimate_text_tokens(t.text or "")
+      end
     end
+    if type(sess.compact_summary) == "string" and sess.compact_summary ~= "" then
+      est = est + ai_context.estimate_text_tokens(sess.compact_summary)
+    end
+    local compacted_turns = count_user_turns(hist, upto)
     local file_chars = 0
     for _, f in ipairs(sess.injected_files or {}) do
-      file_chars = file_chars + (tonumber(f.chars) or 0)
+      local include_file = (upto == 0)
+      if not include_file then
+        for _, tn in ipairs(f.turns or {}) do
+          if (tonumber(tn) or 0) > compacted_turns then
+            include_file = true
+            break
+          end
+        end
+      end
+      if include_file then
+        file_chars = file_chars + (tonumber(f.chars) or 0)
+      end
     end
     tokens = est + ai_context.estimate_tokens(file_chars)
     estimated = true
@@ -798,7 +961,9 @@ local function build_header_title()
       sess.active_context.end_line
     )
   end
-  if sess.streaming then
+  if sess.compacting then
+    parts[#parts + 1] = "compacting..."
+  elseif sess.streaming then
     parts[#parts + 1] = "streaming..."
   end
   local other_unread = unread_session_count(sess)
@@ -819,12 +984,17 @@ end
 local function build_context_footer(sess, max_w)
   sess = sess or ensure_current_session()
   max_w = max_w or last_width or 80
+  if sess.compacting then
+    return fit_width(" 正在自动压缩会话上下文... ", math.max(16, max_w - 2))
+  end
   local tstats = M._session_token_stats(sess)
   if tstats.pct >= 75 then
     local prefix = tstats.estimated == false and "" or "~"
+    local th = auto_compact_threshold_pct()
+    local hint = th and string.format(" (达 %d%% 将自动压缩)", th) or " -- 建议 N 新建 / S->f 分叉 / F 检查文件"
     return fit_width(
-      string.format(" ⚠ 上下文已用 %d%% (%s%s/%s) — 建议 N 新建 / S→f 分叉 / F 检查文件 ",
-        tstats.pct, prefix, format_tok(tstats.tokens), format_tok(tstats.limit)),
+      string.format(" [!] 上下文已用 %d%% (%s%s/%s)%s ",
+        tstats.pct, prefix, format_tok(tstats.tokens), format_tok(tstats.limit), hint),
       math.max(16, max_w - 2)
     )
   end
@@ -894,7 +1064,7 @@ local function render_transcript(scroll_to_end)
       "",
       "- 默认以 **Normal** 模式打开；按 `i` / `a` / `/` 进入输入（完整 Bash Readline 编辑，`<C-x>` 插入 `@file`）",
       "- `S` 管理全部会话（创建/切换/删除）· `N` 新建会话（保留旧会话及各自草稿）· `F` 查看当前会话已注入文件",
-      "- `<Tab>` 切换历史区与输入区 · `<M-j>/<M-k>` 滚动历史 · `<CR>` / `gf` 跳转到 `path:line`",
+      "- `<Tab>` 切换历史区与输入区 · `<M-h/j/k/l>` 滚动历史 · `<CR>` / `gf` 跳转到 `path:line`",
       "- `C` 勾选注入项（Context Tray）· `M` 切换模型（`<Esc>` 返回对话）· `q` 隐藏保留历史与草稿",
     }
   else
@@ -902,6 +1072,14 @@ local function render_transcript(scroll_to_end)
       if i > 1 then
         lines[#lines + 1] = ""
       end
+      if turn.role == "system" then
+        local divider = "--- " .. tostring(turn.text or "") .. " ---"
+        local pad_l = string.rep(" ", math.max(0, math.floor((win_w - vim.fn.strdisplaywidth(divider)) / 2)))
+        local full = pad_l .. divider
+        local r0 = #lines
+        lines[#lines + 1] = full
+        bubbles[#bubbles + 1] = { r0, #pad_l, #full, "Comment" }
+      else
       local is_user = turn.role == "user"
       local header
       if is_user then
@@ -956,6 +1134,7 @@ local function render_transcript(scroll_to_end)
       end
       for _, bl in ipairs(wrapped) do
         emit_row(bl, body_hl)
+      end
       end
     end
   end
@@ -1179,12 +1358,21 @@ function M.cancel(target_sess)
   if not sess then
     return
   end
-  local had_active = sess.streaming == true or (tonumber(sess.in_flight_turns) or 0) > 0
+  local had_active = sess.streaming == true or sess.compacting == true or (tonumber(sess.in_flight_turns) or 0) > 0
   local sid = sess.acp_sid
   if had_active and sid and sess.acp_attached then
     acp.cancel(sid, { clear_queue = true })
   elseif had_active then
     telemetry_call("record_ai_call", "cancel", 0, { cancelled = true })
+  end
+  if sess.compacting then
+    sess.compact_seq = (tonumber(sess.compact_seq) or 0) + 1
+    sess.compacting = false
+    local waiters = sess._compact_waiters or {}
+    sess._compact_waiters = nil
+    for _, w in ipairs(waiters) do
+      pcall(w, false, "cancelled")
+    end
   end
   if had_active then
     sess.cancel_seq = math.max(tonumber(sess.cancel_seq) or 0, tonumber(sess.turn_seq) or 0)
@@ -1210,6 +1398,8 @@ function M.on_acp_exit()
     -- Preserve acp_sid for seamless online session/resume on next turn!
     s.acp_attached = false
     s.streaming = false
+    s.compacting = false
+    s._compact_waiters = nil
     s.in_flight_turns = 0
   end
   active_sid = nil
@@ -1376,6 +1566,11 @@ function M.fork_session(idx, cb)
   forked.rules_injected = src.rules_injected == true
   forked.ctx_used = tonumber(src.ctx_used)
   forked.ctx_size = tonumber(src.ctx_size)
+  forked.compacted_upto = tonumber(src.compacted_upto) or 0
+  forked.compact_summary = src.compact_summary
+  forked.compact_injected = src.compact_injected == true
+  forked.compact_count = tonumber(src.compact_count) or 0
+  forked.last_compacted_user_turns = tonumber(src.last_compacted_user_turns) or 0
   forked.title = fit_chars(src.title .. " (fork)", 40)
   forked.history = vim.deepcopy(src.history)
   forked.injected_special = vim.deepcopy(src.injected_special or {})
@@ -1651,10 +1846,10 @@ local function render_sessions_manager(st)
     local w = { id = 3, title = 10, model = 10, tok = 10, turns = 3, time = 5, tag = 5 }
     for pos, real_idx in ipairs(indices) do
       local s = sessions[real_idx]
-      local turns = math.floor(#s.history / 2)
+      local turns = count_user_turns(s.history)
       local acp_tag = (s.acp_sid and s.acp_attached) and "live" or (s.acp_sid and "saved" or "new")
       local status_badge = ""
-      if s.streaming then
+      if s.streaming or s.compacting then
         status_badge = "[...]"
       elseif s.unread_reply then
         status_badge = "[NEW]"
@@ -1979,7 +2174,6 @@ function M.open_sessions_manager(opts)
   vim.b[buf].inkstone_status_hints = {
     label = "AI Sessions",
     normal = {
-      { "j/k", "选" },
       { "<CR>", "切换" },
       { "n/N", "新建" },
       { "r", "改名" },
@@ -2245,6 +2439,198 @@ function M.open_files_viewer(opts)
   return st
 end
 
+local function should_auto_compact(sess)
+  local th = auto_compact_threshold_pct()
+  if not th or not sess or sess.compacting then
+    return false
+  end
+  local uturns = count_user_turns(sess.history)
+  if uturns < 1 or uturns <= (tonumber(sess.last_compacted_user_turns) or 0) then
+    return false
+  end
+  return M._session_token_stats(sess).pct >= th
+end
+
+--- Compact a chat session either via native ACP `/compact` or by rotating to a fresh session with a summary.
+---@param target_sess table|nil
+---@param opts table|nil
+---@param cb function|nil fun(ok: boolean, mode: string)
+function M.compact_session(target_sess, opts, cb)
+  target_sess = target_sess or ensure_current_session()
+  opts = opts or {}
+  if not target_sess then
+    if cb then pcall(cb, false, "missing") end
+    return false
+  end
+  if target_sess.compacting then
+    if cb then
+      target_sess._compact_waiters = target_sess._compact_waiters or {}
+      target_sess._compact_waiters[#target_sess._compact_waiters + 1] = cb
+    end
+    return true
+  end
+  local compact_upto = math.max(0, math.min(#target_sess.history, tonumber(opts.compact_upto) or #target_sess.history))
+  local before_stats = opts.before_stats or M._session_token_stats(target_sess)
+  local before_used = target_sess.ctx_used
+  target_sess.compacting = true
+  target_sess.compact_seq = (tonumber(target_sess.compact_seq) or 0) + 1
+  local my_cseq = target_sess.compact_seq
+  target_sess._compact_waiters = {}
+  sync_global_flags()
+  notify_statusline()
+  if sessions_ui then render_sessions_manager(sessions_ui) end
+  if is_open() and ensure_current_session() == target_sess then render_transcript(false) end
+
+  local function is_stale()
+    return target_sess.compact_seq ~= my_cseq or not session_exists(target_sess)
+  end
+
+  local finished = false
+  local function finish_compact(ok, mode, summary_text, used_after_native)
+    if finished then
+      return
+    end
+    finished = true
+    target_sess.compacting = false
+    local waiters = target_sess._compact_waiters or {}
+    target_sess._compact_waiters = nil
+    if ok and session_exists(target_sess) then
+      local user_turns = count_user_turns(target_sess.history, compact_upto)
+      target_sess.compacted_upto = math.max(tonumber(target_sess.compacted_upto) or 0, compact_upto)
+      target_sess.compact_count = (tonumber(target_sess.compact_count) or 0) + 1
+      target_sess.last_compacted_user_turns = math.max(tonumber(target_sess.last_compacted_user_turns) or 0, user_turns)
+      target_sess.updated_at = os.time()
+      local fallback_recap = build_compact_recap(target_sess, compact_upto)
+      local clean_sum = (type(summary_text) == "string" and vim.trim(summary_text) ~= "")
+        and ai_context.clamp_text(vim.trim(summary_text), 6000)
+        or fallback_recap
+      if mode == "native" then
+        target_sess.compact_summary = clean_sum
+        target_sess.compact_injected = true
+        if used_after_native == nil or (before_used ~= nil and used_after_native >= before_used) then
+          target_sess.ctx_used = nil
+        end
+      else
+        local old_sid = target_sess.acp_sid
+        if old_sid and target_sess.acp_attached and acp.capabilities().close then
+          pcall(acp.close_session, old_sid)
+        end
+        target_sess.acp_sid = nil
+        target_sess.acp_attached = false
+        target_sess.rules_injected = false
+        target_sess.org_hash = nil
+        target_sess.ctx_used = nil
+        target_sess.compact_summary = clean_sum
+        target_sess.compact_injected = false
+      end
+      local after_stats = M._session_token_stats(target_sess)
+      local notice = string.format(
+        "已自动压缩上下文 (%s %d%% -> %s %d%%, #%d)",
+        format_tok(before_stats.tokens), before_stats.pct,
+        format_tok(after_stats.tokens), after_stats.pct,
+        target_sess.compact_count
+      )
+      if not opts.suppress_notice then
+        local ins_at = opts.insert_notice_at
+          and math.max(1, math.min(#target_sess.history + 1, opts.insert_notice_at))
+          or (#target_sess.history + 1)
+        table.insert(target_sess.history, ins_at, { role = "system", text = notice })
+        if ins_at <= target_sess.compacted_upto + 1 then
+          target_sess.compacted_upto = target_sess.compacted_upto + 1
+        end
+      end
+      save_workspace_sessions(loaded_cwd or target_sess.cwd)
+      vim.notify(string.format("[AI Chat #%d] %s", target_sess.id, notice), vim.log.levels.INFO)
+    end
+    sync_global_flags()
+    notify_statusline()
+    vim.schedule(function()
+      if sessions_ui then render_sessions_manager(sessions_ui) end
+      if is_open() and ensure_current_session() == target_sess then
+        render_transcript(false)
+      end
+    end)
+    if cb then pcall(cb, ok, mode) end
+    for _, w in ipairs(waiters) do
+      pcall(w, ok, mode)
+    end
+  end
+
+  local function run_rotate_fallback()
+    if is_stale() then
+      finish_compact(false, "cancelled")
+      return
+    end
+    if not opts.force_rotate and target_sess.acp_sid and target_sess.acp_attached and acp.is_available() then
+      local sum_prompt = "请用简洁的中文（或原对话语言）总结到目前为止的对话上下文（不超过 600 字），保留关键结论、已做决策、涉及的 path:line 文件位置和未完成事项，不要调用任何工具。"
+      acp.prompt(target_sess.acp_sid, sum_prompt, {
+        on_done = function(serr, full_text, res)
+          if is_stale() or (type(res) == "table" and res.stopReason == "cancelled") then
+            finish_compact(false, "cancelled")
+            return
+          end
+          if not serr and type(full_text) == "string" and vim.trim(full_text) ~= "" then
+            finish_compact(true, "rotate", full_text)
+          else
+            finish_compact(true, "local", build_compact_recap(target_sess, compact_upto))
+          end
+        end,
+      })
+    else
+      local recap = build_compact_recap(target_sess, compact_upto)
+      vim.schedule(function()
+        if is_stale() then
+          finish_compact(false, "cancelled")
+        else
+          finish_compact(true, "local", recap)
+        end
+      end)
+    end
+  end
+
+  if not opts.force_rotate
+    and target_sess.acp_sid
+    and target_sess.acp_attached
+    and acp.session_has_command
+    and acp.session_has_command(target_sess.acp_sid, "compact") then
+    local sid = target_sess.acp_sid
+    local acc = ""
+    acp.prompt(sid, "/compact", {
+      on_chunk = function(chunk, kind, upd)
+        if is_stale() then return end
+        if kind == "usage_update" then
+          sync_session_ctx_usage(target_sess, sid, upd)
+          return
+        end
+        if kind == "agent_message_chunk" and chunk ~= "" then
+          acc = acc .. chunk
+        end
+      end,
+      on_done = function(perr, full_text, res)
+        if is_stale() or (type(res) == "table" and res.stopReason == "cancelled") then
+          finish_compact(false, "cancelled")
+          return
+        end
+        if perr then
+          run_rotate_fallback()
+          return
+        end
+        sync_session_ctx_usage(target_sess, sid, nil)
+        local after_used = target_sess.ctx_used
+        local th = auto_compact_threshold_pct() or DEFAULT_AUTO_COMPACT_PCT
+        if after_used ~= nil and M._session_token_stats(target_sess).pct >= th then
+          run_rotate_fallback()
+          return
+        end
+        finish_compact(true, "native", (acc ~= "" and acc or full_text), after_used)
+      end,
+    })
+  else
+    run_rotate_fallback()
+  end
+  return true
+end
+
 function M.send(question, opts)
   opts = opts or {}
   if type(question) ~= "string" or vim.trim(question) == "" then
@@ -2260,6 +2646,23 @@ function M.send(question, opts)
 
   local sess = ensure_current_session()
   local target_sess = sess
+  if target_sess.compacting or (not opts._skip_pre_compact and should_auto_compact(target_sess)) then
+    local base_cancel = tonumber(target_sess.cancel_seq) or 0
+    M.compact_session(target_sess, { auto = true }, function(_, mode)
+      if mode == "cancelled" or (tonumber(target_sess.cancel_seq) or 0) > base_cancel or not session_exists(target_sess) then
+        if session_exists(target_sess) and (target_sess.draft or "") == "" then
+          target_sess.draft = question
+          if is_open() and ensure_current_session() == target_sess then
+            sync_input_draft()
+          end
+        end
+        return
+      end
+      local retry_opts = vim.tbl_extend("force", opts, { _skip_pre_compact = true })
+      M.send(question, retry_opts)
+    end)
+    return
+  end
   target_sess.turn_seq = (tonumber(target_sess.turn_seq) or 0) + 1
   local my_seq = target_sess.turn_seq
   local req_start_hr = vim.uv.hrtime()
@@ -2356,14 +2759,26 @@ function M.send(question, opts)
   }
   local reply_idx = #sess.history
   local reply = sess.history[reply_idx]
+  local function resolve_reply_idx()
+    for i = #target_sess.history, 1, -1 do
+      if target_sess.history[i] == reply then
+        return i
+      end
+    end
+    return nil
+  end
   local function obsolete()
-    if target_sess.history[reply_idx] == reply and my_seq > (target_sess.cancel_seq or 0) then return false end
+    local cur_ridx = resolve_reply_idx()
+    if cur_ridx and my_seq > (target_sess.cancel_seq or 0) then
+      reply_idx = cur_ridx
+      return false
+    end
     if reply.text == "" then reply.text = "(已取消)" end
     finish_turn()
     record_chat_telemetry({ cancelled = true })
     return true
   end
-  local turn_num = math.floor(reply_idx / 2)
+  local turn_num = count_user_turns(sess.history)
   render_transcript(true)
 
   local cur_org = ai_context.org_context(root, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
@@ -2436,7 +2851,7 @@ function M.send(question, opts)
     end
     local prompt = table.concat(parts, "\n")
 
-    local function run_on_sid(sid, recap_text)
+    local function run_on_sid(sid, recap_text, is_retry)
       active_sid = sid
       target_sess.acp_sid = sid
       target_sess.acp_attached = true
@@ -2446,7 +2861,21 @@ function M.send(question, opts)
       target_sess.rules_injected = true
       target_sess.updated_at = os.time()
       acp.set_session_policy(sid, { allow_read_tools = true })
+      local used_compact_pre = false
+      if not recap_text or recap_text == "" then
+        local pre = pending_compact_preamble(target_sess)
+        if pre then
+          recap_text = pre
+          used_compact_pre = true
+        end
+      elseif target_sess.compact_summary and not target_sess.compact_injected
+        and recap_text:find("Compacted conversation summary", 1, true) then
+        used_compact_pre = true
+      end
       local final_prompt = (recap_text and recap_text ~= "") and (recap_text .. "\n\n" .. prompt) or prompt
+      if used_compact_pre then
+        target_sess.compact_injected = true
+      end
       local acc = ""
       acp.prompt(sid, final_prompt, {
         on_chunk = function(chunk, kind, upd)
@@ -2476,10 +2905,53 @@ function M.send(question, opts)
         end,
         on_done = function(perr, full_text, res)
           if obsolete() then return end
+          local is_cancelled = (my_seq <= (tonumber(target_sess.cancel_seq) or 0)) or (type(res) == "table" and res.stopReason == "cancelled")
+          if not is_cancelled and perr and not is_retry and is_context_limit_error(perr) then
+            reply.text = "上下文超限，正在自动压缩会话并重试..."
+            vim.schedule(function()
+              if ensure_current_session() == target_sess then
+                render_transcript(true)
+              end
+            end)
+            local cur_ridx = resolve_reply_idx() or reply_idx
+            local user_idx = math.max(1, cur_ridx - 1)
+            M.compact_session(target_sess, {
+              auto = true,
+              force_rotate = true,
+              compact_upto = math.max(0, user_idx - 1),
+              insert_notice_at = user_idx,
+            }, function(_, cmode)
+              if obsolete() then return end
+              if cmode == "cancelled" then
+                finish_turn()
+                record_chat_telemetry({ cancelled = true })
+                return
+              end
+              reply.text = ""
+              host.new_chat_session(root, target_sess.model_id, function(serr, new_sid)
+                if obsolete() then return end
+                if serr then
+                  finish_turn()
+                  report_service_health(serr)
+                  record_chat_telemetry({ err = serr.message or tostring(serr) })
+                  if target_sess.history[reply_idx] then
+                    target_sess.history[reply_idx].text = "Error: " .. tostring(serr.message or serr)
+                  end
+                  if ensure_current_session() == target_sess then
+                    render_transcript(true)
+                  end
+                  return
+                end
+                target_sess.ctx_used = nil
+                target_sess.ctx_size = nil
+                run_on_sid(new_sid, pending_compact_preamble(target_sess), true)
+              end)
+            end)
+            return
+          end
           finish_turn()
           target_sess.updated_at = os.time()
           sync_session_ctx_usage(target_sess, sid, nil)
-          local is_cancelled = (my_seq <= (tonumber(target_sess.cancel_seq) or 0)) or (type(res) == "table" and res.stopReason == "cancelled")
           if is_cancelled then
             record_chat_telemetry({ cancelled = true })
           elseif perr then
@@ -2518,6 +2990,9 @@ function M.send(question, opts)
             if ensure_current_session() == target_sess then
               render_transcript(my_seq == target_sess.turn_seq)
             end
+            if (not is_cancelled) and (not perr) and should_auto_compact(target_sess) then
+              M.compact_session(target_sess, { auto = true })
+            end
           end)
         end,
       })
@@ -2542,7 +3017,7 @@ function M.send(question, opts)
           end
           return
         end
-        local recap = (mode == "fallback") and build_local_recap(target_sess.history) or nil
+        local recap = (mode == "fallback") and build_local_recap(target_sess.history, target_sess) or nil
         if mode == "fallback" then
           target_sess.ctx_used = nil
           target_sess.ctx_size = nil
@@ -2565,7 +3040,7 @@ function M.send(question, opts)
         end
         return
       end
-      local recap = (#target_sess.history > 2) and build_local_recap(target_sess.history) or nil
+      local recap = pending_compact_preamble(target_sess) or ((#target_sess.history > 2) and build_local_recap(target_sess.history, target_sess) or nil)
       target_sess.ctx_used = nil
       target_sess.ctx_size = nil
       run_on_sid(sid, recap)
@@ -2745,7 +3220,7 @@ function M.open(opts)
       { "<C-p>/<C-n>", "历史" },
       { "<C-x>", "@file" },
       { "<C-d>", "@dir" },
-      { "<M-j>/<M-k>", "滚历史" },
+      { "<M-h/j/k/l>", "滚历史" },
       { "<Esc>", "Normal" },
     },
   }
@@ -2774,7 +3249,7 @@ function M.open(opts)
   vim.wo[transcript_win].wrap = true
   vim.wo[transcript_win].linebreak = true
   vim.wo[transcript_win].breakindent = true
-  vim.w[transcript_win].inkstone_scroll_hint = "<M-j>/<M-k>"
+  vim.w[transcript_win].inkstone_scroll_hint = "<M-h/j/k/l>"
 
   local focus_input = opts.focus ~= "transcript"
   input_win = vim.api.nvim_open_win(input_buf, focus_input, {
@@ -3087,6 +3562,18 @@ function M.open(opts)
       M.hide()
     end
   end, io_opts)
+  local function pan_transcript(delta)
+    if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
+      local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+      if ui_ok and type(ui.pan_float) == "function" then
+        ui.pan_float(transcript_win, delta)
+      end
+    end
+  end
+  vim.keymap.set({ "i", "n" }, "<M-h>", function() pan_transcript(-8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<A-h>", function() pan_transcript(-8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<M-l>", function() pan_transcript(8) end, io_opts)
+  vim.keymap.set({ "i", "n" }, "<A-l>", function() pan_transcript(8) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<M-j>", function() scroll_transcript(8) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<A-j>", function() scroll_transcript(8) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<PageDown>", function() scroll_transcript(8) end, io_opts)
@@ -3354,6 +3841,10 @@ M.get_state = function()
   return {
     open = is_open(),
     streaming = streaming,
+    compacting = sess.compacting == true,
+    compact_count = tonumber(sess.compact_count) or 0,
+    compacted_upto = tonumber(sess.compacted_upto) or 0,
+    compact_summary = sess.compact_summary,
     unread_reply = M.has_unread_reply(),
     session_count = #sessions,
     active_idx = active_idx,

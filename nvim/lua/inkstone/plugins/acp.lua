@@ -28,6 +28,7 @@ local models_source = nil -- "available_models" | "config_options" | nil
 local current_model_id = nil
 local session_models = {} -- session_id -> model_id
 local session_ctx_usage = {} -- session_id -> { used = int|nil, size = int|nil }
+local session_commands = {} -- session_id -> { [cmd_name_lower] = cmd_obj }
 local model_cache_mem = nil -- map: cmd_key -> { models = table[], updated_at = number }
 local session_usage = {
   turns = 0,
@@ -382,6 +383,19 @@ local function handle_update(params)
     update_models_from_session(upd, sid)
     return
   end
+  if kind == "available_commands_update" then
+    local cmds = upd.availableCommands or upd.available_commands
+    if sid and type(cmds) == "table" then
+      local map = {}
+      for _, c in ipairs(cmds) do
+        if type(c) == "table" and type(c.name) == "string" and c.name ~= "" then
+          map[c.name:gsub("^/", ""):lower()] = c
+        end
+      end
+      session_commands[sid] = map
+    end
+    return
+  end
   local ctx_used, ctx_size = nil, nil
   if kind == "usage_update" then
     ctx_used, ctx_size = record_context_usage(sid, upd)
@@ -701,6 +715,7 @@ local function start_process()
       current_model_id = nil
       agent_capabilities = nil
       session_models = {}
+      session_commands = {}
       session_read_policy = {}
       session_cwds = {}
       reset_usage()
@@ -1045,6 +1060,7 @@ function M.close_session(session_id, cb)
   end
   session_models[session_id] = nil
   session_ctx_usage[session_id] = nil
+  session_commands[session_id] = nil
   session_read_policy[session_id] = nil
   session_cwds[session_id] = nil
   if state ~= "ready" or not job_id or job_id <= 0 then
@@ -1104,6 +1120,14 @@ end
 function M.session_context_usage(sid)
   local entry = sid and session_ctx_usage[sid] or nil
   return entry and vim.deepcopy(entry) or nil
+end
+
+function M.session_has_command(sid, name)
+  if type(sid) ~= "string" or sid == "" or type(name) ~= "string" or name == "" then
+    return false
+  end
+  local cmds = session_commands[sid]
+  return type(cmds) == "table" and cmds[name:gsub("^/", ""):lower()] ~= nil
 end
 
 function M.set_model(session_id, model_id, cb, opts)
@@ -1280,6 +1304,7 @@ function M.stop(opts)
   agent_capabilities = nil
   session_models = {}
   session_ctx_usage = {}
+  session_commands = {}
   session_read_policy = {}
   session_cwds = {}
   reset_usage()
@@ -1331,6 +1356,17 @@ M._set_session_cwd_for_test = function(sid, cwd)
   if sid then
     session_cwds[sid] = cwd and platform.normalize(cwd) or nil
   end
+end
+M._set_session_commands_for_test = function(sid, names)
+  if not sid then return end
+  if not names then session_commands[sid] = nil; return end
+  local map = {}
+  for _, n in ipairs(names) do
+    if type(n) == "string" and n ~= "" then
+      map[n:gsub("^/", ""):lower()] = { name = n }
+    end
+  end
+  session_commands[sid] = map
 end
 
 return M

@@ -247,6 +247,7 @@ M._open_doc_for_test = function(doc_text)
     doc_win = vim.api.nvim_open_win(doc_buf, false, win_opts)
   end
   vim.wo[doc_win].wrap = true
+  vim.w[doc_win].inkstone_scroll_hint = "<C-f>/<C-b>"
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
     ui.update_scrollbar(doc_win)
