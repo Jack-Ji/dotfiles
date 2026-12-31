@@ -1172,8 +1172,8 @@ end)()
   pcall(vim.fn.delete, mock_lua)
 end)()
 
--- :AI! clear clears all findings AND dismissed fingerprints
-vim.cmd("AI! clear")
+-- :AI clear! clears all findings AND dismissed fingerprints
+vim.cmd("AI clear!")
 check(#ai._review_findings() == 0 and astore.dismissed_count(tmp_repo) == 0,
   "9f: :Ai! clear cleared all persisted findings and dismissed fingerprints")
 

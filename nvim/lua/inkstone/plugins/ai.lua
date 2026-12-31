@@ -6257,7 +6257,7 @@ function M.setup()
       vim.notify("AI 服务已切换到 " .. bin .. " (" .. target .. ")")
     end, dev and dev.switch_service)
   end
-  local ai_subcmds = { "status", "clear", "cancel", "restart", "switch", "model", "chat", "review", "diff" }
+  local ai_subcmds = { "status", "clear", "clear!", "cancel", "restart", "switch", "model", "chat", "review", "diff" }
   vim.api.nvim_create_user_command("AI", function(args)
     local raw = vim.trim(args.args or "")
     local sub, rest = raw:match("^(%S+)%s*(.*)$")
@@ -6266,7 +6266,7 @@ function M.setup()
     if sub == "status" then
       M.show_status()
     elseif sub == "clear" or sub == "clear!" then
-      M.clear(0, args.bang or sub == "clear!")
+      M.clear(0, sub == "clear!")
     elseif sub == "cancel" then
       M.cancel()
     elseif sub == "restart" then
@@ -6302,17 +6302,13 @@ function M.setup()
     elseif sub == "diff" then
       M.review_diff({ focus = rest ~= "" and rest or nil })
     else
-      vim.notify("Usage: :AI [status|clear|cancel|restart|switch|model|chat|review|diff]", vim.log.levels.WARN)
+      vim.notify("Usage: :AI [status|clear|clear!|cancel|restart|switch|model|chat|review|diff]", vim.log.levels.WARN)
     end
   end, {
-    bang = true,
     nargs = "*",
     range = true,
     complete = function(arg_lead, cmd_line)
       local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
-      if words[1] and words[1]:match("AI!$") then
-        return #words == (arg_lead == "" and 1 or 2) and vim.startswith("clear", arg_lead) and { "clear" } or {}
-      end
       if words[2] == "switch" and #words == (arg_lead == "" and 2 or 3) then
         return vim.tbl_filter(function(s) return vim.startswith(s, arg_lead) end, services)
       end
@@ -6323,7 +6319,7 @@ function M.setup()
       end
       return {}
     end,
-    desc = "AI (ACP) meta-command (:AI [status|clear|cancel|restart|switch|model|chat|review|diff])",
+    desc = "AI (ACP) meta-command (:AI [status|clear|clear!|cancel|restart|switch|model|chat|review|diff])",
   })
 
   -- Keymaps (<leader>a* namespace — verified conflict-free)

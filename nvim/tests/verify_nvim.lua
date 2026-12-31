@@ -647,16 +647,12 @@ end
 local dev_r = statusline._cmdline_context_spec("'<,'>InkstoneDev send")
 assert_ok(dev_r ~= nil and dev_r.label == ":InkstoneDev" and dev_r.hints[1][1] == "send",
   "cmdline hint strips Ex range for :'<,'>InkstoneDev send")
-local ai_b = statusline._cmdline_context_spec("AI! clear")
-assert_ok(ai_b ~= nil and ai_b.label == ":AI!" and ai_b.hints[1][1] == "clear",
-  "cmdline hint for :AI! clear")
 do
-  local choices = picker._filter_command_palette(picker._build_command_palette_items(), "ai! c")
-  local plain = picker._filter_command_palette(picker._build_command_palette_items(), "ai c")
-  assert_ok(not vim.iter(plain):any(function(item) return item.exec == "AI! clear" end)
-    and #choices == 1 and choices[1].exec == "AI! clear" and choices[1].key == "<leader>aX"
-    and vim.deep_equal(vim.fn.getcompletion("AI! ", "cmdline"), { "clear" })
-    and #statusline._cmdline_context_spec("AI! ").hints == 1, "#186: bang completion agrees across palette, Tab and hints")
+  local choices = picker._filter_command_palette(picker._build_command_palette_items(), "ai clear!")
+  local hints = statusline._cmdline_context_spec("AI clear!").hints
+  assert_ok(#choices == 1 and choices[1].exec == "AI clear!" and choices[1].key == "<leader>aX"
+    and vim.deep_equal(vim.fn.getcompletion("AI cle", "cmdline"), { "clear", "clear!" })
+    and #hints == 1 and hints[1][1] == "clear!", "#186: clear variants agree across palette, Tab and hints")
 end
 assert_ok(statusline._cmdline_context_spec("e Foo.lua") == nil
   and statusline._cmdline_context_spec("s/Org/Ai/") == nil,
