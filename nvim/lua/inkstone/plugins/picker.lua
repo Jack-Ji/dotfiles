@@ -1828,6 +1828,7 @@ function M.select(items, opts, on_choice)
     local ui = require("inkstone.plugins.ui")
     local buf, win = ui.float_win(lines, {
       title = title,
+      title_hl = opts.title_hl,
       width = width,
       height = height,
       cursorline = true,
@@ -1842,9 +1843,15 @@ function M.select(items, opts, on_choice)
         },
       },
     })
-    for i = 1, #wrapped do
-      ui.add_hl(buf, ns, "Special", i - 1, 0, #prefix(i))
+    local function highlight_item(i)
+      local start = #prefix(i)
+      ui.add_hl(buf, ns, "Special", i - 1, 0, start)
+      if opts.item_title then
+        local label = opts.item_title(wrapped[i].raw)
+        ui.add_hl(buf, ns, "Title", i - 1, start, start + #label)
+      end
     end
+    for i = 1, #wrapped do highlight_item(i) end
     pcall(vim.cmd.stopinsert)
 
     local s = {
@@ -1866,7 +1873,7 @@ function M.select(items, opts, on_choice)
       vim.api.nvim_buf_set_lines(buf, i - 1, i, false, { line })
       vim.bo[buf].modifiable = false
       vim.api.nvim_buf_clear_namespace(buf, ns, i - 1, i)
-      ui.add_hl(buf, ns, "Special", i - 1, 0, #pfx)
+      highlight_item(i)
       if vim.api.nvim_win_is_valid(win) then
         local cur_w = vim.api.nvim_win_get_width(win)
         local max_col_w = math.max(cur_w, math.floor(vim.o.columns * 0.8))

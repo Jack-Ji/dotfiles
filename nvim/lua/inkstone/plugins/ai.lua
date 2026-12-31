@@ -5776,9 +5776,9 @@ local function format_service_quota(qinfo, spin)
     if pct ~= nil then
       if reset_at then
         local cd = (reset_at <= os.time()) and "reset" or ai_quota.format_countdown(reset_at)
-        return string.format("额度 %d%% (%s)", pct, cd)
+        return string.format("额度 %d%% (%s)", pct, cd), pct
       end
-      return string.format("额度 %d%%", pct)
+      return string.format("额度 %d%%", pct), pct
     end
     return "额度 --"
   end
@@ -5804,7 +5804,8 @@ local function service_menu(services, switch_service)
     local ps = probe_state[name]
     local st_text = ps and ps.status or "检查中"
     local lat_text = ps and ps.latency or (service_spin_frame(0) .. " 探测")
-    local q_text = format_service_quota(quota_state[name], service_spin_frame(3))
+    local q_text, pct = format_service_quota(quota_state[name], service_spin_frame(3))
+    if pct == 0 and (st_text == "可用" or st_text == "已握手") then st_text = "已耗尽" end
     local detail = ps and ps.detail
     local row = string.format("%-5s  %s  %s  %s", name,
       pad_col(st_text, STATUS_COL_W), pad_col(lat_text, LATENCY_COL_W), pad_col(q_text, QUOTA_COL_W))
@@ -5828,6 +5829,8 @@ local function service_menu(services, switch_service)
   end
   local menu = require("inkstone.plugins.picker").select(services, {
     prompt = "AI 服务 | ACP 延时 | 剩余额度",
+    title_hl = "InkstonePickerPrompt",
+    item_title = function(name) return name end,
     active_index = vim.fn.index(services, mode) + 1,
     format_item = render_row,
   }, function(choice)

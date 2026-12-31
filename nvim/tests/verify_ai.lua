@@ -183,7 +183,7 @@ if arg[1] == "app-server" then
     vim.uv.sleep(3000)
   else
     send({ id = req.id, result = { rateLimits = { limitId = "codex",
-      primary = { usedPercent = 35, windowDurationMins = 300, resetsAt = os.time() + 3720 } } } })
+      primary = { usedPercent = vim.env.INKSTONE_MOCK_CODEX_QUOTA == "empty" and 100 or 35, windowDurationMins = 300, resetsAt = os.time() + 3720 } } } })
   end
   io.read("*a")
   return
@@ -262,6 +262,17 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   local qcol1, qcol2, qcol3 = display_col(menu_lines[1], "额度"), display_col(menu_lines[2], "额度"), display_col(menu_lines[3], "额度")
   check(qcol1 and qcol1 == qcol2 and qcol2 == qcol3,
     "#182: switch menu aligns service, status, latency, quota and detail columns")
+  picker.close()
+  vim.env.INKSTONE_MOCK_CODEX_QUOTA = "empty"
+  vim.cmd("AI switch")
+  menu = picker._active()
+  check(vim.wait(4000, function() return not ai.is_analyse_busy() end)
+    and rows()[2]:find("codex +已耗尽 +<?%d+ ms +额度 0%%")
+    and vim.wo[menu.results_win].winhighlight:find("FloatTitle:InkstonePickerPrompt", 1, true)
+    and vim.iter(vim.api.nvim_buf_get_extmarks(menu.results_buf, -1, {1, 0}, {1, -1}, { details = true }))
+      :any(function(mark) return mark[4].hl_group == "Title" end),
+    "#182 F1: zero Codex quota overrides handshake success and refresh preserves titles")
+  vim.env.INKSTONE_MOCK_CODEX_QUOTA = nil
   picker.close()
   vim.wait(100, function() return not vim.api.nvim_win_is_valid(menu.results_win) end)
   vim.env.PATH = dir .. sep .. path
