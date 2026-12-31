@@ -375,10 +375,12 @@ io.read("*a")
   vim.cmd("AI switch dsh")
   check(finished() and ready("DSH_READY") and dev._state().win == initial.win and dev._state().cwd == initial.cwd
     and vim.api.nvim_get_current_win() == origin, "service switch updates live Dev in place without stealing focus")
-  check(review and review.multiline and review.start_insert == false
+  check(review and review.multiline and review.allow_insert == false and review.start_insert == false
+    and review.width and review.width >= math.min(math.max(84, math.floor(vim.o.columns * 0.8)), math.max(40, vim.o.columns - 8))
+    and review.height and review.height >= math.min(math.max(8, vim.o.lines - 6), math.floor(vim.o.lines * 0.75))
     and review.default:find("修复切换") and review.default:find("验证中")
     and not review.default:find("╭", 1, true) and not review.default:find("│", 1, true),
-    "switch offers sanitized editable local Dev context in normal mode (#180)")
+    "switch offers sanitized enlarged Dev context locked to normal/visual mode (#180 #F1)")
   local dsh_job, dsh_acp = dev._state().job_id, acp.status().job_id
   notice = nil
   vim.cmd("AI switch dsh")

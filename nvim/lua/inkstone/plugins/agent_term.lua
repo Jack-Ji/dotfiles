@@ -1934,16 +1934,31 @@ local function review_handoff(source, target, jid)
     local lines = vim.api.nvim_buf_get_lines(source.buf, math.max(0, last - 160), last, false)
     local excerpt = sanitize_handoff_lines(lines, 6000)
     if excerpt == "" then return end
-    local normal_actions = { { "i", "编辑" }, { "dd", "删行" }, { "<CR>", "填入草稿" }, { "<Esc>", "跳过" } }
-    local insert_actions = { { "<M-CR>", "换行" }, { "<CR>", "填入草稿" }, { "<Esc>", "跳过" } }
+    local normal_actions = {
+      { "dd/v+d", "删敏感内容" },
+      { "u", "撤销" },
+      { "/", "搜索" },
+      { "<C-f>/<C-b>", "翻页" },
+      { "<CR>", "填入草稿" },
+      { "q/<Esc>", "跳过" },
+    }
+    local visual_actions = {
+      { "d/x", "删选中" },
+      { "<C-f>/<C-b>", "翻页" },
+      { "<Esc>", "退选区" },
+    }
+    local max_h = math.max(8, vim.o.lines - 6)
+    local height = math.min(max_h, math.max(math.min(20, max_h), math.floor(vim.o.lines * 0.75)))
+    local width = math.min(math.max(84, math.floor(vim.o.columns * 0.8)), math.max(40, vim.o.columns - 8))
     vim.ui.input({
       prompt = "Dev 交接到 " .. cli_name(target) .. "，请删去敏感内容",
       default = excerpt,
       multiline = true,
+      allow_insert = false,
       start_insert = false,
-      width = math.min(100, math.max(56, vim.o.columns - 10)),
-      height = math.min(16, math.max(1, vim.o.lines - 6)),
-      status_hints = { label = "Dev", normal = normal_actions, insert = insert_actions },
+      width = width,
+      height = height,
+      status_hints = { label = "Dev 交接", normal = normal_actions, visual = visual_actions },
     }, function(value)
       if not value or not current() then return end
       local text = vim.trim(value:gsub("%c+", " "):gsub("%s+", " "))

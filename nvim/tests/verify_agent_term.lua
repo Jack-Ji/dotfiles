@@ -918,14 +918,64 @@ do
   check(truncated:find("^第%d%d行：") ~= nil and vim.fn.strchars(truncated) <= 40,
     "#180: sanitize_handoff_lines truncates tail on whole-line boundaries (got " .. vim.inspect(truncated) .. ")")
   local ui_win_cursor, ui_mode
-  vim.ui.input({ prompt = "Handoff", default = "first line\nsecond line", multiline = true, start_insert = false }, function() end)
+  local long_lines = {}
+  for i = 1, 60 do long_lines[i] = string.format("review line %02d", i) end
+  local cancelled = false
+  vim.ui.input({
+    prompt = "Handoff",
+    default = table.concat(long_lines, "\n"),
+    multiline = true,
+    allow_insert = false,
+    start_insert = false,
+    width = 120,
+    height = 12,
+  }, function(v)
+    if v == nil then cancelled = true end
+  end)
   local cur_w = vim.api.nvim_get_current_win()
+  local cur_b = vim.api.nvim_win_get_buf(cur_w)
   ui_win_cursor = vim.api.nvim_win_get_cursor(cur_w)
   ui_mode = vim.fn.mode(1)
-  pcall(vim.api.nvim_win_close, cur_w, true)
-  vim.wait(30, function() return false end)
   check(ui_win_cursor[1] == 1 and ui_win_cursor[2] == 0 and ui_mode:sub(1, 1) == "n",
-    "#180: vim.ui.input with start_insert=false opens multiline prompt in Normal mode at row 1 col 0")
+    "#180 #F1: allow_insert=false opens multiline prompt in Normal mode at row 1 col 0")
+  -- Insert-entry keys must all be blocked
+  for _, ikey in ipairs({ "i", "a", "o", "c", "s", "gi" }) do
+    vim.api.nvim_feedkeys(ikey, "mx", false)
+  end
+  check(vim.fn.mode(1):sub(1, 1) == "n" and vim.api.nvim_buf_line_count(cur_b) == 60,
+    "#180 #F1: insert-entry keys (i/a/o/c/s/gi) are blocked in review popup")
+  -- <C-f> / <C-b> paging must actually scroll
+  local top0 = vim.fn.line("w0", cur_w)
+  vim.api.nvim_feedkeys(vim.keycode("<C-f>"), "mx", false)
+  local top_down = vim.fn.line("w0", cur_w)
+  vim.api.nvim_feedkeys(vim.keycode("<C-b>"), "mx", false)
+  local top_back = vim.fn.line("w0", cur_w)
+  check(top_down > top0 and top_back == top0,
+    string.format("#180 #F1: <C-f>/<C-b> pages review popup (top %d->%d->%d)", top0, top_down, top_back))
+  -- Normal dd, Visual Vjd, undo u, and Visual <Esc> staying open
+  vim.api.nvim_win_set_cursor(cur_w, { 1, 0 })
+  vim.api.nvim_feedkeys("dd", "mx", false)
+  check(vim.api.nvim_buf_get_lines(cur_b, 0, 1, false)[1] == "review line 02"
+    and vim.api.nvim_buf_line_count(cur_b) == 59,
+    "#180 #F1: Normal dd deletes sensitive line")
+  vim.api.nvim_feedkeys("Vj", "mx", false)
+  local vis_mode = vim.fn.mode(1)
+  vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "mx", false)
+  check(vis_mode == "V" and vim.api.nvim_win_is_valid(cur_w) and vim.fn.mode(1):sub(1, 1) == "n",
+    "#180 #F1: Visual <Esc> exits selection without closing popup")
+  vim.api.nvim_win_set_cursor(cur_w, { 1, 0 })
+  vim.api.nvim_feedkeys("Vjd", "mx", false)
+  check(vim.api.nvim_buf_get_lines(cur_b, 0, 1, false)[1] == "review line 04"
+    and vim.api.nvim_buf_line_count(cur_b) == 57,
+    "#180 #F1: Visual Vjd deletes selected sensitive lines")
+  vim.api.nvim_feedkeys("u", "mx", false)
+  check(vim.api.nvim_buf_line_count(cur_b) == 60
+    and vim.api.nvim_buf_get_lines(cur_b, 0, 1, false)[1] == "review line 01",
+    "#180 #F1: Normal u restores deleted lines (got " .. vim.api.nvim_buf_line_count(cur_b) .. ")")
+  vim.api.nvim_feedkeys("q", "mx", false)
+  vim.wait(60, function() return cancelled end, 10)
+  check(not vim.api.nvim_win_is_valid(cur_w) and cancelled,
+    "#180 #F1: Normal q closes and cancels review popup")
 end
 
 -- Sidebar width preservation when toggling Outline / Explorer while :InkstoneDev is open

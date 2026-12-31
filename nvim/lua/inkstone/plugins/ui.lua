@@ -2062,6 +2062,25 @@ function M.input_edit_allow()
   }
 end
 
+--- Allowlist for Normal/Visual-only review & deletion popups (blocks Insert/Replace entry) (#180 #F1).
+---@return table<string, boolean>
+local function review_normal_visual_allow()
+  return {
+    h = true, j = true, k = true, l = true, ["0"] = true, ["$"] = true, ["^"] = true,
+    w = true, b = true, e = true, W = true, B = true, E = true,
+    f = true, t = true, F = true, T = true, [";"] = true, [","] = true, ["%"] = true,
+    ["/"] = true, ["?"] = true, n = true, N = true,
+    v = true, V = true, ["<C-v>"] = true,
+    d = true, D = true, x = true, X = true, u = true, ["<C-r>"] = true,
+    ["<C-f>"] = true, ["<C-b>"] = true, ["<C-d>"] = true, ["<C-u>"] = true,
+    ["<C-e>"] = true, ["<C-y>"] = true,
+    ["1"] = true, ["2"] = true, ["3"] = true, ["4"] = true, ["5"] = true,
+    ["6"] = true, ["7"] = true, ["8"] = true, ["9"] = true,
+    ['"'] = true, ["'"] = true, ["("] = true, [")"] = true,
+    ["["] = true, ["]"] = true, ["{"] = true, ["}"] = true, ["`"] = true,
+  }
+end
+
 local function install_ui_input()
   vim.ui.input = function(opts, on_confirm)
     opts = opts or {}
@@ -2069,6 +2088,8 @@ local function install_ui_input()
     local default = opts.default or ""
     local want_height = math.max(1, tonumber(opts.height) or 1)
     local want_multiline = opts.multiline == true
+    local allow_insert = opts.allow_insert ~= false
+    local start_insert = allow_insert and (opts.start_insert ~= false)
     local want_wrap = opts.wrap == true or want_height > 1 or want_multiline
     local auto_w = math.max(40, vim.fn.strdisplaywidth(prompt) + vim.fn.strdisplaywidth(default:match("^[^\n]*") or default) + 14)
     local req_w = tonumber(opts.width) or (want_wrap and 84 or auto_w)
@@ -2109,9 +2130,10 @@ local function install_ui_input()
       vim.wo[win].wrap = true
       vim.wo[win].linebreak = false
       vim.wo[win].breakindent = false
+      vim.wo[win].smoothscroll = true
     end
 
-    local modal_id = M.push_modal({ wins = { win }, primary_win = win, restore_insert = true })
+    local modal_id = M.push_modal({ wins = { win }, primary_win = win, restore_insert = allow_insert })
     local finished = false
     local function finish(value)
       if finished then return end
@@ -2133,7 +2155,7 @@ local function install_ui_input()
     if default ~= "" then
       local init_lines = want_multiline and vim.split(default:gsub("\r\n", "\n"), "\n", { plain = true }) or { default }
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, init_lines)
-      if opts.start_insert == false and want_multiline then
+      if (not start_insert) and want_multiline then
         pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
       else
         local last_l = init_lines[#init_lines] or ""
@@ -2141,16 +2163,52 @@ local function install_ui_input()
       end
     end
 
-    M.lock_float_keys(buf, { mode = "strict", allow = M.input_edit_allow() })
-    M.attach_readline(buf, {
-      on_change = type(opts.on_change) == "function" and function(line)
-        if not finished and vim.api.nvim_buf_is_valid(buf) then
-          pcall(opts.on_change, buf, win, line)
-        end
-      end or nil,
-    })
+    if allow_insert then
+      M.lock_float_keys(buf, { mode = "strict", allow = M.input_edit_allow() })
+      M.attach_readline(buf, {
+        on_change = type(opts.on_change) == "function" and function(line)
+          if not finished and vim.api.nvim_buf_is_valid(buf) then
+            pcall(opts.on_change, buf, win, line)
+          end
+        end or nil,
+      })
+      if want_height > 1 or want_multiline then
+        M.attach_panel_scroll(buf)
+      end
+    else
+      M.lock_float_keys(buf, { mode = "strict", allow = review_normal_visual_allow() })
+      M.attach_panel_scroll(buf)
+      local no_ins_grp = vim.api.nvim_create_augroup("InkstoneUiInputNoInsert_" .. buf, { clear = true })
+      vim.api.nvim_create_autocmd("InsertEnter", {
+        group = no_ins_grp,
+        buf = buf,
+        callback = function()
+          if vim.api.nvim_buf_is_valid(buf) then
+            pcall(vim.cmd.stopinsert)
+          end
+        end,
+      })
+      vim.api.nvim_create_autocmd("BufWipeout", {
+        group = no_ins_grp,
+        buf = buf,
+        once = true,
+        callback = function()
+          pcall(vim.api.nvim_del_augroup_by_id, no_ins_grp)
+        end,
+      })
+    end
 
     local o = { buf = buf, silent = true, nowait = true }
+    if not allow_insert then
+      for _, gkey in ipairs({ "gi", "gI", "gr", "gR", "go" }) do
+        vim.keymap.set("n", gkey, "<Nop>", o)
+      end
+      vim.keymap.set("n", "q", function() finish(nil) end, o)
+      if type(opts.on_scroll_ref) ~= "function" then
+        vim.keymap.set("n", "<PageDown>", function() M.page_scroll(0, 1, false, vim.v.count1) end, o)
+        vim.keymap.set("n", "<PageUp>", function() M.page_scroll(0, -1, false, vim.v.count1) end, o)
+      end
+    end
     for _, mkey in ipairs({ "<RightMouse>", "<MiddleMouse>", "<ScrollWheelUp>", "<ScrollWheelDown>" }) do
       vim.keymap.set({ "i", "n" }, mkey, "<Nop>", o)
     end
@@ -2195,12 +2253,14 @@ local function install_ui_input()
       end
     end
     if want_wrap then
-      vim.keymap.set("i", "<C-n>", "<C-o>gj", o)
-      vim.keymap.set("i", "<C-p>", "<C-o>gk", o)
-      vim.keymap.set("i", "<Down>", "<C-o>gj", o)
-      vim.keymap.set("i", "<Up>", "<C-o>gk", o)
-      vim.keymap.set("n", "<C-n>", "gj", o)
-      vim.keymap.set("n", "<C-p>", "gk", o)
+      if allow_insert then
+        vim.keymap.set("i", "<C-n>", "<C-o>gj", o)
+        vim.keymap.set("i", "<C-p>", "<C-o>gk", o)
+        vim.keymap.set("i", "<Down>", "<C-o>gj", o)
+        vim.keymap.set("i", "<Up>", "<C-o>gk", o)
+        vim.keymap.set("n", "<C-n>", "gj", o)
+        vim.keymap.set("n", "<C-p>", "gk", o)
+      end
       vim.keymap.set("n", "j", "gj", o)
       vim.keymap.set("n", "k", "gk", o)
     end
@@ -2241,7 +2301,8 @@ local function install_ui_input()
       vim.keymap.set("i", "<M-CR>", insert_newline, o)
       vim.keymap.set("i", "<A-CR>", insert_newline, o)
     end
-    vim.keymap.set({ "i", "n" }, "<CR>", function()
+    local act_modes = allow_insert and { "i", "n" } or "n"
+    vim.keymap.set(act_modes, "<CR>", function()
       if vim.fn.pumvisible() == 1 then
         local ci = vim.fn.complete_info({ "selected" })
         if type(ci) == "table" and (ci.selected or -1) >= 0 then
@@ -2251,10 +2312,10 @@ local function install_ui_input()
       end
       finish(extract_text())
     end, o)
-    vim.keymap.set({ "i", "n" }, "<Esc>", function()
+    vim.keymap.set(act_modes, "<Esc>", function()
       finish(nil)
     end, o)
-    vim.keymap.set({ "i", "n" }, "<C-c>", function()
+    vim.keymap.set(act_modes, "<C-c>", function()
       finish(nil)
     end, o)
 
@@ -2278,7 +2339,7 @@ local function install_ui_input()
       end,
     })
 
-    if opts.start_insert == false then
+    if not start_insert then
       pcall(vim.cmd.stopinsert)
     elseif #vim.api.nvim_list_uis() > 0 then
       vim.cmd.startinsert({ bang = true })

@@ -624,6 +624,8 @@ local function render_context_statusline(info, spec, mode)
     list = spec.terminal or spec.hints
   elseif lead == "i" then
     list = spec.insert or spec.hints
+  elseif lead == "v" or lead == "V" or lead == "\22" then
+    list = spec.visual or spec.normal or spec.hints
   else
     list = spec.normal or spec.hints
   end
