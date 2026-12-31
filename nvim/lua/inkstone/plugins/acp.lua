@@ -1102,7 +1102,6 @@ local function spawn(raw_cmd, probe)
   local stdout_buf = ""
   if probe then
     probe.bin = vim.fn.fnamemodify(raw_cmd[1], ":t")
-    probe.handshake_only = backend.acp_name(raw_cmd[1]) == "dsh"
     probe.started = vim.uv.hrtime()
   end
   return pcall(vim.fn.jobstart, platform.resolve_cmd(raw_cmd), {
@@ -1990,10 +1989,6 @@ local function begin_check(id, probe, done)
     local result = reply.result
     if not info then
       if type(result) ~= "table" or result.protocolVersion ~= 1 then return finish(nil, "ACP 初始化失败") end
-      -- dsh blocks session/new on remote model discovery.
-      if probe.handshake_only then
-        return finish(result, nil, (vim.uv.hrtime() - probe.initialize) / 1e6)
-      end
       info = result
       probe.session = vim.uv.hrtime()
       if not send_raw_probe("session/new", { cwd = cwd, mcpServers = {} }, true) then finish(nil, "无法写入 ACP") end
@@ -2091,7 +2086,6 @@ function M.probe_service(target, cb)
   end, check_timeout_ms())
   begin_check(id, probe, function(info, _, ms, session_res, cold_ms)
     cancel()
-    if info and probe.handshake_only then return cb("已握手", ms, "initialize") end
     local detail = probe.hint
     if info and cold_ms and (cold_ms >= 1000 or probe.hint) then
       local cold_label = cold_ms >= 1000
@@ -2217,23 +2211,7 @@ function M.switch(target, cb, before_commit)
       update_models_from_session(acp_session_res)
       local meta = quota_groups and { quota_groups = quota_groups, quota_backend = cmd[1] } or nil
       end_switch(op)
-      local promoted = job_id
       cb(cmd[1], nil, false, meta)
-      if probe.handshake_only and job_id == promoted then
-        local opts = { background = true, label = "dsh 模型列表" }
-        M.request("session/new", { cwd = vim.fn.getcwd(), mcpServers = {} }, function(err, res)
-          if job_id ~= promoted or err or type(res) ~= "table" then return end
-          local sid = res.sessionId or res.session_id
-          if type(sid) ~= "string" or sid == "" then return end
-          owned_session_ids[sid:lower()] = true
-          -- A real foreground session may already have selected a model.
-          if not current_model_id then update_models_from_session(res) end
-          local caps = type(agent_capabilities) == "table" and agent_capabilities.sessionCapabilities
-          if type(caps) == "table" and caps.close then
-            M.request("session/close", { sessionId = sid }, function() end, opts)
-          end
-        end, opts)
-      end
     end
 
     local function complete(info, err, _, session_res)

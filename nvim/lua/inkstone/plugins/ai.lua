@@ -5805,7 +5805,7 @@ local function service_menu(services, switch_service)
     local st_text = ps and ps.status or "检查中"
     local lat_text = ps and ps.latency or (service_spin_frame(0) .. " 探测")
     local q_text, pct = format_service_quota(quota_state[name], service_spin_frame(3))
-    if pct == 0 and (st_text == "可用" or st_text == "已握手") then st_text = "已耗尽" end
+    if pct == 0 and st_text == "可用" then st_text = "已耗尽" end
     local detail = ps and ps.detail
     local row = string.format("%-5s  %s  %s  %s", name,
       pad_col(st_text, STATUS_COL_W), pad_col(lat_text, LATENCY_COL_W), pad_col(q_text, QUOTA_COL_W))

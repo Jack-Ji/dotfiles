@@ -120,7 +120,6 @@ io.read("*a")
   acp.stop({ force = true })
   local other = helpers.tempdir()
   local login = [=[
-if arg[1] == "--profile" then vim.uv.sleep(tonumber(vim.env.INKSTONE_MOCK_DSH_INIT_MS) or 0) end
 local req = vim.json.decode(io.read("*l"))
 io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVersion = 1 } }) .. "\n")
 io.flush()
@@ -223,9 +222,8 @@ end
   check(vim.deep_equal(deadlines, { 30000, 30000 }), "switch and menu allow the full default ACP deadline")
   check(acp.switch_target() == "dsh" and finished(), "switch returns while the candidate is still being checked")
   local live = acp.status().job_id
-  check(ai.status_badge(0).text ~= "AI(dsh:flash)" and vim.wait(2000, function()
-    return ai.status_badge(0).text == "AI(dsh:flash)"
-  end), "DSh switches before asynchronously reading configOptions from session/new and shows short model (#177)")
+  check(ai.status_badge(0).text == "AI(dsh:flash)",
+    "#181: DSh validates session/new and captures configOptions before promotion")
   check(live and acp.status().active_bin == "dsh" and acp.status().mode == "dsh"
     and vim.deep_equal(backend.choose("dev"), { "dsh-tui" }),
     "manual switch promotes checked ACP after validation and selects dsh-tui for next Dev")
@@ -251,7 +249,7 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[1] == "dsh-tui")
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = menu.results_buf })
   check(vim.wait(4000, function() return not ai.is_analyse_busy() end)
     and rows()[1]:find("agy +不可用 +<?%d+ ms +额度 72%% %(") and rows()[2]:find("codex +可用 +<?%d+ ms +额度 65%% %(")
-    and rows()[3]:find("^  ●  3%. dsh +已握手 +<?%d+ ms +额度 无适配") and rows()[4]:find("自动选择")
+    and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms +额度 无适配") and rows()[4]:find("自动选择")
     and rows()[2]:find("^▸    2%. codex") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 2 and acp.status().job_id == live,
     "switch menu renders ACP round trips and remaining quotas without changing selection or active job (#178)")
   local function display_col(line, needle)
@@ -456,7 +454,7 @@ io.read("*a")
   vim.wait(1000, function() return not ai.is_analyse_busy() end)
   -- #181: warm session RTT & cold-start model-listing fallback detail, plus background preemption on switch
   local warm_dir = helpers.tempdir()
-  helpers.make_mock_cli(warm_dir, "codex-acp", [=[
+  helpers.make_mock_cli(warm_dir, "dsh", [=[
 local req = vim.json.decode(io.read("*l"))
 assert(req.method == "initialize")
 io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = {
@@ -488,7 +486,7 @@ end
 ]=])
   vim.env.PATH = warm_dir .. sep .. other .. sep .. path
   local wp_status, wp_ms, wp_detail
-  acp.probe_service("codex", function(st, ms, detail)
+  acp.probe_service("dsh", function(st, ms, detail)
     wp_status, wp_ms, wp_detail = st, ms, detail
   end)
   check(vim.wait(4000, function() return wp_status ~= nil end)
@@ -554,7 +552,7 @@ end
   vim.env.PATH = other .. sep .. path
   vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS = "420"
   vim.env.INKSTONE_MOCK_AGY_FAIL_ONCE = fail_marker
-  vim.env.INKSTONE_MOCK_DSH_INIT_MS = "420"
+  vim.env.INKSTONE_MOCK_DSH_DELAY_MS = "420"
   vim.g.inkstone_acp_request_timeout_ms = 150
   vim.g.inkstone_ai_quota_timeout_ms = 2000
   vim.cmd("AI switch")
@@ -568,7 +566,7 @@ end
   vim.wait(300, function() return not vim.api.nvim_win_is_valid(menu.results_win) end)
   vim.env.INKSTONE_MOCK_AGY_FAIL_ONCE = nil
   vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS = "600"
-  vim.env.INKSTONE_MOCK_DSH_INIT_MS = "600"
+  vim.env.INKSTONE_MOCK_DSH_DELAY_MS = "600"
   vim.g.inkstone_acp_request_timeout_ms = nil
   vim.g.inkstone_ai_quota_timeout_ms = nil
   vim.cmd("AI switch")
@@ -595,7 +593,7 @@ end
   picker.close()
   vim.wait(1000, function() return not ai.is_analyse_busy() end)
   vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS = nil
-  vim.env.INKSTONE_MOCK_DSH_INIT_MS = nil
+  vim.env.INKSTONE_MOCK_DSH_DELAY_MS = nil
   vim.g.inkstone_acp_request_timeout_ms = prev_req_timeout
   vim.g.inkstone_ai_quota_timeout_ms = prev_quota_timeout
   backend.set_mode("auto")
