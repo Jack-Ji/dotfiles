@@ -150,13 +150,45 @@ while arg[1] == "--profile" do
 end
 io.read("*a")
 ]=]
+  local agy_usage = [=[
+if arg[1] == "usage" and arg[2] == "--json" then
+  local pct = tonumber(vim.env.INKSTONE_MOCK_AGY_PCT) or 0.72
+  local reset = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + 7260)
+  io.write(vim.json.encode({ status = "SUCCESS", command = { data = { groups = {
+    { name = "Gemini Models", buckets = { { window = "5h", remaining_fraction = pct, reset_time = reset } } },
+  } } } }) .. "\n")
+  io.flush()
+  return
+end
+]=]
+  local codex_limits = [=[
+if arg[1] == "app-server" then
+  local function send(obj) io.write(vim.json.encode(obj) .. "\n"); io.flush() end
+  local init = vim.json.decode(io.read("*l"))
+  send({ id = init.id, result = vim.empty_dict() })
+  assert(vim.json.decode(io.read("*l")).method == "initialized")
+  local req = vim.json.decode(io.read("*l"))
+  assert(req.method == "account/rateLimits/read")
+  if vim.env.INKSTONE_MOCK_CODEX_QUOTA == "error" then
+    send({ id = req.id, error = { message = "login required" } })
+  elseif vim.env.INKSTONE_MOCK_CODEX_QUOTA == "timeout" then
+    vim.uv.sleep(3000)
+  else
+    send({ id = req.id, result = { rateLimits = { limitId = "codex",
+      primary = { usedPercent = 35, windowDurationMins = 300, resetsAt = os.time() + 3720 } } } })
+  end
+  io.read("*a")
+  return
+end
+]=]
   local function tui(name)
     return helpers.pty_io_preamble() .. "pty_write('任务：修复切换\\n进度：验证中\\n" .. name .. "_READY\\n')\nwhile pty_readline() do end\n"
   end
   helpers.make_mock_cli(other, "dsh", 'if arg[2] == "dsh-tui" then\n' .. tui("DSH") .. 'else\n' .. login .. 'end')
-  helpers.make_mock_cli(other, "codex", tui("CODEX"))
-  helpers.make_mock_cli(other, "agy", login)
+  helpers.make_mock_cli(other, "codex", codex_limits .. tui("CODEX"))
+  helpers.make_mock_cli(other, "agy", agy_usage .. login)
   helpers.make_mock_cli(other, "codex-acp", login)
+  helpers.make_mock_cli(dir, "codex", codex_limits .. tui("CODEX"))
   vim.env.PATH = other .. sep .. path
   local sid
   acp.new_session(other, function(_, id) sid = id end, { skip_mcp = true })
@@ -208,10 +240,10 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   vim.api.nvim_win_set_cursor(menu.results_win, { 2, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = menu.results_buf })
   check(vim.wait(4000, function() return not ai.is_analyse_busy() end)
-    and rows()[1]:find("agy +不可用 +<?%d+ ms") and rows()[2]:find("codex +可用 +<?%d+ ms")
-    and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms") and rows()[4]:find("自动选择")
+    and rows()[1]:find("agy +不可用 +<?%d+ ms +额度 72%% %(") and rows()[2]:find("codex +可用 +<?%d+ ms +额度 65%% %(")
+    and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms +额度 %-%-") and rows()[4]:find("自动选择")
     and rows()[2]:find("^▸    2%. codex") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 2 and acp.status().job_id == live,
-    "switch menu renders ACP round trips without changing selection or active job")
+    "switch menu renders ACP round trips and remaining quotas without changing selection or active job (#178)")
   picker.close()
   vim.wait(100, function() return not vim.api.nvim_win_is_valid(menu.results_win) end)
   vim.env.PATH = dir .. sep .. path
@@ -224,7 +256,7 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   vim.cmd("AI switch")
   menu = picker._active()
   check(vim.wait(2000, function() return not ai.is_analyse_busy() end)
-    and rows()[2]:find("超时 +%-%- +codex%-acp 等待") and acp.status().job_id == live,
+    and rows()[2]:find("超时 +%-%- +额度 .- +codex%-acp 等待") and acp.status().job_id == live,
     "timeout in switch menu clears spinner and has no round-trip sample")
   picker.close()
   vim.g.inkstone_acp_request_timeout_ms = previous_timeout
@@ -239,6 +271,48 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   check(finished() and level == vim.log.levels.ERROR and notice:find("切换失败") and notice:find("login required")
     and acp.status().job_id == live and acp.status().mode == "dsh" and not acp.failover(),
     "failed authentication reports failure and leaves the live pinned service untouched")
+  -- #178: Pinned switch to a healthy ACP with 0% remaining quota must be rejected;
+  -- auto switch skips exhausted agy and picks codex with pre-populated quota cache.
+  do
+    local qdir = helpers.tempdir()
+    helpers.make_mock_cli(qdir, "agy", agy_usage .. ready .. [=[
+local sreq = vim.json.decode(io.read("*l"))
+assert(sreq.method == "session/new")
+io.write(vim.json.encode({ jsonrpc = "2.0", id = sreq.id, result = { sessionId = "agy-q-sess", models = { currentModelId = "gemini-4-neon-high", availableModels = { { modelId = "gemini-4-neon-high", name = "Neon" } } } } }) .. "\n")
+io.flush()
+io.read("*a")
+]=])
+    helpers.make_mock_cli(qdir, "codex-acp", ready .. [=[
+local sreq = vim.json.decode(io.read("*l"))
+assert(sreq.method == "session/new")
+io.write(vim.json.encode({ jsonrpc = "2.0", id = sreq.id, result = { sessionId = "codex-q-sess" } }) .. "\n")
+io.flush()
+io.read("*a")
+]=])
+    helpers.make_mock_cli(qdir, "codex", codex_limits .. tui("CODEX"))
+    vim.env.INKSTONE_MOCK_AGY_PCT = "0"
+    vim.env.PATH = qdir .. sep .. path
+    notice, level = nil, nil
+    vim.cmd("AI switch agy")
+    check(finished() and level == vim.log.levels.ERROR and notice:find("0%%") and notice:find("后恢复")
+      and acp.status().job_id == live and acp.status().mode == "dsh",
+      "pinned switch refuses 0% quota backend with countdown and keeps active service (#178)")
+    notice, level = nil, nil
+    vim.cmd("AI switch auto")
+    check(finished() and acp.status().mode == "auto" and acp.status().active_bin == "codex-acp"
+      and ai.active_quota_pct() == 65,
+      "auto switch skips 0% quota agy and promotes codex with cached quota (#178)")
+    vim.env.INKSTONE_MOCK_CODEX_QUOTA = "error"
+    vim.cmd("AI switch codex")
+    check(finished() and acp.status().mode == "codex" and acp.status().active_bin == "codex-acp",
+      "independent quota query error does not block healthy codex ACP switch (#178)")
+    vim.env.INKSTONE_MOCK_CODEX_QUOTA = nil
+    vim.env.INKSTONE_MOCK_AGY_PCT = nil
+    vim.env.PATH = other .. sep .. path
+    vim.cmd("AI switch dsh")
+    finished()
+    live = acp.status().job_id
+  end
   local timeout = vim.g.inkstone_acp_request_timeout_ms
   vim.env.PATH = dir .. sep .. path
   vim.cmd("AI switch codex")
@@ -334,8 +408,8 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   dev.stop()
   check(vim.fn.jobwait({ dsh_job }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")
   vim.cmd("AI switch auto")
-  check(finished() and restored_mode() == "auto" and acp.status().mode == "auto" and acp.status().active_bin == "codex-acp" and backend.choose("dev")[1] == "agy",
-    "auto validates candidates in order and restores independent Dev selection")
+  check(finished() and restored_mode() == "auto" and acp.status().mode == "auto" and acp.status().active_bin == "codex-acp" and backend.choose("dev")[1] == "codex",
+    "auto validates candidates in order and skips quota-blocked agy for Dev selection (#178)")
   local auto_job = acp.status().job_id
   vim.cmd("AI switch auto")
   check(not acp.switch_target() and acp.status().job_id == auto_job,

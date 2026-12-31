@@ -5727,34 +5727,130 @@ local function stop_service_scan()
   sync_spinner()
 end
 
+local function format_service_quota(qinfo)
+  if not qinfo then
+    return "额度查询中"
+  end
+  if qinfo.state == "none" then
+    return "额度 --"
+  elseif qinfo.state == "timeout" then
+    return "额度 超时"
+  elseif qinfo.state == "error" then
+    return "额度 不可用"
+  elseif qinfo.state == "ready" then
+    local pct, reset_at = ai_quota.active_quota_info(qinfo.groups, qinfo.model_id)
+    if pct ~= nil then
+      if reset_at then
+        local cd = (reset_at <= os.time()) and "reset" or ai_quota.format_countdown(reset_at)
+        return string.format("额度 %d%% (%s)", pct, cd)
+      end
+      return string.format("额度 %d%%", pct)
+    end
+    return "额度 --"
+  end
+  return "额度查询中"
+end
+
 local function service_menu(services, switch_service)
   stop_service_scan()
-  local scan, labels = {}, {}
-  local remaining = #services - 1
+  local backend = require("inkstone.plugins.ai_backend")
+  local scan, probe_state, quota_state = {}, {}, {}
+  local remaining = 0
   local mode = acp.status().mode
+  local function pad_col(text, width)
+    local pad = math.max(0, width - vim.fn.strdisplaywidth(text))
+    return text .. string.rep(" ", pad)
+  end
+  local function render_row(name)
+    if name == "auto" then
+      return string.format("%-5s  自动选择", name)
+    end
+    local ps = probe_state[name]
+    local st_text = ps and ps.status or "检查中"
+    local lat_text = ps and ps.latency or "--"
+    local q_text = format_service_quota(quota_state[name])
+    local detail = ps and ps.detail
+    local row = string.format("%-5s  %s  %s  %s", name, pad_col(st_text, 6), pad_col(lat_text, 7), q_text)
+    if detail and detail ~= "" then
+      row = row .. "  " .. detail
+    end
+    return row
+  end
+  for _, name in ipairs(services) do
+    if name ~= "auto" then
+      local cmd, available = backend.choose("acp", nil, name)
+      if not available then
+        probe_state[name] = { status = "未安装", latency = "--" }
+        quota_state[name] = { state = "none" }
+      else
+        local qsource = ai_quota.resolve(cmd[1])
+        quota_state[name] = qsource and { state = "loading" } or { state = "none" }
+        remaining = remaining + 1 + (qsource and 1 or 0)
+      end
+    end
+  end
   local menu = require("inkstone.plugins.picker").select(services, {
-    prompt = "AI 服务 | ACP 会话往返延时",
+    prompt = "AI 服务 | ACP 延时 | 剩余额度",
     active_index = vim.fn.index(services, mode) + 1,
-    format_item = function(name)
-      local label = name == "auto" and "自动选择" or labels[name] or "检查中  --"
-      return string.format("%-5s  %s", name, label)
-    end,
+    format_item = render_row,
   }, function(choice)
     if service_scan == scan then stop_service_scan() end
     switch_service(choice)
   end)
+  if remaining == 0 then
+    return
+  end
   service_scan = scan
   sync_spinner()
+  local function tick_done()
+    remaining = remaining - 1
+    if remaining <= 0 then
+      stop_service_scan()
+    end
+  end
+  local cfg_timeout = tonumber(vim.g.inkstone_acp_request_timeout_ms)
+  local q_timeout = (cfg_timeout and cfg_timeout > 0) and math.min(5000, cfg_timeout) or 5000
   for i, name in ipairs(services) do
-    if name ~= "auto" then
-      scan[#scan + 1] = acp.probe_service(name, function(status, ms, detail)
+    if name ~= "auto" and not (probe_state[name] and probe_state[name].status == "未安装") then
+      scan[#scan + 1] = acp.probe_service(name, function(status, ms, detail, model_id)
         if service_scan ~= scan then return end
         local latency = ms and (ms < 1 and "<1 ms" or string.format("%.0f ms", ms)) or "--"
-        labels[name] = status .. string.rep(" ", 8 - vim.fn.strdisplaywidth(status)) .. latency .. (detail and "  " .. detail or "")
+        probe_state[name] = { status = status, latency = latency, detail = detail }
+        if model_id and quota_state[name] and quota_state[name].state == "ready" then
+          quota_state[name].model_id = model_id
+        end
         menu.refresh_item(i)
-        remaining = remaining - 1
-        if remaining == 0 then stop_service_scan() end
+        tick_done()
       end)
+      local cmd = backend.choose("acp", nil, name)
+      local qsource = cmd and ai_quota.resolve(cmd[1]) or nil
+      if qsource then
+        local ok_q, qjob = pcall(qsource.start, q_timeout, function(res, groups, qerr)
+          if service_scan ~= scan then return end
+          if res and res.code == 124 then
+            quota_state[name] = { state = "timeout" }
+          elseif qerr or not res or res.code ~= 0 or type(groups) ~= "table" or #groups == 0 then
+            quota_state[name] = { state = "error" }
+          else
+            quota_state[name] = {
+              state = "ready",
+              groups = groups,
+              model_id = probe_state[name] and probe_state[name].model_id or preferred_model,
+            }
+          end
+          menu.refresh_item(i)
+          tick_done()
+        end)
+        if ok_q and qjob then
+          scan[#scan + 1] = function()
+            pcall(qjob.kill, qjob, "sigkill")
+          end
+        else
+          quota_state[name] = { state = "error" }
+          menu.refresh_item(i)
+          tick_done()
+        end
+      end
     end
   end
 end
@@ -6069,7 +6165,7 @@ function M.setup()
       return
     end
     local dev = package.loaded["inkstone.plugins.agent_term"]
-    acp.switch(target, function(bin, err, unchanged)
+    acp.switch(target, function(bin, err, unchanged, meta)
       if unchanged then
         vim.notify("AI 服务已是 " .. target, vim.log.levels.INFO)
         return
@@ -6080,7 +6176,19 @@ function M.setup()
       end
       reset_backend_quota()
       M.report_service_ok()
-      fetch_quota(true)
+      local source = ai_quota.resolve(bin)
+      if source and meta and type(meta.quota_groups) == "table" and meta.quota_backend == bin then
+        quota_cache = {
+          key = source.key,
+          state = "ready",
+          groups = meta.quota_groups,
+          fetched_at = os.time(),
+          updated_str = os.date("%H:%M:%S"),
+        }
+        sync_quota_countdown_timer()
+      else
+        fetch_quota(true)
+      end
       refresh_statusline()
       refresh_status_popup()
       vim.notify("AI 服务已切换到 " .. bin .. " (" .. target .. ")")

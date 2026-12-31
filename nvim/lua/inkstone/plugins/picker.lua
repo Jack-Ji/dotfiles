@@ -1861,11 +1861,23 @@ function M.select(items, opts, on_choice)
       if active ~= s or not wrapped[i] or not vim.api.nvim_buf_is_valid(buf) then return end
       local pfx = prefix(i)
       wrapped[i].display = format_item(wrapped[i].raw)
+      local line = pfx .. wrapped[i].display
       vim.bo[buf].modifiable = true
-      vim.api.nvim_buf_set_lines(buf, i - 1, i, false, { pfx .. wrapped[i].display })
+      vim.api.nvim_buf_set_lines(buf, i - 1, i, false, { line })
       vim.bo[buf].modifiable = false
       vim.api.nvim_buf_clear_namespace(buf, ns, i - 1, i)
       ui.add_hl(buf, ns, "Special", i - 1, 0, #pfx)
+      if vim.api.nvim_win_is_valid(win) then
+        local cur_w = vim.api.nvim_win_get_width(win)
+        local max_col_w = math.max(cur_w, math.floor(vim.o.columns * 0.8))
+        local need_w = math.min(max_col_w, vim.fn.strdisplaywidth(line) + 6)
+        if need_w > cur_w then
+          local cfg = vim.api.nvim_win_get_config(win)
+          cfg.width = need_w
+          cfg.col = math.max(0, math.floor((vim.o.columns - need_w) / 2))
+          pcall(vim.api.nvim_win_set_config, win, cfg)
+        end
+      end
     end
 
     if selected then

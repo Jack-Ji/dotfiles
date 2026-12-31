@@ -2,6 +2,7 @@
 -- Zero external dependencies; lazy-starts on first request and works across Linux/macOS/Windows.
 local platform = require("inkstone.core.platform")
 local backend = require("inkstone.plugins.ai_backend")
+local ai_quota = require("inkstone.plugins.ai_quota")
 local M = {}
 local active_cmd, automatic, retire_id
 
@@ -1874,6 +1875,47 @@ local function begin_check(id, probe, done)
   if not send("initialize", initialize_params()) then finish(nil, "无法写入 ACP") end
 end
 
+local function extract_session_model(res)
+  if type(res) ~= "table" then
+    return vim.g.inkstone_ai_model
+  end
+  local preferred = type(vim.g.inkstone_ai_model) == "string" and vim.trim(vim.g.inkstone_ai_model) or ""
+  if type(res.models) == "table" then
+    if preferred ~= "" and type(res.models.availableModels) == "table" then
+      local low = preferred:lower()
+      for _, m in ipairs(res.models.availableModels) do
+        local id = type(m) == "table" and (m.modelId or m.id) or nil
+        if type(id) == "string" and id:lower() == low then
+          return id
+        end
+      end
+    end
+    local cur = res.models.currentModelId or res.models.current_model_id
+    if type(cur) == "string" and cur ~= "" then
+      return cur
+    end
+  end
+  if type(res.configOptions) == "table" then
+    for _, opt in ipairs(res.configOptions) do
+      if type(opt) == "table" and (opt.category == "model" or opt.id == "model") then
+        if preferred ~= "" and type(opt.options) == "table" then
+          local low = preferred:lower()
+          for _, o in ipairs(opt.options) do
+            local id = type(o) == "table" and (o.value or o.id) or nil
+            if type(id) == "string" and id:lower() == low then
+              return id
+            end
+          end
+        end
+        if type(opt.currentValue) == "string" and opt.currentValue ~= "" then
+          return opt.currentValue
+        end
+      end
+    end
+  end
+  return preferred ~= "" and preferred or nil
+end
+
 -- Menu probes never acquire the active connection or change failover policy.
 function M.probe_service(target, cb)
   local cmd, available = backend.choose("acp", nil, target)
@@ -1894,9 +1936,9 @@ function M.probe_service(target, cb)
     cancel()
     cb("超时", nil, timeout_detail(probe))
   end, check_timeout_ms())
-  begin_check(id, probe, function(info, _, ms)
+  begin_check(id, probe, function(info, _, ms, session_res)
     cancel()
-    cb(info and "可用" or "不可用", ms)
+    cb(info and "可用" or "不可用", ms, nil, extract_session_model(session_res))
   end)
   return cancel
 end
@@ -1905,7 +1947,15 @@ function M.switch_target()
   return checking and checking.target
 end
 
+local function cancel_quota_job(op)
+  if op.quota_job then
+    pcall(op.quota_job.kill, op.quota_job, "sigkill")
+    op.quota_job = nil
+  end
+end
+
 local function discard_candidate(op)
+  cancel_quota_job(op)
   if op.probe then op.probe.receive = nil end
   if op.id then
     pcall(vim.fn.chanclose, op.id, "stdin")
@@ -1952,14 +2002,35 @@ function M.switch(target, cb, before_commit)
     if not cmd then return fail("未知服务") end
     if not available then return fail("找不到 " .. cmd[1]) end
     local probe = {}
-    local function complete(info, err, _, session_res)
+    local acp_done, quota_done = false, false
+    local acp_info, acp_err, acp_session_res = nil, nil, nil
+    local quota_groups = nil
+
+    local function finalize()
       if checking ~= op or op.probe ~= probe then return end
+      if not acp_done or not quota_done then return end
       if old ~= job_id or has_requests() then return fail("原服务状态已改变，请稍后重试") end
-      if not info then
-        if not name then return fail(err) end
+      if not acp_info then
+        if not name then return fail(acp_err) end
         discard_candidate(op)
         tried[name] = true
-        return attempt(err)
+        return attempt(acp_err)
+      end
+      if quota_groups then
+        local model_id = extract_session_model(acp_session_res)
+        local pct, reset_at = ai_quota.active_quota_info(quota_groups, model_id)
+        if pct == 0 then
+          local label = backend.acp_name(cmd[1])
+          local cd = reset_at and ((reset_at <= os.time()) and "reset" or ai_quota.format_countdown(reset_at)) or nil
+          local reason = cd and string.format("%s 剩余额度 0%%（预计 %s 后恢复）", label, cd)
+            or string.format("%s 剩余额度 0%%", label)
+          if not name then
+            return fail(reason)
+          end
+          discard_candidate(op)
+          tried[name] = true
+          return attempt(reason)
+        end
       end
 
       if before_commit then
@@ -1970,17 +2041,51 @@ function M.switch(target, cb, before_commit)
       if old then
         for _, fn in ipairs(exit_watchers) do pcall(fn, old, 0) end
       end
-      for failed in pairs(tried) do backend.reject("acp", failed) end
+      for failed in pairs(tried) do backend.reject("acp", failed, true) end
       backend.set_mode(target)
       job_id, active_cmd, automatic = op.id, cmd, name
       op.id = nil
       state, stopping_intentionally, stderr_tail, last_error = "ready", false, {}, nil
-      agent_info, agent_capabilities = info.agentInfo, info.agentCapabilities or info.agent_capabilities
-      update_models_from_session(session_res)
+      agent_info, agent_capabilities = acp_info.agentInfo, acp_info.agentCapabilities or acp_info.agent_capabilities
+      update_models_from_session(acp_session_res)
+      local meta = quota_groups and { quota_groups = quota_groups, quota_backend = cmd[1] } or nil
       end_switch(op)
-      cb(cmd[1])
+      cb(cmd[1], nil, false, meta)
     end
+
+    local function complete(info, err, _, session_res)
+      if checking ~= op or op.probe ~= probe then return end
+      acp_done = true
+      acp_info, acp_err, acp_session_res = info, err, session_res
+      if not info then
+        cancel_quota_job(op)
+        quota_done = true
+      end
+      finalize()
+    end
+
     op.probe = probe
+    local qsource = ai_quota.resolve(cmd[1])
+    if qsource then
+      local qtimeout = math.min(check_timeout_ms(), 5000)
+      local ok_q, qjob = pcall(qsource.start, qtimeout, function(res, groups, qerr)
+        if checking ~= op or op.probe ~= probe then return end
+        op.quota_job = nil
+        if not qerr and res and res.code == 0 and type(groups) == "table" and #groups > 0 then
+          quota_groups = groups
+        end
+        quota_done = true
+        finalize()
+      end)
+      if ok_q and qjob then
+        op.quota_job = qjob
+      else
+        quota_done = true
+      end
+    else
+      quota_done = true
+    end
+
     local started, id = spawn(cmd, probe)
     if not started or id <= 0 then return complete(nil, "无法启动 " .. cmd[1]) end
     op.id = id
