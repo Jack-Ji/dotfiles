@@ -1494,16 +1494,27 @@ function M.directories(opts)
   return s
 end
 
---- Build Sublime-style command palette items (Inkstone SSOT commands only, #19 / #32 / #60).
+--- Build Sublime-style command palette items (Inkstone SSOT commands only, #19 / #32 / #60 / #171).
 ---@return table[]
 function M._build_command_palette_items()
   local items = {}
 
-  local function make_item(exec, desc, key, needs_arg, parts)
+  local function pad_label(s, min_w)
+    local dw = vim.fn.strdisplaywidth(s)
+    if dw < min_w then
+      return s .. string.rep(" ", min_w - dw)
+    end
+    return s
+  end
+
+  local function make_item(exec, desc, key, needs_arg, parts, opts)
+    opts = opts or {}
     local key_suffix = key and ("  (" .. key .. ")") or ""
-    local label = exec .. (needs_arg and " ..." or "")
+    local default_suffix = opts.default and " (默认)" or ""
+    local label = opts.label or (exec .. (needs_arg and " ..." or ""))
+    label = label .. default_suffix
     local prefix = "[Inkstone] "
-    local display = string.format("%s%-26s %s%s", prefix, label, tostring(desc or ""), key_suffix)
+    local display = prefix .. pad_label(label, 28) .. " " .. tostring(desc or "") .. key_suffix
     local cmd_col = #prefix
     local part_cols = {}
     local search_pos = cmd_col + 1
@@ -1519,7 +1530,10 @@ function M._build_command_palette_items()
     return {
       cmd = exec,
       exec = exec,
-      needs_arg = needs_arg,
+      needs_arg = needs_arg == true,
+      default = opts.default == true,
+      key = key,
+      sub_raw = opts.sub_raw,
       parts = parts,
       depth = #parts,
       cmd_col = cmd_col,
@@ -1535,7 +1549,15 @@ function M._build_command_palette_items()
     for _, name in ipairs(meta.order or {}) do
       local spec = meta.commands[name]
       if spec then
-        local has_root = false
+        local root_key = spec.key
+        for _, sub in ipairs(spec.subcommands or {}) do
+          if tostring(sub[1] or "") == "(空)" and sub.key and not root_key then
+            root_key = sub.key
+          end
+        end
+        -- Every command has exactly one depth-1 root entry using canonical spec.desc.
+        items[#items + 1] = make_item(name, spec.desc or "", root_key, false, { name:lower() })
+
         for _, sub in ipairs(spec.subcommands or {}) do
           local sname = tostring(sub[1] or "")
           if sname ~= "!" then
@@ -1543,30 +1565,31 @@ function M._build_command_palette_items()
             local is_arg = sname:sub(1, 1) == "<" or sname:sub(1, 1) == "["
             local exec = (is_empty or is_arg) and name or (name .. " " .. sname)
             local needs_arg = is_arg or (sub.usage and sub.usage:find("[", 1, true) ~= nil and sname == "send")
-            local parts = { name:lower() }
-            if not is_empty and not is_arg then
-              parts[#parts + 1] = sname:lower()
-            end
-            if #parts == 1 then
-              has_root = true
-            end
-            items[#items + 1] = make_item(exec, sub[2] or spec.desc or "", sub.key, needs_arg, parts)
+            local parts = { name:lower(), is_empty and "(默认)" or sname:lower() }
+            local label = is_empty and name
+              or (is_arg and (name .. " " .. sname))
+              or (exec .. (needs_arg and " ..." or ""))
+            items[#items + 1] = make_item(exec, sub[2] or spec.desc or "", sub.key, needs_arg, parts, {
+              default = sub.default == true,
+              label = label,
+              sub_raw = sname,
+            })
             if type(sub.sub) == "table" then
               for _, l2 in ipairs(sub.sub) do
                 local l2name = tostring(l2[1] or "")
                 local l2_empty = (l2name == "(空)")
-                local l2_exec = l2_empty and (name .. " " .. sname) or (name .. " " .. sname .. " " .. l2name)
-                local l2_arg = (l2name == "init")
                 if not l2_empty then
+                  local l2_exec = name .. " " .. sname .. " " .. l2name
+                  local l2_arg = (l2name == "init")
                   local l2_parts = { name:lower(), sname:lower(), l2name:lower() }
-                  items[#items + 1] = make_item(l2_exec, l2[2] or "", l2.key, l2_arg, l2_parts)
+                  items[#items + 1] = make_item(l2_exec, l2[2] or "", l2.key, l2_arg, l2_parts, {
+                    default = l2.default == true,
+                    sub_raw = l2name,
+                  })
                 end
               end
             end
           end
-        end
-        if not has_root then
-          table.insert(items, make_item(name, spec.desc or "", spec.key, false, { name:lower() }))
         end
       end
     end

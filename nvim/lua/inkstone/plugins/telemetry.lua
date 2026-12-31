@@ -4195,6 +4195,8 @@ local function show_preview_for_cursor(force, popts)
     vim.wo[panel.preview_win].linebreak = false
     vim.wo[panel.preview_win].breakindent = false
   end
+  vim.wo[panel.preview_win].smoothscroll = true
+  vim.wo[panel.preview_win].scrolloff = 0
   vim.w[panel.preview_win].inkstone_scroll_hint = "<M-h/j/k/l>"
   if ok_ui and type(ui.scroll_to_bottom) == "function" then
     ui.scroll_to_bottom(panel.preview_win)

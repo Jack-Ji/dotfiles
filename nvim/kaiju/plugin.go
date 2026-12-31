@@ -25,7 +25,10 @@ import (
 	"kaijuengine.com/rendering/textures"
 )
 
-const pluginKey = "github.com/jack-ji/dotfiles/nvim/kaiju"
+const (
+	pluginKey     = "github.com/jack-ji/dotfiles/nvim/kaiju"
+	inputYieldTTL = 5 * time.Second
+)
 
 type Plugin struct{}
 
@@ -55,6 +58,8 @@ type Workspace struct {
 	onCloseID       events.Id
 	projectRoot     string
 	defaultFile     string
+	closingDepth    atomic.Int32
+	yieldInputUntil atomic.Int64
 }
 
 func (*Workspace) ID() string { return "inkstone" }
@@ -65,7 +70,34 @@ func (*Workspace) IsRequired() bool { return false }
 
 func (*Workspace) Hotkeys() []common_workspace.HotKey { return nil }
 
-func (w *Workspace) IsFocusedOnInput() bool { return w.active && !w.IsBlurred && w.client != nil }
+func (w *Workspace) IsFocusedOnInput() bool {
+	if !w.active || w.IsBlurred || w.client == nil {
+		return false
+	}
+	if w.closingDepth.Load() > 0 {
+		return false
+	}
+	if until := w.yieldInputUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return false
+	}
+	return true
+}
+
+func (w *Workspace) PrepareForClose() func() {
+	var prev func()
+	if w.Host != nil {
+		prev = w.CommonWorkspace.PrepareForClose()
+	}
+	w.closingDepth.Add(1)
+	return func() {
+		if w.closingDepth.Add(-1) < 0 {
+			w.closingDepth.Store(0)
+		}
+		if prev != nil {
+			prev()
+		}
+	}
+}
 
 func (w *Workspace) Initialize(ed editor_workspace.WorkspaceEditorInterface) error {
 	w.ed = ed
@@ -165,6 +197,16 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 			}
 		})
 	}
+	if err == nil {
+		err = v.RegisterHandler("inkstone_yield_input", func(active bool) (bool, error) {
+			if active {
+				w.yieldInputUntil.Store(time.Now().Add(inputYieldTTL).UnixNano())
+			} else {
+				w.yieldInputUntil.Store(0)
+			}
+			return true, nil
+		})
+	}
 	if err != nil {
 		v.Close()
 		return err
@@ -173,6 +215,12 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 	if err = v.AttachUI(w.cols, w.rows, map[string]any{"rgb": true, "ext_linegrid": true}); err == nil {
 		err = v.ExecLua(`local channel, root, default_file = ...
  vim.g.inkstone_kaiju_embedded = true
+ local host = package.loaded["inkstone.kaiju_host"]
+ if type(host) ~= "table" then
+   host = {}
+   package.loaded["inkstone.kaiju_host"] = host
+ end
+ host.channel = channel
  if vim.fn.has("macunix")==1 then
    for _,mode in ipairs({"n","i","x"}) do
      if vim.fn.maparg("<D-s>",mode)=="" then
@@ -217,15 +265,25 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 // Settings can change while the Inkstone tab is hidden. Keep the key off the
 // command line and out of the environment inherited by language servers.
 func syncMCP(v *nvim.Nvim, port int32, token string) error {
-	return v.ExecLua(`local port, token = ...
- package.loaded["inkstone.kaiju_host"] = {token=token}
+	return v.ExecLua(`local port, token, channel = ...
+ local host = package.loaded["inkstone.kaiju_host"]
+ if type(host) ~= "table" then
+   host = {}
+   package.loaded["inkstone.kaiju_host"] = host
+ end
+ host.token = token
+ if type(channel) == "number" and channel > 0 then
+   host.channel = channel
+ end
  vim.env.KAIJU_MCP_PORT = port
  local k = package.loaded["inkstone.plugins.kaiju"]
- if k and k.refresh then k.refresh() end`, nil, strconv.Itoa(int(port)), token)
+ if k and k.refresh then k.refresh() end`, nil, strconv.Itoa(int(port)), token, v.ChannelID())
 }
 
 func (w *Workspace) Open() {
 	w.active = true
+	w.closingDepth.Store(0)
+	w.yieldInputUntil.Store(0)
 	w.shiftTap = hid.KeyBoardKeyInvalid
 	if w.ime == nil {
 		w.ime = openIME()
@@ -252,6 +310,7 @@ func (w *Workspace) Open() {
 
 func (w *Workspace) Close() {
 	w.active = false
+	w.yieldInputUntil.Store(0)
 	w.resetMouse()
 	w.closeIME()
 	if w.view != nil {

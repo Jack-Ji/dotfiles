@@ -1172,6 +1172,39 @@ function M.page_scroll(win, dir, half, count)
       view.lnum = new_lnum
       view.skipcol = 0
       vim.fn.winrestview(view)
+    elseif wrap and vim.wo[win].smoothscroll and type(vim.api.nvim_win_text_height) == "function" then
+      local winbar_h = (vim.wo[win].winbar or "") ~= "" and 1 or 0
+      local text_wh = math.max(1, win_h - winbar_h)
+      local info = vim.fn.getwininfo(win)[1]
+      local text_w = math.max(1, (info and (info.width - info.textoff)) or vim.api.nvim_win_get_width(win))
+      local ok_all, all_info = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = line_count - 1 })
+      local total_vis = (ok_all and type(all_info) == "table" and all_info.all) or line_count
+      local max_scrolled = math.max(0, total_vis - text_wh)
+      local top_rows = 0
+      if cur_top > 1 then
+        local ok_t, t_info = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = cur_top - 2 })
+        top_rows = (ok_t and type(t_info) == "table" and t_info.all) or (cur_top - 1)
+      end
+      local cur_scrolled = top_rows + math.floor((view.skipcol or 0) / text_w)
+      local vstep = (half and math.max(1, math.floor(text_wh / 2)) or math.max(1, text_wh - 2)) * mult
+      if dir > 0 then
+        if cur_scrolled > max_scrolled then
+          local cy = vim.api.nvim_replace_termcodes("<C-y>", true, false, true)
+          vim.cmd("normal! " .. tostring(cur_scrolled - max_scrolled) .. cy)
+        else
+          local actual = math.min(vstep, math.max(0, max_scrolled - cur_scrolled))
+          if actual > 0 then
+            local ce = vim.api.nvim_replace_termcodes("<C-e>", true, false, true)
+            vim.cmd("normal! " .. tostring(actual) .. ce)
+          end
+        end
+      else
+        local actual = math.min(vstep, math.max(0, cur_scrolled))
+        if actual > 0 then
+          local cy = vim.api.nvim_replace_termcodes("<C-y>", true, false, true)
+          vim.cmd("normal! " .. tostring(actual) .. cy)
+        end
+      end
     else
       if dir > 0 and cur_top >= max_top then
         view.topline = max_top
@@ -1314,12 +1347,35 @@ function M.scroll_to_bottom(win)
     local buf = vim.api.nvim_win_get_buf(win)
     local line_count = math.max(1, vim.api.nvim_buf_line_count(buf))
     local win_h = math.max(1, vim.api.nvim_win_get_height(win))
-    local max_top = compute_max_top(win, buf, line_count, win_h)
+    local winbar_h = (vim.wo[win].winbar or "") ~= "" and 1 or 0
+    local text_wh = math.max(1, win_h - winbar_h)
+    local max_top = compute_max_top(win, buf, line_count, text_wh)
+    local skipcol = 0
+    local col = 0
+    if vim.wo[win].wrap and type(vim.api.nvim_win_text_height) == "function" then
+      local ok_tail, tail_res = pcall(vim.api.nvim_win_text_height, win, {
+        start_row = max_top - 1,
+        end_row = line_count - 1,
+      })
+      local tail_h = (ok_tail and type(tail_res) == "table" and tail_res.all) or 0
+      local excess = math.max(0, tail_h - text_wh)
+      if excess > 0 then
+        vim.wo[win].smoothscroll = true
+        vim.wo[win].scrolloff = 0
+        local info = vim.fn.getwininfo(win)[1]
+        local text_w = math.max(1, (info and (info.width - info.textoff)) or vim.api.nvim_win_get_width(win))
+        skipcol = excess * text_w
+        if max_top == line_count then
+          local last_line = vim.api.nvim_buf_get_lines(buf, line_count - 1, line_count, false)[1] or ""
+          col = math.max(0, #last_line - 1)
+        end
+      end
+    end
     local view = vim.fn.winsaveview()
     view.topline = max_top
     view.lnum = line_count
-    view.col = 0
-    view.skipcol = 0
+    view.col = col
+    view.skipcol = skipcol
     vim.fn.winrestview(view)
   end)
   if ok then
@@ -2642,7 +2698,7 @@ local function keymap_sections()
       },
     },
     {
-      title = "Git  (:Git [args])",
+      title = "Git",
       rows = {
         { "]h / [h", "Next / previous hunk" },
         { "<leader>gp / gb", "Preview hunk / line blame" },
@@ -2685,8 +2741,6 @@ local function keymap_sections()
         { "<leader>am", "Switch AI model" },
         { "<leader>at / ax", "Toggle auto / clear diag" },
         { "<leader>as", "ACP status, tokens, quota" },
-        { note = "  :AI [status|clear|cancel|restart|model|chat|review|diff]" },
-        { note = "  :InkstoneFeedback :InkstoneNote :InkstoneDev :InkstoneReload" },
       },
     },
     {
@@ -2708,11 +2762,10 @@ local function keymap_sections()
         { "<Tab> / <S-Tab>", "Next/prev or snippet jump" },
         { "<C-f> / <C-b>", "Scroll hover / LSP float" },
         { "<C-o> / <C-i>", "Jump back / fwd (center)" },
-        { note = "  :Lsp [info|restart]" },
       },
     },
     {
-      title = "Org & Notes  (:Org)",
+      title = "Org & Notes",
       rows = {
         { "<leader>na / nc", "Agenda / quick capture" },
         { "<leader>nj / n?", "Today journal / Org help" },
@@ -2723,14 +2776,6 @@ local function keymap_sections()
     },
   }
 
-  local ok_stl, stl = pcall(require, "inkstone.plugins.statusline")
-  local kaiju = ok_stl and stl.get_command_hints().commands.Kaiju or nil
-  if kaiju then
-    right[#right + 1] = {
-      title = "Kaiju Engine",
-      rows = { { kaiju.sig, "MCP / build / play" }, { note = "  <leader>:  kaiju + Space" } },
-    }
-  end
   return left, right
 end
 

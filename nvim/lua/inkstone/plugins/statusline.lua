@@ -229,6 +229,8 @@ local function query_ai_activity()
   local fb_busy = type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
   local org_sync_busy = type(osync) == "table" and type(osync.is_syncing) == "function" and osync.is_syncing() == true
   local kaiju_sync_busy = type(kaiju_mod) == "table" and type(kaiju_mod.is_syncing) == "function" and kaiju_mod.is_syncing() == true
+  local kaiju_rebuild_busy = type(kaiju_mod) == "table" and type(kaiju_mod.is_rebuilding) == "function" and kaiju_mod.is_rebuilding() == true
+  local kaiju_rebuild_stage = kaiju_rebuild_busy and type(kaiju_mod.rebuild_stage) == "function" and kaiju_mod.rebuild_stage() or nil
   local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
   local chat_unread = type(ac) == "table" and type(ac.has_unread_reply) == "function" and ac.has_unread_reply() == true
   local tel_panel_open = type(tel) == "table" and type(tel.is_panel_open) == "function" and tel.is_panel_open() == true
@@ -250,6 +252,8 @@ local function query_ai_activity()
     fb_busy = fb_busy,
     org_sync_busy = org_sync_busy,
     kaiju_sync_busy = kaiju_sync_busy,
+    kaiju_rebuild_busy = kaiju_rebuild_busy,
+    kaiju_rebuild_stage = kaiju_rebuild_stage,
     dev_unread = dev_unread,
     chat_unread = chat_unread,
     open_bugs = open_bugs,
@@ -259,7 +263,7 @@ local function query_ai_activity()
 end
 
 local function activity_has_spinner(q)
-  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy or q.org_sync_busy or q.kaiju_sync_busy
+  return q.dev_busy or q.chat_busy or q.analyse_busy or q.fb_busy or q.org_sync_busy or q.kaiju_sync_busy or q.kaiju_rebuild_busy
 end
 
 local function activity_has_blink(q)
@@ -355,6 +359,16 @@ local function ai_activity_pills()
   if q.kaiju_sync_busy then
     local idx = ((spinner_idx + 6) % #spinner_frames) + 1
     pills[#pills + 1] = { text = spinner_frames[idx] .. " KaijuSync", hl = "InkstoneKaijuSyncBusy" }
+  end
+  if q.kaiju_rebuild_busy then
+    local idx = ((spinner_idx + 8) % #spinner_frames) + 1
+    local label = "KaijuRebuild"
+    if q.kaiju_rebuild_stage == "restarting" then
+      label = "KaijuRebuild:restart"
+    elseif q.kaiju_rebuild_stage == "recovering" then
+      label = "KaijuRebuild:recover"
+    end
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " " .. label, hl = "InkstoneKaijuRebuildBusy" }
   end
   local show_dev_u = q.dev_unread and not q.dev_busy
   local show_chat_u = q.chat_unread and not q.chat_busy
@@ -784,7 +798,8 @@ local cmd_hints = {
           { "release", "构建并运行发布版本" },
         },
       },
-      { "playtest", "运行默认 Playtest" },
+      { "playtest", "运行默认 Playtest（可选超时秒数）", usage = "playtest [1..600]" },
+      { "rebuild", "重编译 Go 插件并重启编辑器" },
       { "sync", "同步 Kaiju 源码并检查接口" },
     },
   },
@@ -834,6 +849,359 @@ function M.get_command_hints()
     order = vim.deepcopy(cmd_order),
     commands = vim.deepcopy(cmd_hints),
   }
+end
+
+--- Systematically audit consistency across all Inkstone command & keymap discovery surfaces:
+--- 1. SSOT cmd_hints <-> live Neovim Ex commands & tracked Inkstone commands
+--- 2. SSOT fixed subcommands <-> live cmdline Tab completion (level 1 & level 2)
+--- 3. SSOT <-> Commands Cheat Sheet (ui._build_commands_help)
+--- 4. SSOT <-> Command Palette (picker._build_command_palette_items)
+--- 5. SSOT <-> Statusline cmdline hints (statusline._cmdline_context_spec)
+--- 6. Keymaps Cheat Sheet (ui._build_keymaps_help) <-> live keymaps & zero leaked commands
+---@return table { ok = boolean, errors = string[] }
+function M.audit_command_surfaces()
+  local errors = {}
+  local function fail(msg)
+    errors[#errors + 1] = msg
+  end
+
+  local meta = M.get_command_hints()
+  local order_set = {}
+  for _, name in ipairs(meta.order or {}) do
+    if order_set[name] then
+      fail("duplicate command in cmd_order: " .. name)
+    end
+    order_set[name] = true
+    local spec = meta.commands[name]
+    if type(spec) ~= "table" then
+      fail("cmd_order entry missing from cmd_hints: " .. name)
+    else
+      if type(spec.sig) ~= "string" or vim.trim(spec.sig) == "" then
+        fail("missing sig in cmd_hints: " .. name)
+      end
+      if type(spec.desc) ~= "string" or vim.trim(spec.desc) == "" then
+        fail("missing desc in cmd_hints: " .. name)
+      end
+      if type(spec.category) ~= "string" or vim.trim(spec.category) == "" then
+        fail("missing category in cmd_hints: " .. name)
+      end
+      if vim.fn.exists(":" .. name) ~= 2 then
+        fail("SSOT command not registered in Neovim: :" .. name)
+      end
+    end
+  end
+  for name, _ in pairs(meta.commands or {}) do
+    if not order_set[name] then
+      fail("cmd_hints entry missing from cmd_order: " .. name)
+    end
+  end
+
+  -- Every Inkstone-tracked user command must exist in SSOT.
+  if type(_G._inkstone_module_commands) == "table" then
+    for mod_name, cmds in pairs(_G._inkstone_module_commands) do
+      if type(cmds) == "table" then
+        for cname, active in pairs(cmds) do
+          if active and not order_set[cname] then
+            fail("tracked module command missing from statusline cmd_hints: :" .. cname .. " (" .. tostring(mod_name) .. ")")
+          end
+        end
+      end
+    end
+  end
+
+  local function is_fixed_sub(s)
+    local first = s:sub(1, 1)
+    return s ~= "" and first ~= "(" and first ~= "<" and first ~= "[" and first ~= "!"
+  end
+
+  local function sorted_copy(list)
+    local out = vim.deepcopy(list or {})
+    table.sort(out)
+    return out
+  end
+
+  -- 2. Live Tab completion sync (level 1 & level 2).
+  for _, name in ipairs(meta.order or {}) do
+    local spec = meta.commands[name]
+    if spec then
+      local fixed_l1 = {}
+      for _, sub in ipairs(spec.subcommands or {}) do
+        local sname = tostring(sub[1] or "")
+        if is_fixed_sub(sname) then
+          fixed_l1[#fixed_l1 + 1] = sname
+        end
+      end
+      if #fixed_l1 > 0 then
+        local live = vim.fn.getcompletion(name .. " ", "cmdline")
+        if not vim.deep_equal(sorted_copy(live), sorted_copy(fixed_l1)) then
+          fail(string.format(
+            "L1 Tab completion drift for :%s (live=%s, ssot=%s)",
+            name, vim.inspect(live), vim.inspect(fixed_l1)
+          ))
+        end
+      end
+      for _, sub in ipairs(spec.subcommands or {}) do
+        local sname = tostring(sub[1] or "")
+        if is_fixed_sub(sname) and type(sub.sub) == "table" and #sub.sub > 0 then
+          local fixed_l2 = {}
+          for _, l2 in ipairs(sub.sub) do
+            local l2name = tostring(l2[1] or "")
+            if is_fixed_sub(l2name) then
+              fixed_l2[#fixed_l2 + 1] = l2name
+            end
+          end
+          if #fixed_l2 > 0 then
+            local live2 = vim.fn.getcompletion(name .. " " .. sname .. " ", "cmdline")
+            if not vim.deep_equal(sorted_copy(live2), sorted_copy(fixed_l2)) then
+              fail(string.format(
+                "L2 Tab completion drift for :%s %s (live=%s, ssot=%s)",
+                name, sname, vim.inspect(live2), vim.inspect(fixed_l2)
+              ))
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- 3. Commands Cheat Sheet (ui._build_commands_help) sync.
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  local cmds_text = ""
+  local keymaps_text = ""
+  if ok_ui and type(ui._build_commands_help) == "function" then
+    cmds_text = table.concat(ui._build_commands_help(120).lines or {}, "\n")
+    for _, name in ipairs(meta.order or {}) do
+      local spec = meta.commands[name]
+      if spec then
+        if type(spec.sig) == "string" and spec.sig ~= "" and not cmds_text:find(spec.sig, 1, true) then
+          fail("Commands Cheat Sheet missing sig: " .. spec.sig)
+        end
+        if type(spec.desc) == "string" and spec.desc ~= "" and not cmds_text:find(spec.desc, 1, true) then
+          fail("Commands Cheat Sheet missing root desc for :" .. name .. " (" .. spec.desc .. ")")
+        end
+        for _, sub in ipairs(spec.subcommands or {}) do
+          local sdesc = tostring(sub[2] or "")
+          if sdesc ~= "" and not cmds_text:find(sdesc, 1, true) then
+            fail("Commands Cheat Sheet missing sub desc for :" .. name .. " " .. tostring(sub[1]) .. " (" .. sdesc .. ")")
+          end
+          if sub.key and not cmds_text:find(sub.key, 1, true) then
+            fail("Commands Cheat Sheet missing paired key " .. sub.key .. " for :" .. name .. " " .. tostring(sub[1]))
+          end
+          if type(sub.sub) == "table" then
+            for _, l2 in ipairs(sub.sub) do
+              local l2desc = tostring(l2[2] or "")
+              if l2desc ~= "" and not cmds_text:find(l2desc, 1, true) then
+                fail("Commands Cheat Sheet missing L2 desc for :" .. name .. " " .. tostring(sub[1]) .. " " .. tostring(l2[1]))
+              end
+              if l2.key and not cmds_text:find(l2.key, 1, true) then
+                fail("Commands Cheat Sheet missing L2 paired key " .. l2.key)
+              end
+            end
+          end
+        end
+      end
+    end
+  else
+    fail("ui._build_commands_help unavailable")
+  end
+
+  -- 4. Command Palette (picker._build_command_palette_items) sync.
+  local ok_pk, picker = pcall(require, "inkstone.plugins.picker")
+  if ok_pk and type(picker._build_command_palette_items) == "function" then
+    local items = picker._build_command_palette_items()
+    local roots_by_cmd = {}
+    local subs_by_key = {}
+    local l2_by_key = {}
+    for _, it in ipairs(items) do
+      if it.depth == 1 then
+        if roots_by_cmd[it.exec] then
+          fail("Command Palette duplicate depth-1 root item: " .. tostring(it.exec))
+        end
+        roots_by_cmd[it.exec] = it
+      elseif it.depth == 2 then
+        local k = tostring(it.parts[1] or "") .. "\0" .. tostring(it.sub_raw or it.parts[2] or "")
+        subs_by_key[k] = it
+      elseif it.depth == 3 then
+        local k = tostring(it.parts[1] or "") .. "\0" .. tostring(it.parts[2] or "") .. "\0" .. tostring(it.sub_raw or it.parts[3] or "")
+        l2_by_key[k] = it
+      end
+      local root_name = it.exec and it.exec:match("^(%S+)") or ""
+      if not order_set[root_name] then
+        fail("Command Palette contains command not in SSOT: " .. tostring(it.exec))
+      end
+    end
+    for _, name in ipairs(meta.order or {}) do
+      local spec = meta.commands[name]
+      local root_it = roots_by_cmd[name]
+      if not root_it then
+        fail("Command Palette missing depth-1 root item: " .. name)
+      elseif root_it.desc ~= (spec.desc or "") then
+        fail(string.format(
+          "Command Palette root desc drift for :%s (palette=%q, ssot=%q)",
+          name, tostring(root_it.desc), tostring(spec.desc)
+        ))
+      end
+      for _, sub in ipairs(spec.subcommands or {}) do
+        local sname = tostring(sub[1] or "")
+        if sname ~= "!" then
+          local k = name:lower() .. "\0" .. sname
+          local sit = subs_by_key[k]
+          if not sit then
+            fail("Command Palette missing depth-2 item: :" .. name .. " " .. sname)
+          else
+            if sit.desc ~= tostring(sub[2] or spec.desc or "") then
+              fail(string.format(
+                "Command Palette L1 desc drift for :%s %s (palette=%q, ssot=%q)",
+                name, sname, tostring(sit.desc), tostring(sub[2])
+              ))
+            end
+            if (sub.default == true) ~= (sit.default == true) then
+              fail("Command Palette default flag drift for :" .. name .. " " .. sname)
+            end
+            if sub.key and not sit.display:find(sub.key, 1, true) then
+              fail("Command Palette missing paired key " .. sub.key .. " for :" .. name .. " " .. sname)
+            end
+          end
+          if type(sub.sub) == "table" then
+            for _, l2 in ipairs(sub.sub) do
+              local l2name = tostring(l2[1] or "")
+              if l2name ~= "(空)" then
+                local k2 = name:lower() .. "\0" .. sname:lower() .. "\0" .. l2name
+                local l2it = l2_by_key[k2]
+                if not l2it then
+                  fail("Command Palette missing depth-3 item: :" .. name .. " " .. sname .. " " .. l2name)
+                else
+                  if l2it.desc ~= tostring(l2[2] or "") then
+                    fail(string.format(
+                      "Command Palette L2 desc drift for :%s %s %s (palette=%q, ssot=%q)",
+                      name, sname, l2name, tostring(l2it.desc), tostring(l2[2])
+                    ))
+                  end
+                  if (l2.default == true) ~= (l2it.default == true) then
+                    fail("Command Palette L2 default flag drift for :" .. name .. " " .. sname .. " " .. l2name)
+                  end
+                  if l2.key and not l2it.display:find(l2.key, 1, true) then
+                    fail("Command Palette missing L2 paired key " .. l2.key)
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  else
+    fail("picker._build_command_palette_items unavailable")
+  end
+
+  -- 5. Statusline cmdline hints (_cmdline_context_spec) sync.
+  for _, name in ipairs(meta.order or {}) do
+    local spec = meta.commands[name]
+    if spec then
+      local cspec = M._cmdline_context_spec(name .. " ")
+      if not cspec or #(cspec.hints or {}) ~= #(spec.subcommands or {}) then
+        fail("statusline cmdline hint count drift for :" .. name)
+      else
+        for i, sub in ipairs(spec.subcommands or {}) do
+          local h = cspec.hints[i]
+          if not h or h[2] ~= sub[2] then
+            fail(string.format(
+              "statusline cmdline hint desc drift for :%s #%d (got=%q, ssot=%q)",
+              name, i, tostring(h and h[2]), tostring(sub[2])
+            ))
+          end
+        end
+      end
+      for _, sub in ipairs(spec.subcommands or {}) do
+        local sname = tostring(sub[1] or "")
+        if is_fixed_sub(sname) and type(sub.sub) == "table" and #sub.sub > 0 then
+          local c2 = M._cmdline_context_spec(name .. " " .. sname .. " ")
+          if not c2 or #(c2.hints or {}) ~= #sub.sub then
+            fail("statusline L2 cmdline hint count drift for :" .. name .. " " .. sname)
+          else
+            for i, l2 in ipairs(sub.sub) do
+              local h2 = c2.hints[i]
+              if not h2 or h2[2] ~= l2[2] then
+                fail(string.format(
+                  "statusline L2 cmdline hint desc drift for :%s %s #%d (got=%q, ssot=%q)",
+                  name, sname, i, tostring(h2 and h2[2]), tostring(l2[2])
+                ))
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- 6. Keymaps Cheat Sheet hygiene & live global keymap check.
+  local buffer_local_keys = {
+    ["<leader>lf"] = true,
+    ["<leader>lo"] = true,
+    ["<leader>th"] = true,
+    ["<leader>ni"] = true,
+    ["<leader>r"] = true,
+  }
+  if ok_ui and type(ui._build_keymaps_help) == "function" then
+    local km = ui._build_keymaps_help(140)
+    keymaps_text = table.concat(km.lines or {}, "\n")
+    for _, name in ipairs(meta.order or {}) do
+      if keymaps_text:find(":" .. name, 1, true) then
+        fail("Keymaps Cheat Sheet must not list Ex command :" .. name .. " (belongs on Commands tab)")
+      end
+    end
+    local function is_leader_mapped(seq)
+      local lhs = seq:gsub("^<leader>", "<Space>")
+      return vim.fn.maparg(lhs, "n") ~= "" or vim.fn.maparg(lhs, "x") ~= ""
+    end
+    -- Every paired global key in cmd_hints must exist as a live keymap and appear in Keymaps Cheat Sheet.
+    for _, name in ipairs(meta.order or {}) do
+      local spec = meta.commands[name]
+      local function check_key(k, ctx)
+        if type(k) ~= "string" or not k:match("^<leader>") then
+          return
+        end
+        if not buffer_local_keys[k] then
+          if not is_leader_mapped(k) then
+            fail("paired key in cmd_hints is not mapped in Neovim: " .. k .. " (" .. ctx .. ")")
+          end
+          local suffix = k:sub(#"<leader>" + 1)
+          local has_direct = keymaps_text:find(k, 1, true) ~= nil
+          local has_pair = keymaps_text:find("/ " .. suffix, 1, true) ~= nil
+          if not has_direct and not has_pair then
+            fail("paired global key missing from Keymaps Cheat Sheet: " .. k .. " (" .. ctx .. ")")
+          end
+        end
+      end
+      for _, sub in ipairs(spec and spec.subcommands or {}) do
+        check_key(sub.key, ":" .. name .. " " .. tostring(sub[1]))
+        for _, l2 in ipairs(type(sub.sub) == "table" and sub.sub or {}) do
+          check_key(l2.key, ":" .. name .. " " .. tostring(sub[1]) .. " " .. tostring(l2[1]))
+        end
+      end
+    end
+    -- Every global <leader>xx listed in Keymaps Cheat Sheet must be mapped in Neovim.
+    for _, line in ipairs(km.lines or {}) do
+      for tok in line:gmatch("<leader>[%a%p]") do
+        if tok ~= "<leader>x" and not buffer_local_keys[tok] then
+          if tok == "<leader>:" or tok == "<leader>q" or tok == "<leader>d" or tok == "<leader>e" or tok == "<leader>o" then
+            if not is_leader_mapped(tok) then
+              fail("Keymaps Cheat Sheet lists unmapped global key: " .. tok)
+            end
+          end
+        end
+      end
+      for tok in line:gmatch("<leader>[%a][%a%p]") do
+        if not buffer_local_keys[tok] and not is_leader_mapped(tok) then
+          fail("Keymaps Cheat Sheet lists unmapped global key: " .. tok)
+        end
+      end
+    end
+  else
+    fail("ui._build_keymaps_help unavailable")
+  end
+
+  return { ok = #errors == 0, errors = errors }
 end
 
 local function cmd_entries_to_pairs(list)

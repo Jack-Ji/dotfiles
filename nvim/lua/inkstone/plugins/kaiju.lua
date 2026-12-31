@@ -2,11 +2,17 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "sync" }
+local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "sync" }
 local BUILD_MODES = { "debug", "release" }
+local PLAYTEST_TIMEOUT_MIN = 1
+local PLAYTEST_TIMEOUT_MAX = 600
 local PROBE_TIMEOUT_MS = 4000
 local ACTION_TIMEOUT_MS = 15000
 local REFRESH_INTERVAL_MS = 15000
+local REBUILD_POLL_INTERVAL_MS = 1500
+local REBUILD_STATUS_TIMEOUT_MS = 95000
+local REBUILD_MAX_DURATION_MS = 300000
+local REBUILD_MAX_POLL_ERRORS = 3
 local SYNC_INTERVAL_SEC = 86400
 local SYNC_ERROR_BACKOFF_SEC = 3600
 local SYNC_STARTUP_DELAY_MS = 5000
@@ -18,6 +24,7 @@ local actions = {
   build = "editor.build",
   play = "editor.buildAndRun",
   playtest = "editor.runPlaytest",
+  rebuild = "editor.rebuildPlugins",
 }
 
 local aux_fts = {
@@ -318,11 +325,26 @@ end
 
 -- Only refreshers touch the filesystem or spawn the editor. Rendering reads
 -- the last verified connection for the current working directory.
-local state, active_root, timer, probe_proc, result_win, sync_timer
+local state, active_root, timer, probe_proc, result_win, sync_timer, rebuild_timer
 local sync_in_flight = false
+local rebuild_in_flight = false
+local rebuild_stage = nil
+local rebuild_job_id = nil
+local rebuild_started_ms = 0
+local rebuild_seq = 0
 local generation = 0
 local teardown_gen = 0
 local active_procs = {}
+
+local function stop_rebuild_timer()
+  if rebuild_timer and not rebuild_timer:is_closing() then
+    pcall(function()
+      rebuild_timer:stop()
+      rebuild_timer:close()
+    end)
+  end
+  rebuild_timer = nil
+end
 
 local function stop_sync_timer()
   if sync_timer and not sync_timer:is_closing() then
@@ -510,7 +532,7 @@ local function sync_mode_label(mode)
   return "ff-only pull 受阻，仅 fetch"
 end
 
-local function notify_sync_activity()
+local function notify_activity()
   local stl = package.loaded["inkstone.plugins.statusline"]
   if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
     pcall(stl.notify_activity_change)
@@ -520,6 +542,45 @@ end
 
 function M.is_syncing()
   return sync_in_flight == true
+end
+
+function M.is_rebuilding()
+  return rebuild_in_flight == true
+end
+
+function M.rebuild_stage()
+  return rebuild_stage
+end
+
+local function begin_rebuild()
+  stop_rebuild_timer()
+  rebuild_seq = rebuild_seq + 1
+  rebuild_in_flight = true
+  rebuild_stage = "starting"
+  rebuild_job_id = nil
+  rebuild_started_ms = vim.uv.now()
+  notify_activity()
+  return rebuild_seq
+end
+
+local function set_rebuild_stage(seq, stage)
+  if not rebuild_in_flight or seq ~= rebuild_seq then return end
+  if rebuild_stage == stage then return end
+  rebuild_stage = stage
+  notify_activity()
+end
+
+local function finish_rebuild(seq)
+  if seq ~= nil and seq ~= rebuild_seq then return end
+  stop_rebuild_timer()
+  local was_busy = rebuild_in_flight
+  rebuild_in_flight = false
+  rebuild_stage = nil
+  rebuild_job_id = nil
+  rebuild_started_ms = 0
+  if was_busy then
+    notify_activity()
+  end
 end
 
 function M.sync_upstream(opts)
@@ -551,12 +612,12 @@ function M.sync_upstream(opts)
     end
   end
   sync_in_flight = true
-  notify_sync_activity()
+  notify_activity()
   local run_gen = teardown_gen
   local function done(res)
     if run_gen == teardown_gen then
       sync_in_flight = false
-      notify_sync_activity()
+      notify_activity()
     end
     user_cb(res)
   end
@@ -868,10 +929,16 @@ end
 function M.teardown()
   generation = generation + 1
   teardown_gen = teardown_gen + 1
+  rebuild_seq = rebuild_seq + 1
   stop_timer()
   stop_sync_timer()
+  stop_rebuild_timer()
   sync_in_flight = false
-  notify_sync_activity()
+  rebuild_in_flight = false
+  rebuild_stage = nil
+  rebuild_job_id = nil
+  rebuild_started_ms = 0
+  notify_activity()
   close_result_win()
   active_root = nil
   state = nil
@@ -974,15 +1041,132 @@ local function count_unsaved_project_buffers(root)
   return n
 end
 
+local function extract_action_result(data)
+  if type(data) ~= "table" then return nil end
+  if type(data.action) == "table" then return data.action end
+  if type(data.value) == "table" then return data.value end
+  return data
+end
+
 local function extract_task_id(data)
   if type(data) ~= "table" then return nil end
-  local val = type(data.value) == "table" and data.value or data
-  local inner = type(val.data) == "table" and val.data or val
-  local tid = inner.taskId or inner.task_id or val.taskId or val.task_id or data.taskId or data.task_id
-  if tid ~= nil and tostring(tid) ~= "" then
-    return tostring(tid)
+  local candidates = {}
+  local function push(tbl)
+    if type(tbl) == "table" then
+      if type(tbl.data) == "table" then
+        candidates[#candidates + 1] = tbl.data
+      end
+      candidates[#candidates + 1] = tbl
+    end
+  end
+  -- Kaiju eval executes actions.run as a queued command returning { value = true, action = { ok = true, data = { jobId = ... } } }.
+  push(data.action)
+  push(data.value)
+  push(data)
+  for _, tbl in ipairs(candidates) do
+    local tid = tbl.jobId or tbl.job_id or tbl.taskId or tbl.task_id
+    if tid ~= nil and tostring(tid) ~= "" then
+      return tostring(tid)
+    end
   end
   return nil
+end
+
+local function extract_job_status(data)
+  if type(data) ~= "table" then return nil end
+  local obj = type(data.value) == "table" and data.value
+    or (type(data.result) == "table" and data.result)
+    or (type(data.action) == "table" and data.action)
+    or data
+  if type(obj) ~= "table" or type(obj.state) ~= "string" or obj.state == "" then
+    return nil
+  end
+  return obj
+end
+
+local function is_retryable_rebuild_err(err)
+  local s = tostring(err or ""):lower()
+  return s:find("timed out", 1, true) ~= nil
+    or s:find("unconfirmed", 1, true) ~= nil
+    or s:find("eof", 1, true) ~= nil
+    or s:find("connection refused", 1, true) ~= nil
+    or s:find("connection reset", 1, true) ~= nil
+    or s:find("broken pipe", 1, true) ~= nil
+    or s:find("connect:", 1, true) ~= nil
+end
+
+local schedule_rebuild_poll
+schedule_rebuild_poll = function(cfg, job_id, seq, err_count)
+  if not rebuild_in_flight or seq ~= rebuild_seq then return end
+  local poll_ms = math.max(10, tonumber(M._rebuild_poll_ms) or REBUILD_POLL_INTERVAL_MS)
+  local max_ms = math.max(100, tonumber(M._rebuild_max_ms) or REBUILD_MAX_DURATION_MS)
+  local status_timeout = math.max(100, tonumber(M._rebuild_status_timeout_ms) or REBUILD_STATUS_TIMEOUT_MS)
+  if (vim.uv.now() - rebuild_started_ms) >= max_ms then
+    finish_rebuild(seq)
+    M.refresh()
+    return notify_err(string.format("rebuild status timed out (%s)", job_id), cfg.token)
+  end
+  stop_rebuild_timer()
+  local run_gen = teardown_gen
+  local scheduled
+  scheduled = vim.defer_fn(function()
+    if rebuild_timer ~= scheduled or run_gen ~= teardown_gen or not rebuild_in_flight or seq ~= rebuild_seq then
+      return
+    end
+    rebuild_timer = nil
+    run(cfg, { "eval", string.format("return actions.status(%q)", job_id) }, {
+      kind = "rebuild_status",
+      timeout = status_timeout,
+    }, function(data, err)
+      if not rebuild_in_flight or seq ~= rebuild_seq then return end
+      if err then
+        local next_errs = (err_count or 0) + 1
+        if is_retryable_rebuild_err(err)
+          and next_errs < REBUILD_MAX_POLL_ERRORS
+          and (vim.uv.now() - rebuild_started_ms) < max_ms
+        then
+          return schedule_rebuild_poll(cfg, job_id, seq, next_errs)
+        end
+        finish_rebuild(seq)
+        M.refresh()
+        return notify_err("rebuild status failed: " .. tostring(err), cfg.token)
+      end
+      local st = extract_job_status(data)
+      if not st then
+        finish_rebuild(seq)
+        M.refresh()
+        return notify_err("rebuild status returned unexpected response", cfg.token)
+      end
+      local jstate = st.state
+      if jstate == "succeeded" then
+        finish_rebuild(seq)
+        M.refresh()
+        vim.notify(string.format("[Kaiju] rebuild succeeded (%s)", scrub_secret(job_id, cfg.token)), vim.log.levels.INFO)
+        return
+      end
+      if jstate == "failed" then
+        finish_rebuild(seq)
+        M.refresh()
+        local detail = (type(st.error) == "string" and st.error ~= "") and st.error or "unknown error"
+        if type(st.recovery) == "string" and st.recovery ~= "" then
+          detail = detail .. " (recovery: " .. st.recovery .. ")"
+        end
+        return notify_err("rebuild failed: " .. detail, cfg.token)
+      end
+      set_rebuild_stage(seq, jstate)
+      schedule_rebuild_poll(cfg, job_id, seq, 0)
+    end)
+  end, poll_ms)
+  rebuild_timer = scheduled
+end
+
+local function yield_embedded_input(active)
+  if not M.is_embedded() then return false end
+  local host = package.loaded["inkstone.kaiju_host"]
+  local ch = type(host) == "table" and tonumber(host.channel) or nil
+  if not ch or ch <= 0 then return false end
+  local ok, res = pcall(vim.rpcrequest, ch, "inkstone_yield_input", active == true)
+  return ok and res == true
 end
 
 local dispatch
@@ -1018,9 +1202,9 @@ local function show_float(sub, data, token)
 end
 
 local function show_action_result(sub, data, cfg)
-  local val = type(data) == "table" and data.value or nil
-  if type(val) == "table" and val.ok == false then
-    return notify_err(val.error or "Action failed", cfg.token)
+  local act = extract_action_result(data)
+  if type(act) == "table" and act.ok == false then
+    return notify_err(act.error or "Action failed", cfg.token)
   end
   local task_id = extract_task_id(data)
   local msg
@@ -1046,23 +1230,42 @@ dispatch = function(raw_args)
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
   end
   local is_build = (sub == "build" or sub == "play")
+  local playtest_timeout = nil
   if is_build then
     if #parts > 2 or (mode and not vim.tbl_contains(BUILD_MODES, mode)) then
       return notify_err("Usage: :Kaiju " .. sub .. " [debug|release]")
     end
     mode = mode or "debug"
+  elseif sub == "playtest" then
+    if #parts > 2 then
+      return notify_err("Usage: :Kaiju playtest [1..600]")
+    end
+    if parts[2] then
+      local n = parts[2]:match("^%d+$") and tonumber(parts[2]) or nil
+      if not n or n < PLAYTEST_TIMEOUT_MIN or n > PLAYTEST_TIMEOUT_MAX then
+        return notify_err("Usage: :Kaiju playtest [1..600]")
+      end
+      playtest_timeout = n
+    end
   elseif #parts > 1 then
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
   end
   if sub == "sync" then
     return M.sync_upstream({ force = true })
   end
+  if sub == "rebuild" and rebuild_in_flight then
+    local suffix = rebuild_job_id and (" (" .. rebuild_job_id .. ")") or ""
+    vim.notify("[Kaiju] 正在重编译插件，请稍候" .. suffix, vim.log.levels.INFO)
+    return
+  end
   local cfg, reason = config(vim.fn.getcwd())
   monitor(cfg, reason)
   if not cfg then
     return notify_err(config_error_message(reason))
   end
-  local label = is_build and (sub .. " (" .. mode .. ")") or sub
+  local label = is_build and (sub .. " (" .. mode .. ")")
+    or (playtest_timeout and string.format("playtest (%ds)", playtest_timeout))
+    or sub
   pcall(vim.api.nvim_echo, { { "[Kaiju] Running " .. label .. "...", "Comment" } }, false, {})
   connect(cfg, function(session, err)
     if not session then return notify_err(err, cfg.token) end
@@ -1081,14 +1284,32 @@ dispatch = function(raw_args)
     end
     local request = string.format("%q", actions[sub])
     if sub == "playtest" then
-      request = request .. ',{profile="default"}'
+      if playtest_timeout then
+        request = request .. string.format(',{profile="default",timeoutSeconds=%d}', playtest_timeout)
+      else
+        request = request .. ',{profile="default"}'
+      end
+    elseif sub == "rebuild" then
+      request = request .. ",{}"
     elseif is_build then
       request = request .. string.format(',{mode=%q}', mode)
     end
-    run(cfg, { "eval", "return actions.can_run(" .. request .. ")" }, function(plan, problem)
+    local yielded = (sub == "rebuild") and yield_embedded_input(true) or false
+    local function release_yield()
+      if yielded then
+        yielded = false
+        yield_embedded_input(false)
+      end
+    end
+    run(cfg, { "eval", "return actions.can_run(" .. request .. ")" }, { on_abort = release_yield }, function(plan, problem)
+      release_yield()
       local result = plan and plan.value
       if not result or not result.ok then
-        return notify_err(problem or (result and result.error) or "Action unavailable", cfg.token)
+        local msg = problem or (result and result.error) or "Action unavailable"
+        if sub == "rebuild" and M.is_embedded() and tostring(msg):find("finish the focused input", 1, true) then
+          msg = msg .. " (当前 Kaiju 插件尚未同步焦点让渡更新，请先执行 ./nvim/install.sh --kaiju 并重编译编辑器，或先切至 Stage/Settings 标签页)"
+        end
+        return notify_err(msg, cfg.token)
       end
       local function launch()
         run(cfg, { "eval", "return actions.run(" .. request .. ")" }, function(data, run_err)
@@ -1096,7 +1317,66 @@ dispatch = function(raw_args)
           show_action_result(label, data, cfg)
         end)
       end
-      if result.data and result.data.willSave then
+      if sub == "rebuild" then
+        local ui = require("inkstone.plugins.ui")
+        local pcount = result.data and tonumber(result.data.pluginCount) or nil
+        local prompt = pcount
+          and string.format("Rebuild %d enabled Go plugin(s) and restart Kaiju editor?", pcount)
+          or "Rebuild enabled Go plugins and restart Kaiju editor?"
+        local dispatch_gen = teardown_gen
+        ui.confirm(prompt, {
+          cancel_label = "Cancel",
+          confirm_label = "Rebuild and restart",
+          cancel_msg = "[Kaiju] Cancelled",
+        }, function(confirmed)
+          if not confirmed or dispatch_gen ~= teardown_gen then return end
+          if rebuild_in_flight then
+            local suffix = rebuild_job_id and (" (" .. rebuild_job_id .. ")") or ""
+            vim.notify("[Kaiju] 正在重编译插件，请稍候" .. suffix, vim.log.levels.INFO)
+            return
+          end
+          local seq = begin_rebuild()
+          connect(cfg, function(current, why)
+            if not current then
+              finish_rebuild(seq)
+              return notify_err(why, cfg.token)
+            end
+            local run_yielded = yield_embedded_input(true)
+            local function release_run_yield()
+              if run_yielded then
+                run_yielded = false
+                yield_embedded_input(false)
+              end
+            end
+            run(cfg, { "eval", "return actions.run(" .. request .. ")" }, {
+              kind = "rebuild",
+              on_abort = release_run_yield,
+            }, function(data, run_err)
+              release_run_yield()
+              if run_err then
+                finish_rebuild(seq)
+                return notify_err(run_err, cfg.token)
+              end
+              local act = extract_action_result(data)
+              if type(act) == "table" and act.ok == false then
+                finish_rebuild(seq)
+                return notify_err(act.error or "Action failed", cfg.token)
+              end
+              show_action_result(label, data, cfg)
+              local job_id = extract_task_id(data)
+              if not job_id then
+                finish_rebuild(seq)
+                return
+              end
+              if rebuild_in_flight and seq == rebuild_seq then
+                rebuild_job_id = job_id
+                set_rebuild_stage(seq, "building")
+                schedule_rebuild_poll(cfg, job_id, seq, 0)
+              end
+            end)
+          end, { kind = "connect" })
+        end)
+      elseif result.data and result.data.willSave then
         local ui = require("inkstone.plugins.ui")
         ui.confirm("Kaiju will save pending editor changes", {
           cancel_label = "Cancel",

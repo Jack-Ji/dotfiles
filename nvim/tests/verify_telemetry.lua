@@ -1637,6 +1637,89 @@ do
   pcall(vim.api.nvim_win_close, pw_s, true)
 end
 
+-- #173: Feedback K detail preview with tall wrapped #F1 resolution + short #F2 followup
+do
+  local st = tel._state()
+  local now_t = os.time()
+  st.notes[#st.notes + 1] = {
+    id = 9903,
+    text = "超长详情K预览测试 #173",
+    ft = "go",
+    model = "default",
+    lsp = {},
+    ts = now_t - 600,
+    updated_at = now_t,
+    status = "open",
+    resolution = "初始处理: " .. string.rep("已接入状态栏实时动画与全周期轮询追踪", 20),
+    followups = {
+      {
+        id = 1,
+        ts = now_t - 300,
+        status = "done",
+        text = "尝试执行rebuild失败，焦点被占用",
+        resolved_at = now_t - 100,
+        resolution = string.rep("已修复嵌入式工作区焦点让渡与重启恢复机制说明，含原子计数与RPC兜底。", 35),
+      },
+      {
+        id = 2,
+        ts = now_t - 10,
+        status = "open",
+        text = "仍然失败，日志见:messages",
+      },
+    },
+  }
+  tel.export_markdown()
+  tel.open_panel()
+  if tel._show_archived() then
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
+  end
+  local pb_k = tel._panel_buf()
+  local pw_k = tel._panel_win()
+  local row_k = find_row_in(pb_k, "超长详情K预览测试 #173")
+  check(row_k ~= nil, "found #173 test note in feedback panel")
+  if row_k then
+    vim.api.nvim_win_set_cursor(pw_k, { row_k, 0 })
+    vim.api.nvim_feedkeys("K", "tx", false)
+    local pv_w = tel._preview_win()
+    check(pv_w ~= nil and vim.api.nvim_win_is_valid(pv_w), "K opened #173 detail preview float")
+    if pv_w and vim.api.nvim_win_is_valid(pv_w) then
+      local pv_b = vim.api.nvim_win_get_buf(pv_w)
+      local lc = vim.api.nvim_buf_line_count(pv_b)
+      local w0, wend, skip0 = 0, 0, 0
+      vim.api.nvim_win_call(pv_w, function()
+        w0 = vim.fn.line("w0")
+        wend = vim.fn.line("w$")
+        skip0 = vim.fn.winsaveview().skipcol or 0
+      end)
+      check(vim.wo[pv_w].smoothscroll == true and w0 < lc and wend == lc and skip0 > 0,
+        string.format("Feedback K preview keeps tall wrapped #F1 tail visible with #F2 (w0=%d w$=%d lc=%d skip=%d smooth=%s) (#173)",
+          w0, wend, lc, skip0, tostring(vim.wo[pv_w].smoothscroll)))
+      -- Smooth scroll up with <M-k> reaches top lines, then <M-j> returns to bottom.
+      local mk = vim.api.nvim_replace_termcodes("<M-k>", true, false, true)
+      local mj = vim.api.nvim_replace_termcodes("<M-j>", true, false, true)
+      for _ = 1, 15 do vim.api.nvim_feedkeys(mk, "tx", false) end
+      local top_w0, top_skip = 0, 0
+      vim.api.nvim_win_call(pv_w, function()
+        top_w0 = vim.fn.line("w0")
+        top_skip = vim.fn.winsaveview().skipcol or 0
+      end)
+      check(top_w0 == 1 and top_skip == 0,
+        string.format("<M-k> smoothly scrolls #173 preview to top (w0=%d skip=%d) (#173)", top_w0, top_skip))
+      for _ = 1, 15 do vim.api.nvim_feedkeys(mj, "tx", false) end
+      local bot_w0, bot_end, bot_skip = 0, 0, 0
+      vim.api.nvim_win_call(pv_w, function()
+        bot_w0 = vim.fn.line("w0")
+        bot_end = vim.fn.line("w$")
+        bot_skip = vim.fn.winsaveview().skipcol or 0
+      end)
+      check(bot_w0 == w0 and bot_end == lc and bot_skip == skip0,
+        string.format("<M-j> smoothly scrolls #173 preview back to bottom (w0=%d w$=%d skip=%d want_skip=%d) (#173)",
+          bot_w0, bot_end, bot_skip, skip0))
+    end
+  end
+  pcall(vim.api.nvim_win_close, pw_k, true)
+end
+
 -- 9. Full clear (:InkstoneFeedback! clear)
 vim.cmd("InkstoneFeedback! clear")
 check(#tel._state().insights == 0 and #tel._state().notes == 0 and #tel._events() == 0,

@@ -2237,6 +2237,8 @@ local function show_agenda_preview(force)
     vim.wo[agenda_state.preview_win].linebreak = false
     vim.wo[agenda_state.preview_win].breakindent = false
   end
+  vim.wo[agenda_state.preview_win].smoothscroll = true
+  vim.wo[agenda_state.preview_win].scrolloff = 0
   vim.w[agenda_state.preview_win].inkstone_scroll_hint = "<M-h/j/k/l>"
   pcall(vim.api.nvim_win_set_cursor, agenda_state.preview_win, { 1, 0 })
   agenda_state.preview_row = row

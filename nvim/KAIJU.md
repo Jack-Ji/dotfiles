@@ -92,7 +92,8 @@
 | `:Kaiju validate` | 校验当前 Kaiju 工程 |
 | `:Kaiju build [debug|release]` | 触发编辑器构建（默认 `debug`，先确认保存，返回任务 ID） |
 | `:Kaiju play [debug|release]` | 构建并运行（默认 `debug`） |
-| `:Kaiju playtest` | 以 `default` profile 运行 Playtest |
+| `:Kaiju playtest [1..600]` | 以 `default` profile 运行 Playtest，可选指定 1–600 秒超时上限 |
+| `:Kaiju rebuild` | 通过 MCP 重编译已启用 Go 插件并重启编辑器（经 `ui.confirm` 确认） |
 | `:Kaiju sync` | 手动拉取本地 Kaiju 源码并检查 MCP / 插件接口变更 |
 
 ### 状态栏显示
@@ -106,6 +107,8 @@
 
 后台每 15 秒复查一次，切换目录、标签页或回到窗口时自动刷新；也可执行 `:Kaiju info` 立即核对。
 
+执行 `:Kaiju sync` 或 `:Kaiju rebuild` 期间，状态栏会显示实时动画胶囊（`KaijuSync`、`KaijuRebuild` / `KaijuRebuild:restart`），完成或失败后自动收起。
+
 ### 连接参数与安全说明
 
 - **嵌入工作区模式**：插件通过内嵌 RPC 通道传入 MCP 端口与令牌（切回标签页且禁用 MCP 时自动清空），令牌不写入 Git 也不暴露给 LSP 等子进程环境变量。
@@ -116,6 +119,9 @@
 - **独立运行模式**：设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 `39393`）。
 - 启用编辑器 MCP 后，匹配工程的新建、恢复、加载与派生 ACP 会话会自动获得 Kaiju MCP 服务配置；请仅使用可信的 Neovim 配置与 ACP 后端。
 - 构建读取磁盘源码，执行前请先保存 Go 文件；若编辑器有待保存内容，按确认弹窗操作。组件 schema 变更需通过成功的桌面 debug 构建刷新。
+- `:Kaiju rebuild` 需开启 Kaiju **Settings -> MCP** 的 **Allow plugin rebuilds and editor restarts**、**Allow builds** 与 **Allow launching**。
+  - 嵌入 Inkstone 标签页可直接触发：预检时自动短时让渡输入焦点，编译完成后通过 `PrepareForClose()` 配合重启与会话恢复。
+  - 若使用尚未重编译的旧版插件二进制被焦点检查拦截，请先执行 `./nvim/install.sh --kaiju` 并重编译编辑器，或先切至 Stage/Settings 标签页。
 
 ---
 

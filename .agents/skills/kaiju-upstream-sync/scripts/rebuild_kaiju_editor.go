@@ -184,8 +184,11 @@ func copyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && d.Name() == ".git" {
+		if d.IsDir() && (d.Name() == ".git" || rel == ".cache") {
 			return filepath.SkipDir
+		}
+		if !d.IsDir() && rel == "src.zip" {
+			return nil
 		}
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {

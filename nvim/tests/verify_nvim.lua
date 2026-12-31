@@ -948,6 +948,62 @@ do
   assert_ok(b_top == 19 and b_cur == 24 and b_end == 24,
     string.format("ui.scroll_to_bottom anchors to EOF (top=%d cur=%d w$=%d) (#95 #F3)", b_top, b_cur, b_end))
   pcall(vim.api.nvim_win_close, bw, true)
+
+  -- #173: ui.scroll_to_bottom + ui.page_scroll handle tall wrapped penultimate line via smoothscroll/skipcol
+  local tall_lines = {
+    "header",
+    "  处理 #F1: " .. string.rep("已修复嵌入式工作区焦点让渡与重启恢复机制说明", 35),
+    "追问 #F2: 仍然失败，日志见:messages",
+  }
+  local tb, tw = ui_mod.float_win(tall_lines, { width = 70, height = 12, wrap = true, title = "TallWrap" })
+  vim.wo[tw].linebreak = false
+  vim.wo[tw].breakindent = false
+  ui_mod.scroll_to_bottom(tw)
+  local t_w0, t_end, t_skip = 0, 0, 0
+  vim.api.nvim_win_call(tw, function()
+    t_w0 = vim.fn.line("w0")
+    t_end = vim.fn.line("w$")
+    t_skip = vim.fn.winsaveview().skipcol or 0
+  end)
+  assert_ok(t_w0 == 2 and t_end == 3 and t_skip > 0 and vim.wo[tw].smoothscroll,
+    string.format("ui.scroll_to_bottom keeps tall wrapped penultimate line visible (w0=%d w$=%d skip=%d smooth=%s) (#173)",
+      t_w0, t_end, t_skip, tostring(vim.wo[tw].smoothscroll)))
+  for _ = 1, 6 do ui_mod.page_scroll(tw, -1, true) end
+  local up_w0, up_skip = 0, 0
+  vim.api.nvim_win_call(tw, function()
+    up_w0 = vim.fn.line("w0")
+    up_skip = vim.fn.winsaveview().skipcol or 0
+  end)
+  assert_ok(up_w0 == 1 and up_skip == 0,
+    string.format("ui.page_scroll smoothly scrolls tall wrapped float back to top (w0=%d skip=%d) (#173)", up_w0, up_skip))
+  for _ = 1, 6 do ui_mod.page_scroll(tw, 1, true) end
+  local dn_w0, dn_end, dn_skip = 0, 0, 0
+  vim.api.nvim_win_call(tw, function()
+    dn_w0 = vim.fn.line("w0")
+    dn_end = vim.fn.line("w$")
+    dn_skip = vim.fn.winsaveview().skipcol or 0
+  end)
+  assert_ok(dn_w0 == 2 and dn_end == 3 and dn_skip == t_skip,
+    string.format("ui.page_scroll smoothly scrolls tall wrapped float back to bottom (w0=%d w$=%d skip=%d want=%d) (#173)",
+      dn_w0, dn_end, dn_skip, t_skip))
+  pcall(vim.api.nvim_win_close, tw, true)
+
+  -- #173: single super-long last line also retains non-zero skipcol at bottom
+  local last_tall = { "header", string.rep("这是一段很长的中文处理说明测试文本。", 40) }
+  local lb, lw = ui_mod.float_win(last_tall, { width = 60, height = 8, wrap = true, title = "LastTall" })
+  vim.wo[lw].linebreak = false
+  vim.wo[lw].breakindent = false
+  ui_mod.scroll_to_bottom(lw)
+  local l_w0, l_end, l_skip = 0, 0, 0
+  vim.api.nvim_win_call(lw, function()
+    l_w0 = vim.fn.line("w0")
+    l_end = vim.fn.line("w$")
+    l_skip = vim.fn.winsaveview().skipcol or 0
+  end)
+  assert_ok(l_w0 == 2 and l_end == 2 and l_skip > 0,
+    string.format("ui.scroll_to_bottom keeps non-zero skipcol on super-long last line (w0=%d w$=%d skip=%d) (#173)",
+      l_w0, l_end, l_skip))
+  pcall(vim.api.nvim_win_close, lw, true)
 end
 
 -- #121: native blinking cursor in insert mode
@@ -1051,6 +1107,19 @@ do
     if it.exec == "Org sync status" then found_status = true break end
   end
   assert_ok(found_status, "Command Palette 'o sy s' matches 'Org sync status' per-segment (#60)")
+end
+
+-- #171: Systematic consistency audit across SSOT, Ex commands, Tab completion,
+-- Commands Cheat Sheet, Command Palette, Statusline cmdline hints, and Keymaps Cheat Sheet.
+do
+  require("inkstone").reload("statusline")
+  local stl_audit = require("inkstone.plugins.statusline")
+  local audit = stl_audit.audit_command_surfaces()
+  assert_ok(audit.ok == true, "command surfaces audit failed:\n  " .. table.concat(audit.errors or {}, "\n  "))
+  local keymaps_txt = table.concat(require("inkstone.plugins.ui")._build_keymaps_help(140).lines or {}, "\n")
+  assert_ok(keymaps_txt:find(":Kaiju", 1, true) == nil, "Keymaps Cheat Sheet omits :Kaiju Ex command (#171)")
+  assert_ok(keymaps_txt:find(":InkstoneDev", 1, true) == nil and keymaps_txt:find(":AI", 1, true) == nil,
+    "Keymaps Cheat Sheet omits Ex command notes (#171)")
 end
 
 -- #121 #F1: guicursor blinkwait300-blinkoff450-blinkon450 persists across :InkstoneReload

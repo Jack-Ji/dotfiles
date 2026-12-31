@@ -2,12 +2,15 @@ local function check_discovery()
   local api = vim.api
   local picker = require("inkstone.plugins.picker")
   local status = require("inkstone.plugins.statusline")
-  local names = { "info", "selection", "validate", "build", "play", "playtest", "sync" }
+  local names = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "sync" }
   local function text(buf) return table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n") end
   local function press(keys) api.nvim_feedkeys(vim.keycode(keys), "mx", false) end
   assert(vim.fn.exists(":Kaiji") == 0)
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju ", "cmdline"), names))
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju r", "cmdline"), { "rebuild" }), "rebuild prefix completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju info ", "cmdline"), {}), "no 2nd-arg completion for info")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju rebuild ", "cmdline"), {}), "no 2nd-arg completion for rebuild")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju playtest ", "cmdline"), {}), "no 2nd-arg fixed completion for playtest")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build ", "cmdline"), { "debug", "release" }), "build mode completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju play r", "cmdline"), { "release" }), "play mode prefix completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build release ", "cmdline"), {}), "no 3rd-arg completion")
@@ -38,7 +41,7 @@ local function check_discovery()
   picker.close()
   press("<Space>?")
   local buf = api.nvim_get_current_buf()
-  assert(vim.bo[buf].filetype == "inkstone_help" and text(buf):find(":Kaiju", 1, true))
+  assert(vim.bo[buf].filetype == "inkstone_help" and not text(buf):find(":Kaiju", 1, true), "Keymaps tab must not contain :Kaiju (#171)")
   press("c")
   local commands = assert(text(buf):match(":Kaiju %[%w+%](.-):Session"), "missing Kaiju command group")
   for _, sub in ipairs(names) do assert(commands:find(sub, 1, true), sub) end
@@ -186,7 +189,7 @@ local function test()
   local function mock_dispatch(handler)
     vim.system = function(cmd, opts, cb)
       if cmd[1] ~= "kaiju" then return system(cmd, opts, cb) end
-      handler(cmd, opts, cb)
+      return handler(cmd, opts, cb)
     end
   end
 
@@ -284,6 +287,339 @@ local function test()
   press("2")
   assert(vim.wait(1000, function() return #run_cmds == 1 and #notifies > 0 end))
   assert(run_cmds[1]:find('^return actions%.run%("editor%.runPlaytest",{profile="default"}%)'), run_cmds[1])
+
+  -- :Kaiju playtest [1..600] forwards timeoutSeconds, reads real Kaiju action envelope,
+  -- and rejects invalid values locally (#172 #F3).
+  can_run_res = { ok = true, data = { willSave = false } }
+  action_run_res = { ok = true, data = { jobId = "playtest-99" } }
+  mock_dispatch(function(cmd, _, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = can_run_res, output = "" }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+      run_cmds[#run_cmds + 1] = cmd[3]
+      cb({ code = 0, stdout = vim.json.encode({ value = true, output = "", action = action_run_res }) })
+    end
+  end)
+  run_cmds = {}
+  clear_notifies()
+  vim.cmd("Kaiju playtest 180")
+  assert(vim.wait(1000, function() return #run_cmds == 1 and #notifies > 0 end))
+  assert(run_cmds[1] == 'return actions.run("editor.runPlaytest",{profile="default",timeoutSeconds=180})', tostring(run_cmds[1]))
+  assert(last_notify().msg:find("playtest-99", 1, true), last_notify().msg)
+  -- Real Kaiju action envelope returning ok = false reports action.error.
+  action_run_res = { ok = false, error = "Playtest denied" }
+  clear_notifies()
+  vim.cmd("Kaiju playtest 180")
+  assert(vim.wait(1000, function() return #notifies > 0 end))
+  assert(last_notify().msg:find("Playtest denied", 1, true), last_notify().msg)
+  for _, bad_t in ipairs({ "0", "601", "abc", "10 extra" }) do
+    run_cmds = {}
+    clear_notifies()
+    vim.cmd("Kaiju playtest " .. bad_t)
+    vim.wait(30)
+    assert(#run_cmds == 0 and last_notify().msg:find("1..600", 1, true) ~= nil, "invalid playtest timeout should fail locally: " .. bad_t)
+  end
+
+  -- :Kaiju rebuild: always confirms via ui.confirm, animates statusline spinner across
+  -- building -> restarting -> recovering -> succeeded, guards duplicates, handles failure/teardown,
+  -- and hints when embedded focus blocks (#172).
+  local hl_rebuild = vim.api.nvim_get_hl(0, { name = "InkstoneKaijuRebuildBusy" })
+  assert(hl_rebuild.fg and hl_rebuild.bg and hl_rebuild.bold, "missing InkstoneKaijuRebuildBusy highlight (#172)")
+
+  local status_cmds = {}
+  local status_timeouts = {}
+  local status_queue = {}
+  local hold_status_cb = nil
+  local status_handler = nil
+  mock_dispatch(function(cmd, opts, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = can_run_res, output = "" }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+      run_cmds[#run_cmds + 1] = cmd[3]
+      cb({ code = 0, stdout = vim.json.encode({ value = true, output = "", action = action_run_res }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.status", 1, true) then
+      status_cmds[#status_cmds + 1] = cmd[3]
+      status_timeouts[#status_timeouts + 1] = opts and opts.timeout or nil
+      if status_handler then
+        return status_handler(cmd, opts, cb)
+      end
+      local next_res = table.remove(status_queue, 1)
+      if next_res == "hold" then
+        hold_status_cb = cb
+        return { kill = function() end }
+      elseif next_res then
+        cb(next_res)
+      else
+        cb({ code = 0, stdout = vim.json.encode({ value = { id = "plugin-ABC2", state = "succeeded" } }) })
+      end
+    end
+  end)
+
+  mod._rebuild_poll_ms = 20
+  can_run_res = { ok = true, data = { willSave = false, pluginCount = 2 } }
+  action_run_res = { ok = true, data = { jobId = "plugin-ABC2", willSave = false } }
+  run_cmds = {}
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end), "rebuild must open ui.confirm")
+  assert(mod.is_rebuilding() == false, "rebuild spinner must not start before ui.confirm")
+  press("1")
+  vim.wait(50)
+  assert(#run_cmds == 0 and mod.is_rebuilding() == false and not status._spinner_running(),
+    "cancelling rebuild ui.confirm must not invoke actions.run or start spinner")
+
+  -- Confirmed rebuild: building -> restarting -> transient timeout retry -> recovering -> succeeded.
+  run_cmds = {}
+  status_cmds = {}
+  status_timeouts = {}
+  status_queue = {
+    { code = 0, stdout = vim.json.encode({ value = { id = "plugin-ABC2", state = "building" } }) },
+    "hold",
+  }
+  hold_status_cb = nil
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  press("2")
+  assert(vim.wait(1000, function() return #run_cmds == 1 and hold_status_cb ~= nil end),
+    "expected rebuild to start and reach second status poll")
+  assert(run_cmds[1] == 'return actions.run("editor.rebuildPlugins",{})', tostring(run_cmds[1]))
+  assert(status_cmds[1] == 'return actions.status("plugin-ABC2")', tostring(status_cmds[1]))
+  assert(status_timeouts[1] and status_timeouts[1] >= 90000,
+    "rebuild status poll timeout must cover Kaiju 90s restart retry: " .. tostring(status_timeouts[1]))
+  assert(mod.is_rebuilding() == true and mod.rebuild_stage() == "building", "expected active building state (#172)")
+  assert(status._spinner_running() == true, "expected statusline spinner running during rebuild (#172)")
+  local rebuild_stl = status.render()
+  assert(rebuild_stl:find("InkstoneKaijuRebuildBusy", 1, true) and rebuild_stl:find("KaijuRebuild", 1, true),
+    "expected KaijuRebuild spinner pill in normal statusline (#172): " .. rebuild_stl)
+  vim.b[0].inkstone_status_hints = { label = "Panel", hints = { { "q", "关闭" } } }
+  local rebuild_ctx_stl = status.render()
+  vim.b[0].inkstone_status_hints = nil
+  assert(rebuild_ctx_stl:find("InkstoneKaijuRebuildBusy", 1, true) and rebuild_ctx_stl:find("KaijuRebuild", 1, true),
+    "expected KaijuRebuild spinner pill in contextual statusline (#172): " .. rebuild_ctx_stl)
+  assert(notifies[1] and notifies[1].msg:find("plugin-ABC2", 1, true), vim.inspect(notifies))
+
+  -- Duplicate :Kaiju rebuild while rebuilding must notify and not call actions.run again.
+  local before_dup = #notifies
+  vim.cmd("Kaiju rebuild")
+  vim.wait(30)
+  assert(#run_cmds == 1 and #notifies > before_dup and last_notify().msg:find("正在重编译插件", 1, true),
+    "duplicate rebuild must be rejected while in flight")
+
+  -- Transition to restarting, then transient timeout (retried without re-running rebuild), then recovering, then succeeded.
+  local cb_restart = hold_status_cb
+  hold_status_cb = nil
+  status_queue = {
+    { code = 124 },
+    "hold",
+  }
+  cb_restart({ code = 0, stdout = vim.json.encode({ value = { id = "plugin-ABC2", state = "restarting" } }) })
+  assert(vim.wait(1000, function() return mod.rebuild_stage() == "restarting" and hold_status_cb ~= nil end),
+    "expected restarting stage and retry after transient timeout")
+  assert(#run_cmds == 1, "transient status timeout must never replay actions.run")
+  local restart_stl = status.render()
+  assert(restart_stl:find("KaijuRebuild:restart", 1, true), "expected restarting label: " .. restart_stl)
+
+  local cb_recover = hold_status_cb
+  hold_status_cb = nil
+  status_queue = { "hold" }
+  cb_recover({ code = 0, stdout = vim.json.encode({ value = { id = "plugin-ABC2", state = "recovering" } }) })
+  assert(vim.wait(1000, function() return mod.rebuild_stage() == "recovering" and hold_status_cb ~= nil end),
+    "expected recovering stage")
+  local recover_stl = status.render()
+  assert(recover_stl:find("KaijuRebuild:recover", 1, true), "expected recovering label: " .. recover_stl)
+
+  local cb_done = hold_status_cb
+  hold_status_cb = nil
+  clear_notifies()
+  cb_done({ code = 0, stdout = vim.json.encode({ value = { id = "plugin-ABC2", state = "succeeded" } }) })
+  assert(vim.wait(1000, function() return mod.is_rebuilding() == false and #notifies > 0 end),
+    "expected rebuild to finish cleanly on succeeded")
+  assert(mod.rebuild_stage() == nil and not status._spinner_running(), "spinner must stop on succeeded (#172)")
+  assert(not status.render():find("KaijuRebuild", 1, true), "KaijuRebuild pill must clear on succeeded")
+  assert(last_notify().msg:find("rebuild succeeded", 1, true) and last_notify().msg:find("plugin-ABC2", 1, true), last_notify().msg)
+
+  -- Rebuild terminal failure clears spinner, reports recovery, and scrubs token.
+  action_run_res = { ok = true, data = { jobId = "plugin-FAIL", willSave = false } }
+  status_queue = {
+    { code = 0, stdout = vim.json.encode({ value = { id = "plugin-FAIL", state = "failed", error = "compile error test-key", recovery = "succeeded" } }) },
+  }
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  press("2")
+  assert(vim.wait(1000, function() return mod.is_rebuilding() == false and #notifies >= 2 end),
+    "expected failed rebuild notification")
+  assert(not status._spinner_running() and not status.render():find("KaijuRebuild", 1, true),
+    "spinner must stop on failed rebuild")
+  assert(last_notify().msg:find("rebuild failed", 1, true)
+    and last_notify().msg:find("recovery: succeeded", 1, true)
+    and last_notify().msg:find("%[REDACTED%]")
+    and not last_notify().msg:find("test-key", 1, true), last_notify().msg)
+
+  -- Rebuild actions.run returning ok = false clears spinner immediately.
+  action_run_res = { ok = false, error = "Writer lease busy" }
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  press("2")
+  assert(vim.wait(1000, function() return #notifies > 0 end))
+  assert(mod.is_rebuilding() == false and not status._spinner_running() and last_notify().msg:find("Writer lease busy", 1, true))
+
+  -- Teardown during active rebuild stops spinner, clears state, and ignores late callbacks.
+  action_run_res = { ok = true, data = { jobId = "plugin-TEAR", willSave = false } }
+  status_queue = { "hold" }
+  hold_status_cb = nil
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  press("2")
+  assert(vim.wait(1000, function() return hold_status_cb ~= nil and mod.is_rebuilding() end))
+  local late_rebuild_cb = hold_status_cb
+  mod.teardown()
+  assert(mod.is_rebuilding() == false and mod.rebuild_stage() == nil and not status._spinner_running(),
+    "teardown must clear rebuild state and stop spinner")
+  late_rebuild_cb({ code = 0, stdout = vim.json.encode({ value = { id = "plugin-TEAR", state = "building" } }) })
+  vim.wait(30)
+  assert(mod.is_rebuilding() == false and not status._spinner_running(),
+    "late rebuild status callback after teardown must be ignored")
+  mod._rebuild_poll_ms = nil
+
+  -- Restore simple mock_dispatch for remaining tests.
+  mock_dispatch(function(cmd, _, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = can_run_res }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+      run_cmds[#run_cmds + 1] = cmd[3]
+      cb({ code = 0, stdout = vim.json.encode({ value = action_run_res }) })
+    end
+  end)
+
+  -- Embedded focus yield RPC (#172 #F1) & fallback hint when old plugin rejects rebuild due to focused input.
+  local orig_emb_hint = vim.g.inkstone_kaiju_embedded
+  local orig_host_tbl = package.loaded["inkstone.kaiju_host"]
+  local orig_rpcreq = vim.rpcrequest
+  local rpc_calls = {}
+  vim.rpcrequest = function(ch, method, arg)
+    rpc_calls[#rpc_calls + 1] = { ch = ch, method = method, arg = arg }
+    return true
+  end
+
+  -- Non-embedded mode must never call vim.rpcrequest.
+  vim.g.inkstone_kaiju_embedded = false
+  package.loaded["inkstone.kaiju_host"] = { token = "test-key", channel = 77 }
+  can_run_res = { ok = false, error = "blocked" }
+  rpc_calls = {}
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return #notifies > 0 end))
+  assert(#rpc_calls == 0, "non-embedded rebuild must not invoke vim.rpcrequest")
+
+  -- Embedded mode with host channel yields before can_run and releases on callback (failure).
+  vim.g.inkstone_kaiju_embedded = true
+  can_run_res = { ok = false, error = "finish the focused input before rebuilding plugins" }
+  rpc_calls = {}
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return #notifies > 0 end))
+  assert(#rpc_calls == 2, "expected yield(true) then yield(false), got " .. tostring(#rpc_calls))
+  assert(rpc_calls[1].ch == 77 and rpc_calls[1].method == "inkstone_yield_input" and rpc_calls[1].arg == true)
+  assert(rpc_calls[2].ch == 77 and rpc_calls[2].method == "inkstone_yield_input" and rpc_calls[2].arg == false)
+  assert(last_notify().msg:find("Stage/Settings", 1, true) ~= nil, last_notify().msg)
+
+  -- Embedded mode releases yield before ui.confirm, yields again around actions.run (#172 #F2),
+  -- and does not yield during status polling.
+  can_run_res = { ok = true, data = { willSave = false, pluginCount = 1 } }
+  action_run_res = { ok = true, data = { jobId = "plugin-YLD2", willSave = false } }
+  local hold_yld_status = nil
+  mock_dispatch(function(cmd, _, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = can_run_res, output = "" }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = true, output = "", action = action_run_res }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.status", 1, true) then
+      hold_yld_status = cb
+      return { kill = function() end }
+    end
+  end)
+  mod._rebuild_poll_ms = 20
+  rpc_calls = {}
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  assert(#rpc_calls == 2 and rpc_calls[1].arg == true and rpc_calls[2].arg == false,
+    "expected yield released before ui.confirm opens")
+  press("2")
+  assert(vim.wait(1000, function() return hold_yld_status ~= nil and mod.rebuild_stage() == "building" end),
+    "expected rebuild to reach building poll after actions.run")
+  assert(#rpc_calls == 4
+    and rpc_calls[1].arg == true and rpc_calls[2].arg == false
+    and rpc_calls[3].arg == true and rpc_calls[4].arg == false,
+    "expected yield(true/false) around both can_run and actions.run (#172 #F2), got " .. vim.inspect(rpc_calls))
+  mod.teardown()
+  mod._rebuild_poll_ms = nil
+
+  -- Embedded mode releases yield on teardown() abort while actions.run is in flight (#172 #F2).
+  local hold_action_run = nil
+  mock_dispatch(function(cmd, _, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = can_run_res }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+      hold_action_run = cb
+      return { kill = function() end }
+    end
+  end)
+  rpc_calls = {}
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  press("2")
+  assert(vim.wait(1000, function() return hold_action_run ~= nil end))
+  assert(#rpc_calls == 3 and rpc_calls[3].arg == true, "expected yield active while actions.run is in flight")
+  mod.teardown()
+  assert(#rpc_calls == 4 and rpc_calls[4].arg == false and mod.is_rebuilding() == false,
+    "expected yield released and rebuild state cleared on teardown abort during actions.run")
+
+  -- Embedded mode releases yield on teardown() abort while can_run is in flight.
+  local hold_can_run = nil
+  mock_dispatch(function(cmd, _, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      hold_can_run = cb
+      return { kill = function() end }
+    end
+  end)
+  rpc_calls = {}
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return hold_can_run ~= nil end))
+  assert(#rpc_calls == 1 and rpc_calls[1].arg == true, "expected yield active while can_run is in flight")
+  mod.teardown()
+  assert(#rpc_calls == 2 and rpc_calls[2].arg == false, "expected yield released on teardown abort")
+
+  -- Restore dispatch mock, rpcrequest, and host table.
+  mock_dispatch(function(cmd, _, cb)
+    if cmd[2] == "inspect" then
+      cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+      cb({ code = 0, stdout = vim.json.encode({ value = can_run_res }) })
+    elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+      run_cmds[#run_cmds + 1] = cmd[3]
+      cb({ code = 0, stdout = vim.json.encode({ value = action_run_res }) })
+    end
+  end)
+  vim.rpcrequest = orig_rpcreq
+  package.loaded["inkstone.kaiju_host"] = orig_host_tbl
+  vim.g.inkstone_kaiju_embedded = orig_emb_hint
+  action_run_res = { ok = true, data = { taskId = "task-42" } }
 
   -- can_run returns ok = false.
   can_run_res = { ok = false, error = "Build busy" }

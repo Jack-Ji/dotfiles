@@ -59,10 +59,44 @@ func TestEmbed(t *testing.T) {
 			t.Fatal(err)
 		}
 		var ok bool
-		if err := w.client.ExecLua(`return vim.env.KAIJU_MCP_PORT=="40303" and package.loaded["inkstone.kaiju_host"].token==...`, &ok, key); err != nil || !ok {
-			t.Fatal("MCP settings did not refresh", err)
+		if err := w.client.ExecLua(`local h = package.loaded["inkstone.kaiju_host"]
+return vim.env.KAIJU_MCP_PORT=="40303" and type(h)=="table" and h.token==... and type(h.channel)=="number" and h.channel>0`, &ok, key); err != nil || !ok {
+			t.Fatal("MCP settings or host channel did not refresh", err)
 		}
 	}
+	w.active = true
+	if !w.IsFocusedOnInput() {
+		t.Fatal("expected IsFocusedOnInput() == true while active with live client")
+	}
+	var yielded bool
+	if err := w.client.ExecLua(`local h = package.loaded["inkstone.kaiju_host"]
+return vim.rpcrequest(h.channel, "inkstone_yield_input", true)`, &yielded); err != nil || !yielded {
+		t.Fatalf("inkstone_yield_input(true) failed: yielded=%v err=%v", yielded, err)
+	}
+	if w.IsFocusedOnInput() {
+		t.Fatal("expected IsFocusedOnInput() == false while inkstone_yield_input is active")
+	}
+	if err := w.client.ExecLua(`local h = package.loaded["inkstone.kaiju_host"]
+return vim.rpcrequest(h.channel, "inkstone_yield_input", false)`, &yielded); err != nil || !yielded {
+		t.Fatalf("inkstone_yield_input(false) failed: yielded=%v err=%v", yielded, err)
+	}
+	if !w.IsFocusedOnInput() {
+		t.Fatal("expected IsFocusedOnInput() == true after releasing inkstone_yield_input")
+	}
+	resume1 := w.PrepareForClose()
+	if w.IsFocusedOnInput() {
+		t.Fatal("expected IsFocusedOnInput() == false after PrepareForClose")
+	}
+	resume2 := w.PrepareForClose()
+	resume1()
+	if w.IsFocusedOnInput() {
+		t.Fatal("expected IsFocusedOnInput() == false until nested PrepareForClose resumes")
+	}
+	resume2()
+	if !w.IsFocusedOnInput() {
+		t.Fatal("expected IsFocusedOnInput() == true after all PrepareForClose resume")
+	}
+	w.active = false
 	if os.Getenv("INKSTONE_TEST_CONFIG") != "" {
 		var n int
 		if err := w.client.ExecLua("return vim.fn.exists(':Kaiju')", &n); err != nil || n != 2 {

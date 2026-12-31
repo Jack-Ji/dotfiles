@@ -519,6 +519,7 @@ hi("InkstoneAnalyseBusy",             "#e5c07b", "#343b50", 222, 238, 11, 0, "bo
 hi("InkstoneFeedbackBusy",            "#bb9af7", "#343b50", 141, 238, 13, 0, "bold")
 hi("InkstoneOrgSyncBusy",             "#9ece6a", "#343b50", 114, 238, 10, 0, "bold")
 hi("InkstoneKaijuSyncBusy",           "#7dcfff", "#343b50", 117, 238, 14, 0, "bold")
+hi("InkstoneKaijuRebuildBusy",        "#ff9e64", "#343b50", 215, 238, 3,  0, "bold")
 hi("InkstoneAiTargetError",      "NONE",    "#35202a", "NONE", 52, "NONE", 1, "NONE")
 hi("InkstoneAiTargetWarn",       "NONE",    "#342e22", "NONE", 58, "NONE", 3, "NONE")
 hi("InkstoneAiTargetInfo",       "NONE",    "#202d42", "NONE", 17, "NONE", 4, "NONE")

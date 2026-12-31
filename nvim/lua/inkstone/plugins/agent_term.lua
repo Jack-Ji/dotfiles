@@ -23,6 +23,13 @@ _G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
   busy = false,
   burst_ts_ms = 0,
   burst_count = 0,
+  osc_seen = false,
+  osc_status = nil,
+  osc_startup_idle_seen = false,
+  osc_expected = false,
+  awaiting_osc_turn = false,
+  turn_start_timer = nil,
+  has_user_turn = false,
 }
 local term_state = _G._inkstone_agent_term_state
 if term_state.follow == nil then
@@ -37,6 +44,10 @@ term_state.attach_gen = tonumber(term_state.attach_gen) or 0
 term_state.busy = term_state.busy == true
 term_state.burst_ts_ms = tonumber(term_state.burst_ts_ms) or 0
 term_state.burst_count = tonumber(term_state.burst_count) or 0
+term_state.osc_seen = term_state.osc_seen == true
+term_state.osc_startup_idle_seen = term_state.osc_startup_idle_seen == true
+term_state.awaiting_osc_turn = term_state.awaiting_osc_turn == true
+term_state.has_user_turn = term_state.has_user_turn == true
 if term_state.ready_for_input == nil then
   term_state.ready_for_input = true
 end
@@ -47,6 +58,7 @@ local snap_pending = false
 local internal_snap = false
 local compacting_term = false
 local last_compact_ms = 0
+local clamp_ns = vim.api.nvim_create_namespace("InkstoneAgentTermClamp")
 
 local function resolve_realpath(p)
   if not p or p == "" then
@@ -116,7 +128,25 @@ local function is_tui_cli(bin)
   return is_agy(bin) or is_codex(bin)
 end
 
+local function is_osc_expected(bin)
+  if not is_agy(bin) then
+    return false
+  end
+  local env = vim.env.AGY_CLI_OSC7501
+  if env == nil then
+    return true
+  end
+  local v = vim.trim(tostring(env)):lower()
+  return v == "" or v == "on" or v == "1" or v == "true" or v == "yes"
+end
+
+if term_state.osc_expected == nil then
+  term_state.osc_expected = is_osc_expected(get_base_cmd()[1])
+end
+
 local is_job_alive, set_busy, schedule_activity_idle
+local stop_turn_start_timer, start_turn_start_timer, begin_dispatched_turn
+local is_buf_valid, is_win_open, buf_content_sig
 
 local function stop_timer_handle(t)
   if t and not t:is_closing() then
@@ -140,17 +170,17 @@ end
 
 local function deliver_text(jid, text, no_newline, tui_mode)
   if not jid or jid <= 0 or type(text) ~= "string" or text == "" then
-    return false
+    return false, false
   end
   if no_newline then
     local ok, sent = pcall(vim.fn.chansend, jid, text)
-    return ok and sent and sent > 0
+    return ok and sent and sent > 0, false
   end
   local clean = text:gsub("[\r\n]+$", "")
   if tui_mode then
     local ok, sent = pcall(vim.fn.chansend, jid, clean)
     if not (ok and sent and sent > 0) then
-      return false
+      return false, false
     end
     local st = vim.uv.new_timer()
     if st then
@@ -165,16 +195,30 @@ local function deliver_text(jid, text, no_newline, tui_mode)
           end
         end
         if term_state.job_id == jid and is_job_alive() then
+          if not is_win_open() and is_buf_valid() then
+            term_state.hidden_sig = buf_content_sig(term_state.buf)
+          end
           pcall(vim.fn.chansend, jid, "\r")
+          if term_state.osc_seen or term_state.osc_expected then
+            if term_state.awaiting_osc_turn and term_state.osc_status ~= "working" then
+              start_turn_start_timer(term_state.buf)
+            end
+          elseif #(term_state.submit_timers or {}) == 0 then
+            schedule_activity_idle(term_state.buf)
+          end
         end
       end))
+      return true, true
     else
+      if not is_win_open() and is_buf_valid() then
+        term_state.hidden_sig = buf_content_sig(term_state.buf)
+      end
       pcall(vim.fn.chansend, jid, "\r")
+      return true, false
     end
-    return true
   end
   local ok, sent = pcall(vim.fn.chansend, jid, clean .. "\n")
-  return ok and sent and sent > 0
+  return ok and sent and sent > 0, false
 end
 
 local function flush_pending_sends()
@@ -189,10 +233,10 @@ local function flush_pending_sends()
     return
   end
   for _, item in ipairs(queue) do
-    deliver_text(term_state.job_id, item.text, item.no_newline, term_state.tui_mode)
-    if not item.no_newline then
-      set_busy(true)
-      schedule_activity_idle(term_state.buf)
+    local ok, submit_pending = deliver_text(term_state.job_id, item.text, item.no_newline, term_state.tui_mode)
+    if ok and not item.no_newline then
+      term_state.has_user_turn = true
+      begin_dispatched_turn(term_state.buf, { submit_pending = submit_pending })
     end
   end
 end
@@ -323,7 +367,7 @@ is_job_alive = function()
   return ok and type(res) == "table" and res[1] == -1
 end
 
-local function is_buf_valid()
+is_buf_valid = function()
   return term_state.buf ~= nil and vim.api.nvim_buf_is_valid(term_state.buf)
 end
 
@@ -350,11 +394,11 @@ local function resolve_term_win()
   return nil
 end
 
-local function is_win_open()
+is_win_open = function()
   return resolve_term_win() ~= nil
 end
 
-local function buf_content_sig(buf)
+buf_content_sig = function(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return ""
   end
@@ -395,8 +439,59 @@ local function stop_notify_timer()
   term_state.notify_timer = nil
 end
 
+stop_turn_start_timer = function()
+  stop_timer_handle(term_state.turn_start_timer)
+  term_state.turn_start_timer = nil
+end
+
+start_turn_start_timer = function(buf)
+  stop_turn_start_timer()
+  if not is_job_alive() or buf ~= term_state.buf then
+    return
+  end
+  local gen = term_state.attach_gen
+  local timeout_ms = math.max(40, tonumber(vim.g.inkstone_dev_turn_start_timeout_ms) or 15000)
+  local t = vim.uv.new_timer()
+  if not t then
+    return
+  end
+  term_state.turn_start_timer = t
+  t:start(timeout_ms, 0, vim.schedule_wrap(function()
+    if term_state.turn_start_timer ~= t or buf ~= term_state.buf or term_state.attach_gen ~= gen then
+      stop_timer_handle(t)
+      return
+    end
+    stop_turn_start_timer()
+    term_state.awaiting_osc_turn = false
+    if not term_state.osc_seen then
+      term_state.osc_expected = false
+    end
+    if term_state.osc_status ~= "working" then
+      set_busy(false)
+    end
+  end))
+end
+
+begin_dispatched_turn = function(buf, opts)
+  opts = opts or {}
+  term_state.unread_reply = false
+  stop_notify_timer()
+  set_busy(true)
+  notify_statusline()
+  if term_state.osc_seen or term_state.osc_expected then
+    if term_state.osc_status ~= "working" then
+      term_state.awaiting_osc_turn = true
+      start_turn_start_timer(buf)
+    end
+  elseif not opts.submit_pending then
+    schedule_activity_idle(buf)
+  end
+end
+
 local function stop_activity_timers()
   stop_notify_timer()
+  stop_turn_start_timer()
+  term_state.awaiting_osc_turn = false
   set_busy(false)
 end
 
@@ -411,8 +506,94 @@ local function clear_unread_reply()
   end
 end
 
+local OSC_7501_STATES = {
+  working = true,
+  idle = true,
+  blocked = true,
+  done = true,
+  error = true,
+}
+
+local function parse_osc_7501(seq)
+  if type(seq) ~= "string" then
+    return nil
+  end
+  local body = seq:match("^\27%]7501;(.+)$")
+  if not body then
+    return nil
+  end
+  body = body:gsub("\7$", ""):gsub("\27\\$", "")
+  local st = body:match("^state=([%a_]+)") or body:match("[:;]state=([%a_]+)")
+  if not st then
+    return nil
+  end
+  st = st:lower()
+  if OSC_7501_STATES[st] then
+    return st
+  end
+  return nil
+end
+
+local function handle_osc_7501_state(buf, st)
+  if not st or buf ~= term_state.buf or not is_job_alive() then
+    return
+  end
+  local prev = term_state.osc_status
+  term_state.osc_seen = true
+  term_state.osc_status = st
+  if st == "working" then
+    term_state.awaiting_osc_turn = false
+    stop_turn_start_timer()
+    stop_notify_timer()
+    term_state.unread_reply = false
+    set_busy(true)
+    return
+  end
+  if st == "done" or st == "error" or st == "blocked" then
+    term_state.awaiting_osc_turn = false
+    stop_turn_start_timer()
+    stop_notify_timer()
+    set_busy(false)
+    term_state.osc_startup_idle_seen = true
+    if not is_focused() and not is_win_open() and is_buf_valid() then
+      term_state.unread_reply = true
+      notify_statusline()
+    end
+  elseif st == "idle" then
+    if term_state.awaiting_osc_turn and prev ~= "working" then
+      term_state.osc_startup_idle_seen = true
+      if not is_win_open() and is_buf_valid() then
+        term_state.hidden_sig = buf_content_sig(term_state.buf)
+      end
+      return
+    end
+    term_state.awaiting_osc_turn = false
+    stop_turn_start_timer()
+    stop_notify_timer()
+    set_busy(false)
+    local was_working = (prev == "working")
+    local had_activity = term_state.osc_startup_idle_seen or term_state.has_user_turn
+    term_state.osc_startup_idle_seen = true
+    if was_working and had_activity and not is_focused() and not is_win_open() and is_buf_valid() then
+      local sig = buf_content_sig(term_state.buf)
+      if sig ~= "" and sig ~= term_state.hidden_sig then
+        term_state.unread_reply = true
+        notify_statusline()
+      end
+    elseif not is_win_open() and is_buf_valid() then
+      term_state.hidden_sig = buf_content_sig(term_state.buf)
+    end
+  end
+end
+
 schedule_activity_idle = function(buf)
   if not is_job_alive() or buf ~= term_state.buf then
+    return
+  end
+  local submit_pending = type(term_state.submit_timers) == "table" and #term_state.submit_timers > 0
+  if term_state.osc_seen or term_state.osc_expected or term_state.osc_status == "working"
+    or term_state.awaiting_osc_turn or submit_pending then
+    stop_notify_timer()
     return
   end
   local t = term_state.notify_timer
@@ -424,6 +605,17 @@ schedule_activity_idle = function(buf)
   t:stop()
   t:start(delay_ms, 0, vim.schedule_wrap(function()
     if buf ~= term_state.buf then
+      return
+    end
+    if (term_state.osc_status == "working" or term_state.awaiting_osc_turn) and is_job_alive() then
+      set_busy(true)
+      return
+    end
+    if term_state.osc_seen or term_state.osc_expected then
+      set_busy(false)
+      return
+    end
+    if type(term_state.submit_timers) == "table" and #term_state.submit_timers > 0 then
       return
     end
     set_busy(false)
@@ -496,12 +688,82 @@ local function clamp_term_bottom()
     local win_h = vim.api.nvim_win_get_height(term_state.win)
     local max_top = math.max(1, last - win_h + 1)
     if vim.fn.line("w0") ~= max_top then
-      vim.fn.winrestview({ topline = max_top, leftcol = 0 })
+      local cur = vim.api.nvim_win_get_cursor(term_state.win)[1]
+      local view = { topline = max_top, leftcol = 0 }
+      if cur > last or cur < max_top then
+        view.lnum = last
+      end
+      vim.fn.winrestview(view)
     end
     term_state.last_line_count = last
     term_state.last_topline = vim.fn.line("w0")
   end)
   internal_snap = false
+end
+
+local function clear_clamp_provider()
+  pcall(vim.api.nvim_set_decoration_provider, clamp_ns, {})
+end
+
+local function install_clamp_provider()
+  vim.api.nvim_set_decoration_provider(clamp_ns, {
+    on_win = function(_, win, buf)
+      if not term_state.buf or buf ~= term_state.buf or win ~= term_state.win then
+        return false
+      end
+      if internal_snap or compacting_term then
+        return false
+      end
+      local in_t
+      if #vim.api.nvim_list_uis() > 0 and win == vim.api.nvim_get_current_win() then
+        in_t = vim.fn.mode(1):sub(1, 1) == "t"
+        if not in_t and term_state.in_term_mode then
+          term_state.in_term_mode = false
+        end
+      else
+        in_t = term_state.in_term_mode == true
+      end
+      if not in_t and not term_state.follow then
+        return false
+      end
+      local last = effective_bottom(buf)
+      local win_h = vim.api.nvim_win_get_height(win)
+      local max_top = math.max(1, last - win_h + 1)
+      local w0 = vim.fn.line("w0", win)
+      if in_t then
+        if w0 ~= max_top then
+          internal_snap = true
+          pcall(vim.api.nvim_win_call, win, function()
+            local cur = vim.api.nvim_win_get_cursor(win)[1]
+            local view = { topline = max_top, leftcol = 0 }
+            if cur > last or cur < max_top then
+              view.lnum = last
+            end
+            vim.fn.winrestview(view)
+            term_state.last_line_count = last
+            term_state.last_topline = vim.fn.line("w0")
+          end)
+          internal_snap = false
+        end
+      elseif w0 > max_top then
+        -- Normal/unfocused follow mode: prevent trailing blank rows from
+        -- flashing below the input bar during the 35ms snap_timer throttle.
+        internal_snap = true
+        pcall(vim.api.nvim_win_call, win, function()
+          local cur = vim.api.nvim_win_get_cursor(win)[1]
+          local view = { topline = max_top, leftcol = 0 }
+          if cur > last then
+            view.lnum = last
+          end
+          vim.fn.winrestview(view)
+          term_state.last_line_count = last
+          term_state.last_topline = vim.fn.line("w0")
+        end)
+        internal_snap = false
+      end
+      return false
+    end,
+  })
 end
 
 -- Height-only split bounce trims libvterm's trailing blank rows left by /btw
@@ -565,14 +827,17 @@ end
 -- the viewport. Compare to the last anchored view, not the growing line count.
 local function moved_up()
   local win = term_state.win
-  if not term_state.anchor_lnum or not is_buf_valid() then return false end
+  if not is_buf_valid() then return false end
   local last = effective_bottom(term_state.buf)
   local win_h = vim.api.nvim_win_get_height(win)
   local max_top = math.max(1, last - win_h + 1)
-  local ref_lnum = math.min(term_state.anchor_lnum, last)
   local ref_top = math.min(term_state.last_topline or max_top, max_top)
+  if vim.fn.line("w0", win) < ref_top then
+    return true
+  end
+  if not term_state.anchor_lnum then return false end
+  local ref_lnum = math.min(term_state.anchor_lnum, last)
   return vim.api.nvim_win_get_cursor(win)[1] < ref_lnum
-    or vim.fn.line("w0", win) < ref_top
 end
 
 local function can_auto_snap()
@@ -677,6 +942,18 @@ local function setup_term_buf(buf)
   end
 
   local fgrp = vim.api.nvim_create_augroup("InkstoneAgentTermFollow", { clear = true })
+  install_clamp_provider()
+  vim.api.nvim_create_autocmd("TermRequest", {
+    group = fgrp,
+    buffer = buf,
+    callback = function(ev)
+      local seq = type(ev) == "table" and type(ev.data) == "table" and ev.data.sequence or nil
+      local st = parse_osc_7501(seq)
+      if st then
+        handle_osc_7501_state(buf, st)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("TermEnter", {
     group = fgrp,
     buffer = buf,
@@ -699,6 +976,30 @@ local function setup_term_buf(buf)
     callback = function()
       term_state.in_term_mode = false
       record_input_anchor(buf)
+      if term_state.follow and is_win_open() then
+        local last = effective_bottom(buf)
+        local max_top = math.max(1, last - vim.api.nvim_win_get_height(term_state.win) + 1)
+        if vim.fn.line("w0", term_state.win) > max_top then
+          snap_to_bottom()
+        end
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("ModeChanged", {
+    group = fgrp,
+    pattern = "t:*",
+    callback = function()
+      if buf == term_state.buf and term_state.in_term_mode then
+        term_state.in_term_mode = false
+        record_input_anchor(buf)
+        if term_state.follow and is_win_open() then
+          local last = effective_bottom(buf)
+          local max_top = math.max(1, last - vim.api.nvim_win_get_height(term_state.win) + 1)
+          if vim.fn.line("w0", term_state.win) > max_top then
+            snap_to_bottom()
+          end
+        end
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
@@ -718,6 +1019,10 @@ local function setup_term_buf(buf)
     group = fgrp,
     buffer = buf,
     callback = function()
+      if #vim.api.nvim_list_uis() > 0 and term_state.in_term_mode
+        and vim.fn.mode(1):sub(1, 1) ~= "t" then
+        term_state.in_term_mode = false
+      end
       if internal_snap or term_state.in_term_mode then
         return
       end
@@ -824,26 +1129,43 @@ local function setup_term_buf(buf)
         if not term_state.ready_for_input and type(term_state.pending_sends) == "table" and #term_state.pending_sends > 0 then
           schedule_ready_flush(math.max(40, tonumber(vim.g.inkstone_dev_ready_settle_ms) or 200))
         end
-        local hidden_or_unfocused = (not is_win_open())
-          or vim.api.nvim_get_current_win() ~= term_state.win
-          or not term_state.in_term_mode
-        if hidden_or_unfocused then
+        local submit_pending = type(term_state.submit_timers) == "table" and #term_state.submit_timers > 0
+        if term_state.osc_seen or term_state.awaiting_osc_turn then
+          if term_state.osc_status == "working" or term_state.awaiting_osc_turn then
+            set_busy(true)
+          end
+        elseif submit_pending then
           term_state.unread_reply = false
           set_busy(true)
-          schedule_activity_idle(buf)
-        else
-          local multiline = (math.abs((new_last or 0) - (first or 0)) >= 2)
-            or (math.abs((last or 0) - (first or 0)) >= 2)
-          local now = vim.uv.now()
-          if now - term_state.burst_ts_ms <= 450 then
-            term_state.burst_count = term_state.burst_count + 1
-          else
-            term_state.burst_count = 1
+        elseif term_state.osc_expected then
+          local hidden_or_unfocused = (not is_win_open())
+            or vim.api.nvim_get_current_win() ~= term_state.win
+            or not term_state.in_term_mode
+          if hidden_or_unfocused then
+            term_state.unread_reply = false
           end
-          term_state.burst_ts_ms = now
-          if term_state.busy or multiline or term_state.burst_count >= 3 then
+        else
+          local hidden_or_unfocused = (not is_win_open())
+            or vim.api.nvim_get_current_win() ~= term_state.win
+            or not term_state.in_term_mode
+          if hidden_or_unfocused then
+            term_state.unread_reply = false
             set_busy(true)
             schedule_activity_idle(buf)
+          else
+            local multiline = (math.abs((new_last or 0) - (first or 0)) >= 2)
+              or (math.abs((last or 0) - (first or 0)) >= 2)
+            local now = vim.uv.now()
+            if now - term_state.burst_ts_ms <= 450 then
+              term_state.burst_count = term_state.burst_count + 1
+            else
+              term_state.burst_count = 1
+            end
+            term_state.burst_ts_ms = now
+            if term_state.busy or multiline or term_state.burst_count >= 3 then
+              set_busy(true)
+              schedule_activity_idle(buf)
+            end
           end
         end
       end
@@ -854,7 +1176,7 @@ local function setup_term_buf(buf)
         local last = effective_bottom(buf)
         local win_h = vim.api.nvim_win_get_height(term_state.win)
         local max_top = math.max(1, last - win_h + 1)
-        if vim.fn.line("w0", term_state.win) > max_top then
+        if vim.fn.line("w0", term_state.win) ~= max_top then
           vim.schedule(function()
             if buf == term_state.buf and is_win_open() and term_state.in_term_mode then
               clamp_term_bottom()
@@ -899,12 +1221,13 @@ local function open_right_split(buf, enter)
   return win
 end
 
-local function start_term_in_buf(buf, cmd, cwd)
+local function start_term_in_buf(buf, cmd, cwd, raw_bin)
   local job_opts = {
     cwd = cwd,
     on_exit = function(ev_id)
       if ev_id == term_state.job_id then
         term_state.job_id = nil
+        term_state.osc_status = nil
         vim.schedule(function()
           if term_state.buf ~= buf then return end
           stop_activity_timers()
@@ -920,6 +1243,9 @@ local function start_term_in_buf(buf, cmd, cwd)
     end,
   }
   job_opts.term = true
+  if is_agy(raw_bin or cmd[1]) and vim.env.AGY_CLI_OSC7501 == nil then
+    job_opts.env = { AGY_CLI_OSC7501 = "on" }
+  end
   return vim.api.nvim_buf_call(buf, function()
     return vim.fn.jobstart(cmd, job_opts)
   end)
@@ -960,12 +1286,19 @@ end
 
 function M.stop(opts)
   opts = opts or {}
+  clear_clamp_provider()
   cancel_lookup()
   local jid = term_state.job_id
   term_state.job_id = nil
   clear_input_timers()
   term_state.ready_for_input = true
   term_state.tui_mode = false
+  term_state.osc_seen = false
+  term_state.osc_status = nil
+  term_state.osc_startup_idle_seen = false
+  term_state.osc_expected = false
+  term_state.awaiting_osc_turn = false
+  term_state.has_user_turn = false
   stop_activity_timers()
   clear_unread_reply()
   if term_state.snap_timer and not term_state.snap_timer:is_closing() then
@@ -1038,7 +1371,7 @@ local function launch(raw_base, cwd, want_conv, enter, mode, background, initial
     win = open_right_split(buf, true)
   end
 
-  local jid = start_term_in_buf(buf, cmd, cwd)
+  local jid = start_term_in_buf(buf, cmd, cwd, raw_base[1])
   if not jid or jid <= 0 then
     vim.notify("[InkstoneDev] Failed to start command: " .. table.concat(cmd, " "), vim.log.levels.ERROR)
     if win and vim.api.nvim_win_is_valid(win) then
@@ -1053,6 +1386,13 @@ local function launch(raw_base, cwd, want_conv, enter, mode, background, initial
   term_state.job_id = jid
   term_state.conv_id = want_conv
   term_state.cwd = cwd
+  term_state.osc_seen = false
+  term_state.osc_status = nil
+  term_state.osc_startup_idle_seen = false
+  term_state.osc_expected = is_osc_expected(raw_base[1])
+  term_state.awaiting_osc_turn = false
+  stop_turn_start_timer()
+  term_state.has_user_turn = false
   clear_input_timers()
   term_state.tui_mode = is_tui_cli(raw_base[1])
   term_state.ready_for_input = has_agy_prompt or (not term_state.tui_mode)
@@ -1061,8 +1401,7 @@ local function launch(raw_base, cwd, want_conv, enter, mode, background, initial
   end
   setup_term_buf(buf)
   if has_agy_prompt then
-    set_busy(true)
-    schedule_activity_idle(buf)
+    begin_dispatched_turn(buf, { submit_pending = false })
   elseif term_state.tui_mode then
     schedule_ready_flush(math.max(100, tonumber(vim.g.inkstone_dev_ready_fallback_ms) or 1500))
   end
@@ -1206,12 +1545,7 @@ function M.send_text(text, opts)
       enter = (not background) and (opts.enter ~= false),
       initial_prompt = clean,
     })
-    if is_job_alive() then
-      set_busy(true)
-      schedule_activity_idle(term_state.buf)
-      return true
-    end
-    return false
+    return is_job_alive()
   end
   if background then
     if not term_state.lookup and not is_job_alive() then
@@ -1228,7 +1562,7 @@ function M.send_text(text, opts)
   if not is_job_alive() then
     return false
   end
-  local ok = false
+  local ok, submit_pending = false, false
   if not term_state.ready_for_input then
     term_state.pending_sends = term_state.pending_sends or {}
     term_state.pending_sends[#term_state.pending_sends + 1] = {
@@ -1238,13 +1572,14 @@ function M.send_text(text, opts)
       enter = opts.enter,
     }
     ok = true
+    submit_pending = true
   else
-    ok = deliver_text(term_state.job_id, text, opts.no_newline, term_state.tui_mode)
+    ok, submit_pending = deliver_text(term_state.job_id, text, opts.no_newline, term_state.tui_mode)
   end
   if ok then
     if not opts.no_newline then
-      set_busy(true)
-      schedule_activity_idle(term_state.buf)
+      term_state.has_user_turn = true
+      begin_dispatched_turn(term_state.buf, { submit_pending = submit_pending })
     end
     if not background and opts.enter ~= false and is_win_open() then
       vim.api.nvim_set_current_win(term_state.win)
@@ -1390,6 +1725,10 @@ function M.setup()
   if term_state.tui_mode == nil then
     term_state.tui_mode = is_tui_cli(get_base_cmd()[1])
   end
+  term_state.awaiting_osc_turn = term_state.awaiting_osc_turn == true
+  if term_state.osc_expected == nil then
+    term_state.osc_expected = is_osc_expected(get_base_cmd()[1])
+  end
   -- Re-attach buffer keymaps and follow hooks when hot-reloading over a live drawer.
   if is_buf_valid() then
     local live_win = resolve_term_win()
@@ -1470,7 +1809,7 @@ function M.setup()
 end
 
 function M.is_busy()
-  return term_state.busy == true and is_job_alive()
+  return (term_state.busy == true or term_state.osc_status == "working" or term_state.awaiting_osc_turn == true) and is_job_alive()
 end
 
 function M.has_unread_reply()
@@ -1497,8 +1836,13 @@ M._state = function()
     follow = term_state.follow,
     busy = M.is_busy(),
     unread_reply = M.has_unread_reply(),
+    osc_seen = term_state.osc_seen == true,
+    osc_status = term_state.osc_status,
+    osc_expected = term_state.osc_expected == true,
+    awaiting_osc_turn = term_state.awaiting_osc_turn == true,
   }
 end
 M._build_launch_cmd = build_launch_cmd
+M._parse_osc_7501 = parse_osc_7501
 
 return M

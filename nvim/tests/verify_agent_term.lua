@@ -882,6 +882,451 @@ do
   vim.g.inkstone_dev_cmd = old_cmd
 end
 
+-- #170: agy OSC 7501 keeps Dev busy animation alive while waiting on background tasks.
+do
+  check(agent_term._parse_osc_7501("\27]7501;state=working:app=antigravity") == "working",
+    "parse_osc_7501 parses working state (#170)")
+  check(agent_term._parse_osc_7501("\27]7501;state=idle:app=antigravity\7") == "idle",
+    "parse_osc_7501 strips BEL and parses idle state (#170)")
+  check(agent_term._parse_osc_7501("\27]7501;app=antigravity;state=done\27\\") == "done",
+    "parse_osc_7501 parses semicolon state and ST terminator (#170)")
+  check(agent_term._parse_osc_7501("\27]7501;state=blocked") == "blocked"
+    and agent_term._parse_osc_7501("\27]7501;state=error") == "error"
+    and agent_term._parse_osc_7501("\27]7501;state=unknown") == nil
+    and agent_term._parse_osc_7501("\27]11;?") == nil,
+    "parse_osc_7501 handles blocked/error and rejects unrelated OSC sequences (#170)")
+
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local mock_agy = dir .. "/agy"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import os, sys
+print("OSC7501_ENV=" + str(os.environ.get("AGY_CLI_OSC7501")), flush=True)
+for line in sys.stdin:
+    cmd = line.strip()
+    if cmd == "START_WORK":
+        sys.stdout.write("\x1b]7501;state=working:app=antigravity\x07")
+        sys.stdout.flush()
+    elif cmd == "IDLE":
+        sys.stdout.write("\x1b]7501;state=idle:app=antigravity\x07")
+        sys.stdout.flush()
+    elif cmd == "REDRAW":
+        print("IDLE_REDRAW_LINE", flush=True)
+    elif cmd == "DONE":
+        print("BG_TASK_FINISHED", flush=True)
+        sys.stdout.write("\x1b]7501;state=done:app=antigravity\x07")
+        sys.stdout.flush()
+]=], "\n"), mock_agy)
+  vim.fn.setfperm(mock_agy, "rwxr-xr-x")
+
+  local old_cmd = vim.g.inkstone_dev_cmd
+  local old_idle = vim.g.inkstone_dev_notify_idle_ms
+  local old_osc = vim.env.AGY_CLI_OSC7501
+  vim.env.AGY_CLI_OSC7501 = nil
+  vim.g.inkstone_dev_cmd = mock_agy
+  vim.g.inkstone_dev_notify_idle_ms = 100
+  agent_term.stop({ force = true })
+  local sl_osc = require("inkstone.plugins.statusline")
+
+  local b_osc = agent_term.open({ enter = false })
+  local saw_env = vim.wait(2000, function()
+    return b_osc and vim.api.nvim_buf_is_valid(b_osc)
+      and table.concat(vim.api.nvim_buf_get_lines(b_osc, 0, -1, false), "\n"):find("OSC7501_ENV=on", 1, true) ~= nil
+  end, 20)
+  check(saw_env, "agy drawer injects AGY_CLI_OSC7501=on (#170)")
+
+  -- Cold-start working -> idle must NOT trigger unread_reply when hidden.
+  agent_term.hide()
+  vim.fn.chansend(agent_term._state().job_id, "START_WORK\n")
+  check(vim.wait(1500, function() return agent_term._state().osc_status == "working" end, 15),
+    "OSC 7501 working captured via TermRequest (#170)")
+  vim.fn.chansend(agent_term._state().job_id, "IDLE\n")
+  check(vim.wait(1500, function() return agent_term._state().osc_status == "idle" end, 15),
+    "OSC 7501 idle captured via TermRequest (#170)")
+  vim.wait(160, function() return false end)
+  check(not agent_term.is_busy() and not agent_term.has_unread_reply(),
+    "cold-start working->idle does not trigger false unread reply (#170)")
+
+  -- Idle redraw must NOT falsely activate Dev spinner once OSC 7501 is active.
+  vim.fn.chansend(agent_term._state().job_id, "REDRAW\n")
+  vim.wait(120, function() return false end)
+  check(not agent_term.is_busy(), "idle redraw does not falsely start Dev spinner under OSC 7501 (#170)")
+
+  -- Waiting silently on background task (working with no output > idle_ms) keeps spinner alive.
+  vim.fn.chansend(agent_term._state().job_id, "START_WORK\n")
+  check(vim.wait(1500, function() return agent_term._state().osc_status == "working" end, 15),
+    "OSC 7501 entered working for background task (#170)")
+  vim.wait(320, function() return false end)
+  local working_stl = sl_osc.render()
+  check(agent_term.is_busy()
+    and not agent_term.has_unread_reply()
+    and sl_osc._spinner_running()
+    and working_stl:find("InkstoneDevBusy", 1, true) ~= nil,
+    "Dev spinner stays alive silently beyond notify_idle_ms while OSC 7501 state=working (#170)")
+
+  -- Hot reload keeps OSC 7501 working state intact.
+  require("inkstone").reload("agent_term")
+  local at_reloaded = require("inkstone.plugins.agent_term")
+  check(at_reloaded.is_busy() and at_reloaded._state().osc_status == "working",
+    "hot reload preserves OSC 7501 working state (#170)")
+
+  -- state=done stops spinner and notifies unread reply when hidden.
+  vim.fn.chansend(at_reloaded._state().job_id, "DONE\n")
+  check(vim.wait(1500, function()
+    return at_reloaded._state().osc_status == "done" and not at_reloaded.is_busy()
+  end, 15), "OSC 7501 done stops Dev spinner (#170)")
+  check(at_reloaded.has_unread_reply(), "OSC 7501 done notifies unread reply while hidden (#170)")
+
+  at_reloaded.stop({ force = true })
+  vim.g.inkstone_dev_cmd = old_cmd
+  vim.g.inkstone_dev_notify_idle_ms = old_idle
+  vim.env.AGY_CLI_OSC7501 = old_osc
+  vim.fn.delete(dir, "rf")
+end
+
+-- #174: send_feedback_all must not emit premature '! Dev新回复' before a turn actually completes.
+do
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local mock_agy = dir .. "/agy"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if "-i" in args:
+    print("BOOT_BANNER", flush=True)
+    print("INIT_ARGS:" + " ".join(args), flush=True)
+else:
+    sys.stdout.write("\x1b]7501;state=idle:app=antigravity\x07")
+    sys.stdout.flush()
+for line in sys.stdin:
+    cmd = line.strip()
+    if cmd == "BOOT_IDLE":
+        sys.stdout.write("\x1b]7501;state=idle:app=antigravity\x07")
+        sys.stdout.flush()
+    elif cmd == "START_WORK":
+        sys.stdout.write("\x1b]7501;state=working:app=antigravity\x07")
+        sys.stdout.flush()
+    elif cmd == "DONE":
+        print("REAL_REPLY", flush=True)
+        sys.stdout.write("\x1b]7501;state=done:app=antigravity\x07")
+        sys.stdout.flush()
+    elif cmd != "":
+        print("ECHO_PROMPT:" + cmd, flush=True)
+]=], "\n"), mock_agy)
+  vim.fn.setfperm(mock_agy, "rwxr-xr-x")
+
+  local mock_codex = dir .. "/codex"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import os, sys, tty
+try:
+    tty.setraw(0)
+except Exception:
+    pass
+sys.stdout.write("CODEX_READY\r\n")
+sys.stdout.flush()
+buf = b""
+while True:
+    chunk = os.read(0, 64)
+    if not chunk:
+        break
+    for b in chunk:
+        if b in (10, 13):
+            line = buf.decode("utf-8", "ignore").strip()
+            buf = b""
+            if line == "REPLY_NOW":
+                sys.stdout.write("\r\nCODEX_REAL_REPLY\r\n")
+                sys.stdout.flush()
+        else:
+            buf += bytes([b])
+            sys.stdout.write(chr(b))
+            sys.stdout.flush()
+]=], "\n"), mock_codex)
+  vim.fn.setfperm(mock_codex, "rwxr-xr-x")
+
+  local old_cmd = vim.g.inkstone_dev_cmd
+  local old_idle = vim.g.inkstone_dev_notify_idle_ms
+  local old_submit = vim.g.inkstone_dev_submit_delay_ms
+  local old_timeout = vim.g.inkstone_dev_turn_start_timeout_ms
+  local old_ready_fb = vim.g.inkstone_dev_ready_fallback_ms
+  local old_osc = vim.env.AGY_CLI_OSC7501
+  vim.env.AGY_CLI_OSC7501 = nil
+  vim.g.inkstone_dev_cmd = mock_agy
+  vim.g.inkstone_dev_notify_idle_ms = 100
+  vim.g.inkstone_dev_submit_delay_ms = 40
+  vim.g.inkstone_dev_turn_start_timeout_ms = 2000
+  vim.g.inkstone_dev_ready_fallback_ms = 200
+  agent_term_after.stop({ force = true })
+  local sl_174 = require("inkstone.plugins.statusline")
+
+  -- 1. Warm OSC-7501 agy: stale unread_reply cleared, delayed working does not fire notify.
+  agent_term_after.open({ enter = false })
+  check(vim.wait(1500, function() return agent_term_after._state().osc_status == "idle" end, 15),
+    "warm mock agy emitted initial OSC 7501 idle (#174)")
+  agent_term_after.hide()
+  _G._inkstone_agent_term_state.unread_reply = true
+  local ok_warm_174 = agent_term_after.send_feedback_all({
+    { kind = "note", item = { id = 174, text = "warm delay check" } },
+  })
+  local warm_stl_now = sl_174.render()
+  check(ok_warm_174
+    and not agent_term_after.has_unread_reply()
+    and agent_term_after.is_busy()
+    and agent_term_after._state().awaiting_osc_turn
+    and warm_stl_now:find("InkstoneDevBusy", 1, true) ~= nil
+    and warm_stl_now:find("Dev新回复", 1, true) == nil,
+    "warm send_feedback_all clears stale unread and enters awaiting_osc_turn (#174)")
+  vim.wait(260, function() return false end)
+  local warm_stl_late = sl_174.render()
+  check(agent_term_after.is_busy()
+    and not agent_term_after.has_unread_reply()
+    and warm_stl_late:find("InkstoneDevBusy", 1, true) ~= nil
+    and warm_stl_late:find("Dev新回复", 1, true) == nil,
+    "warm OSC-7501 agy stays busy without premature '! Dev新回复' while waiting for working (#174)")
+  vim.fn.chansend(agent_term_after._state().job_id, "START_WORK\n")
+  check(vim.wait(1500, function()
+    return agent_term_after._state().osc_status == "working" and not agent_term_after._state().awaiting_osc_turn
+  end, 15), "warm OSC-7501 working clears awaiting_osc_turn (#174)")
+  vim.wait(180, function() return false end)
+  check(agent_term_after.is_busy() and not agent_term_after.has_unread_reply(),
+    "warm OSC-7501 remains busy without unread notify during working (#174)")
+  vim.fn.chansend(agent_term_after._state().job_id, "DONE\n")
+  check(vim.wait(1500, function()
+    return agent_term_after._state().osc_status == "done" and not agent_term_after.is_busy()
+  end, 15) and agent_term_after.has_unread_reply(),
+    "warm OSC-7501 done stops busy and notifies unread reply (#174)")
+
+  -- 2. Cold-start agy -c -i via send_feedback_all: banner + stray idle do not notify; timeout only clears busy.
+  agent_term_after.stop({ force = true })
+  local ok_cold_174 = agent_term_after.send_feedback_all({
+    { kind = "note", item = { id = 174, text = "cold boot check" } },
+  })
+  check(ok_cold_174 and agent_term_after.is_busy() and not agent_term_after.has_unread_reply(),
+    "cold send_feedback_all starts busy with no unread notify (#174)")
+  check(vim.wait(1500, function()
+    local b = agent_term_after._state().buf
+    return b and vim.api.nvim_buf_is_valid(b)
+      and table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("BOOT_BANNER", 1, true) ~= nil
+  end, 20), "cold mock agy printed boot banner (#174)")
+  vim.wait(180, function() return false end)
+  check(agent_term_after.is_busy() and not agent_term_after.has_unread_reply(),
+    "cold agy boot banner pause > notify_idle_ms does not trigger '! Dev新回复' (#174)")
+  vim.fn.chansend(agent_term_after._state().job_id, "BOOT_IDLE\n")
+  check(vim.wait(1500, function() return agent_term_after._state().osc_status == "idle" end, 15),
+    "cold agy emitted stray boot OSC 7501 idle (#174)")
+  check(agent_term_after.is_busy() and agent_term_after._state().awaiting_osc_turn and not agent_term_after.has_unread_reply(),
+    "stray boot idle keeps awaiting_osc_turn and does not notify unread reply (#174)")
+
+  -- Safety timeout stops spinner without firing false unread notification.
+  vim.g.inkstone_dev_turn_start_timeout_ms = 120
+  agent_term_after.stop({ force = true })
+  agent_term_after.send_feedback_all({
+    { kind = "note", item = { id = 174, text = "timeout check" } },
+  })
+  local timed_out = vim.wait(1000, function()
+    return not agent_term_after.is_busy() and not agent_term_after._state().awaiting_osc_turn
+  end, 20)
+  check(timed_out and not agent_term_after.has_unread_reply(),
+    "turn_start_timeout stops busy spinner without emitting false unread reply (#174)")
+
+  -- 3. Non-OSC TUI (mock codex): echoed prompt before \r must not notify; actual reply after \r does.
+  vim.g.inkstone_dev_cmd = mock_codex
+  vim.g.inkstone_dev_submit_delay_ms = 40
+  vim.g.inkstone_dev_notify_idle_ms = 100
+  vim.g.inkstone_dev_turn_start_timeout_ms = 2000
+  agent_term_after.stop({ force = true })
+  local b_codex = agent_term_after.open({ mode = "new", enter = false })
+  vim.wait(1000, function()
+    return b_codex and vim.api.nvim_buf_is_valid(b_codex)
+      and table.concat(vim.api.nvim_buf_get_lines(b_codex, 0, -1, false), "\n"):find("CODEX_READY", 1, true) ~= nil
+      and _G._inkstone_agent_term_state.ready_for_input == true
+  end, 20)
+  agent_term_after.hide()
+  local ok_codex = agent_term_after.send_text("CHECK_PROMPT", { background = true, enter = false })
+  check(ok_codex and vim.wait(1000, function()
+    return b_codex and vim.api.nvim_buf_is_valid(b_codex)
+      and table.concat(vim.api.nvim_buf_get_lines(b_codex, 0, -1, false), "\n"):find("CHECK_PROMPT", 1, true) ~= nil
+  end, 15), "non-OSC mock codex echoed prompt (#174)")
+  vim.wait(280, function() return false end)
+  check(not agent_term_after.has_unread_reply(),
+    "non-OSC TUI echoed prompt alone does not trigger '! Dev新回复' (#174)")
+  vim.fn.chansend(agent_term_after._state().job_id, "REPLY_NOW\n")
+  check(vim.wait(1200, function()
+    return agent_term_after.has_unread_reply() and not agent_term_after.is_busy()
+  end, 20), "non-OSC TUI actual reply after submit triggers unread notify (#174)")
+
+  agent_term_after.stop({ force = true })
+  vim.g.inkstone_dev_cmd = old_cmd
+  vim.g.inkstone_dev_notify_idle_ms = old_idle
+  vim.g.inkstone_dev_submit_delay_ms = old_submit
+  vim.g.inkstone_dev_turn_start_timeout_ms = old_timeout
+  vim.g.inkstone_dev_ready_fallback_ms = old_ready_fb
+  vim.env.AGY_CLI_OSC7501 = old_osc
+  vim.fn.delete(dir, "rf")
+end
+
+-- #175: real-PTY t-mode streaming after shrinking a tall block (<C-o> details) keeps input bar pinned to bottom row.
+if vim.fn.has("unix") == 1 and vim.fn.executable("python3") == 1 then
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local inner_lua = dir .. "/inner.lua"
+  local result_json = dir .. "/result.json"
+  local runner_py = dir .. "/runner.py"
+  local init_lua = vim.fn.stdpath("config") .. "/init.lua"
+
+  vim.fn.writefile(vim.split(string.format([=[
+local at = require("inkstone.plugins.agent_term")
+vim.g.inkstone_dev_cmd = { "python3", "-u", "-c", [[
+import os, sys, time, tty
+try:
+    tty.setraw(0)
+except Exception:
+    pass
+for i in range(50):
+    sys.stdout.write(f"HIST_{i}\r\n")
+for i in range(20):
+    sys.stdout.write(f"DETAIL_{i}\r\n")
+sys.stdout.write("INPUT_BAR> ")
+sys.stdout.flush()
+time.sleep(0.25)
+# Shrink 20 -> 8 lines (12 trailing blanks)
+sys.stdout.write("\r\x1b[20A\x1b[J")
+for i in range(8):
+    sys.stdout.write(f"SHORT_{i}\r\n")
+sys.stdout.write("INPUT_BAR> ")
+sys.stdout.flush()
+time.sleep(0.25)
+# Stream growing frame 1 (9 lines, 11 trailing blanks)
+sys.stdout.write("\r\x1b[8A\x1b[J")
+for i in range(9):
+    sys.stdout.write(f"STREAM1_{i}\r\n")
+sys.stdout.write("INPUT_BAR> ")
+sys.stdout.flush()
+time.sleep(0.25)
+# Stream growing frame 2 (10 lines, 10 trailing blanks)
+sys.stdout.write("\r\x1b[9A\x1b[J")
+for i in range(10):
+    sys.stdout.write(f"STREAM2_{i}\r\n")
+sys.stdout.write("INPUT_BAR> ")
+sys.stdout.flush()
+while True:
+    ch = os.read(0, 64)
+    if not ch:
+        break
+    sys.stdout.write(ch.decode("utf-8", "ignore"))
+    sys.stdout.flush()
+]] }
+
+local b, w = at.open({ enter = true })
+local out = {}
+local function last_ne(buf)
+  local tot = vim.api.nvim_buf_line_count(buf)
+  local start = math.max(0, tot - 160)
+  local lines = vim.api.nvim_buf_get_lines(buf, start, tot, false)
+  for i = #lines, 1, -1 do
+    if vim.trim(lines[i]) ~= "" then
+      local ne = start + i
+      return (tot - ne >= 2) and ne or tot
+    end
+  end
+  return tot
+end
+local function bottom_row(win)
+  local pos = vim.api.nvim_win_get_position(win)
+  local wh = vim.api.nvim_win_get_height(win)
+  local r = pos[1] + wh
+  local c0 = pos[2] + 1
+  local ww = vim.api.nvim_win_get_width(win)
+  local chars = {}
+  for c = c0, c0 + math.min(ww, 40) - 1 do
+    chars[#chars + 1] = vim.fn.screenstring(r, c)
+  end
+  return vim.trim(table.concat(chars))
+end
+local function record(tag)
+  local ne = last_ne(b)
+  out[tag] = {
+    mode = vim.fn.mode(1),
+    ne = ne,
+    wbot = vim.fn.line("w$", w),
+    w0 = vim.fn.line("w0", w),
+    bot = bottom_row(w),
+    follow = at._state().follow,
+  }
+end
+
+vim.defer_fn(function() record("T1_tall") end, 180)
+vim.defer_fn(function() record("T2_shrink") end, 430)
+vim.defer_fn(function() record("T3_stream1") end, 680)
+vim.defer_fn(function()
+  record("T4_stream2")
+  vim.api.nvim_feedkeys("hello", "t", false)
+end, 930)
+vim.defer_fn(function()
+  record("T5_typed")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true), "nx", false)
+end, 1180)
+vim.defer_fn(function()
+  vim.api.nvim_feedkeys("gg", "nx", false)
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b })
+  record("T6_normal_gg")
+  vim.fn.writefile({ vim.json.encode(out) }, %q)
+  at.stop({ force = true })
+  vim.cmd("qa!")
+end, 1260)
+]=], result_json), "\n"), inner_lua)
+
+  vim.fn.writefile(vim.split([=[
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+nvim_bin, init_lua, inner_lua = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+p = subprocess.Popen(
+    [nvim_bin, "-u", init_lua, "-S", inner_lua],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+deadline = time.time() + 8
+while time.time() < deadline and p.poll() is None:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            os.read(master, 4096)
+        except OSError:
+            break
+if p.poll() is None:
+    p.kill()
+p.wait(timeout=3)
+os.close(master)
+]=], "\n"), runner_py)
+
+  vim.system({ "python3", runner_py, vim.v.progpath, init_lua, inner_lua }, { timeout = 10000 }):wait()
+  local ok_r, lines = pcall(vim.fn.readfile, result_json)
+  local ok_j, data = false, nil
+  if ok_r and type(lines) == "table" then
+    ok_j, data = pcall(vim.json.decode, table.concat(lines, "\n"))
+  end
+  check(ok_j and type(data) == "table", "real-PTY #175 harness produced result JSON")
+  if ok_j and type(data) == "table" then
+    for _, tag in ipairs({ "T1_tall", "T2_shrink", "T3_stream1", "T4_stream2" }) do
+      local s = data[tag] or {}
+      check(s.mode == "t" and s.wbot == s.ne and s.bot == "INPUT_BAR>",
+        string.format("real-PTY %s keeps input bar pinned to bottom row (mode=%s w$=%s ne=%s bot=%q) (#175)",
+          tag, tostring(s.mode), tostring(s.wbot), tostring(s.ne), tostring(s.bot)))
+    end
+    local s5 = data.T5_typed or {}
+    check(s5.mode == "t" and s5.bot == "INPUT_BAR> hello",
+      string.format("real-PTY T5_typed stays in t-mode without hit-enter (mode=%s bot=%q) (#175)",
+        tostring(s5.mode), tostring(s5.bot)))
+    local s6 = data.T6_normal_gg or {}
+    check(s6.follow == false and s6.w0 == 1,
+      string.format("real-PTY T6_normal_gg preserves manual scrollback (follow=%s w0=%s) (#175)",
+        tostring(s6.follow), tostring(s6.w0)))
+  end
+  vim.fn.delete(dir, "rf")
+end
+
 -- Clean shutdown so no child process holds stdio open; force stop must return quickly (#51)
 local t_stop0 = vim.uv.hrtime()
 agent_term_after.stop({ force = true })
