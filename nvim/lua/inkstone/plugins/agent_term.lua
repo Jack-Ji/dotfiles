@@ -1891,7 +1891,6 @@ local function sanitize_handoff_lines(raw_lines, max_chars)
       end
     else
       -- Strip outer vertical box borders and surrounding spaces
-      local edge = "│┃║▎▏▕▍▌▋▊▉|"
       local changed = true
       while changed do
         changed = false
@@ -1914,6 +1913,12 @@ local function sanitize_handoff_lines(raw_lines, max_chars)
           prev_blank = true
         end
       else
+        -- Separate turns and labelled sections without joining unrelated terminal rows.
+        local heading = s:match("^%s*([^%s:]+)：") or s:match("^%s*([^%s:]+): ")
+        if not prev_blank and ((heading and vim.fn.strchars(heading) <= 8)
+          or s:match("^❯ ") or s:match("^› ") or s:match("^> ")) then
+          cleaned[#cleaned + 1] = ""
+        end
         cleaned[#cleaned + 1] = s
         prev_blank = false
       end
@@ -1940,6 +1945,7 @@ local function sanitize_handoff_lines(raw_lines, max_chars)
     total = total + sep + len
     kept[#kept + 1] = line
   end
+  if kept[#kept] == "" then table.remove(kept) end
   local out = {}
   for i = #kept, 1, -1 do
     out[#out + 1] = kept[i]
@@ -1947,45 +1953,76 @@ local function sanitize_handoff_lines(raw_lines, max_chars)
   return table.concat(out, "\n")
 end
 
--- A PTY exposes rendered text, not message boundaries. Keep the excerpt
--- local until reviewed, and never synthesize Enter from terminal output.
-local function review_handoff(source, target, jid)
+local function local_excerpt(buf)
+  local last = effective_bottom(buf)
+  return sanitize_handoff_lines(vim.api.nvim_buf_get_lines(buf, math.max(0, last - 160), last, false), 6000)
+end
+
+local function review_text(excerpt, title, action, cb)
+  local normal_actions = {
+    { "dd/v+d", "删敏感内容" },
+    { "u", "撤销" },
+    { "/", "搜索" },
+    { "<C-f>/<C-b>", "翻页" },
+    { "<CR>", action },
+    { "q/<Esc>", "取消" },
+  }
+  local visual_actions = {
+    { "d/x", "删选中" },
+    { "<C-f>/<C-b>", "翻页" },
+    { "<Esc>", "退选区" },
+  }
+  local max_h = math.max(8, vim.o.lines - 6)
+  local height = math.min(max_h, math.max(math.min(20, max_h), math.floor(vim.o.lines * 0.75)))
+  local width = math.min(math.max(84, math.floor(vim.o.columns * 0.8)), math.max(40, vim.o.columns - 8))
+  vim.ui.input({
+    prompt = title,
+    default = excerpt,
+    multiline = true,
+    allow_insert = false,
+    start_insert = false,
+    width = width,
+    height = height,
+    status_hints = { label = "Dev 交接", normal = normal_actions, visual = visual_actions },
+  }, cb)
+end
+
+-- A summary is opt-in and tied to the still-running source PTY and ACP.
+function M.prepare_handoff(target, provider, proceed)
+  local raw, available = backend.choose("dev", nil, target)
+  local source = term_state.raw_bin
+  if not available or not term_state.tui_mode or not is_job_alive() or not is_buf_valid()
+    or M.is_busy() or term_state.lookup or not is_tui_cli(raw[1])
+    or (is_dsh(source) and "dsh" or cli_name(source)) ~= provider
+    or vim.deep_equal(term_state.raw_base, raw) then return proceed() end
+  local gen, jid, cwd = term_state.attach_gen, term_state.job_id, term_state.cwd
+  local excerpt = local_excerpt(term_state.buf)
+  if excerpt == "" then return proceed() end
+  local function current()
+    return term_state.attach_gen == gen and term_state.job_id == jid and is_job_alive() and not M.is_busy()
+  end
+  vim.ui.select({ "本地整理", "审阅后交给 " .. provider .. " 总结" }, {
+    prompt = "Dev 交接到 " .. cli_name(raw[1]),
+  }, function(choice, index)
+    if not choice or not current() then return end
+    if index ~= 2 then return proceed() end
+    review_text(excerpt, "发送给 " .. provider .. " 总结前请删去敏感内容", "发送给原服务", function(value)
+      if not current() or not value or vim.trim(value) == "" then return end
+      proceed({ text = value, cwd = cwd, current = current, target = raw })
+    end)
+  end)
+end
+
+local function review_handoff(source, target, jid, prepared)
   local gen = term_state.attach_gen
   local function current()
     return term_state.job_id == jid and term_state.attach_gen == gen and is_job_alive()
   end
   vim.schedule(function()
     if not current() or not vim.api.nvim_buf_is_valid(source.buf) then return end
-    local last = effective_bottom(source.buf)
-    local lines = vim.api.nvim_buf_get_lines(source.buf, math.max(0, last - 160), last, false)
-    local excerpt = sanitize_handoff_lines(lines, 6000)
+    local excerpt = prepared and prepared.text or local_excerpt(source.buf)
     if excerpt == "" then return end
-    local normal_actions = {
-      { "dd/v+d", "删敏感内容" },
-      { "u", "撤销" },
-      { "/", "搜索" },
-      { "<C-f>/<C-b>", "翻页" },
-      { "<CR>", "填入草稿" },
-      { "q/<Esc>", "跳过" },
-    }
-    local visual_actions = {
-      { "d/x", "删选中" },
-      { "<C-f>/<C-b>", "翻页" },
-      { "<Esc>", "退选区" },
-    }
-    local max_h = math.max(8, vim.o.lines - 6)
-    local height = math.min(max_h, math.max(math.min(20, max_h), math.floor(vim.o.lines * 0.75)))
-    local width = math.min(math.max(84, math.floor(vim.o.columns * 0.8)), math.max(40, vim.o.columns - 8))
-    vim.ui.input({
-      prompt = "Dev 交接到 " .. cli_name(target) .. "，请删去敏感内容",
-      default = excerpt,
-      multiline = true,
-      allow_insert = false,
-      start_insert = false,
-      width = width,
-      height = height,
-      status_hints = { label = "Dev 交接", normal = normal_actions, visual = visual_actions },
-    }, function(value)
+    review_text(excerpt, "Dev 交接到 " .. cli_name(target) .. "，请删去敏感内容", "填入草稿", function(value)
       if not value or not current() then return end
       local text = vim.trim(value:gsub("%c+", " "):gsub("%s+", " "))
       if text == "" then return end
@@ -2001,10 +2038,13 @@ local function review_handoff(source, target, jid)
 end
 
 -- Invoked only after ACP validation. Preserve each idle TUI in its own buffer.
-function M.switch_service(target)
+function M.switch_service(target, prepared)
   if term_state.lookup then return "Dev 正在查询会话，请稍后重试" end
   if not is_job_alive() or not is_buf_valid() then return end
   local raw, available = backend.choose("dev", nil, target)
+  if prepared and (not prepared.current() or not vim.deep_equal(prepared.target, raw)) then
+    return "Dev 交接目标或来源已变化"
+  end
   local current = term_state.raw_base or { term_state.raw_bin }
   if vim.deep_equal(current, raw) then return end
   if M.is_busy() or #(term_state.pending_sends or {}) > 0 or #(term_state.submit_timers or {}) > 0 then
@@ -2063,7 +2103,7 @@ function M.switch_service(target)
     term_state.unread_reply = not win and resumed.unread or false
   end
   if is_tui_cli(current[1]) and term_state.tui_mode then
-    review_handoff(previous, raw[1], jid)
+    review_handoff(previous, raw[1], jid, prepared)
   end
 end
 
@@ -2675,6 +2715,6 @@ M._save_conv = save_conv
 M._clear_saved_conv = clear_saved_conv
 M._dsh_project_key = dsh_project_key
 M._probe_dsh_conv_id = probe_dsh_conv_id
-M._sanitize_handoff_lines = sanitize_handoff_lines
+M.sanitize_handoff_lines = sanitize_handoff_lines
 
 return M

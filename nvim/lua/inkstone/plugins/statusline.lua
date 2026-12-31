@@ -253,6 +253,7 @@ local function query_ai_activity()
     dev_busy = dev_busy,
     chat_busy = chat_busy,
     analyse_busy = analyse_busy,
+    handoff = ai_mod and ai_mod.is_handoff_busy and ai_mod.is_handoff_busy(),
     switch_target = acp and acp.switch_target and acp.switch_target(),
     fb_busy = fb_busy,
     org_sync_busy = org_sync_busy,
@@ -351,7 +352,7 @@ local function ai_activity_pills()
   end
   if q.analyse_busy then
     local idx = ((spinner_idx + 5) % #spinner_frames) + 1
-    local label = q.switch_target and ("AI:switch " .. q.switch_target) or "Analyse"
+    local label = q.handoff and "Dev 交接" or q.switch_target and ("AI:switch " .. q.switch_target) or "Analyse"
     pills[#pills + 1] = { text = spinner_frames[idx] .. " " .. label, hl = "InkstoneAnalyseBusy" }
   end
   if q.fb_busy then

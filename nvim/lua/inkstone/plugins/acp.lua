@@ -1407,7 +1407,7 @@ end
 local function prepare_session(cwd, cb, opts)
   M.ensure_ready(function(err)
     if err then return cb(err) end
-    if (opts and opts.skip_mcp == true) or vim.v.exiting ~= vim.NIL or (_G._inkstone_plugin_options or {}).kaiju == false then
+    if (opts and (opts.skip_mcp or opts.isolated)) or vim.v.exiting ~= vim.NIL or (_G._inkstone_plugin_options or {}).kaiju == false then
       return cb(nil, {})
     end
     local ok_mod, kaiju = pcall(require, "inkstone.plugins.kaiju")
@@ -1604,7 +1604,7 @@ local function new_session(cwd, cb, opts, tried)
       if serr then
         -- No prompt or session exists yet. A login failure here is safe to retry.
         local ai = package.loaded["inkstone.plugins.ai"]
-        if automatic and not next(session_cwds) and not M.is_busy()
+        if not (opts and opts.isolated) and automatic and not next(session_cwds) and not M.is_busy()
           and ai and ai.is_service_failure(serr) then
           tried[automatic] = true
           backend.reject("acp", automatic, true)
@@ -1619,12 +1619,14 @@ local function new_session(cwd, cb, opts, tried)
         return
       end
       local sid = type(res) == "table" and (res.sessionId or res.session_id) or nil
-      if not sid then
+      if type(sid) ~= "string" or sid == "" then
         cb({ code = -32603, message = "session/new returned no sessionId" }, nil)
         return
       end
-      update_models_from_session(res, sid)
       owned_session_ids[sid:lower()] = true
+      -- A text-only request must not expose workspace reads or change the selected model.
+      if opts and opts.isolated then return cb(nil, sid, res) end
+      update_models_from_session(res, sid)
       session_cwds[sid] = platform.normalize(cwd)
       if current_model_id and not session_models[sid] then
         session_models[sid] = current_model_id

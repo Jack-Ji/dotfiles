@@ -144,8 +144,18 @@ while arg[1] == "--profile" do
   local line = io.read("*l")
   if not line then return end
   local next_req = vim.json.decode(line)
-  assert(next_req.method == "session/new")
-  io.write(vim.json.encode({ jsonrpc = "2.0", id = next_req.id, result = { sessionId = "still-live" } }) .. "\n")
+  if next_req.method == "session/prompt" then
+    local p = next_req.params
+    if p.prompt[1].text == "active chat" then return io.read("*a") end
+    assert(p.prompt[1].text:find("已脱敏") and not p.prompt[1].text:find("DSH_READY"))
+    io.write(vim.json.encode({ jsonrpc = "2.0", method = "session/update", params = {
+      sessionId = p.sessionId, update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "目标：修复切换\n进展：验证中" } },
+    } }) .. "\n")
+    io.write(vim.json.encode({ jsonrpc = "2.0", id = next_req.id, result = { stopReason = "end_turn" } }) .. "\n")
+  else
+    assert(next_req.method == "session/new")
+    io.write(vim.json.encode({ jsonrpc = "2.0", id = next_req.id, result = { sessionId = "still-live" } }) .. "\n")
+  end
   io.flush()
 end
 io.read("*a")
@@ -388,6 +398,8 @@ io.read("*a")
   end
   check(ready("CODEX_READY"), "opens Codex drawer before changing service")
   local initial = dev._state()
+  local select_ui, choice = vim.ui.select, 1
+  vim.ui.select = function(items, _, cb) cb(items[choice], choice) end
   local input, review, accept = vim.ui.input
   vim.ui.input = function(opts, cb) review, accept = opts, cb end
   local original_dev_cmd = vim.g.inkstone_dev_cmd
@@ -418,11 +430,23 @@ io.read("*a")
   local stale = accept
   review, accept = nil, nil
   dev.hide()
+  choice = 2
   vim.cmd("AI switch codex")
+  check(review and review.default:find("DSH_READY") and acp.status().job_id == dsh_acp,
+    "#180: original service receives nothing before redaction")
+  if accept then accept("已脱敏") end
+  vim.cmd("AI cancel")
+  check(vim.wait(2000, function() return not acp.is_busy() end) and acp.status().job_id == dsh_acp
+    and not ai.is_handoff_busy(), "#180: cancellation discards late session creation")
+  vim.cmd("AI switch codex")
+  if accept then accept("已脱敏") end
+  review, accept = nil, nil
+  check(vim.wait(3000, function() return not ai.is_handoff_busy() end), "#180: summary completes")
+  vim.ui.select = select_ui
   check(finished() and dev._state().job_id == initial.job_id and not dev._state().win,
     "hidden Dev restores the original provider PTY without opening a split")
   vim.ui.input = input
-  check(vim.wait(1000, function() return review ~= nil end) and review.default:find("DSH_READY"), "returning to Codex offers latest Dev progress")
+  check(vim.wait(1000, function() return review ~= nil end) and review.default == "目标：修复切换\n\n进展：验证中", "#180: review formatted source summary before drafting")
   local sends, send = {}, vim.fn.chansend
   vim.fn.chansend = function(id, msg)
     if id ~= initial.job_id then return send(id, msg) end
@@ -437,8 +461,21 @@ io.read("*a")
   check(#sends == 1 and sends[1]:find("已检查") and sends[1]:find("继续测试")
     and not sends[1]:find("%c") and not sends[1]:find("DSH_READY"),
     "only reviewed text reaches the selected job without terminal controls or automatic submit")
+  vim.ui.select = function(items, _, cb) cb(items[2], 2) end
+  vim.ui.input = function(opts, cb) review, accept = opts, cb end
+  local new_session = acp.new_session
+  acp.new_session = function(_, cb, opts)
+    check(opts.isolated, "#180: never forward a summary request on automatic failover")
+    cb({ message = "unavailable" })
+  end
+  vim.cmd("AI switch dsh")
+  if accept then accept("仅保留脱敏摘录") end
+  acp.new_session = new_session
+  check(finished() and vim.wait(1500, function() return review.default == "仅保留脱敏摘录" end),
+    "#180: failed summary preserves redactions and still requires confirmation")
+  vim.ui.select, vim.ui.input = select_ui, input
   dev.stop()
-  check(vim.fn.jobwait({ dsh_job }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")
+  check(vim.fn.jobwait({ initial.job_id }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")
   vim.cmd("AI switch auto")
   check(finished() and restored_mode() == "auto" and acp.status().mode == "auto" and acp.status().active_bin == "codex-acp" and backend.choose("dev")[1] == "codex",
     "auto validates candidates in order and skips quota-blocked agy for Dev selection (#178)")

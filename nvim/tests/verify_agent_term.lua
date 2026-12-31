@@ -952,14 +952,14 @@ do
     "--------------------",
     "   ",
   }
-  local cleaned = agent_term_after._sanitize_handoff_lines(raw, 6000)
-  check(cleaned == "正在加载模型\n任务：修复切换  状态：进行中\n\n进度：已通过单测",
+  local cleaned = agent_term_after.sanitize_handoff_lines(raw, 6000)
+  check(cleaned == "正在加载模型\n\n任务：修复切换  状态：进行中\n\n进度：已通过单测",
     "#180: sanitize_handoff_lines strips box borders, block logo, Braille spinner, ANSI and excess blanks (got " .. vim.inspect(cleaned) .. ")")
-  local pure_chrome = agent_term_after._sanitize_handoff_lines({ "╭────╮", "│ ▄█ │", "╰────╯" }, 6000)
+  local pure_chrome = agent_term_after.sanitize_handoff_lines({ "╭────╮", "│ ▄█ │", "╰────╯" }, 6000)
   check(pure_chrome == "", "#180: sanitize_handoff_lines returns empty string for pure chrome screen")
   local many_lines = {}
   for i = 1, 50 do many_lines[i] = string.format("第%02d行：测试整行截断边界", i) end
-  local truncated = agent_term_after._sanitize_handoff_lines(many_lines, 40)
+  local truncated = agent_term_after.sanitize_handoff_lines(many_lines, 40)
   check(truncated:find("^第%d%d行：") ~= nil and vim.fn.strchars(truncated) <= 40,
     "#180: sanitize_handoff_lines truncates tail on whole-line boundaries (got " .. vim.inspect(truncated) .. ")")
   local ui_win_cursor, ui_mode
