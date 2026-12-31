@@ -5741,7 +5741,7 @@ local function format_service_quota(qinfo)
     return "额度查询中"
   end
   if qinfo.state == "none" then
-    return "额度 --"
+    return "额度 无适配"
   elseif qinfo.state == "timeout" then
     return "额度 超时"
   elseif qinfo.state == "error" then

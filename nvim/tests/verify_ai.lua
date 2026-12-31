@@ -241,7 +241,7 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   vim.api.nvim_exec_autocmds("CursorMoved", { buf = menu.results_buf })
   check(vim.wait(4000, function() return not ai.is_analyse_busy() end)
     and rows()[1]:find("agy +不可用 +<?%d+ ms +额度 72%% %(") and rows()[2]:find("codex +可用 +<?%d+ ms +额度 65%% %(")
-    and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms +额度 %-%-") and rows()[4]:find("自动选择")
+    and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms +额度 无适配") and rows()[4]:find("自动选择")
     and rows()[2]:find("^▸    2%. codex") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 2 and acp.status().job_id == live,
     "switch menu renders ACP round trips and remaining quotas without changing selection or active job (#178)")
   picker.close()
