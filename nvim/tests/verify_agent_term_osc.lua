@@ -1,7 +1,6 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
 local helpers = dofile(tests_dir .. "/test_helpers.lua")
-local tmp_echo_dir = vim.fn.tempname()
-helpers.ensure_dir(tmp_echo_dir)
+local tmp_echo_dir = helpers.tempdir()
 local echo_cmd = helpers.echo_cmd(tmp_echo_dir, "dev_osc_echo.lua")
 local failures = {}
 local function check(cond, msg)
@@ -11,6 +10,13 @@ local function check(cond, msg)
   else
     io.stdout:write("PASS: " .. msg .. "\n")
   end
+end
+local function safe_chansend(mod, data)
+  local jid = mod._state().job_id
+  if jid and jid > 0 then
+    return (pcall(vim.fn.chansend, jid, data))
+  end
+  return false
 end
 
 local platform = require("inkstone.core.platform")
@@ -44,16 +50,13 @@ do
     and ok_ps and type(prompt_cfg) == "table" and type(prompt_cfg.title) == "table" and prompt_cfg.title.type == "command",
     "cold agy launch with initial_prompt includes -c -i <prompt> and --settings (#148 #F2)")
 
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
-  local mock_agy = helpers.make_mock_cli(dir, "agy", [=[
-io.write("ARGV:" .. table.concat(_G.arg, " ") .. "\n")
-io.flush()
+  local dir = helpers.tempdir()
+  local mock_agy = helpers.make_mock_cli(dir, "agy", helpers.pty_io_preamble() .. [=[
+pty_write("ARGV:" .. table.concat(_G.arg, " ") .. "\n")
 while true do
-  local line = io.read("*l")
+  local line = pty_readline()
   if not line then break end
-  io.write("SUBMITTED:" .. vim.trim((line:gsub("\r$", ""))) .. "\n")
-  io.flush()
+  pty_write("SUBMITTED:" .. vim.trim((line:gsub("\r$", ""))) .. "\n")
 end
 ]=])
   local old_cmd = vim.g.inkstone_dev_cmd
@@ -115,16 +118,18 @@ do
   check(agent_term_after._parse_osc_title_conv("\27]2;other-terminal-title\7") == nil,
     "parse_osc_title_conv ignores unrelated title")
 
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
+  local dir = helpers.tempdir()
   local test_cwd = dir .. "/ws"
   vim.fn.mkdir(test_cwd, "p", 0x1ed)
-  local mock_agy = helpers.make_mock_cli(dir, "agy", [=[
+  local mock_agy = helpers.make_mock_cli(dir, "agy", helpers.pty_io_preamble() .. [=[
 local args = {}
 local i = 1
 while i <= #_G.arg do
   if _G.arg[i] == "--settings" then
     i = i + 2
+    while i <= #_G.arg and not _G.arg[i]:match("^%-[a-zA-Z%-]") do
+      i = i + 1
+    end
   else
     args[#args + 1] = _G.arg[i]
     i = i + 1
@@ -137,18 +142,15 @@ for idx = 1, #args do
     os.exit(1)
   end
 end
-io.write("AGY_PERSIST_ARGS:" .. (#args > 0 and table.concat(args, " ") or "new") .. "\n")
-io.flush()
+pty_write("AGY_PERSIST_ARGS:" .. (#args > 0 and table.concat(args, " ") or "new") .. "\n")
 while true do
-  local line = io.read("*l")
+  local line = pty_readline()
   if not line then break end
   local cmd = vim.trim((line:gsub("\r$", "")))
   if cmd:sub(1, 6) == "TITLE:" then
     local val = cmd:sub(7)
-    io.write("\27]2;inkstone-dev:" .. val .. "\7")
-    io.flush()
-    io.write("TITLE_SENT:" .. val .. "\n")
-    io.flush()
+    pty_write("\27]2;inkstone-dev:" .. val .. "\7")
+    pty_write("TITLE_SENT:" .. val .. "\n")
   end
 end
 ]=])
@@ -171,7 +173,7 @@ end
   -- 1. Cold start with no saved conv -> -c, then emit u1 -> updates state, statusline, and disk store.
   agent_term_after.open({ enter = false })
   check(saw("AGY_PERSIST_ARGS:-c"), "persist test initial cold start uses -c")
-  vim.fn.chansend(agent_term_after._state().job_id, "TITLE:" .. u1 .. "\n")
+  safe_chansend(agent_term_after, "TITLE:" .. u1 .. "\n")
   check(vim.wait(2000, function()
     return agent_term_after._state().conv_id == u1
       and agent_term_after._load_saved_conv(test_cwd) == u1
@@ -186,7 +188,7 @@ end
     "cold restart resumes exact saved agy UUID via -r")
 
   -- 3. In-session switch to u2 updates persisted UUID and next restart uses u2.
-  vim.fn.chansend(agent_term_after._state().job_id, "TITLE:" .. u2 .. "\n")
+  safe_chansend(agent_term_after, "TITLE:" .. u2 .. "\n")
   check(vim.wait(2000, function()
     return agent_term_after._state().conv_id == u2
       and agent_term_after._load_saved_conv(test_cwd) == u2
@@ -204,7 +206,7 @@ end
   vim.cmd("InkstoneDev new")
   check(saw("AGY_PERSIST_ARGS:new") and agent_term_after._load_saved_conv(test_cwd) == nil,
     ":InkstoneDev new clears saved UUID and launches fresh")
-  vim.fn.chansend(agent_term_after._state().job_id, "TITLE:" .. u3 .. "\n")
+  safe_chansend(agent_term_after, "TITLE:" .. u3 .. "\n")
   check(vim.wait(2000, function()
     return agent_term_after._load_saved_conv(test_cwd) == u3
   end, 15), "new session persists emitted u3")
@@ -237,7 +239,7 @@ do
   local b, w = agent_term_after.open({ enter = false })
   local lines = {}
   for i = 1, 60 do lines[i] = "LINE_" .. i end
-  vim.fn.chansend(agent_term_after._state().job_id, table.concat(lines, "\n") .. "\n")
+  safe_chansend(agent_term_after, table.concat(lines, "\n") .. "\n")
   vim.wait(1500, function()
     return table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("LINE_60", 1, true) ~= nil
   end, 20)
@@ -262,12 +264,11 @@ do
     string.format("WinResized re-anchors Dev viewport to bottom (top=%d want=%d) (#152)", vim.fn.line("w0", w), expected_top))
 
   -- Simulate /btw dismissal leaving 15 blank trailing rows below the prompt line (#152 #F1).
-  vim.g.inkstone_dev_cmd = helpers.write_lua_cmd(tmp_echo_dir, "btw_mock.lua", [=[
+  vim.g.inkstone_dev_cmd = helpers.write_lua_cmd(tmp_echo_dir, "btw_mock.lua", helpers.pty_io_preamble() .. [=[
 for i = 1, 40 do
-  io.write("BTW_" .. i .. "\n")
+  pty_write("BTW_" .. i .. "\n")
 end
-io.write("INPUT_BAR> " .. string.rep("\n", 15) .. "\27[15A")
-io.flush()
+pty_write("INPUT_BAR> " .. string.rep("\n", 15) .. "\27[15A")
 vim.uv.sleep(5000)
 ]=])
   agent_term_after.stop({ force = true })
@@ -326,27 +327,21 @@ do
     and agent_term._parse_osc_7501("\27]11;?") == nil,
     "parse_osc_7501 handles blocked/error and rejects unrelated OSC sequences (#170)")
 
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
-  local mock_agy = helpers.make_mock_cli(dir, "agy", [=[
-io.write("OSC7501_ENV=" .. tostring(vim.env.AGY_CLI_OSC7501) .. "\n")
-io.flush()
+  local dir = helpers.tempdir()
+  local mock_agy = helpers.make_mock_cli(dir, "agy", helpers.pty_io_preamble() .. [=[
+pty_write("OSC7501_ENV=" .. tostring(vim.env.AGY_CLI_OSC7501) .. "\n")
 while true do
-  local line = io.read("*l")
+  local line = pty_readline()
   if not line then break end
   local cmd = vim.trim((line:gsub("\r$", "")))
   if cmd == "START_WORK" then
-    io.write("\27]7501;state=working:app=antigravity\7")
-    io.flush()
+    pty_write("\27]7501;state=working:app=antigravity\7")
   elseif cmd == "IDLE" then
-    io.write("\27]7501;state=idle:app=antigravity\7")
-    io.flush()
+    pty_write("\27]7501;state=idle:app=antigravity\7")
   elseif cmd == "REDRAW" then
-    io.write("IDLE_REDRAW_LINE\n")
-    io.flush()
+    pty_write("IDLE_REDRAW_LINE\n")
   elseif cmd == "DONE" then
-    io.write("BG_TASK_FINISHED\n\27]7501;state=done:app=antigravity\7")
-    io.flush()
+    pty_write("BG_TASK_FINISHED\n\27]7501;state=done:app=antigravity\7")
   end
 end
 ]=])
@@ -369,10 +364,10 @@ end
 
   -- Cold-start working -> idle must NOT trigger unread_reply when hidden.
   agent_term.hide()
-  vim.fn.chansend(agent_term._state().job_id, "START_WORK\n")
+  safe_chansend(agent_term, "START_WORK\n")
   check(vim.wait(1500, function() return agent_term._state().osc_status == "working" end, 15),
     "OSC 7501 working captured via TermRequest (#170)")
-  vim.fn.chansend(agent_term._state().job_id, "IDLE\n")
+  safe_chansend(agent_term, "IDLE\n")
   check(vim.wait(1500, function() return agent_term._state().osc_status == "idle" end, 15),
     "OSC 7501 idle captured via TermRequest (#170)")
   vim.wait(160, function() return false end)
@@ -380,12 +375,12 @@ end
     "cold-start working->idle does not trigger false unread reply (#170)")
 
   -- Idle redraw must NOT falsely activate Dev spinner once OSC 7501 is active.
-  vim.fn.chansend(agent_term._state().job_id, "REDRAW\n")
+  safe_chansend(agent_term, "REDRAW\n")
   vim.wait(120, function() return false end)
   check(not agent_term.is_busy(), "idle redraw does not falsely start Dev spinner under OSC 7501 (#170)")
 
   -- Waiting silently on background task (working with no output > idle_ms) keeps spinner alive.
-  vim.fn.chansend(agent_term._state().job_id, "START_WORK\n")
+  safe_chansend(agent_term, "START_WORK\n")
   check(vim.wait(1500, function() return agent_term._state().osc_status == "working" end, 15),
     "OSC 7501 entered working for background task (#170)")
   vim.wait(320, function() return false end)
@@ -403,7 +398,7 @@ end
     "hot reload preserves OSC 7501 working state (#170)")
 
   -- state=done stops spinner and notifies unread reply when hidden.
-  vim.fn.chansend(at_reloaded._state().job_id, "DONE\n")
+  safe_chansend(at_reloaded, "DONE\n")
   check(vim.wait(1500, function()
     return at_reloaded._state().osc_status == "done" and not at_reloaded.is_busy()
   end, 15), "OSC 7501 done stops Dev spinner (#170)")
@@ -418,46 +413,38 @@ end
 
 -- #174: send_feedback_all must not emit premature '! Dev新回复' before a turn actually completes.
 do
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
-  local mock_agy = helpers.make_mock_cli(dir, "agy", [=[
+  local dir = helpers.tempdir()
+  local mock_agy = helpers.make_mock_cli(dir, "agy", helpers.pty_io_preamble() .. [=[
 local has_i = false
 for _, a in ipairs(_G.arg) do
   if a == "-i" then has_i = true end
 end
 if has_i then
-  io.write("BOOT_BANNER\nINIT_ARGS:" .. table.concat(_G.arg, " ") .. "\n")
-  io.flush()
+  pty_write("BOOT_BANNER\nINIT_ARGS:" .. table.concat(_G.arg, " ") .. "\n")
 else
-  io.write("\27]7501;state=idle:app=antigravity\7")
-  io.flush()
+  pty_write("\27]7501;state=idle:app=antigravity\7")
 end
 while true do
-  local line = io.read("*l")
+  local line = pty_readline()
   if not line then break end
   local cmd = vim.trim((line:gsub("\r$", "")))
   if cmd == "BOOT_IDLE" then
-    io.write("\27]7501;state=idle:app=antigravity\7")
-    io.flush()
+    pty_write("\27]7501;state=idle:app=antigravity\7")
   elseif cmd == "START_WORK" then
-    io.write("\27]7501;state=working:app=antigravity\7")
-    io.flush()
+    pty_write("\27]7501;state=working:app=antigravity\7")
   elseif cmd == "DONE" then
-    io.write("REAL_REPLY\n\27]7501;state=done:app=antigravity\7")
-    io.flush()
+    pty_write("REAL_REPLY\n\27]7501;state=done:app=antigravity\7")
   elseif cmd ~= "" then
-    io.write("ECHO_PROMPT:" .. cmd .. "\n")
-    io.flush()
+    pty_write("ECHO_PROMPT:" .. cmd .. "\n")
   end
 end
 ]=])
 
-  local mock_codex = helpers.make_mock_cli(dir, "codex", [=[
+  local mock_codex = helpers.make_mock_cli(dir, "codex", helpers.pty_io_preamble() .. [=[
 local uv = vim.uv
 local inp = uv.new_tty(0, true)
 if inp then pcall(function() inp:set_mode(1) end) end
-io.write("CODEX_READY\r\n")
-io.flush()
+pty_write("CODEX_READY\r\n")
 if inp then
   local buf = ""
   inp:read_start(function(err, chunk)
@@ -468,25 +455,22 @@ if inp then
         local line = vim.trim(buf)
         buf = ""
         if line == "REPLY_NOW" then
-          io.write("\r\nCODEX_REAL_REPLY\r\n")
-          io.flush()
+          pty_write("\r\nCODEX_REAL_REPLY\r\n")
         end
       else
         buf = buf .. ch
-        io.write(ch)
-        io.flush()
+        pty_write(ch)
       end
     end
   end)
   uv.run()
 else
   while true do
-    local line = io.read("*l")
+    local line = pty_readline()
     if not line then break end
     line = vim.trim((line:gsub("\r$", "")))
     if line == "REPLY_NOW" then
-      io.write("CODEX_REAL_REPLY\n")
-      io.flush()
+      pty_write("CODEX_REAL_REPLY\n")
     end
   end
 end
@@ -531,14 +515,14 @@ end
     and warm_stl_late:find("InkstoneDevBusy", 1, true) ~= nil
     and warm_stl_late:find("Dev新回复", 1, true) == nil,
     "warm OSC-7501 agy stays busy without premature '! Dev新回复' while waiting for working (#174)")
-  vim.fn.chansend(agent_term_after._state().job_id, "START_WORK\n")
+  safe_chansend(agent_term_after, "START_WORK\n")
   check(vim.wait(1500, function()
     return agent_term_after._state().osc_status == "working" and not agent_term_after._state().awaiting_osc_turn
   end, 15), "warm OSC-7501 working clears awaiting_osc_turn (#174)")
   vim.wait(180, function() return false end)
   check(agent_term_after.is_busy() and not agent_term_after.has_unread_reply(),
     "warm OSC-7501 remains busy without unread notify during working (#174)")
-  vim.fn.chansend(agent_term_after._state().job_id, "DONE\n")
+  safe_chansend(agent_term_after, "DONE\n")
   check(vim.wait(1500, function()
     return agent_term_after._state().osc_status == "done" and not agent_term_after.is_busy()
   end, 15) and agent_term_after.has_unread_reply(),
@@ -559,7 +543,7 @@ end
   vim.wait(180, function() return false end)
   check(agent_term_after.is_busy() and not agent_term_after.has_unread_reply(),
     "cold agy boot banner pause > notify_idle_ms does not trigger '! Dev新回复' (#174)")
-  vim.fn.chansend(agent_term_after._state().job_id, "BOOT_IDLE\n")
+  safe_chansend(agent_term_after, "BOOT_IDLE\n")
   check(vim.wait(1500, function() return agent_term_after._state().osc_status == "idle" end, 15),
     "cold agy emitted stray boot OSC 7501 idle (#174)")
   check(agent_term_after.is_busy() and agent_term_after._state().awaiting_osc_turn and not agent_term_after.has_unread_reply(),
@@ -598,7 +582,7 @@ end
   vim.wait(280, function() return false end)
   check(not agent_term_after.has_unread_reply(),
     "non-OSC TUI echoed prompt alone does not trigger '! Dev新回复' (#174)")
-  vim.fn.chansend(agent_term_after._state().job_id, "REPLY_NOW\n")
+  safe_chansend(agent_term_after, "REPLY_NOW\n")
   check(vim.wait(1200, function()
     return agent_term_after.has_unread_reply() and not agent_term_after.is_busy()
   end, 20), "non-OSC TUI actual reply after submit triggers unread notify (#174)")
@@ -616,8 +600,7 @@ end
 -- #175: real-PTY t-mode streaming after shrinking a tall block (<C-o> details) keeps input bar pinned to bottom row.
 -- Cross-platform: uses Neovim's built-in jobstart(..., { term = true }) + pure Lua TUI mock (zero Python).
 do
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
+  local dir = helpers.tempdir()
   local inner_lua = vim.fs.joinpath(dir, "inner.lua")
   local tui_lua = vim.fs.joinpath(dir, "tui_mock.lua")
   local result_json = vim.fs.joinpath(dir, "result.json")

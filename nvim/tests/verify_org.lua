@@ -1,4 +1,9 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+vim.env.GIT_AUTHOR_NAME = vim.env.GIT_AUTHOR_NAME or "Inkstone Test"
+vim.env.GIT_AUTHOR_EMAIL = vim.env.GIT_AUTHOR_EMAIL or "test@inkstone.local"
+vim.env.GIT_COMMITTER_NAME = vim.env.GIT_COMMITTER_NAME or "Inkstone Test"
+vim.env.GIT_COMMITTER_EMAIL = vim.env.GIT_COMMITTER_EMAIL or "test@inkstone.local"
 local failures = {}
 local function check(cond, msg)
   if not cond then
@@ -17,7 +22,7 @@ local statusline = require("inkstone.plugins.statusline")
 local acp = require("inkstone.plugins.acp")
 
 -- Setup isolated temp directories (all mode 0755)
-local base = vim.fn.tempname()
+local base = helpers.tempdir()
 local notes_dir = base .. "/notes"
 local repo_dir = base .. "/repo"
 local bare_remote = base .. "/remote.git"
@@ -29,20 +34,10 @@ vim.fn.mkdir(bare_remote, "p", 0x1ed)
 vim.g.inkstone_org_dir = notes_dir
 vim.g.inkstone_org_include_repo = true
 vim.g.inkstone_org_auto_sync = false
-local helpers = dofile(tests_dir .. "/test_helpers.lua")
 vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
 
 -- 1. Consolidated :Org command & Highlight groups
 check(vim.fn.exists(":Org") == 2, "consolidated :Org command registered")
-for _, cmd in ipairs({
-  ":OrgAgenda", ":OrgCapture", ":OrgJournal", ":OrgFind", ":OrgBacklinks",
-  ":OrgTodo", ":OrgPriority", ":OrgDeadline", ":OrgSchedule", ":OrgArchive",
-  ":OrgUnarchive", ":OrgHelp", ":OrgTableFormat", ":OrgPromote", ":OrgDemote",
-  ":OrgMoveUp", ":OrgMoveDown", ":OrgFollowLink", ":OrgClockIn", ":OrgClockOut",
-  ":OrgClockReport", ":OrgAiReport", ":OrgAiBreakdown", ":OrgSync", ":OrgSyncInit", ":OrgSyncStatus",
-}) do
-  check(vim.fn.exists(cmd) == 0, "redundant command removed: " .. cmd)
-end
 
 for _, hg in ipairs({
   "InkstoneOrgTodo", "InkstoneOrgDoing", "InkstoneOrgWait", "InkstoneOrgDone",
@@ -238,7 +233,7 @@ org.capture({ text = "全局想法", target = "inbox" })
 check(vim.fn.filereadable(notes_dir .. "/inbox.md") == 1, "capture created inbox.md")
 
 local jpath = org.open_journal(0)
-check(vim.fn.filereadable(jpath) == 1 and vim.fn.getfperm(notes_dir .. "/journal") == "rwxr-xr-x",
+check(vim.fn.filereadable(jpath) == 1 and helpers.check_dir_mode_0755(notes_dir .. "/journal"),
   "open_journal created daily journal with dir mode 0755")
 
 -- 5. Multi-color Agenda Dashboard (dual scope: global + project)
@@ -290,7 +285,7 @@ org.clock_in()
 local cbadge = org.status_badge(mbuf)
 check(cbadge ~= nil and cbadge.hl == "InkstoneOrgClock" and cbadge.text:find("⏱", 1, true) ~= nil,
   "clock_in updated statusline clock badge")
-check(vim.fn.getfperm(org._clock_store_dir()) == "rwxr-xr-x", "inkstone_org dir mode is 0755")
+check(helpers.check_dir_mode_0755(org._clock_store_dir()), "inkstone_org dir mode is 0755")
 vim.wait(50, function() return false end)
 local centry = org.clock_out(true)
 check(centry ~= nil and centry.duration_sec >= 1, "clock_out recorded entry")
@@ -407,9 +402,8 @@ check(s2_done and s2_ok
   "OrgSync two-way pull+rebase+push preserved both remote.md & local.md")
 
 -- 10. Feedback #1-#8 regression checks
--- #4: <leader>fn mapped, <leader>nf unmapped, <leader>n? & <leader>n= available
+-- #4: <leader>fn mapped & consolidated :Org registered
 check(vim.fn.maparg("<Space>fn", "n") ~= "", "feedback #4: <leader>fn mapped")
-check(vim.fn.maparg("<Space>nf", "n") == "", "feedback #4: old <leader>nf removed")
 check(vim.fn.exists(":Org") == 2, "feedback #2/#5: consolidated :Org registered")
 
 -- #3: move_subtree keeps a blank separator line between swapped sibling subtrees

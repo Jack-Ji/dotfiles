@@ -15,12 +15,8 @@ local quota = require("inkstone.plugins.ai_quota")
 local lsp = require("inkstone.plugins.lsp")
 local statusline = require("inkstone.plugins.statusline")
 
--- 0. Verify consolidated :AI command exists and legacy fragmented commands are gone
+-- 0. Verify consolidated :AI command exists
 check(vim.fn.exists(":AI") == 2, "consolidated :AI command registered")
-check(vim.fn.exists(":Ai") == 0, "legacy :Ai command removed")
-for _, old_cmd in ipairs({ ":AgyAnalyze", ":AiAnalyze", ":AiFix", ":AiList", ":AiRefactor", ":AiReview", ":AiReviewDiff", ":AiContext", ":AiAsk", ":AiChat", ":AiChatNew", ":AiChatSessions", ":AiToggle", ":AiModel", ":AiClear", ":AiCancel", ":AiStatus", ":AiRestart" }) do
-  check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
-end
 
 -- 1. Pure parser tests
 local parsed = ai._parse_findings('```json\n[{"line":3,"end_line":4,"severity":"error","category":"bug","title":"NPE","message":"可能为空","suggestion":"if x ~= nil then"}]\n```', 10)
@@ -68,7 +64,7 @@ vim.g.inkstone_acp_cmd = dofile(tests_dir .. "/test_helpers.lua").mock_acp_cmd(t
 vim.g.inkstone_ai_headless = true
 
 local buf = vim.api.nvim_create_buf(true, false)
-vim.api.nvim_buf_set_name(buf, "/tmp/mock_unsaved_test.c")
+vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(dofile(tests_dir .. "/test_helpers.lua").tempdir(), "mock_unsaved_test.c"))
 vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
   "int div(int a, int b) { // UNSAVED_MARKER SLOW_SPINNER_TEST",
   "    return a / b;",
@@ -565,12 +561,15 @@ if pop then
     check(#vim.diagnostic.get(buf, { namespace = ai._diag_ns }) == 2,
       "uu restored editor diagnostics back to 2")
     ai._apply_popup_preview_now(still_pop)
-    local rcfg = vim.api.nvim_win_get_config(still_pop.preview_win)
-    local rtitle = type(rcfg.title) == "string" and rcfg.title or ""
-    if type(rcfg.title) == "table" then
-      local parts = {}
-      for _, c in ipairs(rcfg.title) do parts[#parts + 1] = tostring(c[1] or "") end
-      rtitle = table.concat(parts, "")
+    local rtitle = ""
+    if still_pop.preview_win and vim.api.nvim_win_is_valid(still_pop.preview_win) then
+      local rcfg = vim.api.nvim_win_get_config(still_pop.preview_win)
+      rtitle = type(rcfg.title) == "string" and rcfg.title or ""
+      if type(rcfg.title) == "table" then
+        local parts = {}
+        for _, c in ipairs(rcfg.title) do parts[#parts + 1] = tostring(c[1] or "") end
+        rtitle = table.concat(parts, "")
+      end
     end
     check(rtitle:find("Diff Preview", 1, true) ~= nil and rtitle:find("<M-h/j/k/l>", 1, true) ~= nil,
       "uu switched preview back to Diff Preview with <M-h/j/k/l> title hint (got '" .. rtitle .. "')")
@@ -694,7 +693,7 @@ check(uerr == nil and ug and #ug == 2 and ug[1].buckets[1].used_pct == 48 and ug
 
 do
   local h = dofile(tests_dir .. "/test_helpers.lua")
-  local d = vim.fn.tempname()
+  local d = h.tempdir()
   vim.g.inkstone_ai_usage_cmd = h.write_lua_cmd(d, "usage_sample.lua",
     "io.write(" .. string.format("%q", sample_usage) .. " .. '\\n'); io.flush()\n")
 end
@@ -808,7 +807,7 @@ check(sem_res and sem_res.start_line >= 1 and sem_res.end_line >= 5 and sem_res.
 vim.api.nvim_buf_delete(hdr_buf, { force = true })
 
 -- 9b. Repo map & project rules discovery (using temp directory with 0755)
-local tmp_repo = vim.fn.tempname()
+local tmp_repo = dofile(tests_dir .. "/test_helpers.lua").tempdir()
 vim.fn.mkdir(tmp_repo .. "/.git", "p", 0x1ed) -- Keep parent Git markers from taking precedence over go.mod.
 vim.fn.writefile({ "# Project Rules", "Always keep functions pure." }, tmp_repo .. "/.inkstone-ai.md")
 vim.fn.writefile({ "module example.com/demo", "go 1.22" }, tmp_repo .. "/go.mod")
@@ -1007,13 +1006,6 @@ check(fui_txt:find("mock_unsaved_test.c", 1, true) ~= nil and fui_txt:find("mock
 vim.api.nvim_feedkeys("q", "tx", false)
 check(get_chat_draft() == "草稿内容未发送", "F -> q preserved unsent draft")
 
--- Confirm [/] mappings are removed
-local lb_map = vim.fn.maparg("[", "n", false, true)
-local rb_map = vim.fn.maparg("]", "n", false, true)
-check((not lb_map or lb_map.buffer == 0 or lb_map.callback == nil or lb_map.rhs == "<Nop>")
-  and (not rb_map or rb_map.buffer == 0 or rb_map.callback == nil or rb_map.rhs == "<Nop>"),
-  "redundant [/] session cycling keymaps removed")
-
 -- Hide & reopen must preserve history and continue on same session
 chat.hide()
 check(not chat.get_state().open and chat.get_state().history_count == 2,
@@ -1126,7 +1118,7 @@ chat.flush()
 local spath = chat._store_path(tmp_repo)
 local sdir = chat._store_dir()
 check(vim.fn.filereadable(spath) == 1, "chat snapshot saved to " .. spath)
-check(vim.fn.getfperm(sdir) == "rwxr-xr-x", "inkstone_ai_chats dir mode is 0755 (got " .. vim.fn.getfperm(sdir) .. ")")
+check(dofile(tests_dir .. "/test_helpers.lua").check_dir_mode_0755(sdir), "inkstone_ai_chats dir mode is 0755 (got " .. vim.fn.getfperm(sdir) .. ")")
 
 -- Remember active session state before cold stop + reload
 local pre_st = chat.get_state()
@@ -1286,8 +1278,7 @@ if mpop then
 end
 
 -- Test :AiReviewDiff on a real temp git repo
-local git_repo = vim.fn.tempname()
-vim.fn.mkdir(git_repo, "p", 0x1ed)
+local git_repo = dofile(tests_dir .. "/test_helpers.lua").tempdir()
 vim.system({ "git", "init", "-q" }, { cwd = git_repo }):wait()
 vim.system({ "git", "config", "user.email", "test@example.com" }, { cwd = git_repo }):wait()
 vim.system({ "git", "config", "user.name", "Test" }, { cwd = git_repo }):wait()
@@ -1328,7 +1319,7 @@ check(p9f_ok, "9f: analyzed pbuf and persisted 2 findings")
 local fdir = astore.store_dir()
 local fpath = astore.store_path(tmp_repo)
 check(vim.fn.filereadable(fpath) == 1, "9f: findings snapshot saved to " .. fpath)
-check(vim.fn.getfperm(fdir) == "rwxr-xr-x", "9f: inkstone_ai_findings dir mode is 0755 (got " .. vim.fn.getfperm(fdir) .. ")")
+check(dofile(tests_dir .. "/test_helpers.lua").check_dir_mode_0755(fdir), "9f: inkstone_ai_findings dir mode is 0755 (got " .. vim.fn.getfperm(fdir) .. ")")
 
 -- Apply fix (Y) on pbuf inside popup, then simulate cold restart
 local tel9f = require("inkstone.plugins.telemetry")

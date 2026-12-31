@@ -1,7 +1,6 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
 local helpers = dofile(tests_dir .. "/test_helpers.lua")
-local tmp_echo_dir = vim.fn.tempname()
-helpers.ensure_dir(tmp_echo_dir)
+local tmp_echo_dir = helpers.tempdir()
 local echo_cmd = helpers.echo_cmd(tmp_echo_dir, "dev_echo.lua")
 local failures = {}
 local function check(cond, msg)
@@ -23,26 +22,14 @@ check(type(at_info) == "table" and at_info.desc and at_info.desc:find("auto%-ana
 check(vim.fn.maparg("<Space>ag", "n") == "", "no global <leader>ag binding registered")
 check(vim.fn.maparg("<Space>aG", "n") == "", "no global <leader>aG binding registered")
 
--- 2. Consolidated commands & autoread registered; redundant commands removed
+-- 2. Consolidated commands & autoread registered
 for _, cmd in ipairs({
   ":InkstoneDev",
   ":InkstoneReload",
 }) do
   check(vim.fn.exists(cmd) == 2, "command registered: " .. cmd)
 end
-for _, old_cmd in ipairs({
-  ":InkstoneDevNew",
-  ":InkstoneDevSessions",
-  ":InkstoneDevSend",
-}) do
-  check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
-end
 check(vim.o.autoread == true, "autoread option enabled for external edits")
-
--- 3. Removed sessions subcommand is gone from API and completion
-local dev_comp = vim.fn.getcompletion("InkstoneDev ", "cmdline")
-check(agent_term.pick_session == nil and not vim.tbl_contains(dev_comp, "sessions"),
-  "InkstoneDev sessions subcommand and pick_session removed")
 
 -- 4. Default agy session commands, explicit Codex commands, and custom launchers
 vim.g.inkstone_dev_cmd = nil
@@ -108,27 +95,27 @@ check_launch({}, { "sh", "-c", "cat" })
 
 -- Mock agy launcher verifies cold -c, new without -c, and explicit -r <UUID>.
 do
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
-  local mock_agy = helpers.make_mock_cli(dir, "agy", [=[
+  local dir = helpers.tempdir()
+  local mock_agy = helpers.make_mock_cli(dir, "agy", helpers.pty_io_preamble() .. [=[
 local args = {}
 local i = 1
 while i <= #_G.arg do
   if _G.arg[i] == "--settings" then
     i = i + 2
+    while i <= #_G.arg and not _G.arg[i]:match("^%-[a-zA-Z%-]") do
+      i = i + 1
+    end
   else
     args[#args + 1] = _G.arg[i]
     i = i + 1
   end
 end
-io.write("AGY_LAUNCH " .. (#args > 0 and table.concat(args, " ") or "new") .. "\n")
-io.flush()
+pty_write("AGY_LAUNCH " .. (#args > 0 and table.concat(args, " ") or "new") .. "\n")
 while true do
-  local line = io.read("*l")
+  local line = pty_readline()
   if not line then break end
   line = vim.trim((line:gsub("\r$", "")))
-  io.write("AGY_RECV " .. line .. "\n")
-  io.flush()
+  pty_write("AGY_RECV " .. line .. "\n")
 end
 ]=])
   vim.g.inkstone_dev_cmd = mock_agy
@@ -152,8 +139,7 @@ end
 
 -- Both ACP and TUI are "vscode" here, just as in the local Codex thread index.
 do
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, "p", 0x1ed)
+  local dir = helpers.tempdir()
   local mock = helpers.make_mock_cli(dir, "codex", [=[
 local function send(obj)
   io.write(vim.json.encode(obj) .. "\n")
@@ -165,16 +151,15 @@ local function recv()
   return vim.json.decode((l:gsub("\r$", "")))
 end
 if not (#_G.arg == 1 and _G.arg[1] == "app-server") then
+]=] .. helpers.pty_io_preamble() .. [=[
   assert(_G.arg[1] == "--no-alt-screen", "expected --no-alt-screen")
   local rest = {}
   for i = 2, #_G.arg do rest[#rest + 1] = _G.arg[i] end
-  io.write("LAUNCH " .. (#rest > 0 and table.concat(rest, " ") or "new") .. "\n")
-  io.flush()
+  pty_write("LAUNCH " .. (#rest > 0 and table.concat(rest, " ") or "new") .. "\n")
   while true do
-    local line = io.read("*l")
+    local line = pty_readline()
     if not line then break end
-    io.write("RECEIVED " .. vim.trim((line:gsub("\r$", ""))) .. "\n")
-    io.flush()
+    pty_write("RECEIVED " .. vim.trim((line:gsub("\r$", ""))) .. "\n")
   end
   return
 end
@@ -395,6 +380,7 @@ check(b2 == b1 and w2 ~= nil and st2.job_id == st1.job_id,
 local sent1 = agent_term.send_text("INKSTONE_PTY_ECHO_TOKEN")
 check(sent1, "send_text returned true")
 local saw_echo = vim.wait(2000, function()
+  if not (b2 and vim.api.nvim_buf_is_valid(b2)) then return false end
   local lines = vim.api.nvim_buf_get_lines(b2, 0, -1, false)
   return table.concat(lines, "\n"):find("INKSTONE_PTY_ECHO_TOKEN", 1, true) ~= nil
 end, 30)
@@ -402,6 +388,7 @@ check(saw_echo, "PTY buffer received send_text payload")
 
 vim.cmd("InkstoneDev send SUBCMD_SEND_TOKEN")
 local saw_subcmd = vim.wait(2000, function()
+  if not (b2 and vim.api.nvim_buf_is_valid(b2)) then return false end
   local lines = vim.api.nvim_buf_get_lines(b2, 0, -1, false)
   return table.concat(lines, "\n"):find("SUBCMD_SEND_TOKEN", 1, true) ~= nil
 end, 30)

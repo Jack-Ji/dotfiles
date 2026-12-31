@@ -584,11 +584,12 @@ local function main()
         elseif text:find("inline code reviewer", 1, true) then
           next_srv_id = next_srv_id + 1
           local read_id = next_srv_id
+          local read_path = text:match("File:%s*(.-)%s*%(filetype=") or "mock_unsaved_test.c"
           send({
             jsonrpc = "2.0",
             id = read_id,
             method = "fs/read_text_file",
-            params = { sessionId = sid, path = "/tmp/mock_unsaved_test.c", line = 1, limit = 10 },
+            params = { sessionId = sid, path = read_path, line = 1, limit = 10 },
           })
           local read_resp = recv()
           assert(type(read_resp) == "table" and read_resp.id == read_id, "unexpected read response id")
@@ -910,7 +911,7 @@ local function main()
               tnum, sid, s_model,
               has_rules and 1 or 0, has_ctx and 1 or 0, has_at and 1 or 0, has_recap and 1 or 0
             ),
-            "该函数存在除零风险。参考 /tmp/mock_other_file.c:2",
+            "该函数存在除零风险。参考 mock_other_file.c:2",
           }
           if sessions_db[sid] then
             sessions_db[sid].turns = tnum

@@ -2,8 +2,11 @@
 local function verify()
   local api = vim.api
   local function plugin(name) return require("inkstone.plugins." .. name) end
+  local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+  local helpers = dofile(tests_dir .. "/test_helpers.lua")
   local dir = vim.fn.stdpath("state") .. "/audit"
   vim.fn.mkdir(dir, "p", 0x1ed)
+  dir = vim.fs.normalize(vim.uv.fs_realpath(dir) or dir)
   vim.g.inkstone_org_dir = dir
   vim.g.inkstone_org_include_repo = false
   local function check(value, label)
@@ -272,9 +275,6 @@ local function verify()
   do
     for _, key in ipairs({ "<C-p>", "<leader>ff", "]b", "[b", "<leader>bd", "<leader>:" }) do
       check(vim.fn.maparg(key, "n") ~= "", "retained mapping " .. key .. " (#116)")
-    end
-    for _, key in ipairs({ "<leader>bn", "<leader>bp", "<leader>rn", "<leader>ca", "<leader>cl", "gr", "gi", "gy" }) do
-      check(vim.fn.maparg(key, "n") == "", "removed alias " .. key .. " (#115/#116)")
     end
     local old, b = api.nvim_get_current_buf(), api.nvim_create_buf(false, true)
     api.nvim_set_current_buf(b)
@@ -767,8 +767,11 @@ local function verify()
     pcall(api.nvim_feedkeys, api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
 
     -- #151 #F2: ai_chat transcript advertises <M-h/j/k/l> and pans horizontally from input_buf.
+    local prev_acp_cmd = vim.g.inkstone_acp_cmd
+    vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
     local chat = require("inkstone.plugins.ai_chat")
     chat.open({ force = true })
+    vim.g.inkstone_acp_cmd = prev_acp_cmd
     local cst = chat.get_state()
     if cst and cst.transcript_win and api.nvim_win_is_valid(cst.transcript_win) then
       local tbuf = api.nvim_win_get_buf(cst.transcript_win)
@@ -883,8 +886,11 @@ local function verify()
       and fg_hex("InkstoneChatAgentAssistantHeader") ~= fg_hex("InkstoneChatAutoAssistantHeader"),
       "Ask/Agent/Auto share uniform dark bg with distinct title & AI-name fg (#166 #F3)")
 
+    local prev_acp_cmd = vim.g.inkstone_acp_cmd
+    vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
     local chat = require("inkstone.plugins.ai_chat")
     chat.open({ force = true })
+    vim.g.inkstone_acp_cmd = prev_acp_cmd
     local tw0, iw0 = chat.get_transcript_win(), chat.get_input_win()
     local function win_hl_pair()
       local tw = chat.get_transcript_win()

@@ -33,4 +33,6 @@ Always run the isolated regression suite after code changes (it uses temporary `
 ./nvim/tests/run.sh
 ```
 
+- **Test hygiene**: Tests must verify active contracts, invariants, and real regressions — do NOT accumulate one-time deletion/refactor archaeology (e.g. `"old :X removed"`, `"old module deleted"`), hardcoded machine paths, or unguarded POSIX-only permission checks. Whenever removing or refactoring features, prune superseded assertions in the same change.
+
 After editing Lua modules or the colorscheme inside Neovim, remind the user they can run `:InkstoneReload` (keeping their `:InkstoneDev` session alive).

@@ -1,3 +1,6 @@
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+
 local function check_discovery()
   local api = vim.api
   local picker = require("inkstone.plugins.picker")
@@ -63,7 +66,7 @@ local function test()
     assert(telemetry._infer_module_for_test("[Kaiju] request failed") == "kaiju")
   end
 
-  local root = vim.fn.tempname()
+  local root = helpers.tempdir()
   vim.fn.mkdir(root .. "/database", "p", 0x1ed)
   vim.fn.writefile({ "{}" }, root .. "/database/project.json")
   vim.fn.mkdir(root .. "/src", "p", 0x1ed)
@@ -742,7 +745,7 @@ local function test()
     local orig_embedded = vim.g.inkstone_kaiju_embedded
     local orig_auto_sync = vim.g.inkstone_kaiju_auto_sync
     vim.g.inkstone_kaiju_auto_sync = false
-    local sroot = vim.fn.tempname()
+    local sroot = helpers.tempdir()
     vim.fn.mkdir(sroot, "p", 0x1ed)
     local f1 = sroot .. "/one.go"
     local f2 = sroot .. "/two.go"
@@ -854,7 +857,7 @@ local function test()
     end
     vim.g.inkstone_kaiju_auto_sync = false
 
-    local base = vim.fn.tempname()
+    local base = helpers.tempdir()
     local bare = base .. "/origin.git"
     local work = base .. "/work"
     local local_repo = base .. "/kaiju"

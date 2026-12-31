@@ -237,6 +237,8 @@ if vim.fn.executable("go") == 1 then
 end
 
 local tmp_xdg = vim.fn.tempname()
+mkdir_p(tmp_xdg)
+tmp_xdg = vim.uv.fs_realpath(tmp_xdg) or tmp_xdg
 local cfg_dir = join(tmp_xdg, "config")
 local jobs_root = join(tmp_xdg, "jobs")
 local cfg_link = join(cfg_dir, "nvim")
@@ -342,6 +344,10 @@ local function make_job_env(safe_name)
     XDG_DATA_HOME = j_data,
     XDG_CACHE_HOME = j_cache,
     MOCK_ACP_STORE = store,
+    GIT_AUTHOR_NAME = "Inkstone Tester",
+    GIT_AUTHOR_EMAIL = "test@inkstone.local",
+    GIT_COMMITTER_NAME = "Inkstone Tester",
+    GIT_COMMITTER_EMAIL = "test@inkstone.local",
   }
 end
 
@@ -534,6 +540,9 @@ local ok_all, err_all = xpcall(function()
       local cmd = { nvim_bin, "--headless", "-u", init_lua, "-c", "luafile " .. join(tests_dir, suite) }
       if suite == "verify_directory.lua" then
         cmd[#cmd + 1] = nvim_dir
+      else
+        cmd[#cmd + 1] = "-c"
+        cmd[#cmd + 1] = "cq 1"
       end
       phase1_tasks[#phase1_tasks + 1] = {
         name = suite,
@@ -604,7 +613,7 @@ local ok_all, err_all = xpcall(function()
     perf_env.INKSTONE_PERF_OUT = perf_out
     local t0 = vim.uv.hrtime()
     local pres = vim.system(
-      { nvim_bin, "--headless", "-u", init_lua, "-c", "luafile " .. join(tests_dir, "verify_perf.lua") },
+      { nvim_bin, "--headless", "-u", init_lua, "-c", "luafile " .. join(tests_dir, "verify_perf.lua"), "-c", "cq 1" },
       { env = perf_env, text = false, timeout = timeout_ms }
     ):wait()
     local dt = (vim.uv.hrtime() - t0) / 1e9

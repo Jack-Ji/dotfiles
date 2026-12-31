@@ -1,7 +1,7 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
 local nvim_root = vim.fn.fnamemodify(tests_dir, ":h")
-local tmp_test_dir = vim.fn.tempname()
-vim.fn.mkdir(tmp_test_dir, "p", 0x1ed)
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+local tmp_test_dir = helpers.tempdir()
 
 local failures = {}
 local function assert_ok(cond, msg)
@@ -169,8 +169,7 @@ local spath = session.save(sname)
 assert_ok(vim.fn.filereadable(spath) == 1, "session saved: " .. spath)
 assert_ok(vim.tbl_contains(session.list(), sname), "session appears in list()")
 local sdir = vim.fn.fnamemodify(spath, ":h")
-local smode = vim.fn.getfperm(sdir)
-assert_ok(smode == "rwxr-xr-x", "session dir mode is 0755 (got " .. smode .. ")")
+assert_ok(helpers.check_dir_mode_0755(sdir), "session dir mode is 0755 (got " .. vim.fn.getfperm(sdir) .. ")")
 assert_ok(session.delete(sname), "session deleted")
 assert_ok(not vim.tbl_contains(session.list(), sname), "session removed from list()")
 
@@ -190,9 +189,6 @@ local lsp = require("inkstone.plugins.lsp")
 assert_ok(lsp.servers.gopls ~= nil and lsp.servers.clangd ~= nil and lsp.servers.ols ~= nil and lsp.servers.goose ~= nil, "lsp.servers registry populated")
 assert_ok(vim.fn.exists(":Lsp") == 2 and vim.fn.exists(":Session") == 2 and vim.fn.exists(":Git") == 2,
   "consolidated :Lsp, :Session, :Git commands registered")
-for _, old_cmd in ipairs({ ":LspInfo", ":LspRestart", ":Format", ":OR", ":Explorer", ":Outline", ":Picker", ":KeymapsHelp", ":SessionSave", ":SessionLoad", ":SessionRestore", ":SessionDelete" }) do
-  assert_ok(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
-end
 vim.cmd("Lsp info")
 local lspinfo_ok = false
 for _, w in ipairs(vim.api.nvim_list_wins()) do
@@ -243,6 +239,18 @@ assert_ok(platform.relative_to("/other/dir/file.c", "/repo", false) == nil, "pla
 assert_ok(platform.join("/repo", "src/main.c") == "/repo/src/main.c", "platform.join POSIX")
 assert_ok(platform.join("C:/", "src") == "C:/src", "platform.join Windows drive root")
 
+if vim.fn.has("unix") == 1 then
+  local real_dir = helpers.tempdir()
+  local link_dir = tmp_test_dir .. "/canon_link"
+  vim.uv.fs_symlink(real_dir, link_dir)
+  assert_ok(platform.path_key(link_dir .. "/a.lua") == platform.path_key(real_dir .. "/a.lua"),
+    "platform.path_key matches symlinked dir with non-existent leaf")
+  assert_ok(platform.relative_to(real_dir .. "/sub/b.lua", link_dir) == "sub/b.lua",
+    "platform.relative_to resolves symlinked root against real path")
+  pcall(vim.uv.fs_unlink, link_dir)
+  pcall(vim.fn.delete, real_dir, "rf")
+end
+
 local cmd_wrapped = platform.resolve_cmd({ "dart", "language-server" }, true, "C:\\dart\\dart.bat")
 assert_ok(cmd_wrapped[1] == "cmd.exe" and cmd_wrapped[2] == "/c" and cmd_wrapped[3] == "C:\\dart\\dart.bat" and cmd_wrapped[4] == "language-server", "platform.resolve_cmd wraps .bat via cmd.exe /c")
 local cmd_exe = platform.resolve_cmd({ "gopls" }, true, "C:\\go\\bin\\gopls.exe")
@@ -272,15 +280,6 @@ assert_ok(help_narrow.two_col == false, "keymaps cheat sheet falls back to singl
 local row3 = help_wide.lines[3] or ""
 assert_ok(row3:find("Basic & Windows", 1, true) ~= nil and row3:find(" │ ", 1, true) ~= nil and row3:find("AI (ACP)", 1, true) ~= nil,
   "keymaps cheat sheet puts AI (ACP) at top of right column (row3='" .. row3 .. "')")
-local help_joined = table.concat(help_wide.lines, "\n")
-assert_ok(help_joined:find("<leader>aC", 1, true) == nil
-  and help_joined:find("<leader>aN", 1, true) == nil
-  and help_joined:find("<leader>aS", 1, true) == nil,
-  "cheat sheet omits removed <leader>aC/aN/aS keymaps")
-assert_ok(vim.fn.maparg("<Space>aC", "n") == ""
-  and vim.fn.maparg("<Space>aN", "n") == ""
-  and vim.fn.maparg("<Space>aS", "n") == "",
-  "redundant <leader>aC/aN/aS keymaps are unmapped")
 ui.show_keymaps_help()
 local help_win = vim.api.nvim_get_current_win()
 local help_buf = vim.api.nvim_win_get_buf(help_win)
@@ -303,7 +302,6 @@ local cmds_joined = table.concat(cmds_help.lines, "\n")
 for _, c in ipairs({ ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload", ":AI", ":Org", ":Lsp", ":Kaiju", ":Session", ":Git" }) do
   assert_ok(cmds_joined:find(c, 1, true) ~= nil, "commands cheat sheet lists " .. c)
 end
-assert_ok(vim.fn.exists(":AI") == 2 and vim.fn.exists(":Ai") == 0, ":AI command registered and legacy :Ai removed")
 assert_ok(cmds_joined:find("weekly(默认)", 1, true) ~= nil and cmds_joined:find("status (默认)", 1, true) ~= nil,
   "commands cheat sheet marks default subcommands")
 for _, k in ipairs({ "<leader>as", "<leader>ac", "<leader>na", "<leader>nw", "<leader>nS", "<leader>sl", "<leader>gg" }) do
@@ -327,12 +325,6 @@ assert_ok(#otree == 4 and #otree[1].children == 0 and #otree[2].children == 0
   and #otree[4].children == 0,
   "outline drops struct fields / enum members / properties / function locals but keeps methods")
 
--- Cursor effects removed (#37 / #84): verify cursor module is gone and default guicursor is intact
-assert_ok(not pcall(require, "inkstone.plugins.cursor"), "cursor effects module removed (#37/#84)")
-assert_ok(_G._inkstone_cursor_anim == nil, "no legacy cursor animation global state (#37/#84)")
-assert_ok(vim.o.guicursor:find("InkstoneCursor", 1, true) == nil,
-  "guicursor restored to default plain cursor (#37/#84, got " .. tostring(vim.o.guicursor) .. ")")
-
 -- Multi-layer float elevation highlights (#54)
 for _, hg in ipairs({ "InkstoneFloatLayer2", "InkstoneFloatBorder2", "InkstoneFloatTitle2", "InkstoneFloatLayer3", "InkstoneFloatBorder3", "InkstoneFloatTitle3", "InkstoneTokenLow", "InkstoneTokenMed", "InkstoneTokenHigh", "InkstoneTokenCrit", "InkstoneTokenCritFg" }) do
   local hv = vim.api.nvim_get_hl(0, { name = hg, link = false })
@@ -346,11 +338,6 @@ assert_ok(ui.float_winhighlight(2):find("InkstoneFloatLayer2", 1, true) ~= nil
 assert_ok(vim.fn.maparg("<C-S-p>", "n") ~= "" or vim.fn.maparg("<C-S-P>", "n") ~= "", "command palette mapped on <C-S-p>")
 assert_ok(vim.fn.maparg("<Space>:", "n") ~= "", "command palette mapped on <leader>:")
 do
-  local help = table.concat(ui._build_keymaps_help(160).lines, "\n")
-  for _, suffix in ipairs({ "fc", "fk", "fh", "fp" }) do
-    assert_ok(vim.fn.maparg("<Space>" .. suffix, "n") == "" and not help:find("<leader>" .. suffix, 1, true),
-      "removed Picker mapping and help entry: " .. suffix .. " (#142)")
-  end
   local ns = vim.api.nvim_create_namespace("InkstoneDiagnosticPickerTest")
   local b = vim.api.nvim_get_current_buf()
   vim.diagnostic.set(ns, b, { { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, message = "non-AI diagnostic" } })
@@ -424,7 +411,7 @@ assert_ok(platform.parent_dir("/") == nil and platform.parent_dir("/tmp") == "/"
 
 -- 14. In-window directory tree (:vsplit <dir>) opens inside that split without forcing left sidebar
 local exp = require("inkstone.plugins.explorer")
-local tmp_dir = vim.fn.tempname()
+local tmp_dir = helpers.tempdir()
 vim.fn.mkdir(tmp_dir .. "/sub", "p", 0x1ed)
 local sample_file = tmp_dir .. "/hello.txt"
 vim.fn.writefile({ "hello from dir" }, sample_file)
@@ -1291,7 +1278,7 @@ end
     vim.wait(100, function()
       return ps.items and #ps.items == 1 and ps.items[1].display and ps.items[1].display:find("NewSymbol", 1, true) ~= nil
     end, 10)
-    captured_cbs["old_q"](nil, { { name = "StaleSymbol", kind = 12, location = { uri = vim.uri_from_fname(big_f), range = { start = { line = 20, character = 0 } } } } })
+    captured_cbs["old_q"](nil, { { name = "StaleSymbol", kind = 12, location = { uri = vim.uri.from_fname(big_f), range = { start = { line = 20, character = 0 } } } } })
     vim.wait(80, function() return false end)
     assert_ok(ps.items and #ps.items == 1 and ps.items[1].display and ps.items[1].display:find("NewSymbol", 1, true) ~= nil,
       "workspace symbols picker ignores out-of-order stale LSP response")
@@ -1299,14 +1286,6 @@ end
   end
   vim.lsp.get_clients = orig_get_clients
   vim.lsp.buf_request = orig_buf_request
-
-  -- README must not advertise removed commands
-  local readme_lines = vim.fn.readfile("/home/jack/dev/dotfiles/nvim/README.md")
-  local readme_txt = table.concat(readme_lines, "\n")
-  assert_ok(readme_txt:find(":AiReview", 1, true) == nil
-    and readme_txt:find(":OrgSync", 1, true) == nil
-    and readme_txt:find(":LspInfo", 1, true) == nil,
-    "README.md contains no stale :AiReview/:OrgSync/:LspInfo commands")
 end)()
 
 -- Neovim 0.13 static deprecation guard & default LSP capabilities (#176)
@@ -1315,9 +1294,6 @@ end)()
   local resolve_props = vim.tbl_get(caps, "textDocument", "completion", "completionItem", "resolveSupport", "properties") or {}
   assert_ok(vim.tbl_contains(resolve_props, "command"),
     "default make_client_capabilities() preserves resolveSupport.properties.command (#176)")
-  local lsp_src = table.concat(vim.fn.readfile("/home/jack/dev/dotfiles/nvim/lua/inkstone/plugins/lsp.lua"), "\n")
-  assert_ok(lsp_src:find("build_capabilities", 1, true) == nil,
-    "lsp.lua does not redefine redundant build_capabilities() (#176)")
 
   local banned = {
     { "nvim_win_set_width", "nvim_win_set_width" },
@@ -1338,7 +1314,7 @@ end)()
     { "vim%.fn%.mkdir%(", "vim.fn.mkdir()" },
     { "%f[%w_]buffer%s*=%s*[^=]", "buffer = option key" },
   }
-  local root = "/home/jack/dev/dotfiles/nvim"
+  local root = nvim_root
   local files = vim.fn.globpath(root .. "/lua/inkstone", "**/*.lua", false, true)
   vim.list_extend(files, vim.fn.globpath(root .. "/ftplugin", "*.lua", false, true))
   local offenders = {}

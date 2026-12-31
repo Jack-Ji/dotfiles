@@ -12,11 +12,10 @@ end
 local tel = require("inkstone.plugins.telemetry")
 local acp = require("inkstone.plugins.acp")
 
-local tmp_dir = vim.fn.tempname()
-vim.fn.mkdir(tmp_dir, "p", 0x1ed)
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+local tmp_dir = helpers.tempdir()
 local fb_path = tmp_dir .. "/FEEDBACK.md"
 
-local helpers = dofile(tests_dir .. "/test_helpers.lua")
 vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
 vim.g.inkstone_telemetry_headless = true
 vim.g.inkstone_telemetry_enabled = true
@@ -30,12 +29,9 @@ vim.g.inkstone_feedback_path = fb_path
 
 tel.clear(true)
 
--- 1. Consolidated :InkstoneFeedback & :InkstoneNote registered; fragmented commands removed
+-- 1. Consolidated :InkstoneFeedback & :InkstoneNote registered
 check(vim.fn.exists(":InkstoneFeedback") == 2 and vim.fn.exists(":InkstoneNote") == 2,
   "consolidated :InkstoneFeedback and :InkstoneNote commands registered")
-for _, old_cmd in ipairs({ ":InkstoneFeedbackAnalyze", ":InkstoneFeedbackExport", ":InkstoneFeedbackClear" }) do
-  check(vim.fn.exists(old_cmd) == 0, "redundant command removed: " .. old_cmd)
-end
 
 -- 2. Signal capture, vim.notify hook (no recursion), diagnostic detail, and context snapshot
 local home = vim.env.HOME or vim.fn.expand("~")
@@ -62,7 +58,7 @@ check(#st.notes == 1 and st.notes[1].text == "光标跳转有点卡" and type(st
 
 -- Verify storage dir exists with mode 0755
 local sdir = tel._store_dir()
-check(vim.fn.isdirectory(sdir) == 1 and vim.fn.getfperm(sdir) == "rwxr-xr-x",
+check(vim.fn.isdirectory(sdir) == 1 and helpers.check_dir_mode_0755(sdir),
   "inkstone_telemetry dir mode is 0755 (got " .. vim.fn.getfperm(sdir) .. ")")
 
 -- 3. Trigger threshold-driven idle background auto-analysis -> auto-generates FEEDBACK.md!
@@ -179,8 +175,6 @@ check(tel._show_archived() == false
   and active_after_bug:find("模拟补全弹窗异常", 1, true) == nil
   and active_after_bug:find("Archived: 1 items hidden", 1, true) ~= nil,
   "default panel hides archived bug and shows toggle hint")
-local map_a = vim.fn.maparg("a", "n", false, true)
-check(map_a == nil or map_a.buffer == 0 or map_a.callback == nil, "feedback panel removed redundant 'a' toggle (#98)")
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 check(tel._show_archived() == true, "pressing <Tab> switches panel to archived view (#98)")
 local hls_done = collect_panel_hls(pbuf)
@@ -1274,7 +1268,7 @@ do
   tel = new_tel
 end
 
--- #65: E349 and benign cursor/navigation errors are filtered and never attributed to obsolete 'cursor' module
+-- #65: E349 and benign cursor/navigation errors are filtered
 do
   for _, emsg in ipairs({
     "E348: No string under cursor",
@@ -1293,18 +1287,13 @@ do
   tel.poll_runtime_errors()
   local st_pre = tel._state()
   local err_pre = st_pre.meta.new_errors_since or 0
-  local cur_mod_pre = st_pre.stats.module_errors.cursor or 0
   vim.v.errmsg = "E349: No identifier under cursor"
   tel.poll_runtime_errors()
   vim.v.errmsg = ""
   local st_post = tel._state()
-  check((st_post.meta.new_errors_since or 0) == err_pre
-    and (st_post.stats.module_errors.cursor or 0) == cur_mod_pre,
-    string.format("E349 does not increment new_errors_since or module_errors.cursor (err %d->%d cur %d->%d) (#65)",
-      err_pre, st_post.meta.new_errors_since or 0, cur_mod_pre, st_post.stats.module_errors.cursor or 0))
-  local ex_cur = tel._extract_message_errors("E999: Fake cursor runtime error")
-  check(#ex_cur == 1 and ex_cur[1].module == "core",
-    "generic error mentioning 'cursor' no longer maps to obsolete cursor module (#65)")
+  check((st_post.meta.new_errors_since or 0) == err_pre,
+    string.format("E349 does not increment new_errors_since (err %d->%d) (#65)",
+      err_pre, st_post.meta.new_errors_since or 0))
 end
 
 -- 8c. Resilient _parse_insights() & stale feedback_session auto-recovery / turn rotation

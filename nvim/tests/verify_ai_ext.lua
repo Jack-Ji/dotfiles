@@ -1,7 +1,6 @@
 local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
 local helpers = dofile(tests_dir .. "/test_helpers.lua")
-local tmp_mock_dir = vim.fn.tempname()
-helpers.ensure_dir(tmp_mock_dir)
+local tmp_mock_dir = helpers.tempdir()
 local failures = {}
 local function check(cond, msg)
   if not cond then
@@ -25,10 +24,8 @@ vim.g.inkstone_ai_headless = true
 vim.g.inkstone_telemetry_headless = true
 vim.g.inkstone_feedback_path = vim.fn.stdpath("state") .. "/ai_ext_feedback.md"
 
-local tmp_repo = vim.fn.tempname()
-local git_repo = vim.fn.tempname()
-vim.fn.mkdir(tmp_repo, "p", 0x1ed)
-vim.fn.mkdir(git_repo, "p", 0x1ed)
+local tmp_repo = helpers.tempdir()
+local git_repo = helpers.tempdir()
 
 local buf = vim.api.nvim_create_buf(true, false)
 vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(tmp_repo, "mock_unsaved_test.c"))
@@ -40,20 +37,18 @@ vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 vim.bo[buf].filetype = "c"
 vim.api.nvim_set_current_buf(buf)
 
--- 10. Statusline AI service health badges (offline + inline :xx% gradient, no AI:quota)
+-- 10. Statusline AI service health badges (offline + inline :xx% gradient)
 ;(function()
   local off_hl = vim.api.nvim_get_hl(0, { name = "InkstoneAiOffline", link = false })
-  local q_old = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota", link = false })
   local q100 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota100", link = false })
   local q70 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota70", link = false })
   local q50 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota50", link = false })
   local q30 = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuota30", link = false })
   local qlow = vim.api.nvim_get_hl(0, { name = "InkstoneAiQuotaLow", link = false })
   check(off_hl and off_hl.fg and off_hl.bg
-    and (not q_old or (q_old.fg == nil and q_old.bg == nil))
     and q100 and q100.fg and q70 and q70.fg and q50 and q50.fg and q30 and q30.fg and qlow and qlow.fg
     and q100.fg ~= q70.fg and q70.fg ~= q50.fg and q50.fg ~= q30.fg and q30.fg ~= qlow.fg,
-    "10: InkstoneAiQuota removed and 5-tier quota gradient highlights defined distinctly")
+    "10: 5-tier quota gradient highlights defined distinctly")
 
   check(ai.classify_service_error("fetch failed: ECONNREFUSED") == "offline"
     and ai.classify_service_error("network is unreachable") == "offline"
@@ -267,7 +262,7 @@ end)()
     "Codex handles map-only limits, null primary and exhausted quota")
   check(not quota.parse_limits({ rateLimits = { primary = vim.NIL } }), "Codex missing limits stay unavailable")
 
-  local dir = vim.fn.tempname()
+  local dir = helpers.tempdir()
   vim.fn.mkdir(dir, "p", 0x1ed)
   local mock = helpers.make_mock_cli(dir, "codex", [=[
 local function send(obj)
@@ -382,10 +377,8 @@ end)()
 
 -- 11. ACP hardening: session-root read boundary, stop() drains queued prompts, and RPC request timeout
 ;(function()
-  local sess_root = vim.fn.tempname() .. "_acp_root"
-  local other_root = vim.fn.tempname() .. "_acp_other"
-  vim.fn.mkdir(sess_root, "p", 0x1ed)
-  vim.fn.mkdir(other_root, "p", 0x1ed)
+  local sess_root = helpers.tempdir()
+  local other_root = helpers.tempdir()
   local inside_f = sess_root .. "/inside.txt"
   local outside_f = other_root .. "/secret.txt"
   vim.fn.writefile({ "hello inside" }, inside_f)
@@ -478,8 +471,8 @@ end)()
 -- keeps current buffer findings even when review_findings belongs to another root,
 -- and falls back to other loaded buffers / workspace files when current buffer has none.
 do
-  local dir_a = vim.fn.tempname()
-  local dir_b = vim.fn.tempname()
+  local dir_a = helpers.tempdir()
+  local dir_b = helpers.tempdir()
   vim.fn.mkdir(dir_a .. "/.git", "p", 0x1ed)
   vim.fn.mkdir(dir_b .. "/.git", "p", 0x1ed)
   local file_a = dir_a .. "/a.lua"
@@ -569,7 +562,7 @@ end)()
 -- #159/#162: <leader>al <Up>/<Down> scrolls detail_win without moving list selection;
 -- multi-file list aligns columns with filename preserved & padding OUTSIDE [category] brackets.
 ;(function()
-  local dir_a = vim.fn.tempname()
+  local dir_a = helpers.tempdir()
   vim.fn.mkdir(dir_a .. "/deep/nested/sub/dir", "p", 0x1ed)
   vim.fn.mkdir(dir_a .. "/.git", "p", 0x1ed)
   local f1 = dir_a .. "/a.lua"
@@ -684,7 +677,7 @@ end)()
   local saved_lim = vim.g.inkstone_ai_session_token_limit
   vim.g.inkstone_ai_auto_compact_pct = 90
   vim.g.inkstone_ai_session_token_limit = 200000
-  local cdir = vim.fn.tempname()
+  local cdir = helpers.tempdir()
   vim.fn.mkdir(cdir .. "/.git", "p", 0x1ed)
   local cfile = cdir .. "/chat_compact.lua"
   vim.fn.writefile({ "local x = 1" }, cfile)
@@ -791,7 +784,7 @@ end)()
 
 -- AI Chat surfaces clear feedback when a read-only permission block or empty turn occurs
 ;(function()
-  local edir = vim.fn.tempname()
+  local edir = helpers.tempdir()
   vim.fn.mkdir(edir .. "/.git", "p", 0x1ed)
   local efile = edir .. "/empty_reply.lua"
   vim.fn.writefile({ "local e = 1" }, efile)

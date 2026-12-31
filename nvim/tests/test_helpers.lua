@@ -11,6 +11,42 @@ function M.ensure_dir(dir)
   return dir
 end
 
+function M.tempdir()
+  local d = vim.fn.tempname()
+  vim.fs.mkdir(d, { parents = true, mode = 0x1ed })
+  return vim.fs.normalize(vim.uv.fs_realpath(d) or d)
+end
+
+function M.check_dir_mode_0755(dir)
+  if M.is_win then
+    return true
+  end
+  return vim.fn.getfperm(dir) == "rwxr-xr-x"
+end
+
+function M.pty_io_preamble()
+  return [[
+local pty_in, pty_out = io.stdin, io.stdout
+if vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1 then
+  local con_out = io.open("CONOUT$", "w")
+  local con_in = io.open("CONIN$", "r")
+  if con_out and con_in then
+    pty_out, pty_in = con_out, con_in
+  else
+    if con_out then pcall(con_out.close, con_out) end
+    if con_in then pcall(con_in.close, con_in) end
+  end
+end
+local function pty_write(s)
+  pty_out:write(s)
+  pty_out:flush()
+end
+local function pty_readline()
+  return pty_in:read("*l")
+end
+]]
+end
+
 function M.nvim_lua_cmd(script_path, extra_args)
   local cmd = { vim.v.progpath, "--headless", "--clean", "-u", "NONE", "-l", script_path }
   if type(extra_args) == "table" then
@@ -62,13 +98,12 @@ function M.mock_acp_cmd(tests_dir)
 end
 
 function M.echo_cmd(dir, filename)
-  return M.write_lua_cmd(dir, filename or "mock_echo.lua", [[
+  return M.write_lua_cmd(dir, filename or "mock_echo.lua", M.pty_io_preamble() .. [[
 while true do
-  local line = io.read("*l")
+  local line = pty_readline()
   if not line then break end
   line = line:gsub("\r$", "")
-  io.write(line .. "\n")
-  io.flush()
+  pty_write(line .. "\n")
 end
 ]])
 end

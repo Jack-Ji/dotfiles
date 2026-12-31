@@ -11,11 +11,14 @@ local function check(cond, msg)
   end
 end
 
-local tmp_root = vim.fn.tempname()
+local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+local tmp_root = helpers.tempdir()
 local tmp_org_dir = vim.fs.joinpath(tmp_root, "notes")
 local tmp_fb_path = vim.fs.joinpath(tmp_root, "FEEDBACK.md")
 vim.fs.mkdir(tmp_org_dir, { parents = true, mode = 0x1ed })
 
+vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
 vim.g.inkstone_ai_auto = false
 vim.g.inkstone_telemetry_auto_analyze = false
 vim.g.inkstone_telemetry_enabled = true
@@ -442,6 +445,7 @@ end)()
         local sub = pick({ "S", "F", "C" })
         record(i, "chat:" .. sub)
         chat.open()
+        assert(chat.get_state().open, "chat.open() failed during fuzz")
         vim.api.nvim_feedkeys(vim.keycode("<C-a>"), "mx", false)
         vim.api.nvim_feedkeys(vim.keycode("i测试输入<C-w>alpha<Esc>"), "mx", false)
         vim.api.nvim_feedkeys(vim.keycode(sub), "mx", false)
