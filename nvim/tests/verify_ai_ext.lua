@@ -981,6 +981,25 @@ end)()
   vim.fn.delete(edir, "rf")
 end)()
 
+-- A reload requested during a live RPC must not strand the previous switch code.
+;(function()
+  local old = acp
+  local ready, replied
+  old.ensure_ready(function(err) ready = not err end)
+  assert(vim.wait(3000, function() return ready end))
+  old.request("session/new", { cwd = tmp_repo, mcpServers = {} }, function(err, res)
+    replied = not err and res.sessionId ~= nil
+  end)
+  vim.cmd("InkstoneReload")
+  vim.cmd("InkstoneReload")
+  check(require("inkstone.plugins.acp") == old and old.is_busy(), "reload preserves pending ACP RPC")
+  check(vim.wait(2500, function() return replied and package.loaded["inkstone.plugins.acp"] ~= old end),
+    "busy reload automatically installs fresh ACP after the response")
+  acp = require("inkstone.plugins.acp")
+  chat = require("inkstone.plugins.ai_chat")
+  ai = require("inkstone.plugins.ai")
+end)()
+
 -- :InkstoneReload reloads idle acp.lua cleanly and detaches stale acp_attached flags while preserving acp_sid/mode
 ;(function()
   local old_acp = package.loaded["inkstone.plugins.acp"]

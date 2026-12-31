@@ -78,7 +78,7 @@
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-d>` 后台 Dev 解决全部 · `<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见 · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
 | `:InkstoneDev[!] [sub\|UUID]` | 开关 AI 开发抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
-| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的开发抽屉） |
+| `:InkstoneReload [mod]` | 热重载模块与主题，保留 Dev 抽屉。全量或指定 acp 时取消候选切换，若有在途请求则等 ACP 空闲后自动重载 |
 
 工作区建议仅可作用于当前项目内的文件。预览后原文有变动时，请核对刷新后的内容再确认。
 

@@ -34,7 +34,7 @@ local plugin_modules = {
   "agent_term",
 }
 
--- Keep acp and completion out of reloadable_modules so live ACP sessions stay alive.
+-- ACP reload order depends on active requests. Completion stays live.
 local reloadable_modules = {
   "telemetry",
   "ui",
@@ -167,21 +167,50 @@ local function cleanup_legacy_cursor_anim()
   end
 end
 
+-- The entrypoint itself is re-required on each reload. Keep one subscription
+-- across invocations and wait until RPC callbacks have finished dispatching.
+local function defer_busy_reload(acp, full)
+  local pending = _G._inkstone_pending_reload
+  if pending then
+    pending.full = pending.full or full
+    return
+  end
+  pending = { full = full }
+  _G._inkstone_pending_reload = pending
+  pending.unsubscribe = acp.on_busy_change(function(busy)
+    if busy then return end
+    vim.schedule(function()
+      if _G._inkstone_pending_reload ~= pending or acp.is_busy() then return end
+      pending.unsubscribe()
+      _G._inkstone_pending_reload = nil
+      if package.loaded["inkstone.plugins.acp"] ~= acp or vim.v.exiting ~= vim.NIL then return end
+      if pending.full then require("inkstone").reload() else require("inkstone").reload("acp") end
+    end)
+  end)
+  vim.notify("[InkstoneReload] ACP 正忙，请求结束后自动重载")
+end
+
 function M._reload_impl(target)
   cleanup_legacy_cursor_anim()
   local is_full = not (type(target) == "string" and vim.trim(target) ~= "")
   local list = is_full and vim.deepcopy(reloadable_modules) or { vim.trim(target) }
   local configs = _G._inkstone_plugin_options or {}
-  local skipped_busy_acp = false
-  if is_full then
-    local old_acp = package.loaded["inkstone.plugins.acp"]
-    local acp_busy = type(old_acp) == "table" and type(old_acp.is_busy) == "function" and old_acp.is_busy()
-    if acp_busy then
-      skipped_busy_acp = true
-    elseif configs["acp"] ~= false then
-      table.insert(list, 1, "acp")
+  if (is_full or list[1] == "acp") and configs.acp ~= false then
+    local acp = package.loaded["inkstone.plugins.acp"]
+    if acp and acp.switch_target() then acp.cancel_switch() end
+    if acp and acp.is_busy() then
+      defer_busy_reload(acp, is_full)
+      return true
     end
-  elseif list[1] == "acp" then
+    local pending = _G._inkstone_pending_reload
+    if pending then
+      pending.unsubscribe()
+      _G._inkstone_pending_reload = nil
+      if pending.full and not is_full then return M._reload_impl() end
+    end
+    if is_full then table.insert(list, 1, "acp") end
+  end
+  if not is_full and list[1] == "acp" then
     for _, dep in ipairs({ "telemetry", "ai_chat", "ai", "org" }) do
       list[#list + 1] = dep
     end
@@ -282,9 +311,6 @@ function M._reload_impl(target)
     return false
   end
   local msg = "[InkstoneReload] reloaded: " .. table.concat(reloaded, ", ")
-  if skipped_busy_acp then
-    msg = msg .. " (skipped busy acp)"
-  end
   if #pruned > 0 then
     msg = msg .. string.format(" (pruned %d stale cmd: %s)", #pruned, table.concat(pruned, ", "))
   end
