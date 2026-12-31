@@ -424,6 +424,100 @@ io.read("*a")
     "automatic mode stays visibly selected even when Codex is the active process")
   picker.close()
   vim.wait(1000, function() return not ai.is_analyse_busy() end)
+  -- #181: warm session RTT & cold-start model-listing fallback detail, plus background preemption on switch
+  local warm_dir = helpers.tempdir()
+  helpers.make_mock_cli(warm_dir, "dsh", [=[
+local req = vim.json.decode(io.read("*l"))
+assert(req.method == "initialize")
+io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = {
+  protocolVersion = 1,
+  agentCapabilities = { sessionCapabilities = { close = vim.empty_dict() } },
+} }) .. "\n")
+io.flush()
+local count = 0
+while true do
+  local line = io.read("*l")
+  if not line then return end
+  local msg = vim.json.decode(line)
+  if msg.method == "session/new" then
+    count = count + 1
+    if count == 1 then
+      io.stderr:write("[llm-deepseek-account] model listing from https://api.deepseek.com/models failed (LlmError: DeepSeek model listing request timed out after 5000 ms); using the bundled catalog\n")
+      io.stderr:flush()
+      vim.uv.sleep(150)
+    end
+    io.write(vim.json.encode({ jsonrpc = "2.0", id = msg.id, result = {
+      sessionId = "warm-s-" .. count,
+      configOptions = {
+        { id = "model", category = "model", currentValue = '["deepseek-account","deepseek-flash"]' },
+      },
+    } }) .. "\n")
+    io.flush()
+  end
+end
+]=])
+  vim.env.PATH = warm_dir .. sep .. other .. sep .. path
+  local wp_status, wp_ms, wp_detail
+  acp.probe_service("dsh", function(st, ms, detail)
+    wp_status, wp_ms, wp_detail = st, ms, detail
+  end)
+  check(vim.wait(4000, function() return wp_status ~= nil end)
+    and wp_status == "可用"
+    and wp_ms and wp_ms < 80
+    and wp_detail and wp_detail:find("冷启动", 1, true) and wp_detail:find("模型列表超时已回退", 1, true),
+    string.format("probe_service reports warm session RTT and cold-start fallback detail (#181) (st=%s ms=%s detail=%s)",
+      tostring(wp_status), tostring(wp_ms), tostring(wp_detail)))
+  vim.env.PATH = other .. sep .. path
+  -- Preempt background turn during manual :AI switch dsh
+  local bg_done, bg_err, bg_res = false, nil, nil
+  acp.prompt("codex-test-session", "slow bg l1", {
+    background = true,
+    label = "自动代码分析",
+    on_done = function(perr, _, res)
+      bg_done, bg_err, bg_res = true, perr, res
+    end,
+  })
+  notice = nil
+  vim.cmd("AI switch dsh")
+  check(finished()
+    and acp.status().mode == "dsh"
+    and acp.status().active_bin == "dsh"
+    and bg_done and bg_err == nil and type(bg_res) == "table" and bg_res.stopReason == "cancelled",
+    "manual switch preempts background auto-analysis without ACP busy error (#181)")
+  -- Block and explain when foreground Chat turn is active
+  local fg_live = acp.status().job_id
+  local fg_sid
+  acp.new_session(other, function(_, id) fg_sid = id end, { skip_mcp = true })
+  check(vim.wait(2000, function() return fg_sid ~= nil end), "created session for foreground busy check (#181)")
+  acp.prompt(fg_sid, "active chat", {
+    label = "AI Chat",
+    on_done = function() end,
+  })
+  notice = nil
+  vim.cmd("AI switch codex")
+  check(not acp.switch_target()
+    and notice and notice:find("正忙", 1, true) and notice:find("AI Chat", 1, true) and notice:find(":AI cancel", 1, true)
+    and acp.status().job_id == fg_live,
+    "manual switch refuses foreground task with task label and :AI cancel hint (#181)")
+  acp.cancel(fg_sid)
+  acp.stop({ force = true })
+  -- Suppress background auto-L1 dispatch while switch is pending
+  vim.env.PATH = dir .. sep .. path
+  local sup_buf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_lines(sup_buf, 0, -1, false, { "local x = 1" })
+  vim.bo[sup_buf].filetype = "lua"
+  vim.cmd("AI switch codex")
+  check(acp.switch_target() == "codex", "started slow switch for auto-L1 suppression (#181)")
+  local orig_ns, orig_pr = acp.new_session, acp.prompt
+  local dispatched = false
+  acp.new_session = function(...) dispatched = true; return orig_ns(...) end
+  acp.prompt = function(...) dispatched = true; return orig_pr(...) end
+  ai.analyze(sup_buf, { manual = false, force = true })
+  acp.new_session, acp.prompt = orig_ns, orig_pr
+  check(not dispatched, "auto-L1 analysis is suppressed while switch is pending (#181)")
+  vim.cmd("AI cancel")
+  pcall(vim.api.nvim_buf_delete, sup_buf, { force = true })
+  backend.set_mode("auto")
   vim.notify = saved_notify
   acp.stop({ force = true })
   vim.g.inkstone_acp_cmd = { "unavailable-inkstone-test-cli" }

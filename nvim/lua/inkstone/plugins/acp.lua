@@ -112,6 +112,49 @@ local function has_requests()
   return state == "starting" or next(active_turns) ~= nil or next(pending) ~= nil or next(pending_prompts) ~= nil
 end
 
+local function has_foreground_requests()
+  if state == "starting" then return true end
+  for _, turn in pairs(active_turns) do
+    if not turn.background then return true end
+  end
+  for _, q in pairs(pending_prompts) do
+    for _, item in ipairs(q) do
+      if not (item.opts and item.opts.background) then return true end
+    end
+  end
+  for _, entry in pairs(pending) do
+    if not entry.background then return true end
+  end
+  return false
+end
+
+local function busy_detail()
+  if checking and checking.target then
+    return "正在切换至 " .. checking.target
+  end
+  if state == "starting" then
+    return "正在初始化连接"
+  end
+  for _, turn in pairs(active_turns) do
+    if not turn.background then
+      return turn.label or "进行中的会话请求"
+    end
+  end
+  for _, q in pairs(pending_prompts) do
+    for _, item in ipairs(q) do
+      if not (item.opts and item.opts.background) then
+        return (item.opts and item.opts.label) or "排队中的会话请求"
+      end
+    end
+  end
+  for _, entry in pairs(pending) do
+    if not entry.background then
+      return entry.label or "未完成的 ACP 请求"
+    end
+  end
+  return "未完成的 ACP 请求"
+end
+
 function M.is_busy()
   return checking ~= nil or has_requests()
 end
@@ -1098,7 +1141,11 @@ local function spawn(raw_cmd, probe)
           -- Candidate stderr can contain credentials. Only surface known categories.
           local msg = clean:lower()
           if msg:find("model listing") and msg:find("failed") then
-            probe.hint = "模型列表查询失败"
+            if msg:find("timed out") or msg:find("timeout") then
+              probe.hint = "模型列表超时已回退"
+            else
+              probe.hint = "模型列表查询失败"
+            end
           elseif msg:find("econnrefused") then
             probe.hint = "连接被拒绝"
           elseif msg:find("enotfound") or msg:find("eai_again") then
@@ -1207,7 +1254,7 @@ function M.available_backend()
   return cmd and backend.acp_name(cmd[1])
 end
 
-function M.request(method, params, cb)
+function M.request(method, params, cb, opts)
   if not job_id or job_id <= 0 then
     if cb then
       cb({ code = -32000, message = "ACP process not running" }, nil)
@@ -1248,6 +1295,8 @@ function M.request(method, params, cb)
       timeout_ms = timeout_ms,
       method = method,
       session_id = session_id,
+      background = opts and opts.background == true or false,
+      label = opts and opts.label or nil,
     }
   end
   local ok, err = send_raw({
@@ -1581,7 +1630,7 @@ local function new_session(cwd, cb, opts, tried)
         session_models[sid] = current_model_id
       end
       cb(nil, sid, res)
-    end)
+    end, { background = opts and opts.background == true, label = opts and opts.label or nil })
   end, opts)
 end
 
@@ -1683,6 +1732,8 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
     text = {},
     metrics = metrics,
     cancelled = false,
+    background = opts.background == true,
+    label = opts.label,
   }
   active_turns[session_id] = turn
   cancelling_sessions[session_id] = nil
@@ -1710,8 +1761,10 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
       session_usage.turns = session_usage.turns + 1
       for key in pairs(usage_keys) do session_usage[key] = session_usage[key] + (metrics[key] or 0) end
     end
-    if turn.cancelled and not err and type(res) ~= "table" then
-      res = { stopReason = "cancelled" }
+    if turn.cancelled then
+      err = nil
+      res = type(res) == "table" and res or {}
+      res.stopReason = res.stopReason or "cancelled"
     end
     if turn.rejected_tools and #turn.rejected_tools > 0 then
       metrics.rejected_tools = turn.rejected_tools
@@ -1731,7 +1784,7 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
       return
     end
     notify_busy()
-  end)
+  end, { background = turn.background, label = turn.label })
   turn.req_id = req_id
   if pending[req_id] then metrics.timeout_ms = math.max(0, pending[req_id].timeout_ms) end
   return req_id
@@ -1843,21 +1896,87 @@ local function timeout_detail(probe)
   return string.format("%s 等待 %s（%s）", probe.bin, stage, table.concat(stages, "，"))
 end
 
+local function cancel_background_requests()
+  local bg_pending = {}
+  for id, entry in pairs(pending) do
+    if entry.background and entry.method ~= "session/prompt" then
+      bg_pending[#bg_pending + 1] = { id = id, entry = entry }
+    end
+  end
+  for _, item in ipairs(bg_pending) do
+    pending[item.id] = nil
+    stop_req_timer(item.entry.timer)
+    if item.entry.cb then
+      pcall(item.entry.cb, { code = -32800, message = "cancelled" }, nil)
+    end
+  end
+  for sid, q in pairs(pending_prompts) do
+    local kept, dropped = {}, {}
+    for _, item in ipairs(q) do
+      if item.opts and item.opts.background then
+        dropped[#dropped + 1] = item
+      else
+        kept[#kept + 1] = item
+      end
+    end
+    pending_prompts[sid] = #kept > 0 and kept or nil
+    for _, item in ipairs(dropped) do
+      if item.opts and item.opts.on_done then
+        pcall(item.opts.on_done, nil, "", { stopReason = "cancelled" })
+      end
+    end
+  end
+  local bg_sids = {}
+  for sid, turn in pairs(active_turns) do
+    if turn.background then
+      bg_sids[#bg_sids + 1] = sid
+    end
+  end
+  for _, sid in ipairs(bg_sids) do
+    local cur = active_turns[sid]
+    if cur then
+      cur.cancelled = true
+      cancelling_sessions[sid] = true
+    end
+    cancel_session_permissions(sid)
+    M.notify("session/cancel", { sessionId = sid })
+  end
+  if #bg_pending > 0 or #bg_sids > 0 then
+    notify_busy()
+  end
+end
+
 local function begin_check(id, probe, done)
   local cwd = vim.fn.getcwd()
   local info
-  local function finish(result, err, ms, session_res)
+  local function finish(result, err, ms, session_res, cold_ms)
     probe.receive = nil
-    done(result, err, ms, session_res)
+    done(result, err, ms, session_res, cold_ms)
   end
-  local function send(method, params)
+  local function send_raw_probe(method, params, track)
     next_id = next_id + 1
-    probe.id = next_id
+    if track ~= false then
+      probe.id = next_id
+    end
     local packet = vim.json.encode({ jsonrpc = "2.0", id = next_id, method = method, params = params })
     local ok, bytes = pcall(vim.fn.chansend, id, packet .. "\n")
     return ok and bytes > 0
   end
   probe.receive = function(reply)
+    if probe.first_info then
+      if reply and type(reply.error) ~= "table" and type(reply.result) == "table" then
+        local sid2 = reply.result.sessionId or reply.result.session_id
+        if type(sid2) == "string" and sid2 ~= "" then
+          owned_session_ids[sid2:lower()] = true
+          local warm_ms = (vim.uv.hrtime() - probe.warm_session) / 1e6
+          send_raw_probe("session/close", { sessionId = sid2 }, false)
+          finish(probe.first_info, nil, warm_ms, reply.result, probe.first_ms)
+          return
+        end
+      end
+      finish(probe.first_info, nil, probe.first_ms, probe.first_res, nil)
+      return
+    end
     if not reply then return finish(nil, "ACP 进程已退出 (" .. probe.exited .. ")") end
     local ms = probe.session and (vim.uv.hrtime() - probe.session) / 1e6
     if type(reply.error) == "table" then return finish(nil, reply.error.message or "ACP 请求失败", ms) end
@@ -1866,7 +1985,7 @@ local function begin_check(id, probe, done)
       if type(result) ~= "table" or result.protocolVersion ~= 1 then return finish(nil, "ACP 初始化失败") end
       info = result
       probe.session = vim.uv.hrtime()
-      if not send("session/new", { cwd = cwd, mcpServers = {} }) then finish(nil, "无法写入 ACP") end
+      if not send_raw_probe("session/new", { cwd = cwd, mcpServers = {} }, true) then finish(nil, "无法写入 ACP") end
       return
     end
     local sid = type(result) == "table" and (result.sessionId or result.session_id)
@@ -1874,11 +1993,24 @@ local function begin_check(id, probe, done)
     owned_session_ids[sid:lower()] = true
     local caps = info.agentCapabilities or info.agent_capabilities
     local sessions = type(caps) == "table" and caps.sessionCapabilities
-    if type(sessions) == "table" and sessions.close then send("session/close", { sessionId = sid }) end
-    finish(info, nil, ms, result)
+    local has_close = type(sessions) == "table" and sessions.close ~= nil
+    if has_close then
+      send_raw_probe("session/close", { sessionId = sid }, false)
+    end
+    if probe.measure_warm and has_close then
+      probe.first_info = info
+      probe.first_ms = ms
+      probe.first_res = result
+      probe.warm_session = vim.uv.hrtime()
+      if send_raw_probe("session/new", { cwd = cwd, mcpServers = {} }, true) then
+        return
+      end
+      probe.first_info = nil
+    end
+    finish(info, nil, ms, result, nil)
   end
   probe.initialize = vim.uv.hrtime()
-  if not send("initialize", initialize_params()) then finish(nil, "无法写入 ACP") end
+  if not send_raw_probe("initialize", initialize_params(), true) then finish(nil, "无法写入 ACP") end
 end
 
 local function extract_session_model(res)
@@ -1926,7 +2058,7 @@ end
 function M.probe_service(target, cb)
   local cmd, available = backend.choose("acp", nil, target)
   if not available then return cb("未安装") end
-  local probe = { temporary = true }
+  local probe = { temporary = true, measure_warm = true }
   local started, id = spawn(cmd, probe)
   if not started or id <= 0 then return cb("不可用") end
   local timer
@@ -1940,11 +2072,22 @@ function M.probe_service(target, cb)
   timer = vim.defer_fn(function()
     if not timer then return end
     cancel()
+    if probe.first_info then
+      cb("可用", probe.first_ms, probe.hint, extract_session_model(probe.first_res))
+      return
+    end
     cb("超时", nil, timeout_detail(probe))
   end, check_timeout_ms())
-  begin_check(id, probe, function(info, _, ms, session_res)
+  begin_check(id, probe, function(info, _, ms, session_res, cold_ms)
     cancel()
-    cb(info and "可用" or "不可用", ms, nil, extract_session_model(session_res))
+    local detail = probe.hint
+    if info and cold_ms and (cold_ms >= 1000 or probe.hint) then
+      local cold_label = cold_ms >= 1000
+        and string.format("冷启动 %.1fs", cold_ms / 1000)
+        or string.format("冷启动 %.0f ms", cold_ms)
+      detail = probe.hint and (cold_label .. " (" .. probe.hint .. ")") or cold_label
+    end
+    cb(info and "可用" or "不可用", ms, detail, extract_session_model(session_res))
   end)
   return cancel
 end
@@ -1987,7 +2130,10 @@ end
 function M.switch(target, cb, before_commit)
   -- Compare the selected policy: auto and a pinned provider may run the same binary.
   if not checking and target == backend.mode() then return cb(target, nil, true) end
-  if M.is_busy() then return cb(nil, "ACP 正忙，请稍后重试") end
+  if checking ~= nil or has_foreground_requests() then
+    return cb(nil, "ACP 正忙（" .. busy_detail() .. "），请稍后重试或执行 :AI cancel")
+  end
+  cancel_background_requests()
   local old, tried = job_id, {}
   local op = { target = target }
   local function fail(reason)
@@ -2015,7 +2161,9 @@ function M.switch(target, cb, before_commit)
     local function finalize()
       if checking ~= op or op.probe ~= probe then return end
       if not acp_done or not quota_done then return end
-      if old ~= job_id or has_requests() then return fail("原服务状态已改变，请稍后重试") end
+      if old ~= job_id or has_foreground_requests() then
+        return fail("原服务状态已改变（" .. busy_detail() .. "），请稍后重试")
+      end
       if not acp_info then
         if not name then return fail(acp_err) end
         discard_candidate(op)
@@ -2043,6 +2191,7 @@ function M.switch(target, cb, before_commit)
         local ok, why = pcall(before_commit, target)
         if not ok or why then return fail(why) end
       end
+      cancel_background_requests()
       stop_process()
       if old then
         for _, fn in ipairs(exit_watchers) do pcall(fn, old, 0) end

@@ -2901,6 +2901,7 @@ function M.compact_session(target_sess, opts, cb)
     local sid = target_sess.acp_sid
     local acc = ""
     acp.prompt(sid, "/compact", {
+      label = "AI Chat",
       on_chunk = function(chunk, kind, upd)
         if is_stale() then return end
         if kind == "usage_update" then
@@ -3198,6 +3199,7 @@ function M.send(question, opts)
       end
       local acc = ""
       acp.prompt(sid, final_prompt, {
+        label = "AI Chat",
         on_chunk = function(chunk, kind, upd)
           if obsolete() then return end
           if kind == "usage_update" then

@@ -3117,10 +3117,24 @@ function M.analyze(opts)
       return
     end
     feedback_session.turns = (feedback_session.turns or 0) + 1
+    local req_opts = {
+      background = opts.auto == true,
+      label = opts.auto and "后台反馈自诊" or "反馈自诊",
+    }
     acp.set_session_policy(sid, { allow_read_tools = true })
     acp.prompt(sid, prompt, {
-      on_done = function(perr, full_text)
+      background = req_opts.background,
+      label = req_opts.label,
+      on_done = function(perr, full_text, res)
         vim.schedule(function()
+          if type(res) == "table" and res.stopReason == "cancelled" then
+            set_analyzing(false)
+            stop_analyze_spinner()
+            if refresh_panel then refresh_panel() end
+            if opts.auto then arm_idle_timer(math.max(150, get_config().idle_ms)) end
+            if opts.on_done then pcall(opts.on_done, nil) end
+            return
+          end
           if perr and allow_retry and not is_stale_gen() then
             feedback_session = { cwd = nil, sid = nil, turns = 0 }
             create_and_send()
@@ -3136,6 +3150,14 @@ function M.analyze(opts)
     acp.new_session(cwd, function(serr, sid)
       if serr then
         vim.schedule(function()
+          if type(serr) == "table" and (serr.code == -32800 or serr.message == "cancelled") then
+            set_analyzing(false)
+            stop_analyze_spinner()
+            if refresh_panel then refresh_panel() end
+            if opts.auto then arm_idle_timer(math.max(150, get_config().idle_ms)) end
+            if opts.on_done then pcall(opts.on_done, nil) end
+            return
+          end
           finish(serr, nil)
         end)
         return
@@ -3155,7 +3177,10 @@ function M.analyze(opts)
         return
       end
       send_prompt(sid, false)
-    end)
+    end, {
+      background = opts.auto == true,
+      label = opts.auto and "后台反馈自诊" or "反馈自诊",
+    })
   end
 
   local status = acp.status()

@@ -3464,6 +3464,7 @@ local function run_org_ai(prompt, cwd, cb)
   local function send(sid)
     acp.set_session_policy(sid, { allow_read_tools = true })
     acp.prompt(sid, prompt, {
+      label = "Org AI",
       on_done = function(perr, text)
         finish(perr, text)
       end,

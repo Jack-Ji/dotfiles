@@ -2788,7 +2788,7 @@ local function schedule_auto(bufnr, trigger)
     if s.timer ~= timer then return end
     s.timer = stop_timer(timer)
     if not config.auto or buf_state[bufnr] ~= s or s.in_flight or not vim.api.nvim_buf_is_loaded(bufnr)
-      or is_excluded_buf(bufnr) then return end
+      or is_excluded_buf(bufnr) or acp.switch_target() ~= nil then return end
     -- InsertLeave re-arms the timer after typing or accepting completion.
     if bufnr == vim.api.nvim_get_current_buf() and (vim.fn.mode():sub(1, 1) == "i" or vim.fn.pumvisible() == 1) then return end
     local edited_at = s.edited_at
@@ -2812,7 +2812,7 @@ function M.analyze(bufnr, opts)
     end
     return
   end
-  if not opts.manual and not is_interactive() then
+  if not opts.manual and (not is_interactive() or acp.switch_target() ~= nil) then
     return
   end
   if not opts.manual and is_excluded_buf(bufnr) then
@@ -2896,6 +2896,11 @@ function M.analyze(bufnr, opts)
     include_project_brief = need_brief,
     org_context_text = need_org and org_ctx.text or nil,
   })
+  local req_opts = {
+    skip_mcp = true,
+    background = not opts.manual,
+    label = opts.manual and "手动代码分析" or "自动代码分析",
+  }
   ensure_session(analysis_session, cwd, config.max_turns_per_session, function(serr, sid)
     if s.req_seq ~= my_seq then
       return
@@ -2932,6 +2937,8 @@ function M.analyze(bufnr, opts)
     local next_turn = slot.sid == sid and slot.turns + 1 or 1
     acp.prompt(sid, prompt, {
       replace_queued = true,
+      background = req_opts.background,
+      label = req_opts.label,
       on_chunk = focus and function(chunk, kind)
         if limited or kind ~= "agent_message_chunk" then return end
         visible = visible + vim.fn.strchars(chunk)
@@ -3076,7 +3083,7 @@ function M.analyze(bufnr, opts)
         end)
       end,
     })
-  end, { skip_mcp = true })
+  end, req_opts)
 end
 
 local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files)
@@ -3149,6 +3156,7 @@ local function run_deep_review(bufnr, root, mode, opts, diff_text, changed_files
       review_session.turns = review_session.turns + 1
       rules_injected_sids[sid] = true
       acp.prompt(sid, prompt, {
+        label = "代码审查",
         on_done = function(perr, full_text, res)
           vim.schedule(function()
             set_activity(nil)
@@ -4992,6 +5000,7 @@ function M.refactor(opts)
       local last_echo_hr = 0
       local showed_progress = false
       acp.prompt(sid, prompt, {
+        label = "代码重构",
         on_chunk = function(chunk)
           if seq ~= refactor_seq or type(chunk) ~= "string" then return end
           streamed_chars = streamed_chars + #chunk
@@ -5815,7 +5824,7 @@ local function service_menu(services, switch_service)
       scan[#scan + 1] = acp.probe_service(name, function(status, ms, detail, model_id)
         if service_scan ~= scan then return end
         local latency = ms and (ms < 1 and "<1 ms" or string.format("%.0f ms", ms)) or "--"
-        probe_state[name] = { status = status, latency = latency, detail = detail }
+        probe_state[name] = { status = status, latency = latency, detail = detail, model_id = model_id }
         if model_id and quota_state[name] and quota_state[name].state == "ready" then
           quota_state[name].model_id = model_id
         end
