@@ -341,6 +341,7 @@ local function make_job_env(safe_name)
   return {
     XDG_CONFIG_HOME = cfg_dir,
     XDG_STATE_HOME = j_state,
+    NVIM_LOG_FILE = join(j_state, "nvim.log"),
     XDG_DATA_HOME = j_data,
     XDG_CACHE_HOME = j_cache,
     MOCK_ACP_STORE = store,
@@ -521,6 +522,8 @@ local ok_all, err_all = xpcall(function()
   vim.env.KAIJU_MCP_PORT = nil
   vim.env.NVIM = nil
   vim.env.NVIM_LISTEN_ADDRESS = nil
+  -- A failed parent log open otherwise prompts even nested PTYs about the host path.
+  vim.env.__NVIM_LOG_FILE_WANT = nil
 
   if opts.soak then
     vim.env.INKSTONE_FUZZ_STEPS = vim.env.INKSTONE_FUZZ_STEPS or "1000"

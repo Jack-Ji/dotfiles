@@ -14,6 +14,8 @@ end
 local function safe_chansend(mod, data)
   local jid = mod._state().job_id
   if jid and jid > 0 then
+    -- Send the Enter key to the interactive mock, including on ConPTY.
+    data = data:gsub("\r?\n", "\r")
     return (pcall(vim.fn.chansend, jid, data))
   end
   return false
@@ -174,6 +176,7 @@ end
   agent_term_after.open({ enter = false })
   check(saw("AGY_PERSIST_ARGS:-c"), "persist test initial cold start uses -c")
   safe_chansend(agent_term_after, "TITLE:" .. u1 .. "\n")
+  check(saw("TITLE_SENT:" .. u1), "mock received title command and emitted OSC 2")
   check(vim.wait(2000, function()
     return agent_term_after._state().conv_id == u1
       and agent_term_after._load_saved_conv(test_cwd) == u1
@@ -240,9 +243,9 @@ do
   local lines = {}
   for i = 1, 60 do lines[i] = "LINE_" .. i end
   safe_chansend(agent_term_after, table.concat(lines, "\n") .. "\n")
-  vim.wait(1500, function()
-    return table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("LINE_60", 1, true) ~= nil
-  end, 20)
+  check(vim.wait(1500, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("ACK:LINE_60", 1, true) ~= nil
+  end, 20), "mock processed all lines before testing the scroll anchor")
   -- Inject a huge stale anchor_offset and reopen via hide/open -> must clamp to max_top.
   _G._inkstone_agent_term_state.anchor_offset = 500
   agent_term_after.hide()
@@ -335,7 +338,7 @@ while true do
   if not line then break end
   local cmd = vim.trim((line:gsub("\r$", "")))
   if cmd == "START_WORK" then
-    pty_write("\27]7501;state=working:app=antigravity\7")
+    pty_write("\27]7501;state=working:app=antigravity\7WORK_SENT\n")
   elseif cmd == "IDLE" then
     pty_write("\27]7501;state=idle:app=antigravity\7")
   elseif cmd == "REDRAW" then
@@ -365,6 +368,9 @@ end
   -- Cold-start working -> idle must NOT trigger unread_reply when hidden.
   agent_term.hide()
   safe_chansend(agent_term, "START_WORK\n")
+  check(vim.wait(1500, function()
+    return table.concat(vim.api.nvim_buf_get_lines(b_osc, 0, -1, false), "\n"):find("WORK_SENT", 1, true)
+  end, 15), "mock received work command and emitted OSC 7501")
   check(vim.wait(1500, function() return agent_term._state().osc_status == "working" end, 15),
     "OSC 7501 working captured via TermRequest (#170)")
   safe_chansend(agent_term, "IDLE\n")

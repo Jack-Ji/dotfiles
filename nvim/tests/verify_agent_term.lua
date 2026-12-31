@@ -214,7 +214,8 @@ end
   end
   vim.o.columns = 180
   agent_term.open({ enter = false })
-  agent_term.send_text("PENDING_TOKEN\nSECOND_TOKEN", { enter = false })
+  local enter = platform.is_win and "\r" or "\n"
+  agent_term.send_text("PENDING_TOKEN" .. enter .. "SECOND_TOKEN", { enter = false })
   check(saw("LAUNCH resume " .. sid) and agent_term._state().conv_id == sid and saw("RECEIVED PENDING_TOKEN") and saw("RECEIVED SECOND_TOKEN"),
     "cold drawer skips ACP, other roots, children and invalid IDs across pages, then delivers queued input")
   local live = agent_term._state().job_id
@@ -296,7 +297,9 @@ local function draw()
 end
 local sig = uv.new_signal()
 sig:start("sigwinch", draw)
-draw()
+-- Let the parent drain the history burst before positioning the footer.
+io.write("COMPOSER_READY\n")
+io.flush()
 if inp then
   inp:read_start(function(err, data)
     if err or not data then os.exit(0) end
@@ -312,14 +315,25 @@ else
 end
 ]=])
   local b, w = agent_term.open({ enter = true })
+  check(vim.wait(2000, function()
+    return table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("COMPOSER_READY", 1, true)
+  end, 15), "composer started and history rendered")
+  vim.fn.chansend(agent_term._state().job_id, "\r")
   local function aligned()
     local width, height = api.nvim_win_get_width(w), api.nvim_win_get_height(w)
-    return vim.wait(1500, function()
+    local ok = vim.wait(1500, function()
       local tail = api.nvim_buf_get_lines(b, -3, -1, false)
       return tail[2] == ("footer %dx%d"):format(width, height) and vim.fn.strdisplaywidth(tail[1]) == width
         and tail[1]:sub(-1) == ">" and vim.fn.line("w$") == api.nvim_buf_line_count(b)
         and vim.fn.winsaveview().leftcol == 0
     end, 20)
+    if not ok then
+      local tail = api.nvim_buf_get_lines(b, -3, -1, false)
+      print(("composer expected %dx%d, got %s, width=%d bottom=%d/%d left=%d"):format(
+        width, height, vim.inspect(tail), vim.fn.strdisplaywidth(tail[1] or ""),
+        vim.fn.line("w$"), api.nvim_buf_line_count(b), vim.fn.winsaveview().leftcol))
+    end
+    return ok
   end
   check(aligned(), "full-width CJK composer and footer align to Dev PTY")
   api.nvim_win_set_width(w, api.nvim_win_get_width(w) - 7)
@@ -382,7 +396,7 @@ check(sent1, "send_text returned true")
 local saw_echo = vim.wait(2000, function()
   if not (b2 and vim.api.nvim_buf_is_valid(b2)) then return false end
   local lines = vim.api.nvim_buf_get_lines(b2, 0, -1, false)
-  return table.concat(lines, "\n"):find("INKSTONE_PTY_ECHO_TOKEN", 1, true) ~= nil
+  return table.concat(lines, "\n"):find("ACK:INKSTONE_PTY_ECHO_TOKEN", 1, true) ~= nil
 end, 30)
 check(saw_echo, "PTY buffer received send_text payload")
 
@@ -390,7 +404,7 @@ vim.cmd("InkstoneDev send SUBCMD_SEND_TOKEN")
 local saw_subcmd = vim.wait(2000, function()
   if not (b2 and vim.api.nvim_buf_is_valid(b2)) then return false end
   local lines = vim.api.nvim_buf_get_lines(b2, 0, -1, false)
-  return table.concat(lines, "\n"):find("SUBCMD_SEND_TOKEN", 1, true) ~= nil
+  return table.concat(lines, "\n"):find("ACK:SUBCMD_SEND_TOKEN", 1, true) ~= nil
 end, 30)
 check(saw_subcmd, ":InkstoneDev send delivered payload to live PTY")
 
@@ -440,12 +454,15 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
   if w ~= w2 then code_win = w; break end
 end
 if code_win then
+  local function wait_for_echo(token)
+    check(vim.wait(2000, function()
+      return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("ACK:" .. token, 1, true) ~= nil
+    end, 30), "mock processed " .. token)
+  end
   local batch1 = {}
   for i = 1, 35 do batch1[#batch1 + 1] = "FOLLOW_LINE_" .. i end
   agent_term.send_text(table.concat(batch1, "\n"), { enter = false })
-  vim.wait(2000, function()
-    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("FOLLOW_LINE_35", 1, true) ~= nil
-  end, 30)
+  wait_for_echo("FOLLOW_LINE_35")
 
   -- Switch from drawer (at bottom) to code window -> follow MUST stay true
   vim.api.nvim_set_current_win(w2)
@@ -457,9 +474,7 @@ if code_win then
   local batch2 = {}
   for i = 36, 55 do batch2[#batch2 + 1] = "FOLLOW_LINE_" .. i end
   agent_term.send_text(table.concat(batch2, "\n"), { enter = false })
-  vim.wait(2000, function()
-    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("FOLLOW_LINE_55", 1, true) ~= nil
-  end, 30)
+  wait_for_echo("FOLLOW_LINE_55")
   vim.wait(100, function() return false end)
   local bot_after = 0
   vim.api.nvim_win_call(w2, function() bot_after = vim.fn.line("w$") end)
@@ -479,9 +494,7 @@ if code_win then
   local batch3 = {}
   for i = 56, 65 do batch3[#batch3 + 1] = "FOLLOW_LINE_" .. i end
   agent_term.send_text(table.concat(batch3, "\n"), { enter = false })
-  vim.wait(2000, function()
-    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("FOLLOW_LINE_65", 1, true) ~= nil
-  end, 30)
+  wait_for_echo("FOLLOW_LINE_65")
   vim.wait(100, function() return false end)
   local top_after = 999
   vim.api.nvim_win_call(w2, function() top_after = vim.fn.line("w0") end)
@@ -503,10 +516,8 @@ if code_win then
   vim.api.nvim_exec_autocmds("TermLeave", { buffer = b2 })
   local batch4 = {}
   for i = 66, 80 do batch4[#batch4 + 1] = "NORM_FOLLOW_" .. i end
-  vim.fn.chansend(st1.job_id, table.concat(batch4, "\n") .. "\n")
-  vim.wait(2000, function()
-    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("NORM_FOLLOW_80", 1, true) ~= nil
-  end, 30)
+  vim.fn.chansend(st1.job_id, table.concat(batch4, "\r") .. "\r")
+  wait_for_echo("NORM_FOLLOW_80")
   vim.wait(100, function() return false end)
   local total_n = vim.api.nvim_buf_line_count(b2)
   local cur_n = vim.api.nvim_win_get_cursor(w2)[1]
@@ -522,8 +533,8 @@ if code_win then
   vim.api.nvim_feedkeys(vim.keycode("<C-y>"), "mx", false)
   vim.api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(w2) })
   local top = vim.fn.line("w0")
-  vim.fn.chansend(st1.job_id, "VIEWPORT_ONLY\n")
-  vim.wait(180)
+  vim.fn.chansend(st1.job_id, "VIEWPORT_ONLY\r")
+  wait_for_echo("VIEWPORT_ONLY")
   check(top < total_n - vim.api.nvim_win_get_height(w2) + 1 and not agent_term._state().follow
     and vim.fn.line("w0") == top and vim.fn.line(".") == cur_n and vim.fn.line("$") > total_n,
     "Ctrl-Y keeps the history viewport fixed across new output")
@@ -543,10 +554,8 @@ if code_win then
   check(agent_term._state().follow == false, "moving cursor upward in Normal mode pauses follow")
   local batch5 = {}
   for i = 81, 85 do batch5[#batch5 + 1] = "NORM_STOP_" .. i end
-  vim.fn.chansend(st1.job_id, table.concat(batch5, "\n") .. "\n")
-  vim.wait(2000, function()
-    return table.concat(vim.api.nvim_buf_get_lines(b2, 0, -1, false), "\n"):find("NORM_STOP_85", 1, true) ~= nil
-  end, 30)
+  vim.fn.chansend(st1.job_id, table.concat(batch5, "\r") .. "\r")
+  wait_for_echo("NORM_STOP_85")
   vim.wait(100, function() return false end)
   check(vim.api.nvim_win_get_cursor(w2)[1] == up_row,
     "Normal mode kept cursor still after moving upward (cur=" .. tostring(vim.api.nvim_win_get_cursor(w2)[1]) .. " want=" .. tostring(up_row) .. ")")
@@ -671,11 +680,13 @@ do
   check(type(db_hl) == "table" and (db_hl.fg ~= nil or db_hl.ctermfg ~= nil),
     "highlight group defined: InkstoneDevBusy (#102 #F1)")
   vim.g.inkstone_dev_notify_idle_ms = 140
+  check(vim.wait(2000, function() return not agent_term_after.is_busy() end, 20),
+    "Dev resize and reload settled before hiding")
   agent_term_after.hide()
   vim.wait(220, function() return false end)
   check(not agent_term_after.has_unread_reply() and not agent_term_after.is_busy(),
     "hidden :InkstoneDev produces no false-positive busy/notification while idle (#102)")
-  vim.fn.chansend(st_after_reload.job_id, "HIDDEN_DEV_REPLY_TOKEN\n")
+  vim.fn.chansend(st_after_reload.job_id, "HIDDEN_DEV_REPLY_TOKEN\r")
   local saw_dev_busy = vim.wait(800, function()
     return agent_term_after.is_busy()
   end, 15)
@@ -853,15 +864,19 @@ do
     and vim.api.nvim_win_get_width(dwin) == w0,
     "post-reload Outline toggle closes cleanly without duplicate window or Dev width drift (got " .. vim.api.nvim_win_get_width(dwin) .. ")")
 
+  agent_term_after.hide()
   vim.cmd("tabclose")
+  check(agent_term_after._state().job_id == st_after_reload.job_id, "closing the tab keeps the hidden PTY alive")
 end
 
 
+io.stdout:flush()
 local t_stop0 = vim.uv.hrtime()
 agent_term_after.stop({ force = true })
 local stop_ms = (vim.uv.hrtime() - t_stop0) / 1e6
 check(agent_term_after._state().job_id == nil and agent_term_after._state().win == nil and stop_ms < 150,
   string.format("stop({ force = true }) terminated drawer quickly (%.1fms)", stop_ms))
+check(vim.fn.jobwait({ st_after_reload.job_id }, 2000)[1] ~= -1, "PTY exited before fixture cleanup")
 pcall(vim.fn.delete, tmp_echo_dir, "rf")
 io.stdout:write("AGENT TERM E2E SUMMARY: " .. #failures .. " failure(s)\n")
 if #failures > 0 then vim.cmd("cquit 1") else vim.cmd("qa!") end

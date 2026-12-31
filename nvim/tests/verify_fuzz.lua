@@ -107,6 +107,7 @@ end
 
   vim.fn.writefile({
     'vim.g.inkstone_ai_auto = false',
+    'vim.lsp.enable("lua_ls", false) -- keep external server prompts out of scripted keystrokes',
     'vim.g.inkstone_telemetry_auto_analyze = false',
     'vim.g.inkstone_org_auto_sync = false',
     'vim.g.inkstone_org_dir = ' .. string.format("%q", pty_org),

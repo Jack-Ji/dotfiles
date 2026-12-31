@@ -4,6 +4,16 @@ local function verify()
   local function plugin(name) return require("inkstone.plugins." .. name) end
   local tests_dir = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
   local helpers = dofile(tests_dir .. "/test_helpers.lua")
+  local function open_chat(opts)
+    local chat = plugin("ai_chat")
+    local saved = vim.g.inkstone_acp_cmd
+    vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
+    local ok, err = pcall(chat.open, opts)
+    vim.g.inkstone_acp_cmd = saved
+    assert(ok, err)
+    assert(chat.get_input_buf() and chat.get_transcript_buf(), "mock ACP chat did not open")
+    return chat
+  end
   local dir = vim.fn.stdpath("state") .. "/audit"
   vim.fn.mkdir(dir, "p", 0x1ed)
   dir = vim.fs.normalize(vim.uv.fs_realpath(dir) or dir)
@@ -767,11 +777,7 @@ local function verify()
     pcall(api.nvim_feedkeys, api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
 
     -- #151 #F2: ai_chat transcript advertises <M-h/j/k/l> and pans horizontally from input_buf.
-    local prev_acp_cmd = vim.g.inkstone_acp_cmd
-    vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
-    local chat = require("inkstone.plugins.ai_chat")
-    chat.open({ force = true })
-    vim.g.inkstone_acp_cmd = prev_acp_cmd
+    local chat = open_chat({ force = true })
     local cst = chat.get_state()
     if cst and cst.transcript_win and api.nvim_win_is_valid(cst.transcript_win) then
       local tbuf = api.nvim_win_get_buf(cst.transcript_win)
@@ -886,11 +892,7 @@ local function verify()
       and fg_hex("InkstoneChatAgentAssistantHeader") ~= fg_hex("InkstoneChatAutoAssistantHeader"),
       "Ask/Agent/Auto share uniform dark bg with distinct title & AI-name fg (#166 #F3)")
 
-    local prev_acp_cmd = vim.g.inkstone_acp_cmd
-    vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
-    local chat = require("inkstone.plugins.ai_chat")
-    chat.open({ force = true })
-    vim.g.inkstone_acp_cmd = prev_acp_cmd
+    local chat = open_chat({ force = true })
     local tw0, iw0 = chat.get_transcript_win(), chat.get_input_win()
     local function win_hl_pair()
       local tw = chat.get_transcript_win()
@@ -1024,8 +1026,7 @@ local function verify()
 
   -- #166 #F2, #167, #168: <C-a> mode toggle, injected_files pruning & manual removal, full readline/Vim editing in input_buf
   do
-    local chat = require("inkstone.plugins.ai_chat")
-    chat.open({ force = true, focus = "input", start_insert = false })
+    local chat = open_chat({ force = true, focus = "input", start_insert = false })
     local tw = chat.get_transcript_win()
     local tb = chat.get_transcript_buf()
     local iw = chat.get_input_win()
@@ -1177,7 +1178,6 @@ local function verify()
   -- #169: CJK-safe prose wrapping (no premature wrapping from linebreak=true or space pullback)
   do
     local ai_mod = require("inkstone.plugins.ai")
-    local chat_mod = require("inkstone.plugins.ai_chat")
     local lsp_mod = require("inkstone.plugins.lsp")
     local ui_mod = require("inkstone.plugins.ui")
 
@@ -1204,7 +1204,7 @@ local function verify()
     pcall(api.nvim_buf_delete, sbuf, { force = true })
 
     -- 2) ai_chat transcript_win disables linebreak & wrap_display_line keeps mixed CJK lines dense
-    chat_mod.open({ force = true, focus = "input", start_insert = false })
+    local chat_mod = open_chat({ force = true, focus = "input", start_insert = false })
     local ctw = chat_mod.get_transcript_win()
     check(ctw ~= nil and api.nvim_win_is_valid(ctw) and vim.wo[ctw].linebreak == false,
       "ai_chat transcript_win disables linebreak for CJK prose (#169)")

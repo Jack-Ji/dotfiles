@@ -225,7 +225,10 @@ local function deliver_text(jid, text, no_newline, tui_mode)
       return true, false
     end
   end
-  local ok, sent = pcall(vim.fn.chansend, jid, clean .. "\n")
+  -- ConPTY line input commits on Enter (CR). Keep TUI paste and raw sends intact.
+  local payload = clean .. "\n"
+  if platform.is_win then payload = payload:gsub("\r?\n", "\r") end
+  local ok, sent = pcall(vim.fn.chansend, jid, payload)
   return ok and sent and sent > 0, false
 end
 
@@ -1553,12 +1556,13 @@ function M.stop(opts)
   snap_pending = false
   if jid and jid > 0 then
     if opts.force then
-      local ok, pid = pcall(vim.fn.jobpid, jid)
-      if ok and pid and pid > 0 then
-        if not platform.is_win then
+      -- Let Neovim own ConPTY shutdown. Only Unix needs a separate group kill.
+      if not platform.is_win then
+        local ok, pid = pcall(vim.fn.jobpid, jid)
+        if ok and pid and pid > 0 then
           pcall(vim.uv.kill, -pid, "sigkill")
+          pcall(vim.uv.kill, pid, "sigkill")
         end
-        pcall(vim.uv.kill, pid, "sigkill")
       end
       pcall(vim.fn.jobstop, jid)
     else

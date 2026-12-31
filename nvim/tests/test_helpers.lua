@@ -103,7 +103,7 @@ while true do
   local line = pty_readline()
   if not line then break end
   line = line:gsub("\r$", "")
-  pty_write(line .. "\n")
+  pty_write("ACK:" .. line .. "\n")
 end
 ]])
 end
