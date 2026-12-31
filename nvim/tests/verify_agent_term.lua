@@ -162,6 +162,13 @@ end
   end
   check(saw_dsh("DSH_LAUNCH --profile dsh-tui") and not saw_dsh("--resume"),
     "#179: cold dsh drawer starts fresh when no saved dsh session exists")
+  local drawer = agent_term._state()
+  vim.api.nvim_win_call(drawer.win, function()
+    vim.cmd.stopinsert()
+    vim.api.nvim_feedkeys(vim.keycode("<C-u><C-d>"), "mx", false)
+  end)
+  vim.fn.chansend(drawer.job_id, "\r")
+  check(saw_dsh("[5~") and saw_dsh("[6~"), "#185: single-screen dsh receives both page keys")
   -- Simulate an ACP session directory and a TUI session directory appearing after launch
   local acp_mod = require("inkstone.plugins.acp")
   local orig_known = acp_mod.known_session_ids

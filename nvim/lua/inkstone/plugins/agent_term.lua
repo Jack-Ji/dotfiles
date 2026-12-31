@@ -1326,6 +1326,20 @@ local function setup_term_buf(buf)
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
   if ok_ui and type(ui.attach_panel_scroll) == "function" then
     ui.attach_panel_scroll(buf)
+    if is_dsh(term_state.raw_bin) then
+      -- Fullscreen dsh owns the transcript. Inline sessions retain native scrollback.
+      for key, dir in pairs({ ["<C-u>"] = -1, ["<C-b>"] = -1, ["<PageUp>"] = -1,
+        ["<C-d>"] = 1, ["<C-f>"] = 1, ["<PageDown>"] = 1 }) do
+        vim.keymap.set("n", key, function()
+          if term_state.buf == buf and is_job_alive()
+              and vim.api.nvim_buf_line_count(buf) <= vim.api.nvim_win_get_height(0) then
+            vim.fn.chansend(term_state.job_id, dir < 0 and "\27[5~" or "\27[6~")
+          else
+            ui.page_scroll(0, dir, key == "<C-u>" or key == "<C-d>", vim.v.count1)
+          end
+        end, o)
+      end
+    end
   end
 
   local fgrp = vim.api.nvim_create_augroup("InkstoneAgentTermFollow", { clear = true })
@@ -2505,6 +2519,7 @@ function M.statusline_hints(mode)
     }
   end
   if is_term and is_dsh(term_state.raw_bin or "") and is_job_alive() then
+    table.insert(hints, 1, { "PgUp/PgDn", "翻页" })
     table.insert(hints, 2, { "<C-e>", "dsh展开历史" })
   end
   if vim.o.columns >= 90 then
