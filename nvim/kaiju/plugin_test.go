@@ -594,13 +594,12 @@ func TestMouseButtonsAndScroll(t *testing.T) {
 
 func BenchmarkMouseScrollAccumulator(b *testing.B) {
 	w := Workspace{
-		cols:   120,
-		rows:   40,
-		active: true,
-		grid:   newGrid(metrics{width: 8, height: 16, baseline: 12, size: 12}),
+		metrics: metrics{width: 8, height: 16},
+		cols:    120,
+		rows:    40,
 	}
-	var m windowing.Mouse
-	var kb windowing.Keyboard
+	m := hid.NewMouse()
+	kb := hid.NewKeyboard()
 	m.SetPosition(16, 40, 160, 200)
 	noop := func(string, string, string, int, int) {}
 	b.ResetTimer()
