@@ -2133,8 +2133,12 @@ local function install_ui_input()
     if default ~= "" then
       local init_lines = want_multiline and vim.split(default:gsub("\r\n", "\n"), "\n", { plain = true }) or { default }
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, init_lines)
-      local last_l = init_lines[#init_lines] or ""
-      pcall(vim.api.nvim_win_set_cursor, win, { #init_lines, #last_l })
+      if opts.start_insert == false and want_multiline then
+        pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+      else
+        local last_l = init_lines[#init_lines] or ""
+        pcall(vim.api.nvim_win_set_cursor, win, { #init_lines, #last_l })
+      end
     end
 
     M.lock_float_keys(buf, { mode = "strict", allow = M.input_edit_allow() })
@@ -2274,7 +2278,9 @@ local function install_ui_input()
       end,
     })
 
-    if #vim.api.nvim_list_uis() > 0 then
+    if opts.start_insert == false then
+      pcall(vim.cmd.stopinsert)
+    elseif #vim.api.nvim_list_uis() > 0 then
       vim.cmd.startinsert({ bang = true })
       -- Guard against delayed stopinsert() from Command Palette / Ex closing (#61).
       vim.schedule(function()
