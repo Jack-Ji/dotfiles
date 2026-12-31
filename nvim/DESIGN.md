@@ -52,7 +52,7 @@
 - `vim.g.inkstone_acp_prompt_timeout_ms`（`number`）：ACP `session/prompt` 无响应超时（毫秒，流式活跃自动顺延），默认 `180000`。
 - `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
 - `vim.g.inkstone_ai_debounce_ms`（`number`）：编辑停顿防抖延迟（毫秒），默认 `3000`。
-- `vim.g.inkstone_ai_auto_max_lines`（`number`）：自动 L1 分析单次发送的行数窗口上限（最小 `120`），默认 `600`。
+- `vim.g.inkstone_ai_auto_max_lines`（`number`）：自动 L1 后续轮次的代码窗口上限（最小 `120`），默认 `600`。新会话自动首轮最多 `120` 行。
 - `vim.g.inkstone_ai_max_turns`（`number`）：分析会话轮次上限（到达后自动轮换），默认 `8`。
 - `vim.g.inkstone_ai_model`（`string`）：默认 `gemini-pro-orchestrator-neon`，供新聊天、分析、审查和反馈诊断使用；空字符串或后端未提供时跟随后端。
 - `vim.g.inkstone_ai_chat_default_mode`（`string`）：新 AI Chat 会话默认模式（`ask`/`agent`/`auto`），默认 `ask`。
@@ -298,7 +298,7 @@ nvim/
   - **语义块与关联上下文**：未选中范围时，`<leader>ar` / `<leader>ac` 经 `ai_context.semantic_range()` 按 **Treesitter → LSP `documentSymbol` → `±30` 行** 展开至完整函数/类型，并补充顶部 `import`/`#include` 声明与有界异步 LSP 定义/引用/工作区诊断（600ms 超时兜底）。
   - **Repo Map 与规则发现**：按 `root` 缓存 60s（优先 `git ls-files`，回退纯 Lua `vim.fs.dir` + 常见清单文件片段），并按优先级自动发现 `.inkstone-ai.md` / `AGENTS.md` / `CLAUDE.md` / `.cursorrules` / `DESIGN.md`（最多 2 个文件、受预算上限裁剪）。
   - **`@` 引用与权重预算**：支持 `@file:<path>`、`@<rel-path>`、`@buffers`、`@diff`、`@staged`、`@refs`、`@diagnostics`、`@tree`、`@org`（忽略 `foo@bar.com` 等邮箱形式）；`build_bundle()` 按 **规则 25% → Org 15% → 显式引用/Tray 45% → LSP 20% → 文件头 10% → Repo Map 15%** 优先级受 `vim.g.inkstone_ai_context_budget` 约束裁剪。
-  - **Org 计划与偏好上下文注入（`ai_context.org_context()`）**：L1 自动按会话哈希去重注入（首轮注入、内容变更自动重注，并过滤 `DONE`/`CANCEL`）；L2 审查、Diff 审查、重构与 Chat 自动携带并支持 `category: "design"` 前瞻性建议。数据源涵盖当前计时任务、仓库 `TODO.md`/`NOTES.md`，以及 `org_dir` 中标记 `:INKSTONE-AI:`（含 `journal/`）的全局偏好与标记 `:<repo>:`（排除 `journal/`）的工程设计笔记；始终跳过 `archive/` 与 `reports/`。`:AI status` 与 Chat 底部栏实时展示 `Org(...)` 命中摘要。
+  - **Org 计划与偏好上下文注入（`ai_context.org_context()`）**：L1 自动按会话哈希去重注入（首轮注入、内容变更自动重注，并过滤 `DONE`/`CANCEL`）；自动首轮 Org 仅用作改动背景。L2 审查、Diff 审查、重构与 Chat 自动携带并支持 `category: "design"` 前瞻性建议。数据源涵盖当前计时任务、仓库 `TODO.md`/`NOTES.md`，以及 `org_dir` 中标记 `:INKSTONE-AI:`（含 `journal/`）的全局偏好与标记 `:<repo>:`（排除 `journal/`）的工程设计笔记；始终跳过 `archive/` 与 `reports/`。`:AI status` 与 Chat 底部栏实时展示 `Org(...)` 命中摘要。
 - **持久多会话对话面板（`ai_chat.lua` / `:AI chat` / `<leader>ac`）**：
   - **双窗格与左右气泡**：上为 Markdown 历史区（提问右对齐 `InkstoneChatUserBg`/`Header`，回答左对齐 `InkstoneChatAssistantBg`/`Header`，中文安全按窗口比例限制最大宽度换行并保护 fenced code block 可读性与复制；`M.send()`/`M.cancel()` 补齐 `telemetry.record_ai_call("chat"/"cancel", ...)`）；下为接入 `ui.attach_readline` 与 `ui.input_edit_allow()` 的输入框，默认以 **Normal** 模式打开（`i`/`a`/`/` 进入输入）。
   - **输入框编辑完整性**：Insert 模式完整保留 Readline 快捷键（含 `<C-u>` 删至行首且在多行空行上删除当前空行、`<C-d>` 向右删除、`<C-a>` 回行首、`<C-y>` 支持多行 kill ring）；撤回提问与 `@dir` 分别保留在 Normal `u` 与 Normal `<C-d>`。多行 `k` 仅在第 1 行跳至转录区。
@@ -325,7 +325,8 @@ nvim/
 
 ### 6.6 体验遥测与自我改进闭环（`telemetry.lua`）
 
-- **L1 自动调度与分轮统计**：每个缓冲区只保留最近编辑时间，在途请求结束后按剩余等待时间提交最新版本。编辑导致过期后防抖倍数为 2、4（封顶），成功后复原。记录 `stale_reason`、`stale_streak`、`debounce_ms` 与 `edit_to_result_ms`，手动请求不等防抖。`stats.ai.l1_turn_latency` 保留最近 30 次已派发请求的会话摘要（SHA-256 前 16 位）、轮次、结果和耗时；队列中被替换的请求不占轮次。`ms` 包含上下文准备和建连，`queue_ms` 只计 ACP 内部排队，派发至最终响应为 `request_ms`，以首条消息/思考/工具调用分成 `first_response_ms` 与 `generation_ms`（未收到时省略）。用量按会话当前请求合并流式快照，最终响应逐字段优先，缺失字段省略、真实零值保留。
+- **L1 自动首轮**：新建或轮换后首轮自动分析以最近修改标记 `.` 为中心（缺失时回退到当前光标或首行），代码窗口最多 120 行，另保留规则、Org、导入和诊断上下文。仅要求高置信度错误和安全风险，窗口外结果丢弃，最多 3 条，标题与解释分别限 40、100 字符。替换前后最多各 8 行，新代码最多 400 字符，超限移除完整替换。可见输出超过 4096 字符仅请求取消一次，丢弃超限结果并保留已有诊断；不累计思考块，不限制隐藏推理 token。手动、后续轮次和 L2 不受影响。
+- **L1 自动调度与分轮统计**：每个缓冲区只保留最近编辑时间，在途请求结束后按剩余等待时间提交最新版本。编辑导致过期后防抖倍数为 2、4（封顶），成功后复原。记录 `stale_reason`、`stale_streak`、`debounce_ms` 与 `edit_to_result_ms`，手动请求不等防抖。`stats.ai.l1_turn_latency` 保留最近 30 次已派发请求的会话摘要（SHA-256 前 16 位）、轮次、结果和耗时；队列中被替换的请求不占轮次。`ms` 包含上下文准备和建连，`queue_ms` 只计 ACP 内部排队，派发至最终响应为 `request_ms`，以首条消息/思考/工具调用分成 `first_response_ms` 与 `generation_ms`（未收到时省略）。按派发后端、手动或自动、首轮策略、提示字符数及实际无响应超时（0 表示禁用）区分样本。可见响应字符数与后端上报输出 token 分开，`timed_out` 标记超时，`output_limit` 标记超限。记录过滤后的建议与可修复条数，通过会话摘要和轮次关联内存中建议的采纳、回退和忽略，不将正文写入分轮样本。用量按会话当前请求合并流式快照，最终响应逐字段优先，缺失字段省略、真实零值保留。
 - **静默本地采集与隐私边界**：数据存放于 `stdpath("state")/inkstone_telemetry/`（`events.jsonl` 上限 400 条 + `state.json`，新建目录权限 `0755`）。自动捕获模块加载/setup 异常、`vim.notify`（`ERROR` 计入 `module_errors` / `new_errors_since`，`WARN` 分流为 `notify_warn` friction，带防重入守卫）、运行期 `:messages` 与 `v:errmsg` 增量轮询（支持多行 `stack traceback:` 聚合、`inkstone/` 帧路径与 `[Org]`/`[Org Sync]` 等模块前缀识别，按签名去重并在第 5/20/100/500 次重复时升级记录）、ACP 异常退出（排除主动 `M.stop`）、LSP 异常退出、孤儿补全文档浮窗、未匹配 `<Space>` 快捷键、启动耗时、AI 耗时/取消/解析失败及建议采纳/回退/忽略反馈（按 `category`/`filetype` 聚合）。诊断保留原始路径、错误文本（最多 4096 字节）、调用栈（最多 2048 字节）、来源与建议标题。按消息、来源和栈区分故障，AI 自诊最多取 30 组近期事件（合计不超过 32 KiB）。不会主动附加整个源文件或对话，但诊断文本可能含敏感片段。
 - **异常传播与建议反馈**：5 秒内将命令面板、`:messages`、`v:errmsg` 对同一根消息的转述记入原事件的 `meta.propagation`，保留包装消息和栈；仅原事件增加模块错误和自动分析计数。应用、回退、忽略用同一建议 ID 关联（ID 和应用时间随建议持久化），回退记录耗时及方式（面板、撤销、原文恢复）。
 - **随手体验笔记**：`:InkstoneNote [text]` 一键记录使用痛点，自动附带当前 `filetype`、ACP 模型、挂载 LSP 与最近 3 条事件上下文。

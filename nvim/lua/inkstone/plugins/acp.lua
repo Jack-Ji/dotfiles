@@ -1658,6 +1658,7 @@ end
 local function dispatch_prompt(session_id, text, opts, queued_at)
   local started = vim.uv.hrtime()
   local metrics = { queue_ms = (started - queued_at) / 1e6 }
+  metrics.backend = active_cmd and vim.fn.fnamemodify(active_cmd[1], ":t")
   if opts.on_dispatch then pcall(opts.on_dispatch) end
   next_turn_token = next_turn_token + 1
   local turn = {
@@ -1716,6 +1717,7 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
     notify_busy()
   end)
   turn.req_id = req_id
+  if pending[req_id] then metrics.timeout_ms = math.max(0, pending[req_id].timeout_ms) end
   return req_id
 end
 

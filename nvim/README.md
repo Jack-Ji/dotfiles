@@ -88,6 +88,9 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 在反馈面板按 `<C-d>` 确认后，Dev 会收到[开发流程](../.agents/skills/inkstone-dev/SKILL.md)路径和任务清单，按编号复核追问。修复后由你按 `x` 验收。
 在支持仓库技能的 Agent 中也可直接输入 `$inkstone-dev 调查反馈 #152`。其他后端可要求其读取仓库根目录下的 `.agents/skills/inkstone-dev/SKILL.md`。
 
+自动 L1 新会话首轮围绕最近修改取最多 120 行，优先报告最多 3 个高置信度错误或安全风险。手动 `<leader>aa` 和后续轮次沿用原分析范围。
+首轮替换前后各限 8 行，新代码限 400 字符。超限只保留问题说明。可见回复超过 4096 字符时请求取消，保留已有诊断。
+
 ### AI 服务选择
 
 | 优先级 | Chat、分析、Org 和反馈诊断 | `:InkstoneDev` 开发抽屉 |

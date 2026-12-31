@@ -90,15 +90,16 @@ vim.api.nvim_set_current_buf(buf)
       end
       return orig_notify(method, params)
     end
-    local got_err = nil
+    local got_err, request_metrics
     acp.prompt("timeout-test-sid", "inkstone_silent_timeout_probe", {
-      on_done = function(err) got_err = err end,
+      on_done = function(err, _, _, metrics) got_err, request_metrics = err, metrics end,
     })
     local timed_out = vim.wait(600, function() return got_err ~= nil end)
     acp.notify = orig_notify
     vim.g.inkstone_acp_prompt_timeout_ms = prev_tmo
     ai.report_service_error(got_err)
     check(timed_out and type(got_err) == "table" and got_err.code == -32001
+      and request_metrics.timeout_ms == 120 and request_metrics.backend == vim.fn.fnamemodify(vim.v.progpath, ":t")
       and cancels[1] == "timeout-test-sid"
       and ai.service_health().state == "ok",
       "10: session/prompt timeout sends session/cancel and does not trigger false AI:offline")

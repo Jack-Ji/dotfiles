@@ -410,7 +410,7 @@ local function verify()
     local prompt, available = acp.prompt, acp.is_available
     acp.is_available = function() return true end
     acp.prompt = function(_, text, opts)
-      calls[#calls + 1] = { text = text, finish = opts.on_done }
+      calls[#calls + 1] = { text = text, finish = opts.on_done, chunk = opts.on_chunk }
       opts.on_dispatch()
     end
     local function edit(text, event)
@@ -451,10 +451,62 @@ local function verify()
     check(samples[#samples].debounce_ms == 40 and samples[#samples].stale_streak == 0
       and samples[#samples].edit_to_result_ms >= 35
       and ai._config().max_turns_per_session == 8, "L1 resets debounce and retains eight turns (#120)")
+    local cwd = vim.fs.normalize(vim.fn.getcwd())
+    ai._set_analysis_session_for_test("focused-l1", cwd, 0, true)
+    local lines = {}
+    for i = 1, 500 do lines[i] = "row_" .. i end
+    api.nvim_buf_set_lines(b, 0, -1, false, lines)
+    api.nvim_win_set_cursor(0, { 380, 0 })
+    vim.cmd("normal! A_change")
+    api.nvim_exec_autocmds("TextChanged", { buffer = b, group = "InkstoneAi" })
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    assert(vim.wait(800, function() return #calls == 5 end))
+    local focused = calls[5]
+    check(focused.text:find("380 | row_380_change", 1, true) and not focused.text:find("row_200", 1, true)
+      and focused.text:find("at most 3", 1, true), "automatic first turn follows last change after cursor movement")
+    local payload = vim.json.encode({
+      { line = 100, title = "outside window" },
+      { line = 380, title = "bug", message = string.rep("文", 130), suggestion = string.rep("x", 401) },
+      { line = 381, title = "fix", suggestion = "safe()" },
+      { line = 382, title = "long", suggestion = string.rep("x\n", 8) .. "x" },
+      { line = 383, title = "extra" },
+    })
+    focused.finish(nil, payload, {}, { output_tokens = 12345, timeout_ms = 900, backend = "mock" })
+    assert(vim.wait(500, function() return not ai._get_buf_state(b).in_flight end))
+    local found, sample = ai._get_suggestions(b), samples[#samples]
+    check(#found == 3 and found[1].line == 380 and vim.fn.strchars(found[1].message) <= 100
+      and not found[1].suggestion and found[2].suggestion == "safe()" and not found[3].suggestion,
+      "focused analysis bounds explanations and omits oversized fixes intact")
+    check(sample.focused and sample.backend == "mock" and sample.timeout_ms == 900 and sample.output == 12345
+      and sample.visible_chars == vim.fn.strchars(payload) and sample.prompt_chars == vim.fn.strchars(focused.text)
+      and sample.findings == 3 and sample.fixes == 1, "L1 distinguishes visible characters, tokens and usable fixes")
+    tel.record_ai_feedback("applied", found[2], "odin")
+    tel.record_ai_feedback("reverted", found[2], "odin")
+    check(sample.applied == 1 and sample.reverted == 1, "feedback is attributed to the originating L1 turn")
+    ai._set_analysis_session_for_test("bounded-l1", cwd, 0, true)
+    ai.analyze(b, { force = true })
+    local cancel, cancelled = acp.cancel, {}
+    acp.cancel = function(sid) cancelled[#cancelled + 1] = sid end
+    local long = string.rep("文", 4096)
+    calls[6].chunk(long, "agent_thought_chunk")
+    calls[6].chunk(long, "agent_message_chunk")
+    check(#cancelled == 0, "visible output bound counts Unicode characters and excludes thought chunks")
+    calls[6].chunk("a", "agent_message_chunk")
+    calls[6].chunk("b", "agent_message_chunk")
+    acp.cancel = cancel
+    calls[6].finish(nil, long .. "ab", { stopReason = "cancelled" })
+    assert(vim.wait(500, function() return not ai._get_buf_state(b).in_flight end))
+    check(vim.deep_equal(cancelled, { "bounded-l1" }) and ai._get_suggestions(b) == found
+      and samples[#samples].outcome == "output_limit", "excess output cancels once without replacing diagnostics")
+    ai._set_analysis_session_for_test("manual-l1", cwd, 0, true)
+    ai.analyze(b, { force = true, manual = true })
+    check(calls[7].text:find("row_200", 1, true) and not calls[7].text:find("at most 3", 1, true),
+      "manual first turn keeps the full analysis scope")
+    finish(7)
     edit("disabled")
     ai.toggle_auto()
     vim.wait(90)
-    check(#calls == 4, "disabling auto cancels pending L1 (#120)")
+    check(#calls == 7, "disabling auto cancels pending L1 (#120)")
     acp.prompt, acp.is_available = prompt, available
   end
   -- #127: gopls InlayHint missing package metadata throttling with telemetry & recovery.

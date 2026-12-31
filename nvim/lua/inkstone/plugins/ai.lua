@@ -2662,6 +2662,26 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   }
 end
 
+local focused = { lines = 120, count = 3, title = 40, message = 100, fix_lines = 8, fix_chars = 400, visible = 4096 }
+
+local function limit_findings(items, first, last)
+  local out = {}
+  for _, item in ipairs(items) do
+    if item.line >= first and item.end_line <= last then
+      item.title = vim.fn.strcharpart(item.title, 0, focused.title)
+      item.message = vim.fn.strcharpart(item.message, 0, focused.message)
+      local fix = item.suggestion
+      if fix and (item.end_line - item.line + 1 > focused.fix_lines
+        or vim.fn.strchars(fix) > focused.fix_chars or vim.fn.count(fix, "\n") >= focused.fix_lines) then
+        item.suggestion = nil
+      end
+      out[#out + 1] = item
+      if #out == focused.count then break end
+    end
+  end
+  return out
+end
+
 local function build_analysis_prompt(bufnr, start_line, end_line, opts)
   opts = opts or {}
   local path = vim.api.nvim_buf_get_name(bufnr)
@@ -2690,8 +2710,10 @@ local function build_analysis_prompt(bufnr, start_line, end_line, opts)
 
   local parts = {
     "You are an inline code reviewer inside Neovim. Do NOT call any tools, do NOT read/edit files, do NOT run commands.",
-    "Analyze the provided code for real bugs, edge cases, security/memory risks, performance issues, and high-value refactors.",
-    "If Project Org Context (plans, active tasks, preferences) is provided, respect the user's preferences and also flag proactive design/architecture risks that conflict with upcoming plans or active tasks.",
+    opts.focus and string.format("Review the latest change near line %d only. Use surrounding code and project notes as context. Report at most %d high-confidence correctness or security bugs, most severe first. Skip style, refactors and speculative issues.", opts.focus, focused.count)
+      or "Analyze the provided code for real bugs, edge cases, security/memory risks, performance issues, and high-value refactors.",
+    opts.focus and string.format("Keep titles within %d characters and Chinese explanations within %d characters. Omit suggestion unless both original and replacement fit %d lines and replacement fits %d characters. Stop after the JSON array.", focused.title, focused.message, focused.fix_lines, focused.fix_chars)
+      or "If Project Org Context (plans, active tasks, preferences) is provided, respect the user's preferences and also flag proactive design/architecture risks that conflict with upcoming plans or active tasks.",
     "Do NOT duplicate existing LSP diagnostics unless adding deeper insight or a concrete fix.",
     "Return ONLY a raw JSON array starting with '[' and ending with ']' (no prose, no markdown fences). If there are no meaningful issues, output exact literal [] and nothing else. Escape all newlines inside JSON string values as \\n. Each item schema:",
     '{"line":<int>,"end_line":<int>,"severity":"error|warn|info|hint","category":"bug|perf|security|refactor|design","title":"<short>","message":"<concise Chinese explanation>","suggestion":"<optional exact replacement code for lines line..end_line, no markdown fences>"}',
@@ -2720,10 +2742,14 @@ local function build_analysis_prompt(bufnr, start_line, end_line, opts)
   return table.concat(parts, "\n")
 end
 
-local function should_inject_l1_context(cwd, org_hash)
-  local will_rotate = not analysis_session.sid
+local function will_rotate_l1(cwd)
+  return not analysis_session.sid
     or analysis_session.cwd ~= cwd
     or analysis_session.turns >= config.max_turns_per_session
+end
+
+local function should_inject_l1_context(cwd, org_hash)
+  local will_rotate = will_rotate_l1(cwd)
   local need_brief = will_rotate or not rules_injected_sids[analysis_session.sid]
   local need_org = org_hash ~= nil
     and (will_rotate or org_hash_injected_sids[analysis_session.sid] ~= org_hash)
@@ -2779,14 +2805,22 @@ function M.analyze(bufnr, opts)
   end
 
   local total = vim.api.nvim_buf_line_count(bufnr)
+  local cwd = find_root(bufnr)
+  local first_turn = analysis_session.turns == 0 or will_rotate_l1(cwd)
+  local focus
+  if not opts.manual and first_turn then
+    local changed = vim.api.nvim_buf_get_mark(bufnr, ".")[1]
+    if changed == 0 and bufnr == vim.api.nvim_get_current_buf() then changed = vim.api.nvim_win_get_cursor(0)[1] end
+    focus = math.max(1, math.min(total, changed))
+  end
   local start_line = opts.start_line or 1
   local end_line = opts.end_line
   if not end_line then
     if not opts.manual and not opts.start_line then
-      local auto_max = math.max(120, tonumber(vim.g.inkstone_ai_auto_max_lines) or 600)
+      local auto_max = focus and focused.lines or math.max(120, tonumber(vim.g.inkstone_ai_auto_max_lines) or 600)
       if total > auto_max then
         local cur_win = vim.api.nvim_get_current_win()
-        local cur_line = (vim.api.nvim_win_get_buf(cur_win) == bufnr) and vim.api.nvim_win_get_cursor(cur_win)[1] or 1
+        local cur_line = focus or (vim.api.nvim_win_get_buf(cur_win) == bufnr) and vim.api.nvim_win_get_cursor(cur_win)[1] or 1
         local half = math.floor(auto_max / 2)
         start_line = math.max(1, cur_line - half)
         end_line = math.min(total, start_line + auto_max - 1)
@@ -2838,11 +2872,11 @@ function M.analyze(bufnr, opts)
   s.retry_on_resume = nil
   set_activity("analyzing")
 
-  local cwd = find_root(bufnr)
   local org_ctx = ai_context.org_context(cwd, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
   local _, need_brief, need_org = should_inject_l1_context(cwd, org_ctx.hash)
   local rotated_from_cap = (analysis_session.sid ~= nil and analysis_session.cwd == cwd and analysis_session.turns >= config.max_turns_per_session)
   local prompt = build_analysis_prompt(bufnr, start_line, end_line, {
+    focus = focus,
     cwd = cwd,
     include_project_brief = need_brief,
     org_context_text = need_org and org_ctx.text or nil,
@@ -2877,24 +2911,40 @@ function M.analyze(bufnr, opts)
       org_hash_injected_sids[sid] = org_ctx.hash
     end
     local this_turn
+    local session_hash = vim.fn.sha256(sid):sub(1, 16)
+    local visible, limited = 0, false
     local slot = analysis_session
     local next_turn = slot.sid == sid and slot.turns + 1 or 1
     acp.prompt(sid, prompt, {
       replace_queued = true,
+      on_chunk = focus and function(chunk, kind)
+        if limited or kind ~= "agent_message_chunk" then return end
+        visible = visible + vim.fn.strchars(chunk)
+        if visible > focused.visible then
+          limited = true
+          acp.cancel(sid)
+        end
+      end or nil,
       on_dispatch = function()
         this_turn = next_turn
         if slot.sid == sid then slot.turns = this_turn end
       end,
       on_done = function(perr, full_text, res, metrics)
         local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
+        local visible_chars = vim.fn.strchars(full_text or "")
         local function record(outcome)
           if not this_turn then return end
           local sample = metrics or {}
+          sample.focused = focus ~= nil
+          sample.manual = opts.manual == true
+          sample.prompt_chars = vim.fn.strchars(prompt)
+          sample.visible_chars = visible_chars
+          sample.timed_out = type(perr) == "table" and perr.code == -32001
           sample.session_turn = this_turn
           sample.debounce_ms = opts.debounce_ms
           if opts.edited_at then sample.edit_to_result_ms = vim.uv.now() - opts.edited_at end
           sample.stale_streak = s.stale_streak or 0
-          sample.session = vim.fn.sha256(sid):sub(1, 16)
+          sample.session = session_hash
           sample.rotated = rotated_from_cap and this_turn == 1
           telemetry_call("record_ai_call", "analyze", elapsed_ms, vim.tbl_extend("force", sample, outcome or {}))
         end
@@ -2905,6 +2955,10 @@ function M.analyze(bufnr, opts)
           end
           local was_susp = s.seen_suspend or is_suspended or (#vim.api.nvim_list_uis() == 0 and has_seen_ui)
           finish_request()
+          if limited or (focus and visible_chars > focused.visible) then
+            record({ output_limited = true })
+            return
+          end
           if type(res) == "table" and res.stopReason == "cancelled" then
             record({ cancelled = true })
             return
@@ -2957,7 +3011,8 @@ function M.analyze(bufnr, opts)
             end
           end
           local line_count = vim.api.nvim_buf_line_count(bufnr)
-          local findings, ok_parsed = M._parse_findings(full_text, line_count)
+          -- Reject out-of-window locations before they can be clamped to the final line.
+          local findings, ok_parsed = M._parse_findings(full_text, not focus and line_count or nil)
           if not ok_parsed and vim.trim(full_text or "") ~= "" then
             local detail = string.format(
               "len=%d stop=%s fence=%s arr=%s obj=%s",
@@ -2976,13 +3031,19 @@ function M.analyze(bufnr, opts)
           s.last_hash = hash
           s.restored_from_store = true
           s.stale_streak = 0
-          record()
+          if focus then findings = limit_findings(findings, start_line, end_line) end
           local full_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
           local bname = vim.api.nvim_buf_get_name(bufnr)
           local abs_path = bname ~= "" and platform.normalize(bname) or nil
           local filtered, suppressed = ai_store.filter_dismissed(cwd, abs_path, findings, function()
             return full_lines
           end)
+          local fixes = 0
+          for _, item in ipairs(filtered) do
+            item.l1_session, item.l1_turn = session_hash, this_turn
+            if item.suggestion then fixes = fixes + 1 end
+          end
+          record({ findings = #filtered, fixes = fixes })
           if abs_path and start_line == 1 and end_line == line_count then
             if #filtered > 0 then
               ai_store.set_file_record(cwd, abs_path, ai_store.lines_hash(full_lines), filtered)
