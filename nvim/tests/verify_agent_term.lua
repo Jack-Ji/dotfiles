@@ -46,12 +46,20 @@ assert(arg[1] == "--profile" and arg[2] == "dsh-tui")
 pty_write("DSH_READY\n")
 while pty_readline() do end
 ]=])
+  vim.env.PATH = dir
+  check(vim.deep_equal(require("inkstone.plugins.ai_backend").choose("dev", nil, "dsh"),
+    { "dsh", "--profile", "dsh-tui" }), "#187: dsh profile when standalone launcher is missing")
+  helpers.make_mock_cli(dir, "dsh-tui", marker("dsh-tui") .. helpers.pty_io_preamble() .. [=[
+assert(not arg[1])
+pty_write("DSH_READY\n")
+while pty_readline() do end
+]=])
   vim.env.PATH = dir .. sep .. path
   agent_term.open({ mode = "new", enter = false })
   check(vim.wait(5000, function()
     local buf = agent_term._state().buf
     return buf and vim.tbl_contains(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "DSH_READY")
-  end, 20) and vim.deep_equal(vim.fn.readfile(dir .. "/attempts"), { "agy", "codex", "dsh" }),
+  end, 20) and vim.deep_equal(vim.fn.readfile(dir .. "/attempts"), { "agy", "codex", "dsh-tui" }),
     "automatic drawer retries failed startup in priority order and opens dsh TUI")
   agent_term.stop()
   vim.env.PATH = path
@@ -114,6 +122,8 @@ check_launch({ mode = "new" }, { "codex", "--no-alt-screen" })
 check_launch({ mode = "resume", conv_id = sid }, { "codex", "--no-alt-screen", "resume", sid })
 vim.g.inkstone_dev_cmd = { "codex", "--no-alt-screen" }
 check_launch({}, { "codex", "--no-alt-screen" })
+vim.g.inkstone_dev_cmd = { "dsh-tui" }
+check_launch({ conv_id = sid }, { "dsh-tui", "--resume", sid })
 vim.g.inkstone_dev_cmd = { "dsh", "--profile", "dsh-tui" }
 check_launch({ conv_id = sid }, { "dsh", "--profile", "dsh-tui", "--resume", sid })
 -- #179: DSh project key encoding and cross-restart session discovery/resume

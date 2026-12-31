@@ -133,12 +133,13 @@ local function is_codex(bin)
 end
 
 local function is_dsh(bin)
-  return cli_name(bin) == "dsh"
+  local name = cli_name(bin)
+  return name == "dsh" or name == "dsh-tui"
 end
 
 local function is_tui_cli(bin)
   local name = cli_name(bin)
-  return name == "agy" or name == "codex" or name == "dsh"
+  return name == "agy" or name == "codex" or is_dsh(bin)
 end
 
 local function is_osc_expected(bin)
@@ -639,7 +640,7 @@ local function build_launch_cmd(opts, raw)
         raw[#raw + 1] = vim.json.encode({ title = { type = "command", command = title_cmd } })
       end
     end
-  elseif cli_name(raw[1]) == "dsh" and opts and opts.conv_id then
+  elseif is_dsh(raw[1]) and opts and opts.conv_id then
     raw[#raw + 1] = "--resume"
     raw[#raw + 1] = opts.conv_id
   elseif is_codex(raw[1]) then

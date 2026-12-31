@@ -193,6 +193,7 @@ end
     return helpers.pty_io_preamble() .. "pty_write('任务：修复切换\\n进度：验证中\\n" .. name .. "_READY\\n')\nwhile pty_readline() do end\n"
   end
   helpers.make_mock_cli(other, "dsh", 'if arg[2] == "dsh-tui" then\n' .. tui("DSH") .. 'else\n' .. login .. 'end')
+  helpers.make_mock_cli(other, "dsh-tui", tui("DSH"))
   helpers.make_mock_cli(other, "codex", codex_limits .. tui("CODEX"))
   helpers.make_mock_cli(other, "agy", agy_usage .. login)
   helpers.make_mock_cli(other, "codex-acp", login)
@@ -226,7 +227,7 @@ end
     return ai.status_badge(0).text == "AI(dsh:flash)"
   end), "DSh switches before asynchronously reading configOptions from session/new and shows short model (#177)")
   check(live and acp.status().active_bin == "dsh" and acp.status().mode == "dsh"
-    and vim.deep_equal(backend.choose("dev"), { "dsh", "--profile", "dsh-tui" }),
+    and vim.deep_equal(backend.choose("dev"), { "dsh-tui" }),
     "manual switch promotes checked ACP after validation and selects dsh-tui for next Dev")
   local function restored_mode()
     return dofile(tests_dir .. "/../lua/inkstone/plugins/ai_backend.lua").mode()
@@ -234,7 +235,7 @@ end
   local restart = helpers.write_lua_cmd(other, "reopen_backend", [[
 vim.opt.runtimepath:prepend(arg[1])
 local backend = require("inkstone.plugins.ai_backend")
-assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
+assert(backend.mode() == "dsh" and backend.choose("dev")[1] == "dsh-tui")
 ]], { vim.fs.normalize(tests_dir .. "/..") })
   check(vim.system(restart):wait(4000).code == 0, "a separate Neovim restores the saved service and Dev profile")
   local picker = require("inkstone.plugins.picker")
