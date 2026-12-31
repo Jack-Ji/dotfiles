@@ -3453,6 +3453,8 @@ local function run_org_ai(prompt, cwd, cb)
       return
     end
     done = true
+    local ai = package.loaded["inkstone.plugins.ai"]
+    if perr and ai then ai.report_service_error(perr) end
     org_ai_in_flight = math.max(0, org_ai_in_flight - 1)
     notify_org_ai_status()
     vim.schedule(function()
@@ -3467,7 +3469,8 @@ local function run_org_ai(prompt, cwd, cb)
       end,
     })
   end
-  if org_ai_session.sid and org_ai_session.cwd == cwd and acp.status().state == "ready" then
+  local status = acp.status()
+  if org_ai_session.sid and org_ai_session.cwd == cwd and status.state == "ready" and org_ai_session.job == status.job_id then
     send(org_ai_session.sid)
     return
   end
@@ -3476,7 +3479,7 @@ local function run_org_ai(prompt, cwd, cb)
       finish(err, nil)
       return
     end
-    org_ai_session = { cwd = cwd, sid = sid }
+    org_ai_session = { cwd = cwd, sid = sid, job = acp.status().job_id }
     send(sid)
   end)
 end

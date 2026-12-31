@@ -509,6 +509,7 @@ local function serialize_session(s)
     updated_at = s.updated_at or os.time(),
     cwd = s.cwd,
     acp_sid = s.acp_sid,
+    acp_backend = s.acp_backend,
     model_id = s.model_id,
     model_custom = s.model_custom == true,
     mode = normalize_chat_mode(s.mode),
@@ -591,6 +592,7 @@ local function hydrate_session(raw, fallback_cwd)
     created_at = type(raw.created_at) == "string" and raw.created_at or os.date("%H:%M"),
     updated_at = tonumber(raw.updated_at) or os.time(),
     cwd = type(raw.cwd) == "string" and raw.cwd or fallback_cwd,
+    acp_backend = type(raw.acp_backend) == "string" and raw.acp_backend or nil,
     acp_sid = (type(raw.acp_sid) == "string" and raw.acp_sid ~= "") and raw.acp_sid or nil,
     acp_attached = false,
     model_id = (type(raw.model_id) == "string" and raw.model_id ~= "") and raw.model_id or nil,
@@ -1836,11 +1838,12 @@ function M.fork_session(idx, cb)
     if cb then cb(nil, forked) end
   end
 
-  if src.acp_sid and acp.is_available() and acp.capabilities().fork then
+  if src.acp_sid and src.acp_backend == acp.status().active_bin and acp.is_available() and acp.capabilities().fork then
     acp.fork_session(src.acp_sid, cwd, function(err, new_sid)
       vim.schedule(function()
         if not err and new_sid then
           forked.acp_sid = new_sid
+          forked.acp_backend = acp.status().active_bin
           forked.acp_attached = true
           apply_session_policy(forked, new_sid)
           finish_fork(nil)
@@ -1860,8 +1863,9 @@ function M.import_remote_session(remote_item, cb)
     if cb then cb({ code = -32602, message = "Invalid remote session" }, nil) end
     return
   end
+  local bin = acp.status().active_bin
   for i, s in ipairs(sessions) do
-    if s.acp_sid == remote_item.id then
+    if s.acp_sid == remote_item.id and s.acp_backend == bin then
       M.switch_session(i)
       if cb then cb(nil, s) end
       return
@@ -1911,6 +1915,7 @@ function M.import_remote_session(remote_item, cb)
         end
         local nsess = make_session(cwd, nil, acp.session_model(remote_item.id))
         nsess.acp_sid = remote_item.id
+        nsess.acp_backend = acp.status().active_bin
         nsess.acp_attached = true
         nsess.rules_injected = true
         nsess.title = fit_chars(tostring(remote_item.title or remote_item.id), 40)
@@ -3007,7 +3012,7 @@ function M.send(question, opts)
   local ctx = sess.active_context
   local root = root_for_ctx(sess)
   local parsed = ai_context.parse_mentions(question, root)
-  local already_injected = sess.acp_sid ~= nil and sess.rules_injected == true
+  local already_injected = sess.acp_sid ~= nil and sess.rules_injected == true and sess.acp_backend == acp.status().active_bin
   local is_first_turn = #sess.history == 0
 
   if is_first_turn and not sess.custom_title then
@@ -3157,6 +3162,11 @@ function M.send(question, opts)
     local function run_on_sid(sid, recap_text, is_retry)
       active_sid = sid
       target_sess.acp_sid = sid
+      local bin = acp.status().active_bin
+      if target_sess.acp_backend and target_sess.acp_backend ~= bin then
+        target_sess.model_id, target_sess.model_custom = nil, false
+      end
+      target_sess.acp_backend = bin
       target_sess.acp_attached = true
       if not target_sess.model_custom then
         target_sess.model_id = acp.session_model(sid) or target_sess.model_id
@@ -3384,7 +3394,7 @@ function M.send(question, opts)
           target_sess.ctx_size = nil
         end
         run_on_sid(sid, recap)
-      end)
+      end, target_sess.acp_backend)
       return
     end
     host.new_chat_session(root, target_sess.model_id, function(serr, sid)

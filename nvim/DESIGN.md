@@ -47,7 +47,7 @@
 
 #### ACP 与 AI
 
-- `vim.g.inkstone_acp_cmd`（`string[] | string`）：ACP 启动命令，默认 `{ "agy", "acp", "--stdio" }`。
+- `vim.g.inkstone_acp_cmd`（`string[] | string`）：auto 模式下固定 ACP 启动命令，未设置时按 `agy`、`codex-acp`、`dsh` 自动选择。
 - `vim.g.inkstone_acp_request_timeout_ms`（`number`）：ACP 控制类 RPC 超时（毫秒），默认 `30000`。
 - `vim.g.inkstone_acp_prompt_timeout_ms`（`number`）：ACP `session/prompt` 无响应超时（毫秒，流式活跃自动顺延），默认 `180000`。
 - `vim.g.inkstone_ai_auto`（`boolean`）：是否默认开启实时 AI 代码分析，默认 `true`。
@@ -91,7 +91,7 @@
 
 #### Dev 抽屉与 Kaiju
 
-- `vim.g.inkstone_dev_cmd`（`string[] | string`）：`:InkstoneDev` 终端命令，默认 `agy`，可显式切为 `codex`。
+- `vim.g.inkstone_dev_cmd`（`string[] | string`）：auto 模式下固定 `:InkstoneDev` 命令，未设置时按 `agy`、`codex`、`dsh` 自动选择。
 - `vim.g.inkstone_dev_cwd`（`string`）：`:InkstoneDev` 工作目录覆盖。
 - `vim.g.inkstone_dev_width`（`number`）：`:InkstoneDev` 右侧抽屉初始列宽。
 - `vim.g.inkstone_dev_submit_delay_ms`（`number`）：向运行中 Dev TUI 补发 `\r` 的延迟（毫秒），默认 `250`。
@@ -138,13 +138,14 @@ nvim/
         ├── lsp.lua                 # 声明式原生 vim.lsp 多语言管理与诊断 UI
         ├── completion.lua          # 异步原生 PUM 补全 + 文档预览 + 自动导入 + Snippet
         ├── session.lua             # stdpath("state")/sessions 会话管理
-        ├── agent_term.lua          # 内嵌 agy/codex 开发抽屉、跨热重载保活 PTY、贴底跟随与续聊
+        ├── agent_term.lua          # 内嵌 agy/codex/dsh 开发抽屉、跨热重载保活 PTY、贴底跟随与续聊
         ├── kaiju.lua               # Kaiju 工程校验、编辑器操作、ACP 的 MCP 服务发现
         ├── acp.lua                 # 标准 ACP NDJSON JSON-RPC 2.0 双向客户端（会话级权限策略、路径边界与请求队列）
         ├── ai_app_server.lua       # App Server 短连接、握手与分页查询，供配额与 Dev 续聊共用
         ├── ai_quota.lua            # 各后端的配额查询、窗口解析与模型适配
         ├── ai_context.lua          # 上下文引擎（语义块、文件头、Repo Map、规则注入、@引用、Tray、LSP 关联）
         ├── ai_chat.lua             # 持久多轮 AI 对话面板（双窗格、Bash Readline、path:line 跳转）
+        ├── ai_backend.lua          # ACP 与 Dev 的命令选择、可执行文件缓存及故障冷却
         ├── ai_store.lua            # 工作区分析结果持久化（单文件建议、已应用回退快照、L2 审查进度、忽略指纹）
         ├── ai.lua                  # AI 编排入口（L1 分析、L2 深度/Diff 审查、重构、多文件四窗格建议弹窗）
         ├── org_parser.lua          # 纯 Lua Org-flavored Markdown 解析、折叠、子树操纵与 CJK 表格对齐
@@ -274,6 +275,11 @@ nvim/
 ### 6.5 标准 ACP 协议与实时 AI 助手（`acp.lua` / `ai.lua` / `ai_context.lua` / `ai_chat.lua` / `ai_store.lua` / `ai_quota.lua` / `ai_app_server.lua`）
 
 - **协议与命名解耦**：AI 模块与测试文件按职责命名，文件名不含具体 Agent 或厂商名。标准对话通过 ACP，`vim.g.inkstone_acp_cmd` 选择后端。非标准能力由对应功能模块适配，主流程只消费统一结果。
+- **后端选择**：`ai_backend.lua` 独立选择 ACP（`agy acp --stdio`、`codex-acp`、`dsh --profile acp`）和 Dev（`agy`、`codex`、`dsh --profile dsh-tui`）。自动模式下显式命令固定对应入口。可执行文件探测缓存 5 秒，PATH 变化即失效。启动失败只将该入口的候选暂避 60 秒；已识别的服务离线、认证和配额错误同时影响新开的抽屉。全部不可用时回到 agy，命令缺失仍报告不可用。
+- **服务菜单**：`:AI switch` 用 picker 紧凑菜单原位更新各行。active_index 指定当前选择和初始光标，沿用 Chat 的独立光标与生效项标记，刷新延时不移动光标。仅打开菜单时并行启动独立 ACP 探测进程，复用切换的握手与无 MCP 空会话检查。用单调时钟记录 session/new 请求至回复的耗时，含错误回复，不计启动与初始化。关闭菜单回收探测进程和计时器，不改变自动避让记录或当前连接，选中后仍在后台复查。
+- **手动切换**：`:AI switch [agy|codex|dsh|auto]` 同时切换 ACP 和 Dev，保留原配置。`auto` 恢复原配置。ACP 空闲时隔离启动候选，通过异步回调验证 initialize 和无 MCP 的 session/new，不派发提示。所有候选共享 10 秒超时。重复选择当前模式直接成功，不探测、不重建会话、不改写状态。状态栏用 AI:switch 动画与目标替代常规 AI 徽标，`:AI cancel`、重启或卸载回收候选并忽略迟到回调。成功后直接接管候选进程并通知旧会话失效。失败、取消或等待期间旧连接变忙则放弃候选。
+- **服务选择持久化**：切换完成后由 `ai_backend.lua` 用 `core.file.replace` 原子替换 `stdpath("state")/inkstone_ai_backend.json`，只写 mode，跨项目共享，以最后一次成功写入为准。重启仅恢复已知服务，缺失或无效时使用 auto。探测、取消、失败和自动避让均不改写。保存失败提示仅本次生效。
+- **切换边界**：ACP 初始化失败保留等待队列，每轮各候选最多尝试一次。首个会话未创建且无并发 RPC 时允许重试建会话。已派发的提示不跨服务重放，运行中的请求结束后才回收故障进程。Chat 快照记录后端，切换后使用本地摘要新建对话，Org 与反馈诊断按进程隔离会话 ID。Dev 启动早期异常退出仅在尚未投递提示时自动尝试下一项，指定 UUID 时不跨服务重试。
 - **模型发现与缓存**：`acp.lua` 从 `session/new` 的 `models.availableModels`（或 `configOptions` 中 `category == "model"`）自动收集模型列表；**坑点**：`agy acp --stdio` 的 `session/new` 返回完整 23 个模型变体，而 `session/set_model` 后的 `config_option_update` 仅携带 8 个基础模型族，因此通过 `models_source == "available_models"` 防止 `config_option_update` 覆盖完整列表。同时按启动命令将模型列表持久化缓存至 `stdpath("cache")/inkstone_ai_models.json`（目录权限 `0755`）：首次按 `M` 有缓存则瞬开并后台刷新、无缓存则立即以 `loading = true` 打开（可随时 `<Esc>` 取消），进入交互式对话面板时在后台静默预热 `acp.ensure_ready()`。`ai.lua` 仅在指定了模型时通过 `session/set_model`（不支持 `-32601` 时回退 `session/set_config_option`）切到 `vim.g.inkstone_ai_model`（未匹配时保留后端默认模型）。`:AI model [query]` / `<leader>am` 与聊天面板的模型选择器均保留后端顺序，以 `*` 标记当前模型，不按名称推断性能分档。
 - **工作状态动画与状态栏通道**：后台长任务通过 `statusline.lua` 的 `InkstoneDevBusy`/`InkstoneChatBusy`/`InkstoneAnalyseBusy`/`InkstoneFeedbackBusy`/`InkstoneOrgSyncBusy`/`InkstoneKaijuSyncBusy`/`InkstoneKaijuRebuildBusy` 七通道错相动画（Braille 动画，非 TrueColor Windows 终端回退 ASCII `|/-\`）与 `InkstoneAiNotify`/`InkstoneAiNotifyDim` 未读闪烁角标展示；代码分析/审查/重构与 Org AI 周报/拆解统一归入 `Analyse`，遥测自诊归入 `Feedback` 并跨 `:InkstoneReload` 保活；轻量控制 RPC 不触发动画，空闲立即停止定时器零开销。
 - **配额适配、`:AI status` 与耗尽倒计时**：`ai_quota.lua` 优先异步调用 `vim.g.inkstone_ai_usage_cmd`，否则按后端选择 `codex app-server` 或 `agy usage --json`，返回统一配额组和窗口并声明查询能否反映 ACP 健康状态（切换来源取消在途任务并清旧缓存，无适配器不影响 ACP）。带 60s 缓存与进度条渲染，面板内按 `R` 强制刷新并显示当前 ACP 会话 Turn / Token 统计。状态栏在线时渲染 `AI(<model>:<pct>%)`（5 档绿到红渐变 `InkstoneAiQuota100/70/50/30/Low`，跳过 `disabled` 桶）；活跃模型配额为 `0%` 时解析 `reset_at` 并显示 `0%(<countdown>)`（纯内存定时器按 `30s`/`1s` 刷新，到期自动节流重拉）。离线时渲染 `AI:offline`（`InkstoneAiOffline`），过滤 Go `I/W` 日志噪声、屏蔽过期 `quota_job` 回调、需连续 2 次 30s 超时才判定离线并每 30s 自动探测恢复。**坑点**：`statusline.lua` 须在拼接 `%#<hl>#` 片段前经 `escape_stl` 将字面 `%` 转义为 `%%`，防止如 `46%` 破坏高亮。
@@ -336,13 +342,14 @@ nvim/
 - **AI 联动**：`:Org report [daily|weekly]` 汇总 `DONE`/`DOING` 任务、计时与 `git log` 生成周报/日报（自动中文对齐表格，可存至 `reports/`）；`<leader>nB` 经 `vim.diff` 预览确认后将 `- [ ]` 子任务插入当前标题并自动刷新 `[x/y]` 计数。
 - **异步 Git 双向同步**：`org_sync.lua` 仅使用原生 `vim.system` + `git` 执行 `add → commit → pull --rebase --autostash → push`，在 `git add -A` 前通过 `check_unresolved_conflicts()` 检查未解决冲突（`rebase-merge`/`rebase-apply`/`MERGE_HEAD`/`CHERRY_PICK_HEAD` 与 `git ls-files -u`），校验 `init_repo()` 的 `add`/`commit` 返回码，并用 `is_nothing_to_commit()` 区分无变更与真实提交失败（hook/配置错误等），自动检测冲突文件并在状态栏提示 `ORG:sync` / `ORG:conflict` / `ORG:err`；统一入口为 `:Org sync [init [remote]|status]`。
 
-### 6.8 内嵌 `agy` 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
+### 6.8 内嵌 AI 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
 
 - **纯命令入口**：`:Inkstone*` 系列属于非常规/元工具命令，统一不绑定全局 `<leader>` 快捷键，保留 `<leader>at` 专用于 AI 自动分析开关。
 - **保活右侧抽屉与后台状态感知**：`agent_term.lua` 通过 `_G._inkstone_agent_term_state` 跨热重载保存 PTY。统一用 `:InkstoneDev[!] [new|send|<UUID>]`，`new` 新建，`!` 强制重启，`send` 支持选区/行号。抽屉内 `<C-h>` 回代码窗，`<M-q>` / Normal `q` 仅隐藏，`VimLeavePre` 在 Unix 上用进程组 `SIGKILL` 快速退出，Windows 由 Neovim 的 `jobstop()` 关闭 ConPTY，强制停止时等旧任务退出后再异步释放其缓冲区。启动 `agy` 时默认注入 `AGY_CLI_OSC7501=on` 并监听 `TermRequest` OSC 7501 状态（`working`/`idle`/`blocked`/`done`/`error`），使 `agy` 等待后台任务或子代理期间（前台无输出）状态栏 `Dev` 动画持续在线且不误报未读回复；向 `agy` 派发后台提示（冷启动 `-c -i` 或热会话 `send_text`）时先清除旧未读并置 `awaiting_osc_turn`，不再启动 `1200ms` 非 OSC 空闲通知计时器，忽略进入 `working` 前的启动/输入栏 `idle`，等待 `working` 超时（`vim.g.inkstone_dev_turn_start_timeout_ms`）仅收起动画不误报未读；未发出 OSC 7501 的后端（如 `codex`/shell）继续沿用 `on_lines` + 静默超时回退，并在补发 `\r` 时刷新 `hidden_sig` 基线避免回显自身输入触发未读通知。
+- **Dev 跟随手动切换**：ACP 验证通过后、提交选择前，已有 Dev 按目标模式解析命令。正在查询、异步处理或排队发送时不替换终端。目标缺失或 jobstart 失败保留原选择。同命令复用原 PTY，其他命令在原窗口启动独立会话，隐藏状态不变。旧终端按 job ID 保存在进程内，按 cwd 和完整命令匹配恢复，不跨服务复用会话 ID。内置 TUI 之间手动换进程时，以旧终端末尾最多 160 行、6000 字符在本地多行框预览，屏幕文本可能包含未提交草稿。仅确认后将编辑结果去控制符、折为单行，经 no_newline 插入目标输入区，不自动提交。用 job ID 和 attach_gen 拦截迟到回调，已确认的排队内容禁止故障转发。退出清理所有 PTY，自动避让不替换存活 Dev。
 - **PTY 输入与验证**：Windows 非 TUI 按行提交时将 LF / CRLF 转为回车（CR），原样发送及 TUI 粘贴保留正文。终端回显不能证明子进程已读到命令，滚动与 OSC 测试先核对模拟进程输出，再检查视口或 `TermRequest`。流式重绘测试按帧标记握手，避免按固定时间采到上一帧。每个测试任务单独设置 `NVIM_LOG_FILE` 并清除父进程日志打开失败留下的 `__NVIM_LOG_FILE_WANT`，避免嵌套终端被日志提示打断。
 - **Dev 视口与提交防丢**：直接按目标宽度挂载 PTY，避免中间宽度使输入区重排。终端窗口局部关闭折叠、换行和滚动边距。`effective_bottom()` 在末尾出现 `>= 2` 行连续空白（如 `/btw` 或 `<C-o>` 展开详情重绘后）时取最后非空行，`snap_to_bottom()` 将 `target_lnum` 钳制在 `[max_top, bottom]`，`TermEnter` 遇尾部空白时通过纯高度分屏抖动（`compact_trailing_blanks()`，不改列宽）裁掉 `libvterm` 残留空行；同时注册 `InkstoneAgentTermClamp` `nvim_set_decoration_provider`（`on_win`），在 `t`-mode 绘制前零 `SIGWINCH`、零 hit-enter 地将 `topline` 钉死在 `effective_bottom`（解决 `terminal.c` 在流式输出期间重置 `w_topline` 导致输入栏上浮），并在 Normal/未聚焦 `follow` 模式下防止节流窗口期闪现尾部空白而不影响手动回看（`gg`/`<C-u>`/`<C-y>`）。`moved_up()` 与 `CursorMoved`/`WinScrolled`/`on_lines`/`TermEnter`/`TermLeave`/`WinResized`/`VimResized` 均围绕 `max_top` 钳制。原生 `G` 或重新输入恢复跟随。冷启动 `agy` 发送提示时直接通过 `-c -i <prompt>`（`--prompt-interactive`）传入避免 TUI 启动竞态丢消息；热重载时归一 `ready_for_input`/`tui_mode` 防止旧会话卡死 `pending_sends`；已在运行的 TUI 会话将换行折叠为空格并延迟 `250ms` 补发 `\r`。若显式切换为 `codex`，交互命令附加 `--no-alt-screen` 保留回滚历史。
-- **跨重启续聊**：默认 `agy` 在未显式传入 `--settings` 时注入会话级 `--settings` 的 `title` 命令，经 `TermRequest` OSC 0/2（及重载时 `b:term_title`）捕获 `inkstone-dev:<UUID>`，并按 `cwd` 原子持久化至 `stdpath("state")/inkstone_dev_sessions.json`（目录权限 `0755`）。冷启动、`:InkstoneDev!` 或冷启动后台派发均优先以 `-r <saved_conv_id>` 精确续聊自身 Dev 会话（避免 `VimLeavePre` `SIGKILL` 未刷缓存及 `agy acp` 同工作区会话干扰），无记录才回退 `-c`；`new` 清除已存 UUID；若自动恢复的未确认 UUID 在启动初期异常非零退出，则自动清除过期记录并回退一次 `-c`。`:InkstoneDev!` 重启旧 PTY 前最多等待 `800ms` 再升级 `SIGKILL`。若通过 `vim.g.inkstone_dev_cmd` 显式切为 `codex`，冷启动与 `!` 通过 `ai_app_server.lua` 异步分页查询 `thread/list`，按更新时间降序选择当前账号、Dev 工作目录下 `originator=codex-tui` 的未归档主会话并用 `codex resume <UUID>` 恢复，无匹配才新建、查询失败保留原 PTY。后台启动用 `nvim_buf_call` 绑定终端缓冲区。
+- **跨重启续聊**：默认 `agy` 在未显式传入 `--settings` 时注入会话级 `--settings` 的 `title` 命令，经 `TermRequest` OSC 0/2（及重载时 `b:term_title`）捕获 `inkstone-dev:<UUID>`，并按 `cwd` 原子持久化至 `stdpath("state")/inkstone_dev_sessions.json`（目录权限 `0755`）。冷启动、`:InkstoneDev!` 或冷启动后台派发均优先以 `-r <saved_conv_id>` 精确续聊自身 Dev 会话（避免 `VimLeavePre` `SIGKILL` 未刷缓存及 `agy acp` 同工作区会话干扰），无记录才回退 `-c`；`new` 清除已存 UUID；若自动恢复的未确认 UUID 在启动初期异常非零退出，则自动清除过期记录并回退一次 `-c`。`:InkstoneDev!` 重启旧 PTY 前最多等待 `800ms` 再升级 `SIGKILL`。使用 `codex` 时，冷启动与 `!` 通过 `ai_app_server.lua` 异步分页查询 `thread/list`，按更新时间降序选择当前账号、Dev 工作目录下 `originator=codex-tui` 的未归档主会话并用 `codex resume <UUID>` 恢复，无匹配才新建、查询失败保留原 PTY。后台启动用 `nvim_buf_call` 绑定终端缓冲区。
 - **自动重载与热更新**：`options.lua` 启用 `autoread`，`autocmds.lua` 在 `FocusGained`/`TermLeave` 执行 `checktime`；`:InkstoneReload [mod]` 安全重载核心 UI/工具模块与主题，保持 `agy` 抽屉存活并发送 `\x1b]112\x07` 保证原生普通光标态。全量 `:InkstoneReload` 在 `acp.lua` 空闲时会一并重载 `acp.lua`（停止旧 ACP 子进程并置 `acp_attached = false`，保留 `acp_sid`/`mode` 以便下一回合自动 `session/resume`；忙碌时自动跳过并提示），显式 `:InkstoneReload acp` 会同步重载其消费模块（`telemetry`/`ai_chat`/`ai`/`org`）。
 - **跨机器开发上下文**：仓库根目录维护 `AGENTS.md`（AI 入口指令与硬性约束），`nvim/tests/` 收纳 **12 套**隔离 `XDG_*` 纯 Lua 回归测试（零 Python 依赖，`mock_acp.lua` + `test_helpers.lua` 经 `nvim -l` 跨平台运行；核心并发调度器 `nvim -l nvim/tests/run.lua` 配套 `run.sh` / `run.ps1` 与三平台 CI `.github/workflows/test.yml`，支持 `-j`/`--jobs`、`--only`、`--soak`、`--bench`、`--save-baseline`、`--compare-baseline`，其中 `verify_perf.lua` 在独占安静阶段执行）。`core/platform.lua` 提供 `platform.canonical()`（带界目录 realpath 缓存，统一 macOS `/var` <-> `/private/var` 符号链接与 Windows 8.3 短路径）；`acp.is_available()` 缓存 `executable()` 探测结果（5s TTL，`stop()` 时失效），确保状态栏渲染严格 O(1)。换机 `git pull` 即可完整接续 Inkstone 开发上下文。
 
@@ -367,7 +374,7 @@ Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-
 
 - **新增自研模块**：在 `nvim/lua/inkstone/plugins/` 新建 `<name>.lua` 暴露 `M.setup(opts)`，并加入 `nvim/lua/inkstone/init.lua` 的 `plugin_modules`。
 - **新增 LSP 语言**：在 `nvim/lua/inkstone/plugins/lsp.lua` 的 `M.servers` 表追加条目；如 Neovim 未自带后缀或语法，补充 `core/filetypes.lua` 与 `syntax/`。
-- **切换其他 ACP Agent**：设置 `vim.g.inkstone_acp_cmd = { "<agent>", "acp", "--stdio" }`。
+- **切换其他 ACP Agent**：在 auto 模式设置 `vim.g.inkstone_acp_cmd = { "<agent>", "acp", "--stdio" }`。
 
 ### 推荐回归验证清单（每次重大修改后）
 

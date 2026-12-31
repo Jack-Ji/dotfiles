@@ -15,7 +15,7 @@
 - **原生现代 LSP 与补全**：声明式多语言挂载、Inlay Hints、异步原生 PUM 补全、浮窗文档与 Snippet。
 - **统一浮窗交互体验**：圆角浮窗、自动右边框滚动条、头部翻页提示与智能防误滚。
 - **集成效率面板**：模糊查找（`Picker`）、Git 状态文件树（`Explorer`）、符号大纲（`Outline`）、行内 Diff 与会话管理。
-- **标准 ACP AI 助手**（默认使用 Antigravity CLI，请确保 `agy` 在 Neovim 的 PATH 中）：
+- **标准 ACP AI 助手**（按 `agy`、`codex`、`dsh` 的顺序自动选择可用服务）：
   - `:AI status`（`<leader>as`）按后端查询账户配额和本地重置时间。按 `R` 跳过 60 秒缓存刷新。可用 `vim.g.inkstone_ai_usage_cmd` 指定输出用量 JSON 的命令。
   - 默认后端 `agy` 使用 `usage --json`，`codex-acp` 使用已登录 ChatGPT 的 `codex` 查询主额度。状态栏显示当前额度各窗口中最低的剩余百分比。未适配配额的后端仍可使用 ACP。
   - 上下文引擎：语义块扩展、轻量 Repo Map、项目规则自动注入、显式 `@` 引用与 Context Tray。
@@ -71,13 +71,14 @@
 | `<leader>al` | 多文件四窗格 AI 建议（`Y/y` 应用 · `U/u` 回退 · `D/d` 忽略 · `S` 切换范围 · `/` 检索） |
 | `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
 | `<leader>ac`（n/v） | 多会话持久对话（`<C-a>` 模式 · `S` 会话 · `N` 新建 · `F` 文件（`d` 移除） · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
+| `:AI switch [服务]` | 省略参数打开服务列表，查看可用性和往返延时，选中后在后台复查 |
 | `<leader>am` / `:AI model` | 切换模型（按 ACP 后端顺序列出，`*` 标记当前模型） |
 | `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-d>` 后台 Dev 解决全部 · `<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见 · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
-| `:InkstoneDev[!] [sub\|UUID]` | 开关 `agy` 抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
-| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的 `agy` 抽屉） |
+| `:InkstoneDev[!] [sub\|UUID]` | 开关 AI 开发抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
+| `:InkstoneReload [mod]` | 热重载 Inkstone 模块与主题（保留运行中的开发抽屉） |
 
 工作区建议仅可作用于当前项目内的文件。预览后原文有变动时，请核对刷新后的内容再确认。
 
@@ -87,10 +88,35 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 在反馈面板按 `<C-d>` 确认后，Dev 会收到[开发流程](../.agents/skills/inkstone-dev/SKILL.md)路径和任务清单，按编号复核追问。修复后由你按 `x` 验收。
 在支持仓库技能的 Agent 中也可直接输入 `$inkstone-dev 调查反馈 #152`。其他后端可要求其读取仓库根目录下的 `.agents/skills/inkstone-dev/SKILL.md`。
 
-重开 Neovim 后运行 `:InkstoneDev`，默认使用 `agy -c` 续聊最近会话；`:InkstoneDev new` 新建，`:InkstoneDev <UUID>` 指定会话恢复。
+### AI 服务选择
+
+| 优先级 | Chat、分析、Org 和反馈诊断 | `:InkstoneDev` 开发抽屉 |
+| --- | --- | --- |
+| 1. Antigravity | `agy acp --stdio` | `agy` |
+| 2. Codex | `codex-acp` | `codex` |
+| 3. DeepSeek Harness | `dsh --profile acp` | `dsh --profile dsh-tui` |
+
+两种入口独立查找 PATH，缺少 `codex-acp` 时仍可在抽屉使用 `codex`。全部不可用时回到 `agy`，缺少命令则提示不可用。
+启动失败自动尝试下一项。服务离线、认证失败或额度耗尽后，下一次请求可切换后端。已发送的任务不会自动转发。
+失败项暂避 60 秒，新连接按优先级重新选择。自动故障切换不影响运行中的抽屉。用 `:AI status` 查看 ACP 命令，需固定服务时设置下方对应命令。
+`:AI switch` 并行检查三项服务，打开时定位到当前选择。`▸` 跟随光标，`●` 标记生效的服务或自动模式。
+延时为 ACP 创建空会话的往返时间（含错误响应），不含进程启动时间。未收到响应时显示 `--`。
+按数字或回车选择，按 `q` 或 `Esc` 取消。关闭菜单即停止剩余检查，不改变当前连接。
+`:AI switch agy`、`:AI switch codex` 或 `:AI switch dsh` 同时切换 ACP 和 Dev。用 `:AI switch auto` 恢复原配置和自动选择。
+成功选择的模式保存在 `stdpath("state")/inkstone_ai_backend.json`，所有项目共享，重启后恢复。缺失或无效时默认 `auto`。
+已打开的 Dev 在原窗口切换，隐藏的抽屉保持隐藏。首次切到新服务会新建终端，本次运行内切回同一目录和命令可恢复保留的终端和输入。
+Dev 忙、有待发送内容或目标命令缺失时，会中止切换。不同服务不共享会话 ID。
+在 agy、codex、dsh 之间切换时，本地交接框展示旧终端末尾最多 160 行、6000 字符，可能含草稿或敏感输出。请先删改，按 `Esc` 跳过。
+按回车将审核后的内容作为单行参考记录插入目标终端，切回已有会话时请留意原草稿。补充下一步要求后，在终端按回车发送。
+重复选择当前模式立即成功，保留原会话。自动模式和手动固定服务是不同选择，即使当前使用同一服务。
+切换期间状态栏用旋转动画和目标服务名（如 `AI:switch codex`）替代常规 AI 状态，可继续编辑、滚动，或用 `:AI cancel` 取消切换。
+后台检查 ACP 初始化和空会话创建，最多等待 10 秒。不会发送提示或检查实际推理额度。检查失败或 ACP 忙时保留原服务并提示原因。
+切换服务后，新请求可能携带当前工程上下文与本地对话摘要。需要限定数据接收方时请固定后端。
+
+使用 `agy` 时优先恢复此工程已保存的会话，无记录时以 `agy -c` 续聊；`:InkstoneDev new` 新建，`:InkstoneDev <UUID>` 指定会话恢复。
 在 Dev 中按 `<C-\><C-n>` 进入普通模式，用 `<C-u>/<C-d>` 翻半页，`<C-b>/<C-f>` 翻整页。上翻暂停跟随，`G` 回到最新输出，`i` 继续输入。
-隐藏再打开时，屏幕列数不变就沿用上次的分屏宽度。若通过 `vim.g.inkstone_dev_cmd` 切为 `codex`，自动附带 `--no-alt-screen` 并按工作目录查询主会话。
-已有旧后端进程时，可在任务结束后用 `:InkstoneDev!` 重启切换到当前默认后端。
+隐藏再打开时，屏幕列数不变就沿用上次的分屏宽度。使用 `codex` 时，自动附带 `--no-alt-screen` 并按工作目录查询主会话。
+自动故障切换后，可在任务结束后用 `:InkstoneDev!` 重启切换到当前默认后端。
 
 ### Org 与写作（`:Org`，完整教程见 [ORG.md](ORG.md)）
 
@@ -182,7 +208,8 @@ vim.g.inkstone_ai_context_budget = 200000            -- AI 上下文预算（字
 vim.g.inkstone_ai_rules_max_chars = 10000            -- 自动注入项目规则上限（字符数）
 vim.g.inkstone_ai_org_context = true                 -- 自动注入工程 Org 与 :INKSTONE-AI: 偏好
 vim.g.inkstone_ai_org_max_chars = 3000               -- Org 上下文上限（字符数）
-vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- 可替换为其他支持标准 ACP 的 Agent
+-- vim.g.inkstone_acp_cmd = { "agy", "acp", "--stdio" } -- auto 模式下固定 ACP 后端
+-- vim.g.inkstone_dev_cmd = { "codex" } -- auto 模式下单独固定开发抽屉后端
 vim.g.inkstone_telemetry_enabled = true              -- 启用本地体验遥测与异常采集
 vim.g.inkstone_telemetry_auto_analyze = true         -- 达阈值后空闲自动分析并更新 FEEDBACK.md
 vim.g.inkstone_org_dir = "~/notes"                   -- 全局 Org Markdown 笔记目录

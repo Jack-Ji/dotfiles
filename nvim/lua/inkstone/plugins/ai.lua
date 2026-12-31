@@ -87,6 +87,12 @@ local QUOTA_TTL_SEC = 60
 local QUOTA_POLL_MS = 180000
 local OFFLINE_RETRY_MS = 30000
 local quota_consecutive_timeouts = 0
+local function reset_backend_quota()
+  stop_quota_job()
+  stop_quota_countdown_timer()
+  quota_cache = { state = "idle", groups = {} }
+  quota_consecutive_timeouts = 0
+end
 local ai_module_gen = (_G._inkstone_ai_gen or 0) + 1
 _G._inkstone_ai_gen = ai_module_gen
 local service_health = {
@@ -186,8 +192,9 @@ local function is_org_ai_busy()
   return type(org_mod) == "table" and type(org_mod.is_ai_busy) == "function" and org_mod.is_ai_busy() == true
 end
 
+local service_scan
 function M.is_analyse_busy()
-  return active_activity == "analyzing"
+  return service_scan ~= nil or acp.switch_target() ~= nil or active_activity == "analyzing"
     or active_activity == "reviewing"
     or active_activity == "refactoring"
     or any_buf_in_flight()
@@ -433,6 +440,11 @@ function M.classify_service_error(err)
   return nil
 end
 
+function M.is_service_failure(err)
+  if type(err) == "table" and tonumber(err.code) == -32800 then return false end
+  return M.classify_service_error(err) == "offline" or is_quota_error(filter_error_lines(extract_error_text(err)))
+end
+
 --- Minimum remaining quota percentage (0..100) for the active model group, or nil if unknown.
 ---@return integer|nil
 function M.active_quota_pct()
@@ -534,8 +546,16 @@ function M.report_service_error(err, opts)
   opts = opts or {}
   local raw = extract_error_text(err)
   local kind = opts.force_kind or M.classify_service_error(err)
+  local exhausted = kind ~= "offline" and not (type(err) == "table" and err.code == -32800)
+    and is_quota_error(filter_error_lines(raw))
+  if (kind == "offline" or exhausted) and acp.failover(opts.quota_bin) then
+    reset_backend_quota()
+    M.report_service_ok()
+    refresh_statusline()
+    return kind
+  end
   if kind ~= "offline" then
-    if is_quota_error(filter_error_lines(raw)) and #vim.api.nvim_list_uis() > 0 and fetch_quota then
+    if exhausted and #vim.api.nvim_list_uis() > 0 and fetch_quota then
       fetch_quota(true)
     end
     return nil
@@ -5103,6 +5123,10 @@ function M.clear(bufnr, clear_all)
 end
 
 function M.cancel()
+  if acp.cancel_switch() then
+    vim.notify("已取消 AI 服务切换")
+    return
+  end
   refactor_seq = refactor_seq + 1
   telemetry_call("record_ai_call", "cancel", 0, { cancelled = true })
   ai_chat.cancel()
@@ -5350,7 +5374,7 @@ local function build_status_lines()
       end
     end
   end
-  local busy_label = M.is_analyse_busy() and "analyse"
+  local busy_label = acp.switch_target() and ("AI:switch " .. acp.switch_target()) or M.is_analyse_busy() and "analyse"
     or ((type(ai_chat.is_busy) == "function" and ai_chat.is_busy()) and "chat")
     or (is_telemetry_analyzing() and "feedback")
     or "idle"
@@ -5368,6 +5392,7 @@ local function build_status_lines()
     "Process state:  " .. tostring(st.state),
     "Service health: " .. health_str,
     "Busy:           " .. busy_label,
+    "Selection:      " .. st.mode,
     "Command:        " .. table.concat(st.cmd, " "),
     "Model:          " .. cur_model_label,
     "Preferred:      " .. tostring(preferred_model or "(backend default)"),
@@ -5494,6 +5519,10 @@ fetch_quota = function(force)
       return
     end
     _G._inkstone_ai_quota_job = nil
+    if source.key.backend ~= acp.status().cmd[1] then
+      reset_backend_quota()
+      return
+    end
     local timeout = res.code == 124
     quota_consecutive_timeouts = source.tracks_health and timeout and quota_consecutive_timeouts + 1 or 0
     if timeout then
@@ -5506,7 +5535,7 @@ fetch_quota = function(force)
       quota_cache.state = "error"
       quota_cache.raw_error = summarize_error_reason(err)
       if source.tracks_health and (quota_consecutive_timeouts >= 2 or (not timeout and M.classify_service_error(err))) then
-        M.report_service_error(quota_cache.raw_error, { force_kind = "offline", source = "quota_fetch" })
+        M.report_service_error(quota_cache.raw_error, { force_kind = "offline", source = "quota_fetch", quota_bin = source.key.backend })
         return
       end
     else
@@ -5562,6 +5591,7 @@ end
 ---@param bufnr integer
 ---@return table|nil  { text = string, hl = string }
 function M.status_badge(bufnr)
+  if acp.switch_target() then return nil end
   bufnr = resolve_bufnr(bufnr)
   if not acp.is_available() then
     return nil
@@ -5612,7 +5642,48 @@ function M.status_badge(bufnr)
   return { text = prefix .. (count_str or ""), hl = base_hl }
 end
 
+local function stop_service_scan()
+  if not service_scan then return end
+  for _, cancel in ipairs(service_scan) do cancel() end
+  service_scan = nil
+  sync_spinner()
+end
+
+local function service_menu(services, switch_service)
+  stop_service_scan()
+  local scan, labels = {}, {}
+  local remaining = #services - 1
+  local mode = acp.status().mode
+  local menu = require("inkstone.plugins.picker").select(services, {
+    prompt = "AI 服务 | ACP 会话往返延时",
+    active_index = vim.fn.index(services, mode) + 1,
+    format_item = function(name)
+      local label = name == "auto" and "自动选择" or labels[name] or "检查中  --"
+      return string.format("%-5s  %s", name, label)
+    end,
+  }, function(choice)
+    if service_scan == scan then stop_service_scan() end
+    switch_service(choice)
+  end)
+  service_scan = scan
+  sync_spinner()
+  for i, name in ipairs(services) do
+    if name ~= "auto" then
+      scan[#scan + 1] = acp.probe_service(name, function(status, ms)
+        if service_scan ~= scan then return end
+        local latency = ms and (ms < 1 and "<1 ms" or string.format("%.0f ms", ms)) or "--"
+        labels[name] = status .. string.rep(" ", 8 - vim.fn.strdisplaywidth(status)) .. latency
+        menu.refresh_item(i)
+        remaining = remaining - 1
+        if remaining == 0 then stop_service_scan() end
+      end)
+    end
+  end
+end
+
 function M.teardown()
+  acp.cancel_switch()
+  stop_service_scan()
   stop_quota_countdown_timer()
   for _, s in pairs(buf_state) do
     s.timer = stop_timer(s.timer)
@@ -5673,11 +5744,14 @@ function M.setup()
     new_chat_session = function(cwd, desired_model, cb)
       create_chat_session(cwd, desired_model, "new", cb)
     end,
-    attach_chat_session = function(cwd, saved_sid, desired_model, cb)
+    attach_chat_session = function(cwd, saved_sid, desired_model, cb, saved_backend)
       acp.ensure_ready(function(rerr)
         if rerr then
           cb(rerr, nil, nil)
           return
+        end
+        if saved_backend ~= acp.status().active_bin then
+          return create_chat_session(cwd, nil, "fallback", cb)
         end
         local caps = acp.capabilities()
         local function try_load()
@@ -5717,6 +5791,9 @@ function M.setup()
 
   if _G._inkstone_ai_unsubscribe then _G._inkstone_ai_unsubscribe() end
   local unbusy = acp.on_busy_change(function()
+    if quota_cache.key and quota_cache.key.backend ~= acp.status().cmd[1] then
+      reset_backend_quota()
+    end
     sync_spinner()
   end)
 
@@ -5906,7 +5983,31 @@ function M.setup()
   })
 
   -- Consolidated backend-agnostic command (:AI) — frequent actions live on <leader>a*
-  local ai_subcmds = { "status", "clear", "cancel", "restart", "model", "chat", "review", "diff" }
+  local services = { "agy", "codex", "dsh", "auto" }
+  local function switch_service(target)
+    if not target then return end
+    if not vim.tbl_contains(services, target) then
+      vim.notify("AI 服务切换失败：未知服务 " .. target, vim.log.levels.ERROR)
+      return
+    end
+    local dev = package.loaded["inkstone.plugins.agent_term"]
+    acp.switch(target, function(bin, err, unchanged)
+      if unchanged then
+        vim.notify("AI 服务已是 " .. target, vim.log.levels.INFO)
+        return
+      end
+      if not bin then
+        vim.notify("AI 服务切换失败 (" .. target .. ")：" .. tostring(err), vim.log.levels.ERROR)
+        return
+      end
+      reset_backend_quota()
+      M.report_service_ok()
+      refresh_statusline()
+      refresh_status_popup()
+      vim.notify("AI 服务已切换到 " .. bin .. " (" .. target .. ")")
+    end, dev and dev.switch_service)
+  end
+  local ai_subcmds = { "status", "clear", "cancel", "restart", "switch", "model", "chat", "review", "diff" }
   vim.api.nvim_create_user_command("AI", function(args)
     local raw = vim.trim(args.args or "")
     local sub, rest = raw:match("^(%S+)%s*(.*)$")
@@ -5928,6 +6029,12 @@ function M.setup()
           vim.notify("ACP restarted.", vim.log.levels.INFO)
         end
       end)
+    elseif sub == "switch" then
+      if rest == "" then
+        service_menu(services, switch_service)
+      else
+        switch_service(rest)
+      end
     elseif sub == "model" then
       M.select_model(rest)
     elseif sub == "chat" then
@@ -5945,7 +6052,7 @@ function M.setup()
     elseif sub == "diff" then
       M.review_diff({ focus = rest ~= "" and rest or nil })
     else
-      vim.notify("Usage: :AI [status|clear|cancel|restart|model|chat|review|diff]", vim.log.levels.WARN)
+      vim.notify("Usage: :AI [status|clear|cancel|restart|switch|model|chat|review|diff]", vim.log.levels.WARN)
     end
   end, {
     bang = true,
@@ -5953,6 +6060,9 @@ function M.setup()
     range = true,
     complete = function(arg_lead, cmd_line)
       local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
+      if words[2] == "switch" and #words == (arg_lead == "" and 2 or 3) then
+        return vim.tbl_filter(function(s) return vim.startswith(s, arg_lead) end, services)
+      end
       if #words <= 1 or (#words == 2 and arg_lead ~= "") then
         return vim.tbl_filter(function(s)
           return s:sub(1, #arg_lead) == arg_lead
@@ -5960,7 +6070,7 @@ function M.setup()
       end
       return {}
     end,
-    desc = "AI (ACP) meta-command (:AI [status|clear|cancel|restart|model|chat|review|diff])",
+    desc = "AI (ACP) meta-command (:AI [status|clear|cancel|restart|switch|model|chat|review|diff])",
   })
 
   -- Keymaps (<leader>a* namespace — verified conflict-free)

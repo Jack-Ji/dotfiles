@@ -3083,7 +3083,7 @@ function M.analyze(opts)
         notify_statusline_review()
         return
       end
-      feedback_session = { cwd = cwd, sid = sid, turns = 0 }
+      feedback_session = { cwd = cwd, sid = sid, turns = 0, job = acp.status().job_id }
       acp.set_session_policy(sid, { allow_read_tools = true })
       local def_m = pick_default_model(acp.models().available)
       if def_m and def_m ~= acp.session_model(sid) then
@@ -3096,10 +3096,11 @@ function M.analyze(opts)
     end)
   end
 
+  local status = acp.status()
   if feedback_session.sid
     and feedback_session.cwd == cwd
     and (feedback_session.turns or 0) < MAX_FEEDBACK_SESSION_TURNS
-    and acp.status().state == "ready"
+    and status.state == "ready" and status.job_id == feedback_session.job
   then
     send_prompt(feedback_session.sid, true)
     return

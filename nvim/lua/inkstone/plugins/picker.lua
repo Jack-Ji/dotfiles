@@ -1804,9 +1804,15 @@ function M.select(items, opts, on_choice)
     close_active()
     local origin_win = vim.api.nvim_get_current_win()
     local lines = {}
+    local selected = opts.active_index
+    local cursor = selected
+    local function prefix(i)
+      local marks = selected and ((i == cursor and "▸" or " ") .. " " .. (i == selected and "●" or " ") .. " ") or ""
+      return marks .. string.format(" %d. ", i)
+    end
     local max_w = vim.fn.strdisplaywidth(title) + 4
     for i, entry in ipairs(wrapped) do
-      local line = string.format(" %d. %s", i, entry.display)
+      local line = prefix(i) .. entry.display
       lines[i] = line
       local dw = vim.fn.strdisplaywidth(line) + 2
       if dw > max_w then
@@ -1837,8 +1843,7 @@ function M.select(items, opts, on_choice)
       },
     })
     for i = 1, #wrapped do
-      local pfx = string.format(" %d. ", i)
-      ui.add_hl(buf, ns, "Special", i - 1, 0, #pfx)
+      ui.add_hl(buf, ns, "Special", i - 1, 0, #prefix(i))
     end
     pcall(vim.cmd.stopinsert)
 
@@ -1851,6 +1856,33 @@ function M.select(items, opts, on_choice)
       is_select_menu = true,
     }
     active = s
+
+    function s.refresh_item(i)
+      if active ~= s or not wrapped[i] or not vim.api.nvim_buf_is_valid(buf) then return end
+      local pfx = prefix(i)
+      wrapped[i].display = format_item(wrapped[i].raw)
+      vim.bo[buf].modifiable = true
+      vim.api.nvim_buf_set_lines(buf, i - 1, i, false, { pfx .. wrapped[i].display })
+      vim.bo[buf].modifiable = false
+      vim.api.nvim_buf_clear_namespace(buf, ns, i - 1, i)
+      ui.add_hl(buf, ns, "Special", i - 1, 0, #pfx)
+    end
+
+    if selected then
+      vim.api.nvim_win_set_cursor(win, { selected, 0 })
+      vim.api.nvim_create_autocmd("CursorMoved", {
+        buf = buf,
+        callback = function()
+          if active ~= s then return end
+          local row = vim.api.nvim_win_get_cursor(win)[1]
+          if row == cursor then return end
+          local previous = cursor
+          cursor = row
+          s.refresh_item(previous)
+          s.refresh_item(row)
+        end,
+      })
+    end
 
     local chosen = false
     local function finish(entry)

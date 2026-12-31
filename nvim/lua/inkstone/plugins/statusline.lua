@@ -218,6 +218,7 @@ local function query_ai_activity()
   local at = package.loaded["inkstone.plugins.agent_term"]
   local ac = package.loaded["inkstone.plugins.ai_chat"]
   local ai_mod = package.loaded["inkstone.plugins.ai"]
+  local acp = package.loaded["inkstone.plugins.acp"]
   local org_mod = package.loaded["inkstone.plugins.org"]
   local osync = package.loaded["inkstone.plugins.org_sync"]
   local kaiju_mod = package.loaded["inkstone.plugins.kaiju"]
@@ -249,6 +250,7 @@ local function query_ai_activity()
     dev_busy = dev_busy,
     chat_busy = chat_busy,
     analyse_busy = analyse_busy,
+    switch_target = acp and acp.switch_target and acp.switch_target(),
     fb_busy = fb_busy,
     org_sync_busy = org_sync_busy,
     kaiju_sync_busy = kaiju_sync_busy,
@@ -346,7 +348,8 @@ local function ai_activity_pills()
   end
   if q.analyse_busy then
     local idx = ((spinner_idx + 5) % #spinner_frames) + 1
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " Analyse", hl = "InkstoneAnalyseBusy" }
+    local label = q.switch_target and ("AI:switch " .. q.switch_target) or "Analyse"
+    pills[#pills + 1] = { text = spinner_frames[idx] .. " " .. label, hl = "InkstoneAnalyseBusy" }
   end
   if q.fb_busy then
     local idx = ((spinner_idx + 7) % #spinner_frames) + 1
@@ -718,8 +721,11 @@ local cmd_hints = {
     subcommands = {
       { "status", "状态与配额", default = true, key = "<leader>as" },
       { "clear", "清当前诊断", usage = "clear (加!清忽略指纹)", key = "<leader>ax" },
-      { "cancel", "取消在途请求" },
+      { "cancel", "取消切换或在途请求" },
       { "restart", "重启ACP" },
+      { "switch", "检查并切换 AI 服务", sub = {
+        { "agy", "Antigravity" }, { "codex", "Codex" }, { "dsh", "DeepSeek Harness" }, { "auto", "恢复自动选择" },
+      } },
       { "model", "切换模型", usage = "model [query]", key = "<leader>am" },
       { "chat", "多轮对话", usage = "chat [question]", key = "<leader>ac" },
       { "review", "深度审查", usage = "review [focus]", key = "<leader>aA" },

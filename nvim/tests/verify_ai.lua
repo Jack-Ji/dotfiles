@@ -45,7 +45,252 @@ check(wrap_ok and #wrap_arr == 1 and wrap_arr[1].title == "Wrap" and wrap_arr[1]
   "ai._parse_findings parses wrapper object with 'issues' key")
 
 -- 2. End-to-end mock ACP server test + spinner animation test
-check(vim.deep_equal(acp.status().cmd, { "agy", "acp", "--stdio" }), "default ACP command is agy acp --stdio")
+do
+  local helpers = dofile(tests_dir .. "/test_helpers.lua")
+  local path, dir = vim.env.PATH, helpers.tempdir()
+  local sep = helpers.is_win and ";" or ":"
+  local empty = helpers.tempdir()
+  vim.env.PATH = empty
+  check(not acp.is_available() and vim.deep_equal(acp.status().cmd, { "agy", "acp", "--stdio" }),
+    "no ACP installed defaults to agy without claiming availability")
+  local ready = [=[
+local req = vim.json.decode(io.read("*l"))
+assert(req.method == "initialize")
+io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVersion = 1 } }) .. "\n")
+io.flush()
+io.read("*a")
+]=]
+  helpers.make_mock_cli(dir, "agy", 'assert(arg[1] == "acp" and arg[2] == "--stdio"); os.exit(1)')
+  helpers.make_mock_cli(dir, "codex-acp", 'assert(#arg == 0)\n' .. ready)
+  helpers.make_mock_cli(dir, "dsh", 'assert(arg[1] == "--profile" and arg[2] == "acp")\n' .. ready)
+  vim.env.PATH = dir .. sep .. path
+  check(acp.status().cmd[1] == "agy", "automatic ACP prefers agy")
+  local calls, errors = 0, 0
+  local function connected(err)
+    calls = calls + 1
+    if err then errors = errors + 1 end
+  end
+  acp.ensure_ready(connected)
+  local switched, busy
+  acp.switch("dsh", function(bin, err) switched, busy = bin, err end)
+  check(not switched and busy:find("正忙"), "switch refuses to interrupt pending initialization")
+  acp.ensure_ready(connected)
+  check(vim.wait(4000, function() return calls == 2 end) and errors == 0
+    and acp.status().cmd[1] == "codex-acp", "failed agy handshake moves both waiters to one Codex ACP")
+  ai.report_service_error({ code = -32800, message = "cancelled" })
+  check(acp.status().state == "ready", "cancellation keeps the connected backend")
+  ai.report_service_error({ message = "authentication failed" })
+  check(vim.wait(2000, function() return acp.status().cmd[1] == "dsh" end),
+    "authentication failure selects dsh after Codex")
+  acp.ensure_ready(connected)
+  check(vim.wait(3000, function() return calls == 3 end) and errors == 0 and acp.status().state == "ready",
+    "DeepSeek Harness initializes its ACP profile")
+  ai.report_service_error({ message = "quota exhausted" })
+  check(vim.wait(2000, function() return acp.status().cmd[1] == "agy" end),
+    "all automatic ACP candidates exhausted returns to agy")
+  acp.stop({ force = true })
+  local other = helpers.tempdir()
+  local login = [=[
+local req = vim.json.decode(io.read("*l"))
+io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVersion = 1 } }) .. "\n")
+io.flush()
+req = vim.json.decode(io.read("*l"))
+assert(req.method == "session/new")
+local reply = { jsonrpc = "2.0", id = req.id }
+if arg[1] == "acp" then
+  reply.error = { code = -32000, message = "login required" }
+else
+  reply.result = { sessionId = "codex-test-session" }
+end
+io.write(vim.json.encode(reply) .. "\n")
+io.flush()
+io.read("*a")
+]=]
+  local function tui(name)
+    return helpers.pty_io_preamble() .. "pty_write('任务：修复切换\\n进度：验证中\\n" .. name .. "_READY\\n')\nwhile pty_readline() do end\n"
+  end
+  helpers.make_mock_cli(other, "dsh", 'if arg[2] == "dsh-tui" then\n' .. tui("DSH") .. 'else\n' .. login .. 'end')
+  helpers.make_mock_cli(other, "codex", tui("CODEX"))
+  helpers.make_mock_cli(other, "agy", login)
+  helpers.make_mock_cli(other, "codex-acp", login)
+  vim.env.PATH = other .. sep .. path
+  local sid
+  acp.new_session(other, function(_, id) sid = id end, { skip_mcp = true })
+  check(vim.wait(4000, function() return sid == "codex-test-session" end)
+    and acp.status().active_bin == "codex-acp", "first session login failure retries before prompt dispatch")
+  local backend = require("inkstone.plugins.ai_backend")
+  local saved_notify, notice, level = vim.notify
+  vim.notify = function(msg, severity) notice, level = msg, severity end
+  check(vim.tbl_contains(vim.fn.getcompletion("AI switch c", "cmdline"), "codex"), "AI switch completes service names")
+  local function finished()
+    return vim.wait(4000, function() return not acp.switch_target() end)
+  end
+  vim.cmd("AI switch dsh")
+  check(acp.switch_target() == "dsh" and finished(), "switch returns while the candidate is still being checked")
+  local live = acp.status().job_id
+  check(live and acp.status().active_bin == "dsh" and acp.status().mode == "dsh"
+    and vim.deep_equal(backend.choose("dev"), { "dsh", "--profile", "dsh-tui" }),
+    "manual switch promotes checked ACP after validation and selects dsh-tui for next Dev")
+  local function restored_mode()
+    return dofile(tests_dir .. "/../lua/inkstone/plugins/ai_backend.lua").mode()
+  end
+  local restart = helpers.write_lua_cmd(other, "reopen_backend", [[
+vim.opt.runtimepath:prepend(arg[1])
+local backend = require("inkstone.plugins.ai_backend")
+assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
+]], { vim.fs.normalize(tests_dir .. "/..") })
+  check(vim.system(restart):wait(4000).code == 0, "a separate Neovim restores the saved service and Dev profile")
+  local picker = require("inkstone.plugins.picker")
+  vim.cmd("AI switch")
+  local menu = picker._active()
+  local function rows()
+    return vim.api.nvim_buf_get_lines(menu.results_buf, 0, -1, false)
+  end
+  check(rows()[1]:find("检查中") and ai.is_analyse_busy(), "switch menu opens immediately with live probes")
+  check(vim.api.nvim_win_get_cursor(menu.results_win)[1] == 3 and rows()[3]:find("^▸ ●  3%. dsh"),
+    "switch menu starts on the current service with Chat cursor and active markers")
+  vim.api.nvim_win_set_cursor(menu.results_win, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buf = menu.results_buf })
+  check(vim.wait(4000, function() return not ai.is_analyse_busy() end)
+    and rows()[1]:find("agy +不可用 +<?%d+ ms") and rows()[2]:find("codex +可用 +<?%d+ ms")
+    and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms") and rows()[4]:find("自动选择")
+    and rows()[2]:find("^▸    2%. codex") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 2 and acp.status().job_id == live,
+    "switch menu renders ACP round trips without changing selection or active job")
+  picker.close()
+  vim.wait(100, function() return not vim.api.nvim_win_is_valid(menu.results_win) end)
+  vim.env.PATH = dir .. sep .. path
+  vim.cmd("AI switch")
+  picker.close()
+  check(vim.wait(1000, function() return not ai.is_analyse_busy() end) and acp.status().job_id == live,
+    "closing switch menu cancels pending probes without switching")
+  local previous_timeout = vim.g.inkstone_acp_request_timeout_ms
+  vim.g.inkstone_acp_request_timeout_ms = 150
+  vim.cmd("AI switch")
+  menu = picker._active()
+  check(vim.wait(2000, function() return not ai.is_analyse_busy() end)
+    and rows()[2]:find("超时 +%-%-") and acp.status().job_id == live,
+    "timeout in switch menu clears spinner and has no round-trip sample")
+  picker.close()
+  vim.g.inkstone_acp_request_timeout_ms = previous_timeout
+  vim.env.PATH = empty
+  vim.cmd("AI switch")
+  menu = picker._active()
+  check(rows()[1]:find("未安装 +%-%-") and rows()[3]:find("未安装 +%-%-") and not ai.is_analyse_busy(),
+    "switch menu immediately reports missing adapters without fabricated latency")
+  picker.close()
+  vim.env.PATH = other .. sep .. path
+  vim.cmd("AI switch agy")
+  check(finished() and level == vim.log.levels.ERROR and notice:find("切换失败") and notice:find("login required")
+    and acp.status().job_id == live and acp.status().mode == "dsh" and not acp.failover(),
+    "failed authentication reports failure and leaves the live pinned service untouched")
+  local timeout = vim.g.inkstone_acp_request_timeout_ms
+  vim.env.PATH = dir .. sep .. path
+  vim.cmd("AI switch codex")
+  check(ai.status_badge(0) == nil, "switch hides the regular AI status badge")
+  local frames = {}
+  local before = vim.api.nvim_get_current_line()
+  vim.cmd("normal! Atest")
+  check(acp.switch_target() == "codex" and vim.api.nvim_get_current_line() == before .. "test",
+    "buffer editing remains responsive during a pending switch")
+  vim.api.nvim_set_current_line(before)
+  check(vim.wait(1000, function()
+    local frame = statusline.render():match("%%#InkstoneAnalyseBusy# (.- AI:switch codex) ")
+    if frame then frames[frame] = true end
+    return vim.tbl_count(frames) >= 2
+  end, 20), "switch spinner advances and names the target service")
+  vim.cmd("AI cancel")
+  check(ai.status_badge(0) ~= nil and not acp.is_busy() and not statusline._spinner_running() and acp.status().job_id == live
+    and notice:find("已取消"), "cancel stops the switch spinner and keeps the active service")
+  vim.g.inkstone_acp_request_timeout_ms = 100
+  vim.cmd("AI switch codex")
+  check(finished() and notice:find("超时") and acp.status().job_id == live and not acp.is_busy(),
+    "unresponsive session check times out without replacing active job")
+  vim.g.inkstone_acp_request_timeout_ms = timeout
+  vim.env.PATH = empty
+  vim.cmd("AI switch codex")
+  check(notice:find("找不到 codex%-acp") and acp.status().job_id == live, "missing adapter preserves existing job")
+  vim.env.PATH = other .. sep .. path
+  vim.cmd("AI switch codex")
+  check(finished() and acp.status().mode == "codex" and acp.status().active_bin == "codex-acp", "manual Codex uses ACP adapter")
+  local dev = require("inkstone.plugins.agent_term")
+  local origin = vim.api.nvim_get_current_win()
+  dev.open({ mode = "new", enter = false, cwd = other })
+  local function ready(label)
+    return vim.wait(4000, function()
+      local st = dev._state()
+      return st.buf and vim.tbl_contains(vim.api.nvim_buf_get_lines(st.buf, 0, -1, false), label) and not st.busy
+    end, 20)
+  end
+  check(ready("CODEX_READY"), "opens Codex drawer before changing service")
+  local initial = dev._state()
+  local input, review, accept = vim.ui.input
+  vim.ui.input = function(opts, cb) review, accept = opts, cb end
+  local original_dev_cmd = vim.g.inkstone_dev_cmd
+  vim.g.inkstone_dev_cmd = { "inkstone-test-missing-dev" }
+  vim.cmd("AI switch auto")
+  check(finished() and notice:find("找不到 Dev") and dev._state().job_id == initial.job_id
+    and acp.status().mode == "codex" and restored_mode() == "codex",
+    "unavailable Dev command prevents a partial switch and leaves saved mode intact")
+  vim.g.inkstone_dev_cmd = original_dev_cmd
+  vim.cmd("AI switch agy")
+  check(finished() and dev._state().job_id == initial.job_id and restored_mode() == "codex",
+    "failed service switch leaves drawer and saved choice intact")
+  vim.cmd("AI switch dsh")
+  check(finished() and ready("DSH_READY") and dev._state().win == initial.win and dev._state().cwd == initial.cwd
+    and vim.api.nvim_get_current_win() == origin, "service switch updates live Dev in place without stealing focus")
+  check(review and review.multiline and review.default:find("修复切换") and review.default:find("验证中"),
+    "switch offers editable local Dev context")
+  local dsh_job, dsh_acp = dev._state().job_id, acp.status().job_id
+  notice = nil
+  vim.cmd("AI switch dsh")
+  check(not acp.switch_target() and notice and level ~= vim.log.levels.ERROR
+    and acp.status().job_id == dsh_acp and dev._state().job_id == dsh_job,
+    "selecting the current service succeeds immediately without replacing ACP or Dev")
+  local stale = accept
+  review, accept = nil, nil
+  dev.hide()
+  vim.cmd("AI switch codex")
+  check(finished() and dev._state().job_id == initial.job_id and not dev._state().win,
+    "hidden Dev restores the original provider PTY without opening a split")
+  vim.ui.input = input
+  check(vim.wait(1000, function() return review ~= nil end) and review.default:find("DSH_READY"), "returning to Codex offers latest Dev progress")
+  local sends, send = {}, vim.fn.chansend
+  vim.fn.chansend = function(id, msg)
+    if id ~= initial.job_id then return send(id, msg) end
+    sends[#sends + 1] = msg
+    return #msg
+  end
+  if stale then stale("stale") end
+  if accept then accept("已检查\n继续测试\027\r") end
+  vim.wait(2500, function() return #sends > 0 end)
+  vim.wait(350, function() return #sends > 1 end)
+  vim.fn.chansend = send
+  check(#sends == 1 and sends[1]:find("已检查") and sends[1]:find("继续测试")
+    and not sends[1]:find("%c") and not sends[1]:find("DSH_READY"),
+    "only reviewed text reaches the selected job without terminal controls or automatic submit")
+  dev.stop()
+  check(vim.fn.jobwait({ dsh_job }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")
+  vim.cmd("AI switch auto")
+  check(finished() and restored_mode() == "auto" and acp.status().mode == "auto" and acp.status().active_bin == "codex-acp" and backend.choose("dev")[1] == "agy",
+    "auto validates candidates in order and restores independent Dev selection")
+  local auto_job = acp.status().job_id
+  vim.cmd("AI switch auto")
+  check(not acp.switch_target() and acp.status().job_id == auto_job,
+    "reselecting auto keeps the current live provider")
+  vim.cmd("AI switch")
+  menu = picker._active()
+  check(rows()[4]:find("^▸ ●  4%. auto") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 4,
+    "automatic mode stays visibly selected even when Codex is the active process")
+  picker.close()
+  vim.wait(1000, function() return not ai.is_analyse_busy() end)
+  vim.notify = saved_notify
+  acp.stop({ force = true })
+  vim.g.inkstone_acp_cmd = { "unavailable-inkstone-test-cli" }
+  check(not acp.is_available() and acp.status().cmd[1] == "unavailable-inkstone-test-cli",
+    "explicit ACP command overrides automatic selection even when missing")
+  vim.g.inkstone_acp_cmd = nil
+  vim.env.PATH = path
+end
 do
   local models = acp.models
   local default_model = "gemini-pro-orchestrator-neon"
@@ -1180,9 +1425,20 @@ vim.wait(3000, function() return imp_done end, 40)
 check(imp_done and imp_sess and imp_sess.acp_sid == pre_sid and #imp_sess.history >= 2,
   "import_remote_session replayed history via session/load (msgs=" .. tostring(imp_sess and #imp_sess.history) .. ")")
 
+-- The same remote id can exist on two providers. Never hand it to the other one.
+local migrated = chat.new_session({ force = true, quiet = true })
+migrated.acp_sid, migrated.acp_backend = pre_sid, "other-provider"
+migrated.history = { { role = "user", text = "context" }, { role = "assistant", text = "answer" } }
+chat.send("continue after backend switch")
+check(vim.wait(4000, function()
+  return not migrated.streaming and migrated.acp_backend == acp.status().active_bin
+    and migrated.acp_sid ~= pre_sid and (migrated.history[#migrated.history].text or ""):find("recap=1", 1, true)
+end, 30), "backend change starts a fresh session with local recap instead of resuming a foreign ID")
+
 -- Verify expired/unknown acp_sid gracefully falls back to session/new with local recap!
 local ghost = chat.new_session({ force = true, quiet = true })
 ghost.acp_sid = "expired-nonexistent-sid"
+ghost.acp_backend = acp.status().active_bin
 ghost.acp_attached = false
 ghost.history = {
   { role = "user", text = "旧上下文问题" },

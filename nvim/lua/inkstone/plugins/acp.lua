@@ -1,7 +1,9 @@
 -- Pure-Lua NDJSON JSON-RPC 2.0 client for Agent Client Protocol (default backend: agy).
 -- Zero external dependencies; lazy-starts on first request and works across Linux/macOS/Windows.
 local platform = require("inkstone.core.platform")
+local backend = require("inkstone.plugins.ai_backend")
 local M = {}
+local active_cmd, automatic, retire_id
 
 M.supports_agent_policy = true
 
@@ -10,7 +12,7 @@ local state = "stopped" -- stopped | starting | ready | error
 local agent_info = nil
 local agent_capabilities = nil
 local last_error = nil
-local stdout_buf = ""
+local checking
 local stderr_tail = {}
 local next_id = 0
 local pending = {} -- id -> { cb = fn, timer = uv_timer|nil, method = str }
@@ -104,12 +106,22 @@ local function record_context_usage(sid, msg)
   return valid_used, valid_size
 end
 
-function M.is_busy()
+local function has_requests()
   return state == "starting" or next(active_turns) ~= nil or next(pending) ~= nil or next(pending_prompts) ~= nil
+end
+
+function M.is_busy()
+  return checking ~= nil or has_requests()
 end
 
 local function notify_busy()
   local b = M.is_busy()
+  if not b and retire_id and retire_id == job_id then
+    local id = retire_id
+    retire_id = nil
+    M.stop()
+    for _, fn in ipairs(exit_watchers) do pcall(fn, id, 0) end
+  end
   if b == last_busy then
     return
   end
@@ -129,14 +141,8 @@ function M.on_busy_change(fn)
 end
 
 local function get_cmd()
-  local cfg = vim.g.inkstone_acp_cmd
-  if type(cfg) == "table" and #cfg > 0 then
-    return cfg
-  end
-  if type(cfg) == "string" and cfg ~= "" then
-    return { cfg, "acp", "--stdio" }
-  end
-  return { "agy", "acp", "--stdio" }
+  if active_cmd and not vim.g.inkstone_acp_cmd then return vim.list_slice(active_cmd) end
+  return (backend.choose("acp"))
 end
 
 local function push_stderr(line)
@@ -157,8 +163,8 @@ local function send_raw(msg)
   if not ok then
     return false, "JSON encode failed: " .. tostring(encoded)
   end
-  local sent = vim.fn.chansend(job_id, encoded .. "\n")
-  if sent == 0 then
+  local sent_ok, sent = pcall(vim.fn.chansend, job_id, encoded .. "\n")
+  if not sent_ok or sent == 0 then
     return false, "chansend failed (channel closed)"
   end
   return true, nil
@@ -204,7 +210,7 @@ local function extract_text_from_content(content)
 end
 
 local function cmd_cache_key()
-  return table.concat(get_cmd(), "\0")
+  return table.concat(active_cmd or get_cmd(), "\0")
 end
 
 local function model_cache_path()
@@ -1047,27 +1053,13 @@ local function flush_ready(err)
   end
 end
 
-local function start_process()
-  local raw_cmd = get_cmd()
-  if vim.fn.executable(raw_cmd[1]) == 0 then
-    state = "error"
-    last_error = "Executable not found: " .. tostring(raw_cmd[1])
-    return false, last_error
-  end
-  local cmd = platform.resolve_cmd(raw_cmd)
-  stopping_intentionally = false
-  stdout_buf = ""
-  stderr_tail = {}
-  last_error = nil
-  agent_info = nil
-  state = "starting"
-  notify_busy()
-
-  local id = vim.fn.jobstart(cmd, {
+local function spawn(raw_cmd, probe)
+  local stdout_buf = ""
+  return pcall(vim.fn.jobstart, platform.resolve_cmd(raw_cmd), {
     rpc = false,
-    detach = true,
-    on_stdout = function(_, data)
-      if not data then
+    detach = not (probe and probe.temporary),
+    on_stdout = function(id, data)
+      if (id ~= job_id and not probe) or not data then
         return
       end
       stdout_buf = stdout_buf .. table.concat(data, "\n")
@@ -1080,7 +1072,11 @@ local function start_process()
         stdout_buf = stdout_buf:sub(nl + 1)
         if line ~= "" then
           local ok, msg = pcall(vim.json.decode, line)
-          if ok then
+          if probe and id ~= job_id then
+            if ok and type(msg) == "table" and not msg.method and msg.id == probe.id then
+              if probe.receive then probe.receive(msg) end
+            end
+          elseif ok then
             handle_message(msg)
           else
             push_stderr("JSON decode error: " .. line:sub(1, 200))
@@ -1088,8 +1084,8 @@ local function start_process()
         end
       end
     end,
-    on_stderr = function(_, data)
-      if not data then
+    on_stderr = function(id, data)
+      if id ~= job_id or not data then
         return
       end
       for _, line in ipairs(data) do
@@ -1101,10 +1097,24 @@ local function start_process()
     end,
     on_exit = function(ev_id, code)
       if ev_id ~= job_id then
+        if probe then
+          probe.exited = code
+          if probe.receive then probe.receive() end
+        end
         return
       end
       local prev_id = job_id
-      job_id = nil
+      if state == "starting" then
+        -- Let initialize own the retry and the shared queue of callers.
+        for id, entry in pairs(pending) do
+          if entry.method == "initialize" then
+            handle_message({ id = id, error = { code = -32000, message = "ACP exited during initialize: " .. code } })
+            return
+          end
+        end
+      end
+      if code ~= 0 and not stopping_intentionally then backend.reject("acp", automatic) end
+      job_id, active_cmd, automatic, retire_id = nil, nil, nil, nil
       available_models = {}
       models_source = nil
       current_model_id = nil
@@ -1138,7 +1148,24 @@ local function start_process()
     end,
   })
 
-  if id <= 0 then
+end
+
+local function start_process()
+  local raw_cmd = active_cmd
+  if vim.fn.executable(raw_cmd[1]) == 0 then
+    state = "error"
+    last_error = "Executable not found: " .. tostring(raw_cmd[1])
+    return false, last_error
+  end
+  stopping_intentionally = false
+  stderr_tail = {}
+  last_error = nil
+  agent_info = nil
+  state = "starting"
+  notify_busy()
+
+  local started, id = spawn(raw_cmd)
+  if not started or id <= 0 then
     state = "error"
     last_error = "Failed to start ACP server (jobstart returned " .. tostring(id) .. ")"
     notify_busy()
@@ -1148,24 +1175,10 @@ local function start_process()
   return true, nil
 end
 
-local avail_cache_key = nil
-local avail_cache_val = nil
-local avail_cache_ts = 0
-local AVAIL_CACHE_TTL_MS = 5000
-
 function M.is_available()
-  local cmd = get_cmd()
-  local bin = tostring(cmd[1] or "")
-  local key = bin .. "\0" .. tostring(vim.env.PATH or "")
-  local now = vim.uv.now()
-  if avail_cache_key == key and (now - avail_cache_ts) < AVAIL_CACHE_TTL_MS then
-    return avail_cache_val
-  end
-  local ok = bin ~= "" and vim.fn.executable(bin) == 1
-  avail_cache_key = key
-  avail_cache_val = ok
-  avail_cache_ts = now
-  return ok
+  if job_id and not vim.g.inkstone_acp_cmd then return true end
+  local _, available = backend.choose("acp")
+  return available
 end
 
 function M.request(method, params, cb)
@@ -1238,21 +1251,8 @@ function M.notify(method, params)
   })
 end
 
-function M.ensure_ready(cb)
-  if state == "ready" and job_id and job_id > 0 then
-    cb(nil)
-    return
-  end
-  ready_queue[#ready_queue + 1] = cb
-  if state == "starting" and job_id and job_id > 0 then
-    return
-  end
-  local ok, err = start_process()
-  if not ok then
-    flush_ready({ code = -32000, message = err })
-    return
-  end
-  M.request("initialize", {
+local function initialize_params()
+  return {
     protocolVersion = 1,
     clientCapabilities = {
       fs = {
@@ -1264,7 +1264,34 @@ function M.ensure_ready(cb)
       name = "inkstone-nvim",
       version = "0.1.0",
     },
-  }, function(ierr, res)
+  }
+end
+
+local function connect(tried)
+  local cmd, _, name = backend.choose("acp", tried)
+  active_cmd, automatic = cmd, name
+  local function failed(err)
+    active_cmd, automatic = nil, nil
+    backend.reject("acp", name)
+    if name then tried[name] = true end
+    local _, _, next_name = backend.choose("acp", tried)
+    if name and next_name and #ready_queue > 0 then
+      vim.notify("[ACP] " .. name .. " 不可用，切换到 " .. next_name, vim.log.levels.WARN)
+      return connect(tried)
+    end
+    state = "error"
+    last_error = err.message or vim.inspect(err)
+    notify_busy()
+    flush_ready(err)
+  end
+  local ok, err = start_process()
+  if not ok then return failed({ code = -32000, message = err }) end
+  local connecting = job_id
+  M.request("initialize", initialize_params(), function(ierr, res)
+    if connecting ~= job_id then return end
+    if name and not ierr and (type(res) ~= "table" or res.protocolVersion ~= 1) then
+      ierr = { code = -32603, message = "Unsupported ACP initialize response" }
+    end
     if ierr then
       local bad_id = job_id
       job_id = nil
@@ -1273,11 +1300,7 @@ function M.ensure_ready(cb)
         pcall(vim.fn.chanclose, bad_id, "stdin")
         pcall(vim.fn.jobstop, bad_id)
       end
-      state = "error"
-      last_error = ierr.message or vim.inspect(ierr)
-      notify_busy()
-      flush_ready(ierr)
-      return
+      return failed(ierr)
     end
     state = "ready"
     agent_info = type(res) == "table" and res.agentInfo or nil
@@ -1285,6 +1308,12 @@ function M.ensure_ready(cb)
     notify_busy()
     flush_ready(nil)
   end)
+end
+
+function M.ensure_ready(cb)
+  if state == "ready" and job_id then return cb(nil) end
+  ready_queue[#ready_queue + 1] = cb
+  if state ~= "starting" then connect({}) end
 end
 
 function M.capabilities()
@@ -1484,8 +1513,7 @@ function M.close_session(session_id, cb)
   end)
 end
 
-function M.new_session(cwd, cb, opts)
-  cwd = cwd or vim.fn.getcwd()
+local function new_session(cwd, cb, opts, tried)
   prepare_session(cwd, function(err, servers)
     if err then
       cb(err, nil)
@@ -1496,6 +1524,19 @@ function M.new_session(cwd, cb, opts)
       mcpServers = servers,
     }, function(serr, res)
       if serr then
+        -- No prompt or session exists yet. A login failure here is safe to retry.
+        local ai = package.loaded["inkstone.plugins.ai"]
+        if automatic and not next(session_cwds) and not M.is_busy()
+          and ai and ai.is_service_failure(serr) then
+          tried[automatic] = true
+          backend.reject("acp", automatic, true)
+          local _, _, next_name = backend.choose("acp")
+          if next_name and not tried[next_name] then
+            vim.notify("[ACP] " .. automatic .. " 无法创建会话，切换到 " .. next_name, vim.log.levels.WARN)
+            M.stop()
+            return new_session(cwd, cb, opts, tried)
+          end
+        end
         cb(serr, nil)
         return
       end
@@ -1512,6 +1553,10 @@ function M.new_session(cwd, cb, opts)
       cb(nil, sid, res)
     end)
   end, opts)
+end
+
+function M.new_session(cwd, cb, opts)
+  new_session(cwd or vim.fn.getcwd(), cb, opts, {})
 end
 
 function M.set_session_policy(session_id, opts)
@@ -1714,9 +1759,9 @@ function M.on_exit(fn)
   end
 end
 
-function M.stop(opts)
+local function stop_process(opts)
   stopping_intentionally = true
-  avail_cache_key = nil
+  active_cmd, automatic, retire_id = nil, nil, nil
   local id = job_id
   job_id = nil
   state = "stopped"
@@ -1744,6 +1789,180 @@ function M.stop(opts)
   fail_all_pending("ACP server stopped")
 end
 
+function M.stop(opts)
+  M.cancel_switch()
+  stop_process(opts)
+end
+
+-- Both the menu and the background switch use the same isolated handshake.
+local function begin_check(id, probe, done)
+  local cwd = vim.fn.getcwd()
+  local info, sent
+  local function finish(result, err, ms)
+    probe.receive = nil
+    done(result, err, ms)
+  end
+  local function send(method, params)
+    next_id = next_id + 1
+    probe.id = next_id
+    local packet = vim.json.encode({ jsonrpc = "2.0", id = next_id, method = method, params = params })
+    local ok, bytes = pcall(vim.fn.chansend, id, packet .. "\n")
+    return ok and bytes > 0
+  end
+  probe.receive = function(reply)
+    if not reply then return finish(nil, "ACP 进程已退出 (" .. probe.exited .. ")") end
+    local ms = sent and (vim.uv.hrtime() - sent) / 1e6
+    if type(reply.error) == "table" then return finish(nil, reply.error.message or "ACP 请求失败", ms) end
+    local result = reply.result
+    if not info then
+      if type(result) ~= "table" or result.protocolVersion ~= 1 then return finish(nil, "ACP 初始化失败") end
+      info = result
+      sent = vim.uv.hrtime()
+      if not send("session/new", { cwd = cwd, mcpServers = {} }) then finish(nil, "无法写入 ACP") end
+      return
+    end
+    local sid = type(result) == "table" and (result.sessionId or result.session_id)
+    if type(sid) ~= "string" or sid == "" then return finish(nil, "无法建立 ACP 会话", ms) end
+    local caps = info.agentCapabilities or info.agent_capabilities
+    local sessions = type(caps) == "table" and caps.sessionCapabilities
+    if type(sessions) == "table" and sessions.close then send("session/close", { sessionId = sid }) end
+    finish(info, nil, ms)
+  end
+  if not send("initialize", initialize_params()) then finish(nil, "无法写入 ACP") end
+end
+
+-- Menu probes never acquire the active connection or change failover policy.
+function M.probe_service(target, cb)
+  local cmd, available = backend.choose("acp", nil, target)
+  if not available then return cb("未安装") end
+  local probe = { temporary = true }
+  local started, id = spawn(cmd, probe)
+  if not started or id <= 0 then return cb("不可用") end
+  local timer
+  local function cancel()
+    if not timer then return end
+    if not timer:is_closing() then timer:close() end
+    timer, probe.receive = nil, nil
+    pcall(vim.fn.chanclose, id, "stdin")
+    pcall(vim.fn.jobstop, id)
+  end
+  timer = vim.defer_fn(function()
+    if not timer then return end
+    cancel()
+    cb("超时")
+  end, math.min(10000, default_timeout_ms("initialize")))
+  begin_check(id, probe, function(info, _, ms)
+    cancel()
+    cb(info and "可用" or "不可用", ms)
+  end)
+  return cancel
+end
+
+function M.switch_target()
+  return checking and checking.target
+end
+
+local function discard_candidate(op)
+  if op.probe then op.probe.receive = nil end
+  if op.id then
+    pcall(vim.fn.chanclose, op.id, "stdin")
+    pcall(vim.fn.jobstop, op.id)
+    op.id = nil
+  end
+end
+
+local function end_switch(op)
+  checking = nil
+  if not op.timer:is_closing() then op.timer:close() end
+  discard_candidate(op)
+  notify_busy()
+end
+
+function M.cancel_switch()
+  if not checking then return false end
+  end_switch(checking)
+  return true
+end
+
+-- One deadline covers all candidates. Only a validated process replaces the live job.
+function M.switch(target, cb, before_commit)
+  -- Compare the selected policy: auto and a pinned provider may run the same binary.
+  if not checking and target == backend.mode() then return cb(target, nil, true) end
+  if M.is_busy() then return cb(nil, "ACP 正忙，请稍后重试") end
+  local old, tried = job_id, {}
+  local op = { target = target }
+  local function fail(reason)
+    if checking ~= op then return end
+    end_switch(op)
+    cb(nil, reason)
+  end
+  checking = op
+  op.timer = vim.defer_fn(function() fail("检查超时") end, math.min(10000, default_timeout_ms("initialize")))
+  notify_busy()
+
+  local function attempt(previous_error)
+    if checking ~= op then return end
+    local cmd, available, name = backend.choose("acp", tried, target)
+    if previous_error and not name then return fail(previous_error) end
+    if not cmd then return fail("未知服务") end
+    if not available then return fail("找不到 " .. cmd[1]) end
+    local probe = {}
+    local function complete(info, err)
+      if checking ~= op or op.probe ~= probe then return end
+      if old ~= job_id or has_requests() then return fail("原服务状态已改变，请稍后重试") end
+      if not info then
+        if not name then return fail(err) end
+        discard_candidate(op)
+        tried[name] = true
+        return attempt(err)
+      end
+
+      if before_commit then
+        local ok, why = pcall(before_commit, target)
+        if not ok or why then return fail(why) end
+      end
+      stop_process()
+      if old then
+        for _, fn in ipairs(exit_watchers) do pcall(fn, old, 0) end
+      end
+      for failed in pairs(tried) do backend.reject("acp", failed) end
+      backend.set_mode(target)
+      job_id, active_cmd, automatic = op.id, cmd, name
+      op.id = nil
+      state, stopping_intentionally, stderr_tail, last_error = "ready", false, {}, nil
+      agent_info, agent_capabilities = info.agentInfo, info.agentCapabilities or info.agent_capabilities
+      end_switch(op)
+      cb(cmd[1])
+    end
+    op.probe = probe
+    local started, id = spawn(cmd, probe)
+    if not started or id <= 0 then return complete(nil, "无法启动 " .. cmd[1]) end
+    op.id = id
+    begin_check(id, probe, complete)
+  end
+  attempt()
+end
+
+-- Retire only after outstanding turns have finished. Never replay a submitted prompt.
+function M.failover(quota_bin)
+  if vim.g.inkstone_acp_cmd then return false end
+  local name = automatic
+  if quota_bin then
+    if get_cmd()[1] ~= quota_bin then return false end
+    if not job_id then name = select(3, backend.choose("acp")) end
+  end
+  if not name then return false end
+  backend.reject("acp", name, true)
+  local _, _, next_name = backend.choose("acp")
+  if not next_name and name == "agy" then return false end
+  vim.notify("[ACP] " .. name .. " 不可用，后续请求使用 " .. (next_name or "agy"), vim.log.levels.WARN)
+  if job_id and state == "ready" then
+    retire_id = job_id
+    vim.schedule(notify_busy)
+  end
+  return true
+end
+
 function M.teardown()
   M.stop({ force = true })
 end
@@ -1757,9 +1976,11 @@ end
 
 function M.status()
   return {
+    mode = backend.mode(),
     state = state,
     available = M.is_available(),
     cmd = get_cmd(),
+    active_bin = active_cmd and active_cmd[1] or nil,
     job_id = job_id,
     agent_info = agent_info,
     last_error = last_error,
