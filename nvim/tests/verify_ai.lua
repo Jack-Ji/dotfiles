@@ -58,11 +58,15 @@ local req = vim.json.decode(io.read("*l"))
 assert(req.method == "initialize")
 io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVersion = 1 } }) .. "\n")
 io.flush()
-io.read("*a")
 ]=]
   helpers.make_mock_cli(dir, "agy", 'assert(arg[1] == "acp" and arg[2] == "--stdio"); os.exit(1)')
-  helpers.make_mock_cli(dir, "codex-acp", 'assert(#arg == 0)\n' .. ready)
-  helpers.make_mock_cli(dir, "dsh", 'assert(arg[1] == "--profile" and arg[2] == "acp")\n' .. ready)
+  helpers.make_mock_cli(dir, "codex-acp", 'assert(#arg == 0)\n' .. ready .. [=[
+assert(vim.json.decode(io.read("*l")).method == "session/new")
+io.stderr:write("model listing failed: timed out (private-test-data)\n")
+io.stderr:flush()
+io.read("*a")
+]=])
+  helpers.make_mock_cli(dir, "dsh", 'assert(arg[1] == "--profile" and arg[2] == "acp")\n' .. ready .. 'io.read("*a")')
   vim.env.PATH = dir .. sep .. path
   check(acp.status().cmd[1] == "agy", "automatic ACP prefers agy")
   local calls, errors = 0, 0
@@ -96,6 +100,7 @@ io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVers
 io.flush()
 req = vim.json.decode(io.read("*l"))
 assert(req.method == "session/new")
+if arg[1] == "--profile" then vim.uv.sleep(120) end -- delayed model discovery
 local reply = { jsonrpc = "2.0", id = req.id }
 if arg[1] == "acp" then
   reply.error = { code = -32000, message = "login required" }
@@ -104,6 +109,14 @@ else
 end
 io.write(vim.json.encode(reply) .. "\n")
 io.flush()
+while arg[1] == "--profile" do
+  local line = io.read("*l")
+  if not line then return end
+  local next_req = vim.json.decode(line)
+  assert(next_req.method == "session/new")
+  io.write(vim.json.encode({ jsonrpc = "2.0", id = next_req.id, result = { sessionId = "still-live" } }) .. "\n")
+  io.flush()
+end
 io.read("*a")
 ]=]
   local function tui(name)
@@ -125,7 +138,17 @@ io.read("*a")
   local function finished()
     return vim.wait(4000, function() return not acp.switch_target() end)
   end
+  -- Observe the actual deadlines without spending 30 seconds in the suite.
+  local defer, deadlines = vim.defer_fn, {}
+  vim.defer_fn = function(fn, ms)
+    if ms >= 10000 then deadlines[#deadlines + 1] = ms end
+    return defer(fn, ms)
+  end
   vim.cmd("AI switch dsh")
+  local cancel_probe = acp.probe_service("dsh", function() end)
+  vim.defer_fn = defer
+  cancel_probe()
+  check(vim.deep_equal(deadlines, { 30000, 30000 }), "switch and menu allow the full default ACP deadline")
   check(acp.switch_target() == "dsh" and finished(), "switch returns while the candidate is still being checked")
   local live = acp.status().job_id
   check(live and acp.status().active_bin == "dsh" and acp.status().mode == "dsh"
@@ -168,7 +191,7 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   vim.cmd("AI switch")
   menu = picker._active()
   check(vim.wait(2000, function() return not ai.is_analyse_busy() end)
-    and rows()[2]:find("超时 +%-%-") and acp.status().job_id == live,
+    and rows()[2]:find("超时 +%-%- +codex%-acp 等待") and acp.status().job_id == live,
     "timeout in switch menu clears spinner and has no round-trip sample")
   picker.close()
   vim.g.inkstone_acp_request_timeout_ms = previous_timeout
@@ -201,11 +224,18 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
   vim.cmd("AI cancel")
   check(ai.status_badge(0) ~= nil and not acp.is_busy() and not statusline._spinner_running() and acp.status().job_id == live
     and notice:find("已取消"), "cancel stops the switch spinner and keeps the active service")
-  vim.g.inkstone_acp_request_timeout_ms = 100
+  vim.g.inkstone_acp_request_timeout_ms = 600
   vim.cmd("AI switch codex")
-  check(finished() and notice:find("超时") and acp.status().job_id == live and not acp.is_busy(),
-    "unresponsive session check times out without replacing active job")
+  check(finished() and notice:find("超时") and notice:find("codex") and notice:find("session/new")
+    and notice:find("initialize %d+ ms") and notice:find("session/new %d+ ms")
+    and notice:find("模型列表") and not notice:find("private%-test%-data")
+    and acp.status().job_id == live and not acp.is_busy(),
+    "timeout reports stage, timings and safe backend diagnostics without replacing active job")
   vim.g.inkstone_acp_request_timeout_ms = timeout
+  local continued
+  acp.new_session(other, function(_, id) continued = id end, { skip_mcp = true })
+  check(vim.wait(2000, function() return continued == "still-live" end),
+    "original ACP still answers new requests after a switch timeout")
   vim.env.PATH = empty
   vim.cmd("AI switch codex")
   check(notice:find("找不到 codex%-acp") and acp.status().job_id == live, "missing adapter preserves existing job")

@@ -1055,6 +1055,10 @@ end
 
 local function spawn(raw_cmd, probe)
   local stdout_buf = ""
+  if probe then
+    probe.bin = vim.fn.fnamemodify(raw_cmd[1], ":t")
+    probe.started = vim.uv.hrtime()
+  end
   return pcall(vim.fn.jobstart, platform.resolve_cmd(raw_cmd), {
     rpc = false,
     detach = not (probe and probe.temporary),
@@ -1085,12 +1089,22 @@ local function spawn(raw_cmd, probe)
       end
     end,
     on_stderr = function(id, data)
-      if id ~= job_id or not data then
-        return
-      end
+      if not data or (id ~= job_id and not (probe and probe.receive)) then return end
       for _, line in ipairs(data) do
         local clean = line:gsub("\r$", "")
-        if clean ~= "" then
+        if id ~= job_id then
+          -- Candidate stderr can contain credentials. Only surface known categories.
+          local msg = clean:lower()
+          if msg:find("model listing") and msg:find("failed") then
+            probe.hint = "模型列表查询失败"
+          elseif msg:find("econnrefused") then
+            probe.hint = "连接被拒绝"
+          elseif msg:find("enotfound") or msg:find("eai_again") then
+            probe.hint = "域名解析失败"
+          elseif msg:find("etimedout") then
+            probe.hint = "网络请求超时"
+          end
+        elseif clean ~= "" then
           push_stderr(clean)
         end
       end
@@ -1795,9 +1809,25 @@ function M.stop(opts)
 end
 
 -- Both the menu and the background switch use the same isolated handshake.
+local function check_timeout_ms()
+  local ms = default_timeout_ms("initialize")
+  return ms > 0 and math.min(30000, ms) or 30000
+end
+
+local function timeout_detail(probe)
+  local now = vim.uv.hrtime()
+  local init, session = probe.initialize, probe.session
+  local stages = { string.format("启动 %.0f ms", ((init or now) - probe.started) / 1e6) }
+  if init then stages[#stages + 1] = string.format("initialize %.0f ms", ((session or now) - init) / 1e6) end
+  if session then stages[#stages + 1] = string.format("session/new %.0f ms", (now - session) / 1e6) end
+  if probe.hint then stages[#stages + 1] = probe.hint end
+  local stage = session and "session/new" or init and "initialize" or "启动"
+  return string.format("%s 等待 %s（%s）", probe.bin, stage, table.concat(stages, "，"))
+end
+
 local function begin_check(id, probe, done)
   local cwd = vim.fn.getcwd()
-  local info, sent
+  local info
   local function finish(result, err, ms)
     probe.receive = nil
     done(result, err, ms)
@@ -1811,13 +1841,13 @@ local function begin_check(id, probe, done)
   end
   probe.receive = function(reply)
     if not reply then return finish(nil, "ACP 进程已退出 (" .. probe.exited .. ")") end
-    local ms = sent and (vim.uv.hrtime() - sent) / 1e6
+    local ms = probe.session and (vim.uv.hrtime() - probe.session) / 1e6
     if type(reply.error) == "table" then return finish(nil, reply.error.message or "ACP 请求失败", ms) end
     local result = reply.result
     if not info then
       if type(result) ~= "table" or result.protocolVersion ~= 1 then return finish(nil, "ACP 初始化失败") end
       info = result
-      sent = vim.uv.hrtime()
+      probe.session = vim.uv.hrtime()
       if not send("session/new", { cwd = cwd, mcpServers = {} }) then finish(nil, "无法写入 ACP") end
       return
     end
@@ -1828,6 +1858,7 @@ local function begin_check(id, probe, done)
     if type(sessions) == "table" and sessions.close then send("session/close", { sessionId = sid }) end
     finish(info, nil, ms)
   end
+  probe.initialize = vim.uv.hrtime()
   if not send("initialize", initialize_params()) then finish(nil, "无法写入 ACP") end
 end
 
@@ -1849,8 +1880,8 @@ function M.probe_service(target, cb)
   timer = vim.defer_fn(function()
     if not timer then return end
     cancel()
-    cb("超时")
-  end, math.min(10000, default_timeout_ms("initialize")))
+    cb("超时", nil, timeout_detail(probe))
+  end, check_timeout_ms())
   begin_check(id, probe, function(info, _, ms)
     cancel()
     cb(info and "可用" or "不可用", ms)
@@ -1897,7 +1928,9 @@ function M.switch(target, cb, before_commit)
     cb(nil, reason)
   end
   checking = op
-  op.timer = vim.defer_fn(function() fail("检查超时") end, math.min(10000, default_timeout_ms("initialize")))
+  op.timer = vim.defer_fn(function()
+    if checking == op then fail("检查超时：" .. timeout_detail(op.probe)) end
+  end, check_timeout_ms())
   notify_busy()
 
   local function attempt(previous_error)

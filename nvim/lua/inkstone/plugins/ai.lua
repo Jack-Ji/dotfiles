@@ -5669,10 +5669,10 @@ local function service_menu(services, switch_service)
   sync_spinner()
   for i, name in ipairs(services) do
     if name ~= "auto" then
-      scan[#scan + 1] = acp.probe_service(name, function(status, ms)
+      scan[#scan + 1] = acp.probe_service(name, function(status, ms, detail)
         if service_scan ~= scan then return end
         local latency = ms and (ms < 1 and "<1 ms" or string.format("%.0f ms", ms)) or "--"
-        labels[name] = status .. string.rep(" ", 8 - vim.fn.strdisplaywidth(status)) .. latency
+        labels[name] = status .. string.rep(" ", 8 - vim.fn.strdisplaywidth(status)) .. latency .. (detail and "  " .. detail or "")
         menu.refresh_item(i)
         remaining = remaining - 1
         if remaining == 0 then stop_service_scan() end
