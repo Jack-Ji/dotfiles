@@ -175,6 +175,50 @@ local function verify()
   local parsed = tel._parse_markdown_lines({ "## 待确认验收", "### [?] #1 [P1] `ui` 标题", "  - **处理说明**：说明",
     "```md", "### [ ] #2 [P1] `ui` 示例", "```" })
   check(#parsed.insights == 1 and parsed.insights[1].resolution == "说明", "feedback parser skips fences and reads indented resolution")
+  -- #180 #F2: follow-up reply parsing keeps parent resolution intact across canonical and indented variants
+  local fu_parsed = tel._parse_markdown_lines({
+    "## 待确认验收",
+    "### [?] #10 [P1] `ui` 洞察标题",
+    "  - **处理说明**：洞察原说明",
+    "- **追问记录**：",
+    "  - [x] #F1 [2027-01-01 00:10:00] 洞察追问一",
+    "    - 处理 [2027-01-01 00:11:00]：洞察追问回复一",
+    "  - [?] #F2 [2027-01-01 00:12:00] 洞察追问二",
+    "    - **处理说明**：洞察追问回复二",
+    "- [?] `#20` [2027-01-01 00:00:00] (`ft=lua`, `model=default`, `lsp=none`): 笔记甲",
+    "  - **处理说明**：笔记甲原说明",
+    "  - **追问** [x] #F1 [2027-01-01 00:20:00] 笔记追问一",
+    "    - **处理** [2027-01-01 00:21:00]：笔记追问回复一",
+    "  - **追问** [?] #F2 [2027-01-01 00:22:00] 笔记追问二",
+    "    - **处理说明** [2027-01-01 00:23:00]：笔记追问回复二",
+    "  - **追问** [ ] #F3 [2027-01-01 00:24:00] 笔记追问三",
+    "    - **处理说明**：笔记追问回复三",
+    "- [?] `#21` [2027-01-01 00:05:00] (`ft=lua`, `model=default`, `lsp=none`): 笔记乙",
+    "  - **追问** [ ] #F1 [2027-01-01 00:25:00] 乙追问",
+    "  - **处理说明**：乙父级说明",
+    "- [?] `#22` [2027-01-01 00:06:00] (`ft=lua`, `model=default`, `lsp=none`): 笔记丙",
+    "    - **处理** [2027-01-01 00:26:00]：不应串到乙追问",
+  })
+  local fi = fu_parsed.insights[1]
+  check(fi and fi.resolution == "洞察原说明"
+    and #fi.followups == 2
+    and fi.followups[1].resolution == "洞察追问回复一"
+    and fi.followups[1].resolved_at ~= nil
+    and fi.followups[2].resolution == "洞察追问回复二",
+    "insight follow-up replies attach without overwriting parent resolution (#180 #F2)")
+  local fn1, fn2 = fu_parsed.notes[1], fu_parsed.notes[2]
+  check(fn1 and fn1.resolution == "笔记甲原说明"
+    and #fn1.followups == 3
+    and fn1.followups[1].resolution == "笔记追问回复一"
+    and fn1.followups[1].resolved_at ~= nil
+    and fn1.followups[2].resolution == "笔记追问回复二"
+    and fn1.followups[2].resolved_at ~= nil
+    and fn1.followups[3].resolution == "笔记追问回复三",
+    "note follow-up replies parse canonical and indented variants without overwriting parent resolution (#180 #F2)")
+  check(fn2 and fn2.resolution == "乙父级说明"
+    and #fn2.followups == 1
+    and fn2.followups[1].resolution == "",
+    "same-indent note resolution stays on note and new note resets last_followup (#180 #F2)")
   vim.o.columns = 140
   local origin = api.nvim_get_current_win()
   local picker = plugin("picker")

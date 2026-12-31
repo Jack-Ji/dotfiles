@@ -2258,6 +2258,7 @@ local function parse_markdown_lines(lines)
   local cur_insight = nil
   local last_note = nil
   local last_followup = nil
+  local last_followup_indent = 0
   local max_insight_id = 0
   local max_note_id = 0
   local had_bare_items = false
@@ -2270,12 +2271,36 @@ local function parse_markdown_lines(lines)
       insights[#insights + 1] = cur_insight
       cur_insight = nil
       last_followup = nil
+      last_followup_indent = 0
     end
+  end
+
+  local function parse_followup_reply(line, min_indent)
+    local rts_s, rtxt = line:match("^%s+%-%s+%*%*处理%*%*%s+%[([^%]]+)%]：%s*(.*)$")
+    if rts_s and rtxt then return rtxt, rts_s end
+    local rtxt2 = line:match("^%s+%-%s+%*%*处理%*%*：%s*(.*)$")
+    if rtxt2 then return rtxt2, nil end
+    local rts_p, rtxt_p = line:match("^%s+%-%s+处理%s+%[([^%]]+)%]：%s*(.*)$")
+    if rts_p and rtxt_p then return rtxt_p, rts_p end
+    local rtxt_p2 = line:match("^%s+%-%s+处理：%s*(.*)$")
+    if rtxt_p2 then return rtxt_p2, nil end
+    local indent = #(line:match("^(%s*)") or "")
+    if indent > (min_indent or 0) then
+      local dts_s, dtxt = line:match("^%s+%-%s+%*%*处理说明%*%*%s+%[([^%]]+)%]：%s*(.*)$")
+      if dts_s and dtxt then return dtxt, dts_s end
+      local dtxt2 = line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$")
+      if dtxt2 then return dtxt2, nil end
+      local dts_p, dtxt_p = line:match("^%s+%-%s+处理说明%s+%[([^%]]+)%]：%s*(.*)$")
+      if dts_p and dtxt_p then return dtxt_p, dts_p end
+      local dtxt_p2 = line:match("^%s+%-%s+处理说明：%s*(.*)$")
+      if dtxt_p2 then return dtxt_p2, nil end
+    end
+    return nil, nil
   end
 
   local function parse_note_followup_line(target_note, line)
     if not target_note then return false end
-    local fmark, fid_s, fts_s, ftxt = line:match("^%s+%-%s+%*%*追问%*%*%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
+    local sp, fmark, fid_s, fts_s, ftxt = line:match("^(%s+)%-%s+%*%*追问%*%*%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
     if fmark and fid_s then
       target_note.followups = target_note.followups or {}
       local fu = {
@@ -2288,18 +2313,16 @@ local function parse_markdown_lines(lines)
       }
       target_note.followups[#target_note.followups + 1] = fu
       last_followup = fu
+      last_followup_indent = #(sp or "")
       return true
     end
     if last_followup then
-      local rts_s, rtxt = line:match("^%s+%-%s+%*%*处理%*%*%s+%[([^%]]+)%]：%s*(.*)$")
-      if rts_s and rtxt then
+      local rtxt, rts_s = parse_followup_reply(line, last_followup_indent)
+      if rtxt then
         last_followup.resolution = decode_md_text(vim.trim(rtxt))
-        last_followup.resolved_at = parse_time_str(rts_s)
-        return true
-      end
-      local rtxt2 = line:match("^%s+%-%s+%*%*处理%*%*：%s*(.*)$")
-      if rtxt2 then
-        last_followup.resolution = decode_md_text(vim.trim(rtxt2))
+        if rts_s then
+          last_followup.resolved_at = parse_time_str(rts_s)
+        end
         return true
       end
     end
@@ -2350,6 +2373,8 @@ local function parse_markdown_lines(lines)
     if h2 then
       flush_insight()
       last_note = nil
+      last_followup = nil
+      last_followup_indent = 0
       local h2t = vim.trim(h2)
       if h2t:find("待确认", 1, true) then
         section = "review"
@@ -2375,12 +2400,16 @@ local function parse_markdown_lines(lines)
     elseif section == "archived" and line:match("^###%s+已归档体验笔记") then
       flush_insight()
       last_note = nil
+      last_followup = nil
+      last_followup_indent = 0
       section = "archived_notes"
     elseif section == "review" or section == "open_bugs" or section == "open_imps" or section == "archived" then
       local mark, rest = line:match("^###%s+%[([ xX%-%?])%]%s+(.+)$")
       if mark and rest then
         flush_insight()
         last_note = nil
+        last_followup = nil
+        last_followup_indent = 0
         local id_str, after_id = rest:match("^#(%d+)%s+(.+)$")
         local item_id = id_str and tonumber(id_str) or nil
         if item_id and item_id > max_insight_id then
@@ -2445,6 +2474,8 @@ local function parse_markdown_lines(lines)
           note_obj._has_mark = nil
           notes[#notes + 1] = note_obj
           last_note = note_obj
+          last_followup = nil
+          last_followup_indent = 0
         else
           local now = os.time()
           had_bare_items = true
@@ -2463,22 +2494,28 @@ local function parse_markdown_lines(lines)
           }
           notes[#notes + 1] = note_obj
           last_note = note_obj
+          last_followup = nil
+          last_followup_indent = 0
         end
       elseif last_note and parse_note_followup_line(last_note, line) then
         -- parsed structured independent follow-up on review note
       elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
         last_followup = nil
+        last_followup_indent = 0
         last_note.resolution = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
         last_followup = nil
+        last_followup_indent = 0
         last_note.followup = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
         local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
         append_history(last_note, history_role_from_label(vim.trim(hlbl or "")), decode_md_text(htxt or ""), parse_time_str(hts))
       elseif cur_insight then
-        local ifmark, ifid_s, ifts_s, iftxt = line:match("^%s+%-%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
-        local irts_s, irtxt = line:match("^%s+%-%s+处理%s+%[([^%]]+)%]：%s*(.*)$")
-        local irtxt2 = (not irts_s) and line:match("^%s+%-%s+处理：%s*(.*)$") or nil
+        local isp, ifmark, ifid_s, ifts_s, iftxt = line:match("^(%s+)%-%s+%[([ xX%-%?])%]%s+#F(%d+)%s+%[([^%]]+)%]%s+(.*)$")
+        local ir_txt, ir_ts = nil, nil
+        if (not ifmark) and last_followup then
+          ir_txt, ir_ts = parse_followup_reply(line, last_followup_indent)
+        end
         local hts, hlbl, htxt = line:match("^%s+%-%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
         if ifmark and ifid_s then
           cur_insight.followups = cur_insight.followups or {}
@@ -2492,11 +2529,12 @@ local function parse_markdown_lines(lines)
           }
           cur_insight.followups[#cur_insight.followups + 1] = fu
           last_followup = fu
-        elseif last_followup and irts_s and irtxt then
-          last_followup.resolution = decode_md_text(vim.trim(irtxt))
-          last_followup.resolved_at = parse_time_str(irts_s)
-        elseif last_followup and irtxt2 then
-          last_followup.resolution = decode_md_text(vim.trim(irtxt2))
+          last_followup_indent = #(isp or "")
+        elseif last_followup and ir_txt then
+          last_followup.resolution = decode_md_text(vim.trim(ir_txt))
+          if ir_ts then
+            last_followup.resolved_at = parse_time_str(ir_ts)
+          end
         elseif line:match("^%-%s+%*%*追问记录%*%*：") then
           -- Follow-up timeline header; structured entries follow on indented lines.
         elseif hts and htxt then
@@ -2559,9 +2597,11 @@ local function parse_markdown_lines(lines)
         -- parsed structured independent follow-up on open/archived note
       elseif last_note and line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") then
         last_followup = nil
+        last_followup_indent = 0
         last_note.resolution = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*处理说明%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") then
         last_followup = nil
+        last_followup_indent = 0
         last_note.followup = decode_md_text(vim.trim(line:match("^%s+%-%s+%*%*补充意见%*%*：%s*(.*)$") or ""))
       elseif last_note and line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$") then
         local hts, hlbl, htxt = line:match("^%s+%-%s+%*%*历史%*%*%s+%[([^%]]+)%]%s+([^:]+):%s*(.*)$")
@@ -2597,6 +2637,8 @@ local function parse_markdown_lines(lines)
             note_obj._has_mark = nil
             notes[#notes + 1] = note_obj
             last_note = note_obj
+            last_followup = nil
+            last_followup_indent = 0
           else
             -- Hand-written bare list item (no #id yet): import & normalize later.
             local now = os.time()
@@ -2617,6 +2659,8 @@ local function parse_markdown_lines(lines)
             }
             notes[#notes + 1] = note_obj
             last_note = note_obj
+            last_followup = nil
+            last_followup_indent = 0
           end
         end
       end
