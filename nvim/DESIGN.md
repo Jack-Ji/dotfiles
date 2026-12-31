@@ -357,7 +357,7 @@ nvim/
 
 ### 仓库开发流程
 
-Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-dev/SKILL.md`，以类型、编号和最新开放追问定位任务。Dev 按需读取流程，写回前复核 `FEEDBACK.md`。技能由开发代理读取，Neovim 不加载或执行这些文件。后台 ACP 自诊断仍只读。
+Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-dev/SKILL.md`，以类型、编号和最新开放追问定位任务。Dev 按需读取流程，写回前复核 `FEEDBACK.md`。技能由开发代理读取，Neovim 不加载或执行这些文件。后台 ACP 自诊断仍只读。每条反馈在回归通过后单独本地 commit（标题关联 `#编号`），在 `FEEDBACK.md` 的 `**处理说明**` 中先给简明结论并附短 commit 号，仍不自动推送。
 
 ### 常见扩展方式
 

@@ -6,7 +6,7 @@ This repository hosts **Inkstone**, a personal, cross-platform toolset spanning 
 
 Before making non-trivial changes to Inkstone:
 1. Read `nvim/DESIGN.md` for architecture, API compatibility matrix, cross-platform invariants, and known pitfalls.
-2. Read `nvim/FEEDBACK.md` — it is the **Single Source of Truth (SSOT)** for pending bugs, improvements, and UX notes. After completing a fix/improvement, move the entry to `## 待确认验收` with `[?]` and attach `  - **处理说明**：...` explaining the changes and checks (do NOT jump straight to `[x]`). Users confirm `[?]` -> `[x]` archived inside `:InkstoneFeedback`.
+2. Read `nvim/FEEDBACK.md` — it is the **Single Source of Truth (SSOT)** for pending bugs, improvements, and UX notes. After completing and verifying a fix/improvement, create one standalone local git commit linked to the issue ID (e.g. `fix(inkstone): #176 ...`), then move the entry to `## 待确认验收` with `[?]` and attach a concise, conclusion-first `  - **处理说明**：...` referencing `commit <short-sha>` (do NOT jump straight to `[x]`, and do NOT `git push` unless asked). Users confirm `[?]` -> `[x]` archived inside `:InkstoneFeedback`.
 
 For non-trivial Inkstone development, follow [.agents/skills/inkstone-dev/SKILL.md](.agents/skills/inkstone-dev/SKILL.md) after the required reading. Load only the relevant playbook and references. Read-only diagnosis stays read-only.
 
@@ -22,7 +22,7 @@ For non-trivial Inkstone development, follow [.agents/skills/inkstone-dev/SKILL.
 - **Background activity animation**: Every long-running background or async activity (AI, Dev, Feedback, OrgSync, KaijuSync, etc.) MUST expose an active-state predicate and surface a live spinner pill via `statusline.lua` (`query_ai_activity()` + `statusline.notify_activity_change()`).
 - **Typography / East Asian Ambiguous width**: Avoid placing East Asian Ambiguous (`EAW=A`, e.g. `×`, `…`, `≥`, `★`, `·`) glyphs directly adjacent to text or inside aligned table columns / statusline pills; prefer pure ASCII (`...`, `(xN)`, `>=`, `!`, `?`) or explicit spacing so CJK terminals never squish or misalign.
 - **Docs sync & formatting**: When changing architecture, invariants, safety/persistence boundaries, or discovering non-obvious pitfalls, update `nvim/DESIGN.md` **in place** (do NOT append patch logs at the end) and audit the document for contradictions, duplicated sections, misplaced entries, stale inventories (module tree, `vim.g.inkstone_*`, test suite counts), and obsolete removal/command/feedback-ID notes. When changing user-facing commands, keymaps, or workflows, sync `nvim/README.md` / `nvim/ORG.md` / `nvim/KAIJU.md`. Keep every line in `nvim/README.md`, `nvim/ORG.md`, and `nvim/KAIJU.md` `<= 200` chars and display width.
-- **Git & artifacts**: Do NOT commit or push unless explicitly asked. Ignore pre-existing untracked `.nvimlog`.
+- **Git & artifacts**: Normal tasks do NOT commit or push unless explicitly asked. When resolving `nvim/FEEDBACK.md` items, create one standalone local git commit per resolved issue (message references `#<id>` or `#<id> #F<n>`), record the short commit hash in `FEEDBACK.md` `处理说明`, and still do NOT `git push` unless explicitly asked. Ignore pre-existing untracked `.nvimlog`.
 - **Communication**: Respond concisely in Chinese with clickable `file://` links.
 
 ## Verification

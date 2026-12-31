@@ -59,10 +59,19 @@ Inkstone companion plugin (`nvim/kaiju/`) and Neovim integration
      repo git-clean):
      `go run .agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.go`
 
-5. **Update `nvim/FEEDBACK.md` and notify user**
+5. **Commit locally (per issue) and update `nvim/FEEDBACK.md`**
+   - After verification passes, if any repository files (code, docs, or skill)
+     changed for this item, create one standalone local `git commit` referencing
+     `#<id>` (or `#<id> #F<n>`). Do NOT `git push` unless asked.
    - Move the handled `Kaiju 上游` entry to `## 待确认验收` with `[?]` and
-     append `  - **处理说明**：...` summarizing the commit range, adaptations,
-     and test results (never jump straight to `[x]`).
-   - Remind the user to run `:InkstoneReload` in Neovim and recompile Kaiju
-     Editor (**Settings -> Plugins -> Recompile editor** or restart ->
-     **Recompile now**).
+     append `  - **处理说明**：...` (never jump straight to `[x]`).
+   - Keep both `处理说明` and the user-facing summary crisp and scannable:
+     lead with a clear **调整结论** explicitly stating what code/config changes
+     were actually made (or `代码调整：无（上游无破坏性或需适配的接口变更）`),
+     cite `commit <short-sha>` when committed, and follow concisely with
+     **已执行动作** (plugin sync + `kaijuengine.com` rebuild), **验证结果**,
+     and **需人工操作** — do not dump long lists of unchanged upstream file
+     paths.
+   - Remind the user to restart Kaiju Editor to load the rebuilt
+     `kaijuengine.com` (and run `:InkstoneReload` in Neovim only if Lua or
+     theme files changed).
