@@ -1148,9 +1148,24 @@ local function start_process()
   return true, nil
 end
 
+local avail_cache_key = nil
+local avail_cache_val = nil
+local avail_cache_ts = 0
+local AVAIL_CACHE_TTL_MS = 5000
+
 function M.is_available()
   local cmd = get_cmd()
-  return vim.fn.executable(cmd[1]) == 1
+  local bin = tostring(cmd[1] or "")
+  local key = bin .. "\0" .. tostring(vim.env.PATH or "")
+  local now = vim.uv.now()
+  if avail_cache_key == key and (now - avail_cache_ts) < AVAIL_CACHE_TTL_MS then
+    return avail_cache_val
+  end
+  local ok = bin ~= "" and vim.fn.executable(bin) == 1
+  avail_cache_key = key
+  avail_cache_val = ok
+  avail_cache_ts = now
+  return ok
 end
 
 function M.request(method, params, cb)
@@ -1701,6 +1716,7 @@ end
 
 function M.stop(opts)
   stopping_intentionally = true
+  avail_cache_key = nil
   local id = job_id
   job_id = nil
   state = "stopped"

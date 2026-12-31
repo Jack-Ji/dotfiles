@@ -32,12 +32,74 @@ function M.normalize(path, force_win)
   return p
 end
 
+local real_dir_cache = {}
+local real_dir_cache_count = 0
+local REAL_DIR_CACHE_MAX = 1024
+
+local function cache_real_path(key, val)
+  if real_dir_cache[key] == nil then
+    if real_dir_cache_count >= REAL_DIR_CACHE_MAX then
+      real_dir_cache = {}
+      real_dir_cache_count = 0
+    end
+    real_dir_cache_count = real_dir_cache_count + 1
+  end
+  real_dir_cache[key] = val
+end
+
+--- Canonicalize path across macOS symlinks (/var <-> /private/var) and Windows 8.3 short paths.
+--- Skips filesystem resolution when force_win ~= nil (synthetic cross-platform unit tests).
+---@param path string|nil
+---@param force_win boolean|nil
+---@return string
+function M.canonical(path, force_win)
+  if not path or path == "" then
+    return ""
+  end
+  local p = M.normalize(path, force_win)
+  if force_win ~= nil or p == "" then
+    return p
+  end
+  local cached = real_dir_cache[p]
+  if cached then
+    return cached
+  end
+  local rp = vim.uv.fs_realpath(p)
+  if rp and rp ~= "" then
+    local norm_rp = M.normalize(rp)
+    cache_real_path(p, norm_rp)
+    return norm_rp
+  end
+  local tail = {}
+  local anc = p
+  for _ = 1, 4 do
+    local base = vim.fs.basename(anc)
+    local parent = M.parent_dir(anc)
+    if not parent or base == "" then
+      break
+    end
+    table.insert(tail, 1, base)
+    anc = parent
+    local anc_cached = real_dir_cache[anc]
+    if anc_cached then
+      return M.normalize(M.join(anc_cached, table.concat(tail, "/")))
+    end
+    local anc_rp = vim.uv.fs_realpath(anc)
+    if anc_rp and anc_rp ~= "" then
+      local norm_anc = M.normalize(anc_rp)
+      cache_real_path(anc, norm_anc)
+      return M.normalize(M.join(norm_anc, table.concat(tail, "/")))
+    end
+  end
+  return p
+end
+
 --- Canonical comparison key (lowercased on Windows NTFS).
 ---@param path string|nil
 ---@param force_win boolean|nil
 ---@return string
 function M.path_key(path, force_win)
-  local p = M.normalize(path, force_win)
+  local p = M.canonical(path, force_win)
   if M.is_win or force_win == true then
     return p:lower()
   end
@@ -87,8 +149,8 @@ end
 ---@param force_win boolean|nil
 ---@return string|nil
 function M.relative_to(path, root, force_win)
-  local norm_path = M.normalize(path, force_win)
-  local norm_root = M.normalize(root, force_win)
+  local norm_path = M.canonical(path, force_win)
+  local norm_root = M.canonical(root, force_win)
   if norm_path == "" or norm_root == "" then
     return nil
   end
