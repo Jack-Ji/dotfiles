@@ -1189,10 +1189,20 @@ local function start_process()
   return true, nil
 end
 
+-- Use the live process after failover, or the selected candidate before launch.
+local function available_cmd()
+  if job_id and active_cmd and not vim.g.inkstone_acp_cmd then return active_cmd end
+  local cmd, available = backend.choose("acp")
+  return available and cmd or nil
+end
+
 function M.is_available()
-  if job_id and not vim.g.inkstone_acp_cmd then return true end
-  local _, available = backend.choose("acp")
-  return available
+  return available_cmd() ~= nil
+end
+
+function M.available_backend()
+  local cmd = available_cmd()
+  return cmd and backend.acp_name(cmd[1])
 end
 
 function M.request(method, params, cb)
@@ -1830,9 +1840,9 @@ end
 local function begin_check(id, probe, done)
   local cwd = vim.fn.getcwd()
   local info
-  local function finish(result, err, ms)
+  local function finish(result, err, ms, session_res)
     probe.receive = nil
-    done(result, err, ms)
+    done(result, err, ms, session_res)
   end
   local function send(method, params)
     next_id = next_id + 1
@@ -1858,7 +1868,7 @@ local function begin_check(id, probe, done)
     local caps = info.agentCapabilities or info.agent_capabilities
     local sessions = type(caps) == "table" and caps.sessionCapabilities
     if type(sessions) == "table" and sessions.close then send("session/close", { sessionId = sid }) end
-    finish(info, nil, ms)
+    finish(info, nil, ms, result)
   end
   probe.initialize = vim.uv.hrtime()
   if not send("initialize", initialize_params()) then finish(nil, "无法写入 ACP") end
@@ -1942,7 +1952,7 @@ function M.switch(target, cb, before_commit)
     if not cmd then return fail("未知服务") end
     if not available then return fail("找不到 " .. cmd[1]) end
     local probe = {}
-    local function complete(info, err)
+    local function complete(info, err, _, session_res)
       if checking ~= op or op.probe ~= probe then return end
       if old ~= job_id or has_requests() then return fail("原服务状态已改变，请稍后重试") end
       if not info then
@@ -1966,6 +1976,7 @@ function M.switch(target, cb, before_commit)
       op.id = nil
       state, stopping_intentionally, stderr_tail, last_error = "ready", false, {}, nil
       agent_info, agent_capabilities = info.agentInfo, info.agentCapabilities or info.agent_capabilities
+      update_models_from_session(session_res)
       end_switch(op)
       cb(cmd[1])
     end

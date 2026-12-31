@@ -226,11 +226,11 @@ vim.api.nvim_set_current_buf(buf)
         groups = {
           {
             name = "Gemini Models",
-            buckets = { { window = "5h", remaining_fraction = 0.8, reset_time = "2026-12-26T00:00:00Z" } },
+            buckets = { { window = "5h", remaining_fraction = 0.8, reset_time = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + 3600) } },
           },
           {
             name = "Claude and GPT models",
-            buckets = { { window = "weekly", remaining_fraction = 0.9, reset_time = "2026-12-26T00:00:00Z" } },
+            buckets = { { window = "weekly", remaining_fraction = 0.9, reset_time = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + 86400) } },
           },
         },
       },
@@ -246,9 +246,9 @@ vim.api.nvim_set_current_buf(buf)
   ai._fetch_quota_for_test(true)
   local fq_ok = vim.wait(3000, function()
     local b = ai.status_badge(buf)
-    return b and b.text:find("80%)", 1, true) ~= nil and b.quota_hl == "InkstoneAiQuota100"
+    return b and b.text:find(":80%:", 1, true) ~= nil and b.quota_hl == "InkstoneAiQuota100"
   end, 40)
-  check(fq_ok, "10: rapid double fetch_quota clears superseded job safely and shows 80%) InkstoneAiQuota100")
+  check(fq_ok, "10: rapid double fetch_quota clears superseded job safely and shows :80%:countdown InkstoneAiQuota100")
 
   ai._reset_health_for_test()
   vim.g.inkstone_ai_usage_cmd = prev_usage_cmd
@@ -552,6 +552,30 @@ end
   local rem0, ra0 = aq.active_quota_info(parsed, "gemini-pro")
   check(rem0 == 0 and ra0 == parsed[1].buckets[1].reset_at,
     "#158: active_quota_info returns 0 and blocking reset_at")
+  local tie_groups = {
+    {
+      name = "Gemini",
+      buckets = {
+        { window = "5h", remaining_pct = 40, reset_at = now + 3600 },
+        { window = "Weekly", remaining_pct = 40, reset_at = now + 86400 },
+      },
+    },
+  }
+  local rem_t, ra_t = aq.active_quota_info(tie_groups, "gemini-pro")
+  check(rem_t == 40 and ra_t == now + 3600,
+    "#177: active_quota_info returns earliest reset_at when tied > 0%")
+  local tie_zero = {
+    {
+      name = "Gemini",
+      buckets = {
+        { window = "5h", remaining_pct = 0, reset_at = now + 3600 },
+        { window = "Weekly", remaining_pct = 0, reset_at = now + 86400 },
+      },
+    },
+  }
+  local rem_z, ra_z = aq.active_quota_info(tie_zero, "gemini-pro")
+  check(rem_z == 0 and ra_z == now + 86400,
+    "#177: active_quota_info returns latest reset_at when tied == 0%")
   check(aq.format_countdown(now + 90061, now) == "1d1h"
     and aq.format_countdown(now + 3720, now) == "1h2m"
     and aq.format_countdown(now + 180, now) == "3m"

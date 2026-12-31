@@ -205,27 +205,28 @@ end
 
 function M.active_quota_info(groups, model_id)
   local min_rem = nil
-  local exhausted_reset_at = nil
+  local reset_at = nil
   for _, g in ipairs(quota_groups_for_model(groups, model_id)) do
     for _, b in ipairs(g.buckets or {}) do
       local rem = tonumber(b.remaining_pct)
       if rem then
+        local ra = tonumber(b.reset_at)
         if min_rem == nil or rem < min_rem then
           min_rem = rem
-        end
-        if rem == 0 then
-          local ra = tonumber(b.reset_at)
-          if ra and (exhausted_reset_at == nil or ra > exhausted_reset_at) then
-            exhausted_reset_at = ra
+          reset_at = ra
+        elseif rem == min_rem and ra then
+          if reset_at == nil then
+            reset_at = ra
+          elseif min_rem == 0 and ra > reset_at then
+            reset_at = ra
+          elseif min_rem > 0 and ra < reset_at then
+            reset_at = ra
           end
         end
       end
     end
   end
-  if min_rem ~= 0 then
-    exhausted_reset_at = nil
-  end
-  return min_rem, exhausted_reset_at
+  return min_rem, reset_at
 end
 
 function M.remaining_pct(groups, model_id)

@@ -70,6 +70,7 @@ end
 local function stop_quota_countdown_timer()
   local t = _G._inkstone_ai_quota_cd_timer
   _G._inkstone_ai_quota_cd_timer = nil
+  _G._inkstone_ai_quota_cd_interval = nil
   if t and not t:is_closing() then
     pcall(function() t:stop(); t:close() end)
   end
@@ -459,7 +460,7 @@ function M.active_quota_reset_at()
     return nil
   end
   local rem, reset_at = ai_quota.active_quota_info(quota_cache.groups, acp.models().current or preferred_model)
-  if rem == 0 then
+  if rem ~= nil then
     return reset_at
   end
   return nil
@@ -472,7 +473,7 @@ local function sync_quota_countdown_timer()
     return
   end
   local pct = M.active_quota_pct()
-  local reset_at = pct == 0 and M.active_quota_reset_at() or nil
+  local reset_at = pct ~= nil and M.active_quota_reset_at() or nil
   if not reset_at or not config.auto or is_suspended or #vim.api.nvim_list_uis() == 0 then
     stop_quota_countdown_timer()
     return
@@ -480,21 +481,23 @@ local function sync_quota_countdown_timer()
   local rem = reset_at - os.time()
   local interval = (rem > 0 and rem <= 60) and 1000 or 30000
   local t = _G._inkstone_ai_quota_cd_timer
-  if t and not t:is_closing() then
+  if t and not t:is_closing() and _G._inkstone_ai_quota_cd_interval == interval then
     return
   end
+  stop_quota_countdown_timer()
   t = vim.uv.new_timer()
   if not t then
     return
   end
   _G._inkstone_ai_quota_cd_timer = t
+  _G._inkstone_ai_quota_cd_interval = interval
   t:start(interval, interval, vim.schedule_wrap(function()
     if _G._inkstone_ai_gen ~= ai_module_gen then
       stop_quota_countdown_timer()
       return
     end
     local cur_pct = M.active_quota_pct()
-    local cur_ra = cur_pct == 0 and M.active_quota_reset_at() or nil
+    local cur_ra = cur_pct ~= nil and M.active_quota_reset_at() or nil
     if not cur_ra then
       stop_quota_countdown_timer()
       refresh_statusline()
@@ -504,6 +507,11 @@ local function sync_quota_countdown_timer()
     if now >= cur_ra and (now - last_exhausted_refetch) >= 30 and fetch_quota and quota_cache.state ~= "loading" then
       last_exhausted_refetch = now
       fetch_quota(true)
+    end
+    local cur_rem = cur_ra - now
+    local next_interval = (cur_rem > 0 and cur_rem <= 60) and 1000 or 30000
+    if next_interval ~= _G._inkstone_ai_quota_cd_interval then
+      sync_quota_countdown_timer()
     end
     refresh_statusline()
   end))
@@ -635,6 +643,13 @@ end
 local function short_model_label(model_id)
   if type(model_id) ~= "string" or model_id == "" then
     return nil
+  end
+  if model_id:sub(1, 1) == "[" then
+    -- DSh encodes the provider and model as a JSON pair in configOptions.
+    local ok, pair = pcall(vim.json.decode, model_id)
+    if ok and type(pair) == "table" and type(pair[2]) == "string" and pair[2] ~= "" then
+      model_id = pair[2]:gsub("^deepseek%-", "")
+    end
   end
   local id = model_id:lower()
   if id:find("orchestrator", 1, true) then
@@ -5654,9 +5669,8 @@ end
 function M.status_badge(bufnr)
   if acp.switch_target() then return nil end
   bufnr = resolve_bufnr(bufnr)
-  if not acp.is_available() then
-    return nil
-  end
+  local provider = acp.available_backend()
+  if not provider then return nil end
   if not config.auto then
     return { text = "AI:off", hl = "InkstoneStatusMuted" }
   end
@@ -5665,7 +5679,7 @@ function M.status_badge(bufnr)
     return { text = "AI:offline", hl = "InkstoneAiOffline" }
   end
   local short = short_model_label(acp.models().current)
-  local prefix = short and ("AI(" .. short .. ")") or "AI"
+  local prefix = "AI(" .. provider .. (short and ":" .. short or "")
   local local_n, total_n = pending_counts(bufnr)
   local count_str = nil
   if total_n > local_n then
@@ -5677,30 +5691,33 @@ function M.status_badge(bufnr)
   local pct = M.active_quota_pct()
   if pct ~= nil then
     local pct_str = tostring(pct) .. "%"
-    if pct == 0 then
-      local reset_at = M.active_quota_reset_at()
-      if reset_at then
-        local cd = (reset_at <= os.time()) and "reset" or ai_quota.format_countdown(reset_at)
-        pct_str = "0%(" .. cd .. ")"
-      end
+    local cd_part = nil
+    local reset_at = M.active_quota_reset_at()
+    if reset_at then
+      local cd = (reset_at <= os.time()) and "reset" or ai_quota.format_countdown(reset_at)
+      cd_part = ":" .. cd
     end
     local q_hl = M.quota_pct_hl(pct)
-    local open_part = short and ("AI(" .. short .. ":") or "AI("
+    local open_part = prefix .. ":"
     local close_part = ")" .. (count_str or "")
     local parts = {
       { text = open_part, hl = base_hl },
       { text = pct_str, hl = q_hl },
-      { text = close_part, hl = base_hl },
     }
+    if cd_part then
+      parts[#parts + 1] = { text = cd_part, hl = (pct == 0) and q_hl or base_hl }
+    end
+    parts[#parts + 1] = { text = close_part, hl = base_hl }
+    local full_text = open_part .. pct_str .. (cd_part or "") .. close_part
     return {
-      text = open_part .. pct_str .. close_part,
+      text = full_text,
       hl = base_hl,
       quota_pct = pct,
       quota_hl = q_hl,
       parts = parts,
     }
   end
-  return { text = prefix .. (count_str or ""), hl = base_hl }
+  return { text = prefix .. ")" .. (count_str or ""), hl = base_hl }
 end
 
 local function stop_service_scan()
@@ -6063,6 +6080,7 @@ function M.setup()
       end
       reset_backend_quota()
       M.report_service_ok()
+      fetch_quota(true)
       refresh_statusline()
       refresh_status_popup()
       vim.notify("AI 服务已切换到 " .. bin .. " (" .. target .. ")")

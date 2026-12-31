@@ -17,7 +17,7 @@
 - **集成效率面板**：模糊查找（`Picker`）、Git 状态文件树（`Explorer`）、符号大纲（`Outline`）、行内 Diff 与会话管理。
 - **标准 ACP AI 助手**（按 `agy`、`codex`、`dsh` 的顺序自动选择可用服务）：
   - `:AI status`（`<leader>as`）按后端查询账户配额和本地重置时间。按 `R` 跳过 60 秒缓存刷新。可用 `vim.g.inkstone_ai_usage_cmd` 指定输出用量 JSON 的命令。
-  - 默认后端 `agy` 使用 `usage --json`，`codex-acp` 使用已登录 ChatGPT 的 `codex` 查询主额度。状态栏显示当前额度各窗口中最低的剩余百分比。未适配配额的后端仍可使用 ACP。
+  - 默认后端 `agy` 使用 `usage --json`，`codex-acp` 使用已登录 ChatGPT 的 `codex` 查询主额度。状态栏显示 `AI(后端:模型:剩余%:倒计时)`（缺失字段自动省略）。未适配配额的后端仍可使用 ACP。
   - 上下文引擎：语义块扩展、轻量 Repo Map、项目规则自动注入、显式 `@` 引用与 Context Tray。
   - 多层次审查：单文件实时分析（L1）、只读工具深度审查（`:AI review` / `:AI diff`）与语义块重构。
   - 多会话持久对话：独立草稿/模型、多选 `@file`、在线恢复与本地快照双保险。

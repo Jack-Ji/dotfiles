@@ -69,6 +69,30 @@ io.read("*a")
   helpers.make_mock_cli(dir, "dsh", 'assert(arg[1] == "--profile" and arg[2] == "acp")\n' .. ready .. 'io.read("*a")')
   vim.env.PATH = dir .. sep .. path
   check(acp.status().cmd[1] == "agy", "automatic ACP prefers agy")
+  local models = acp.models
+  acp.models = function() return { current = "gemini-4-neon-high" } end
+  local now_s = os.time()
+  ai._set_quota_cache_for_test({ state = "ready", groups = {
+    { name = "Gemini Models", buckets = { { remaining_pct = 85 } } },
+  } })
+  local badge = ai.status_badge(0)
+  local rendered = vim.api.nvim_eval_statusline(statusline.render(), { maxwidth = 90 })
+  check(badge and badge.text == "AI(agy:neon-h:85%)" and rendered.str:find(badge.text, 1, true),
+    "statusline shows selected backend, model and remaining quota before connecting")
+  ai._set_quota_cache_for_test({ state = "ready", groups = {
+    { name = "Gemini Models", buckets = { { remaining_pct = 85, reset_at = now_s + 2 * 3600 + 15 * 60 + 30 } } },
+  } })
+  badge = ai.status_badge(0)
+  check(badge and badge.text == "AI(agy:neon-h:85%:2h15m)" and badge.quota_hl == "InkstoneAiQuota100",
+    "statusline shows non-zero quota with reset countdown separated by colon (#177)")
+  ai._set_quota_cache_for_test({ state = "ready", groups = {
+    { name = "Gemini Models", buckets = { { remaining_pct = 0, reset_at = now_s + 2 * 3600 + 15 * 60 + 30 } } },
+  } })
+  badge = ai.status_badge(0)
+  check(badge and badge.text == "AI(agy:neon-h:0%:2h15m)" and badge.quota_hl == "InkstoneAiQuotaLow",
+    "statusline shows exhausted quota countdown with colon format and low highlight (#177)")
+  acp.models = models
+  ai._set_quota_cache_for_test({})
   local calls, errors = 0, 0
   local function connected(err)
     calls = calls + 1
@@ -81,6 +105,7 @@ io.read("*a")
   acp.ensure_ready(connected)
   check(vim.wait(4000, function() return calls == 2 end) and errors == 0
     and acp.status().cmd[1] == "codex-acp", "failed agy handshake moves both waiters to one Codex ACP")
+  check(ai.status_badge(0).text == "AI(codex)", "automatic failover labels Codex without unreported model or quota")
   ai.report_service_error({ code = -32800, message = "cancelled" })
   check(acp.status().state == "ready", "cancellation keeps the connected backend")
   ai.report_service_error({ message = "authentication failed" })
@@ -106,6 +131,12 @@ if arg[1] == "acp" then
   reply.error = { code = -32000, message = "login required" }
 else
   reply.result = { sessionId = "codex-test-session" }
+  if arg[1] == "--profile" then
+    reply.result.configOptions = {
+      { id = "model", category = "model", currentValue = '["deepseek-account","deepseek-flash"]',
+        options = { { value = '["deepseek-account","deepseek-flash"]', name = "DeepSeek Flash" } } },
+    }
+  end
 end
 io.write(vim.json.encode(reply) .. "\n")
 io.flush()
@@ -151,6 +182,8 @@ io.read("*a")
   check(vim.deep_equal(deadlines, { 30000, 30000 }), "switch and menu allow the full default ACP deadline")
   check(acp.switch_target() == "dsh" and finished(), "switch returns while the candidate is still being checked")
   local live = acp.status().job_id
+  check(ai.status_badge(0).text == "AI(dsh:flash)",
+    "DSh immediately captures configOptions from session/new and shows short model (#177)")
   check(live and acp.status().active_bin == "dsh" and acp.status().mode == "dsh"
     and vim.deep_equal(backend.choose("dev"), { "dsh", "--profile", "dsh-tui" }),
     "manual switch promotes checked ACP after validation and selects dsh-tui for next Dev")
@@ -401,7 +434,7 @@ check(fix_diag ~= nil and fix_diag.severity == vim.diagnostic.severity.WARN, "di
 check(fix_diag ~= nil and fix_diag.source == "ai", "diagnostic source is generic 'ai'")
 check(fix_diag ~= nil and fix_diag.message:find("unsaved=YES", 1, true) ~= nil, "fs/read_text_file served live unsaved buffer")
 check(acp.models().current == "gemini-pro-orchestrator-neon", "switched to default gemini-pro-orchestrator-neon (got " .. tostring(acp.models().current) .. ")")
-check(statusline.render():find("AI(orch-neon):2", 1, true) ~= nil, "statusline shows AI(orch-neon):2 (got " .. statusline.render() .. ")")
+check(statusline.render():find("AI(custom:orch-neon):2", 1, true) ~= nil, "custom ACP retains model and suggestion count")
 
 -- 2b. Model switcher popup & :AiModel direct switch tests
 check(ai._short_model_label("gemini-helium-medium") == "helium-m", "short_model_label helium-m")
@@ -472,7 +505,7 @@ local sw_ok = vim.wait(2000, function()
   return acp.models().current == "gemini-4-neon-high"
 end, 50)
 check(sw_ok, ":Ai model neon switched active model to gemini-4-neon-high (got " .. tostring(acp.models().current) .. ")")
-check(statusline.render():find("AI(neon-h):2", 1, true) ~= nil, "statusline updated to AI(neon-h):2")
+check(statusline.render():find("AI(custom:neon-h):2", 1, true) ~= nil, "model change retains backend and count")
 
 -- Switch back to helium-high via direct command
 vim.cmd("AI model gemini-helium-high")

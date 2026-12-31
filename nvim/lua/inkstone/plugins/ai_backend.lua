@@ -19,6 +19,14 @@ function M.mode()
   return mode
 end
 
+function M.acp_name(bin)
+  local base = vim.fn.fnamemodify(bin, ":t"):lower():gsub("%.exe$", ""):gsub("%.cmd$", ""):gsub("%.bat$", "")
+  for _, provider in ipairs(providers) do
+    if base == provider.acp[1] then return provider.name end
+  end
+  return "custom"
+end
+
 function M.set_mode(name)
   mode = name
   local ok, saved_ok, err = pcall(function()
