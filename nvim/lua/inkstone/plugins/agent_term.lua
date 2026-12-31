@@ -30,6 +30,10 @@ _G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
   awaiting_osc_turn = false,
   turn_start_timer = nil,
   has_user_turn = false,
+  conv_confirmed = false,
+  auto_resumed_saved = false,
+  launch_ts_ms = 0,
+  retry_launch = nil,
 }
 local term_state = _G._inkstone_agent_term_state
 if term_state.follow == nil then
@@ -48,6 +52,10 @@ term_state.osc_seen = term_state.osc_seen == true
 term_state.osc_startup_idle_seen = term_state.osc_startup_idle_seen == true
 term_state.awaiting_osc_turn = term_state.awaiting_osc_turn == true
 term_state.has_user_turn = term_state.has_user_turn == true
+term_state.conv_confirmed = term_state.conv_confirmed == true
+term_state.auto_resumed_saved = term_state.auto_resumed_saved == true
+term_state.launch_ts_ms = tonumber(term_state.launch_ts_ms) or 0
+term_state.retry_launch = nil
 if term_state.ready_for_input == nil then
   term_state.ready_for_input = true
 end
@@ -269,15 +277,173 @@ local function valid_id(id)
   return type(id) == "string" and id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
 end
 
+local TITLE_CONV_PREFIX = "inkstone-dev:"
+
+local function sessions_store_path()
+  local dir = vim.fn.stdpath("state")
+  return platform.join(dir, "inkstone_dev_sessions.json"), dir
+end
+
+local function load_saved_conv(cwd)
+  if type(cwd) ~= "string" or cwd == "" then
+    return nil
+  end
+  local path = sessions_store_path()
+  if vim.fn.filereadable(path) ~= 1 then
+    return nil
+  end
+  local ok_r, lines = pcall(vim.fn.readfile, path)
+  if not ok_r or type(lines) ~= "table" or #lines == 0 then
+    return nil
+  end
+  local ok_j, data = pcall(vim.json.decode, table.concat(lines, "\n"))
+  if not ok_j or type(data) ~= "table" or type(data.sessions) ~= "table" then
+    return nil
+  end
+  local entry = data.sessions[platform.path_key(cwd)]
+  local cid = type(entry) == "table" and entry.conv_id or nil
+  if type(cid) == "string" then
+    local lower = cid:lower()
+    if valid_id(lower) then
+      return lower
+    end
+  end
+  return nil
+end
+
+local function update_saved_conv(cwd, updater)
+  local path, dir = sessions_store_path()
+  if vim.fn.isdirectory(dir) == 0 then
+    pcall(vim.fs.mkdir, dir, { parents = true, mode = 0x1ed })
+  end
+  local file_mod = require("inkstone.core.file")
+  local key = platform.path_key(cwd)
+  for attempt = 1, 2 do
+    local ok_call, ok_save, err = pcall(function()
+      local data, save = file_mod.snapshot(path)
+      if type(data) ~= "table" then
+        data = {}
+      end
+      if type(data.sessions) ~= "table" then
+        data.sessions = {}
+      end
+      data.version = 1
+      local changed = updater(data.sessions, key)
+      if not changed then
+        return true, nil
+      end
+      return save(data)
+    end)
+    if ok_call and ok_save then
+      return true
+    end
+    local msg = tostring(err or ok_save or "")
+    if attempt == 1 and msg:find("Snapshot changed", 1, true) then
+      -- Retry once on concurrent update.
+    else
+      return false
+    end
+  end
+  return false
+end
+
+local function save_conv(cwd, conv_id)
+  if type(cwd) ~= "string" or cwd == "" or type(conv_id) ~= "string" then
+    return false
+  end
+  local lower = conv_id:lower()
+  if not valid_id(lower) then
+    return false
+  end
+  return update_saved_conv(cwd, function(sessions, key)
+    local cur = sessions[key]
+    if type(cur) == "table" and type(cur.conv_id) == "string" and cur.conv_id:lower() == lower then
+      return false
+    end
+    sessions[key] = {
+      conv_id = lower,
+      updated_at = os.time(),
+    }
+    return true
+  end)
+end
+
+local function clear_saved_conv(cwd)
+  if type(cwd) ~= "string" or cwd == "" then
+    return false
+  end
+  local path = sessions_store_path()
+  if vim.fn.filereadable(path) ~= 1 then
+    return true
+  end
+  return update_saved_conv(cwd, function(sessions, key)
+    if sessions[key] == nil then
+      return false
+    end
+    sessions[key] = nil
+    return true
+  end)
+end
+
+local function has_arg_prefix(args, prefix)
+  if type(args) ~= "table" then
+    return false
+  end
+  local eq = prefix .. "="
+  for _, a in ipairs(args) do
+    if type(a) == "string" and (a == prefix or a:sub(1, #eq) == eq) then
+      return true
+    end
+  end
+  return false
+end
+
+local function agy_title_probe_cmd()
+  if not platform.is_win and vim.fn.executable("awk") == 1 then
+    return [=[awk '{if(match($0,/"conversation_id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]+"/)){s=substr($0,RSTART,RLENGTH);sub(/"$/,"",s);sub(/^.*"/,"",s);print "inkstone-dev:" s;exit}}']=]
+  end
+  local cache_dir = vim.fn.stdpath("cache")
+  local helper_path = platform.join(cache_dir, "inkstone_agy_title.lua")
+  local script = table.concat({
+    'local raw = io.read("*a") or ""',
+    'if raw == "" then return end',
+    'local ok, data = pcall(vim.json.decode, raw)',
+    'if not ok or type(data) ~= "table" then return end',
+    'local id = type(data.conversation_id) == "string" and data.conversation_id or ""',
+    'if id == "" and type(data.session_id) == "string" then id = data.session_id end',
+    'if id ~= "" then io.write("inkstone-dev:" .. id .. "\\n") end',
+  }, "\n") .. "\n"
+  pcall(function()
+    if vim.fn.isdirectory(cache_dir) == 0 then
+      vim.fs.mkdir(cache_dir, { parents = true, mode = 0x1ed })
+    end
+    local existing = nil
+    if vim.fn.filereadable(helper_path) == 1 then
+      local ok_r, lines = pcall(vim.fn.readfile, helper_path)
+      if ok_r and type(lines) == "table" then
+        existing = table.concat(lines, "\n") .. "\n"
+      end
+    end
+    if existing ~= script then
+      require("inkstone.core.file").replace(helper_path, script)
+    end
+  end)
+  if platform.is_win then
+    return string.format('call "%s" --headless --clean -u NONE -l "%s"', vim.v.progpath, helper_path)
+  end
+  return string.format('"%s" --headless --clean -u NONE -l "%s"', vim.v.progpath, helper_path)
+end
+
 local function build_launch_cmd(opts, raw)
   raw = raw and vim.deepcopy(raw) or get_base_cmd()
   if is_agy(raw[1]) then
-    local has_resume = vim.tbl_contains(raw, "-c")
-      or vim.tbl_contains(raw, "--continue")
-      or vim.tbl_contains(raw, "-r")
-      or vim.tbl_contains(raw, "--conversation")
+    local has_resume = has_arg_prefix(raw, "-c")
+      or has_arg_prefix(raw, "--continue")
+      or has_arg_prefix(raw, "-r")
+      or has_arg_prefix(raw, "--conversation")
+      or has_arg_prefix(raw, "--resume")
     if opts and type(opts.conv_id) == "string" and opts.conv_id ~= "" then
-      if not vim.tbl_contains(raw, "-r") and not vim.tbl_contains(raw, "--conversation") then
+      if not has_arg_prefix(raw, "-r") and not has_arg_prefix(raw, "--conversation") and not has_arg_prefix(raw, "--resume") then
         raw[#raw + 1] = "-r"
         raw[#raw + 1] = opts.conv_id
       end
@@ -285,9 +451,16 @@ local function build_launch_cmd(opts, raw)
       raw[#raw + 1] = "-c"
     end
     if opts and type(opts.initial_prompt) == "string" and vim.trim(opts.initial_prompt) ~= "" then
-      if not vim.tbl_contains(raw, "-i") and not vim.tbl_contains(raw, "--prompt-interactive") then
+      if not has_arg_prefix(raw, "-i") and not has_arg_prefix(raw, "--prompt-interactive") then
         raw[#raw + 1] = "-i"
         raw[#raw + 1] = opts.initial_prompt
+      end
+    end
+    if not has_arg_prefix(raw, "--settings") and (not opts or opts.inject_title_probe ~= false) then
+      local title_cmd = agy_title_probe_cmd()
+      if title_cmd and title_cmd ~= "" then
+        raw[#raw + 1] = "--settings"
+        raw[#raw + 1] = vim.json.encode({ title = { type = "command", command = title_cmd } })
       end
     end
   elseif is_codex(raw[1]) then
@@ -532,6 +705,41 @@ local function parse_osc_7501(seq)
     return st
   end
   return nil
+end
+
+local function parse_osc_title_conv(seq)
+  if type(seq) ~= "string" then
+    return nil
+  end
+  local body = seq:match("^\27%][02];(.+)$")
+  if not body then
+    return nil
+  end
+  body = body:gsub("\7$", ""):gsub("\27\\$", "")
+  local id = body:match("^inkstone%-dev:([0-9a-fA-F%-]+)$")
+  if not id then
+    return nil
+  end
+  id = id:lower()
+  if valid_id(id) then
+    return id
+  end
+  return nil
+end
+
+local function handle_agy_conv_id(buf, cid)
+  if not cid or buf ~= term_state.buf or not is_job_alive() then
+    return
+  end
+  term_state.conv_confirmed = true
+  term_state.retry_launch = nil
+  if term_state.conv_id ~= cid then
+    term_state.conv_id = cid
+    notify_statusline()
+  end
+  if term_state.cwd and term_state.cwd ~= "" then
+    save_conv(term_state.cwd, cid)
+  end
 end
 
 local function handle_osc_7501_state(buf, st)
@@ -943,6 +1151,15 @@ local function setup_term_buf(buf)
 
   local fgrp = vim.api.nvim_create_augroup("InkstoneAgentTermFollow", { clear = true })
   install_clamp_provider()
+  if term_state.conv_id == nil and type(vim.b[buf].term_title) == "string" then
+    local existing_id = vim.b[buf].term_title:match("^" .. vim.pesc(TITLE_CONV_PREFIX) .. "([0-9a-fA-F%-]+)$")
+    if existing_id then
+      existing_id = existing_id:lower()
+      if valid_id(existing_id) then
+        handle_agy_conv_id(buf, existing_id)
+      end
+    end
+  end
   vim.api.nvim_create_autocmd("TermRequest", {
     group = fgrp,
     buf = buf,
@@ -951,6 +1168,11 @@ local function setup_term_buf(buf)
       local st = parse_osc_7501(seq)
       if st then
         handle_osc_7501_state(buf, st)
+        return
+      end
+      local cid = parse_osc_title_conv(seq)
+      if cid then
+        handle_agy_conv_id(buf, cid)
       end
     end,
   })
@@ -1221,15 +1443,34 @@ local function open_right_split(buf, enter)
   return win
 end
 
+local launch
+
 local function start_term_in_buf(buf, cmd, cwd, raw_bin)
   local job_opts = {
     cwd = cwd,
-    on_exit = function(ev_id)
+    on_exit = function(ev_id, exit_code)
       if ev_id == term_state.job_id then
+        local retry = term_state.retry_launch
+        local should_retry = term_state.auto_resumed_saved == true
+          and not term_state.conv_confirmed
+          and not term_state.has_user_turn
+          and type(exit_code) == "number"
+          and exit_code ~= 0
+          and (vim.uv.now() - (term_state.launch_ts_ms or 0)) < 10000
+          and retry ~= nil
         term_state.job_id = nil
         term_state.osc_status = nil
         vim.schedule(function()
           if term_state.buf ~= buf then return end
+          if should_retry and not is_job_alive() then
+            term_state.retry_launch = nil
+            term_state.auto_resumed_saved = false
+            clear_saved_conv(retry.cwd)
+            launch(retry.raw_base, retry.cwd, nil, retry.enter, nil, retry.background, retry.initial_prompt, {
+              auto_resumed_saved = false,
+            })
+            return
+          end
           stop_activity_timers()
           if not is_win_open() and is_buf_valid() and buf == term_state.buf then
             local sig = buf_content_sig(term_state.buf)
@@ -1299,6 +1540,9 @@ function M.stop(opts)
   term_state.osc_expected = false
   term_state.awaiting_osc_turn = false
   term_state.has_user_turn = false
+  term_state.conv_confirmed = false
+  term_state.auto_resumed_saved = false
+  term_state.retry_launch = nil
   stop_activity_timers()
   clear_unread_reply()
   if term_state.snap_timer and not term_state.snap_timer:is_closing() then
@@ -1331,12 +1575,24 @@ function M.stop(opts)
   term_state.cwd = nil
 end
 
-local function launch(raw_base, cwd, want_conv, enter, mode, background, initial_prompt)
+launch = function(raw_base, cwd, want_conv, enter, mode, background, initial_prompt, launch_extra)
   clear_unread_reply()
+  term_state.auto_resumed_saved = false
+  term_state.conv_confirmed = false
+  term_state.retry_launch = nil
   if is_job_alive() then
-    pcall(vim.fn.jobstop, term_state.job_id)
-    pcall(vim.fn.jobwait, { term_state.job_id }, 200)
+    local old_jid = term_state.job_id
+    local ok_pid, old_pid = pcall(vim.fn.jobpid, old_jid)
     term_state.job_id = nil
+    pcall(vim.fn.jobstop, old_jid)
+    local ok_w, wres = pcall(vim.fn.jobwait, { old_jid }, 800)
+    if ok_w and type(wres) == "table" and wres[1] == -1 and ok_pid and old_pid and old_pid > 0 then
+      if not platform.is_win then
+        pcall(vim.uv.kill, -old_pid, "sigkill")
+      end
+      pcall(vim.uv.kill, old_pid, "sigkill")
+      pcall(vim.fn.jobwait, { old_jid }, 100)
+    end
   end
   local old_buf = term_state.buf
 
@@ -1371,8 +1627,27 @@ local function launch(raw_base, cwd, want_conv, enter, mode, background, initial
     win = open_right_split(buf, true)
   end
 
+  local auto_resumed_saved = (launch_extra and launch_extra.auto_resumed_saved == true) or false
+  term_state.buf = buf
+  term_state.win = win
+  term_state.conv_id = want_conv
+  term_state.cwd = cwd
+  term_state.conv_confirmed = false
+  term_state.auto_resumed_saved = auto_resumed_saved
+  term_state.launch_ts_ms = vim.uv.now()
+  term_state.retry_launch = auto_resumed_saved and {
+    raw_base = vim.deepcopy(raw_base),
+    cwd = cwd,
+    enter = enter,
+    background = background,
+    initial_prompt = initial_prompt,
+  } or nil
+
   local jid = start_term_in_buf(buf, cmd, cwd, raw_base[1])
   if not jid or jid <= 0 then
+    term_state.auto_resumed_saved = false
+    term_state.retry_launch = nil
+    term_state.buf = old_buf
     vim.notify("[InkstoneDev] Failed to start command: " .. table.concat(cmd, " "), vim.log.levels.ERROR)
     if win and vim.api.nvim_win_is_valid(win) then
       pcall(vim.api.nvim_win_close, win, true)
@@ -1381,11 +1656,7 @@ local function launch(raw_base, cwd, want_conv, enter, mode, background, initial
     return nil, nil
   end
 
-  term_state.buf = buf
-  term_state.win = win
   term_state.job_id = jid
-  term_state.conv_id = want_conv
-  term_state.cwd = cwd
   term_state.osc_seen = false
   term_state.osc_status = nil
   term_state.osc_startup_idle_seen = false
@@ -1517,7 +1788,33 @@ function M.open(opts)
     return
   end
 
-  return launch(raw_base, cwd, want_conv, enter, opts.mode, background, opts.initial_prompt)
+  local launch_extra = nil
+  local explicit_conv = want_conv
+  if is_agy(raw_base[1]) then
+    local has_explicit_flag = has_arg_prefix(raw_base, "-c")
+      or has_arg_prefix(raw_base, "--continue")
+      or has_arg_prefix(raw_base, "-r")
+      or has_arg_prefix(raw_base, "--conversation")
+      or has_arg_prefix(raw_base, "--resume")
+    if opts.mode == "new" then
+      clear_saved_conv(cwd)
+      want_conv = nil
+      explicit_conv = nil
+    elseif want_conv == nil and not opts.skip_saved_conv and not has_explicit_flag then
+      local active = (term_state.cwd == cwd and valid_id(term_state.conv_id)) and term_state.conv_id or nil
+      local resolved = active or load_saved_conv(cwd)
+      if resolved then
+        want_conv = resolved
+        launch_extra = { auto_resumed_saved = true }
+      end
+    end
+  end
+
+  local buf, win = launch(raw_base, cwd, want_conv, enter, opts.mode, background, opts.initial_prompt, launch_extra)
+  if buf and is_agy(raw_base[1]) and explicit_conv then
+    save_conv(cwd, explicit_conv)
+  end
+  return buf, win
 end
 
 function M.toggle(opts)
@@ -1726,6 +2023,10 @@ function M.setup()
     term_state.tui_mode = is_tui_cli(get_base_cmd()[1])
   end
   term_state.awaiting_osc_turn = term_state.awaiting_osc_turn == true
+  term_state.conv_confirmed = term_state.conv_confirmed == true
+  term_state.auto_resumed_saved = term_state.auto_resumed_saved == true
+  term_state.launch_ts_ms = tonumber(term_state.launch_ts_ms) or 0
+  term_state.retry_launch = nil
   if term_state.osc_expected == nil then
     term_state.osc_expected = is_osc_expected(get_base_cmd()[1])
   end
@@ -1844,5 +2145,9 @@ M._state = function()
 end
 M._build_launch_cmd = build_launch_cmd
 M._parse_osc_7501 = parse_osc_7501
+M._parse_osc_title_conv = parse_osc_title_conv
+M._load_saved_conv = load_saved_conv
+M._save_conv = save_conv
+M._clear_saved_conv = clear_saved_conv
 
 return M

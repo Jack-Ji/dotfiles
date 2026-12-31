@@ -41,17 +41,57 @@ check(agent_term.pick_session == nil and not vim.tbl_contains(dev_comp, "session
 
 -- 4. Default agy session commands, explicit Codex commands, and custom launchers
 vim.g.inkstone_dev_cmd = nil
+local function strip_agy_settings(args)
+  local out = {}
+  local settings_json = nil
+  local i = 1
+  while i <= #args do
+    if args[i] == "--settings" then
+      settings_json = args[i + 1]
+      i = i + 2
+    else
+      out[#out + 1] = args[i]
+      i = i + 1
+    end
+  end
+  return out, settings_json
+end
+local function check_agy_launch(opts, expected, expect_injected_settings)
+  local got = agent_term._build_launch_cmd(opts)
+  local base, sjson = strip_agy_settings(got)
+  check(vim.deep_equal(base, platform.resolve_cmd(expected)),
+    "drawer launches " .. table.concat(expected, " "))
+  if expect_injected_settings == false then
+    check(sjson == '{"title":{"type":"command","command":"custom"}}'
+      or (sjson ~= nil and vim.tbl_contains(got, "--settings")),
+      "custom agy --settings preserved without duplicate")
+  else
+    local ok_j, cfg = pcall(vim.json.decode, sjson or "")
+    check(ok_j and type(cfg) == "table" and type(cfg.title) == "table"
+      and cfg.title.type == "command" and type(cfg.title.command) == "string" and cfg.title.command ~= "",
+      "agy launch injects session-only --settings title command")
+  end
+end
 local function check_launch(opts, expected)
   check(vim.deep_equal(agent_term._build_launch_cmd(opts), platform.resolve_cmd(expected)),
     "drawer launches " .. table.concat(expected, " "))
 end
-check_launch({}, { "agy", "-c" })
-check_launch({ mode = "new" }, { "agy" })
+check_agy_launch({}, { "agy", "-c" })
+check_agy_launch({ mode = "new" }, { "agy" })
 local sid = "5464b017-d077-4402-ba3b-d9b6cb352c02"
-check_launch({ mode = "resume", conv_id = sid }, { "agy", "-r", sid })
+check_agy_launch({ mode = "resume", conv_id = sid }, { "agy", "-r", sid })
 vim.g.inkstone_dev_cmd = { "agy", "--model", "gemini-pro-orchestrator-neon" }
-check_launch({}, { "agy", "--model", "gemini-pro-orchestrator-neon", "-c" })
-check_launch({ mode = "new" }, { "agy", "--model", "gemini-pro-orchestrator-neon" })
+check_agy_launch({}, { "agy", "--model", "gemini-pro-orchestrator-neon", "-c" })
+check_agy_launch({ mode = "new" }, { "agy", "--model", "gemini-pro-orchestrator-neon" })
+vim.g.inkstone_dev_cmd = { "agy", "--settings", '{"title":{"type":"command","command":"custom"}}' }
+do
+  local got = agent_term._build_launch_cmd({})
+  local count = 0
+  for _, a in ipairs(got) do
+    if a == "--settings" then count = count + 1 end
+  end
+  check(count == 1, "agy launch does not duplicate user-provided --settings")
+end
 vim.g.inkstone_dev_cmd = { "codex" }
 check_launch({}, { "codex", "--no-alt-screen" })
 check_launch({ mode = "new" }, { "codex", "--no-alt-screen" })
@@ -68,7 +108,15 @@ do
   local mock_agy = dir .. "/agy"
   vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
 import sys
-print("AGY_LAUNCH " + " ".join(sys.argv[1:] or ["new"]), flush=True)
+args = []
+i = 1
+while i < len(sys.argv):
+    if sys.argv[i] == "--settings":
+        i += 2
+        continue
+    args.append(sys.argv[i])
+    i += 1
+print("AGY_LAUNCH " + " ".join(args or ["new"]), flush=True)
 for line in sys.stdin:
     print("AGY_RECV " + line.strip(), flush=True)
 ]=], "\n"), mock_agy)
@@ -87,7 +135,9 @@ for line in sys.stdin:
   check(saw_agy("AGY_LAUNCH new") and agent_term._state().conv_id == nil, ":InkstoneDev new launches agy without -c")
   vim.cmd("InkstoneDev " .. sid)
   check(saw_agy("AGY_LAUNCH -r " .. sid) and agent_term._state().conv_id == sid, ":InkstoneDev <UUID> launches agy -r <UUID>")
+  local saved_cwd = agent_term._state().cwd
   agent_term.stop()
+  if saved_cwd then agent_term._clear_saved_conv(saved_cwd) end
 end
 
 -- Both ACP and TUI are "vscode" here, just as in the local Codex thread index.
@@ -749,8 +799,11 @@ end
 -- #148 #F1/#F2: cold-start agy uses -c -i <prompt> and hot-reload recovers nil ready_for_input.
 do
   local cmd_with_prompt = agent_term_after._build_launch_cmd({ initial_prompt = "分析处理所有feedback" }, { "agy" })
-  check(vim.deep_equal(cmd_with_prompt, platform.resolve_cmd({ "agy", "-c", "-i", "分析处理所有feedback" })),
-    "cold agy launch with initial_prompt includes -c -i <prompt> (#148 #F2)")
+  local prompt_base, prompt_sjson = strip_agy_settings(cmd_with_prompt)
+  local ok_ps, prompt_cfg = pcall(vim.json.decode, prompt_sjson or "")
+  check(vim.deep_equal(prompt_base, platform.resolve_cmd({ "agy", "-c", "-i", "分析处理所有feedback" }))
+    and ok_ps and type(prompt_cfg) == "table" and type(prompt_cfg.title) == "table" and prompt_cfg.title.type == "command",
+    "cold agy launch with initial_prompt includes -c -i <prompt> and --settings (#148 #F2)")
 
   local dir = vim.fn.tempname()
   vim.fn.mkdir(dir, "p", 0x1ed)
@@ -802,6 +855,129 @@ for line in sys.stdin:
   agent_term_after.stop({ force = true })
   vim.g.inkstone_dev_cmd = old_cmd
   vim.g.inkstone_dev_submit_delay_ms = old_delay
+  vim.fn.delete(dir, "rf")
+end
+
+-- Persistent agy session ID tracking across restarts via OSC 0/2 title probe & stale-UUID fallback.
+do
+  local u1 = "11111111-2222-4333-8444-555555555551"
+  local u2 = "11111111-2222-4333-8444-555555555552"
+  local u3 = "11111111-2222-4333-8444-555555555553"
+  local ustale = "deadbeef-2222-4333-8444-999999999999"
+
+  check(agent_term_after._parse_osc_title_conv("\27]2;inkstone-dev:" .. u1 .. "\7") == u1,
+    "parse_osc_title_conv parses OSC 2 BEL")
+  check(agent_term_after._parse_osc_title_conv("\27]0;inkstone-dev:" .. u2:upper() .. "\27\\") == u2,
+    "parse_osc_title_conv parses OSC 0 ST and lowercases UUID")
+  check(agent_term_after._parse_osc_title_conv("\27]2;inkstone-dev:not-a-uuid\7") == nil,
+    "parse_osc_title_conv rejects invalid UUID")
+  check(agent_term_after._parse_osc_title_conv("\27]2;other-terminal-title\7") == nil,
+    "parse_osc_title_conv ignores unrelated title")
+
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p", 0x1ed)
+  local test_cwd = dir .. "/ws"
+  vim.fn.mkdir(test_cwd, "p", 0x1ed)
+  local mock_agy = dir .. "/agy"
+  vim.fn.writefile(vim.split([=[#!/usr/bin/env python3
+import os, sys
+args = []
+i = 1
+while i < len(sys.argv):
+    if sys.argv[i] == "--settings":
+        i += 2
+        continue
+    args.append(sys.argv[i])
+    i += 1
+if "-r" in args:
+    idx = args.index("-r")
+    if idx + 1 < len(args) and args[idx + 1] == "deadbeef-2222-4333-8444-999999999999":
+        sys.stderr.write("conversation not found\n")
+        sys.stderr.flush()
+        sys.exit(1)
+print("AGY_PERSIST_ARGS:" + " ".join(args or ["new"]), flush=True)
+for line in sys.stdin:
+    cmd = line.strip()
+    if cmd.startswith("TITLE:"):
+        sys.stdout.write("\x1b]2;inkstone-dev:" + cmd[6:] + "\x07")
+        sys.stdout.flush()
+        print("TITLE_SENT:" + cmd[6:], flush=True)
+]=], "\n"), mock_agy)
+  vim.fn.setfperm(mock_agy, "rwxr-xr-x")
+
+  local old_cmd = vim.g.inkstone_dev_cmd
+  local old_cwd = vim.g.inkstone_dev_cwd
+  vim.g.inkstone_dev_cmd = mock_agy
+  vim.g.inkstone_dev_cwd = test_cwd
+  agent_term_after._clear_saved_conv(test_cwd)
+  agent_term_after.stop({ force = true })
+
+  local function saw(text)
+    return vim.wait(3000, function()
+      local b = agent_term_after._state().buf
+      return b and vim.api.nvim_buf_is_valid(b)
+        and table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find(text, 1, true) ~= nil
+    end, 15)
+  end
+
+  -- 1. Cold start with no saved conv -> -c, then emit u1 -> updates state, statusline, and disk store.
+  agent_term_after.open({ enter = false })
+  check(saw("AGY_PERSIST_ARGS:-c"), "persist test initial cold start uses -c")
+  vim.fn.chansend(agent_term_after._state().job_id, "TITLE:" .. u1 .. "\n")
+  check(vim.wait(2000, function()
+    return agent_term_after._state().conv_id == u1
+      and agent_term_after._load_saved_conv(test_cwd) == u1
+  end, 15), "OSC 2 title updates conv_id and persists to state store")
+  check(agent_term_after.statusline_hints("n").label == "InkstoneDev(" .. u1:sub(1, 8) .. ")",
+    "statusline_hints shows captured conv_id prefix")
+
+  -- 2. Simulated restart resumes exact saved u1 via -r.
+  agent_term_after.stop({ force = true })
+  agent_term_after.open({ enter = false })
+  check(saw("AGY_PERSIST_ARGS:-r " .. u1) and agent_term_after._state().conv_id == u1,
+    "cold restart resumes exact saved agy UUID via -r")
+
+  -- 3. In-session switch to u2 updates persisted UUID and next restart uses u2.
+  vim.fn.chansend(agent_term_after._state().job_id, "TITLE:" .. u2 .. "\n")
+  check(vim.wait(2000, function()
+    return agent_term_after._state().conv_id == u2
+      and agent_term_after._load_saved_conv(test_cwd) == u2
+  end, 15), "in-session OSC 2 switch updates persisted UUID to u2")
+  agent_term_after.stop({ force = true })
+
+  -- 4. Cold send_feedback_all resumes u2 AND passes -i <prompt>.
+  local ok_fb_r = agent_term_after.send_feedback_all({
+    { kind = "note", item = { id = 199, text = "resume exact dev conv" } },
+  })
+  check(ok_fb_r and saw("AGY_PERSIST_ARGS:-r " .. u2 .. " -i ") and saw("#199"),
+    "cold send_feedback_all resumes saved UUID via -r with -i prompt")
+
+  -- 5. :InkstoneDev new clears saved UUID and launches fresh without -r/-c; emitting u3 persists u3.
+  vim.cmd("InkstoneDev new")
+  check(saw("AGY_PERSIST_ARGS:new") and agent_term_after._load_saved_conv(test_cwd) == nil,
+    ":InkstoneDev new clears saved UUID and launches fresh")
+  vim.fn.chansend(agent_term_after._state().job_id, "TITLE:" .. u3 .. "\n")
+  check(vim.wait(2000, function()
+    return agent_term_after._load_saved_conv(test_cwd) == u3
+  end, 15), "new session persists emitted u3")
+
+  -- 6. Stale saved UUID immediate non-zero exit clears entry and falls back once to -c.
+  agent_term_after.stop({ force = true })
+  agent_term_after._save_conv(test_cwd, ustale)
+  agent_term_after.open({ enter = false })
+  check(vim.wait(3000, function()
+    local b = agent_term_after._state().buf
+    if not b or not vim.api.nvim_buf_is_valid(b) then return false end
+    local txt = table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n")
+    return txt:find("AGY_PERSIST_ARGS:-c", 1, true) ~= nil
+  end, 20) and agent_term_after._load_saved_conv(test_cwd) == nil
+    and agent_term_after._state().job_id ~= nil,
+    "stale saved UUID clears entry and falls back once to -c on immediate non-zero exit")
+
+  agent_term_after.stop({ force = true })
+  agent_term_after._clear_saved_conv(test_cwd)
+  vim.g.inkstone_dev_cmd = old_cmd
+  vim.g.inkstone_dev_cwd = old_cwd
   vim.fn.delete(dir, "rf")
 end
 
