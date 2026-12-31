@@ -281,7 +281,6 @@ if vim.fn.has("unix") == 1 then
   vim.g.inkstone_dev_cmd = helpers.write_lua_cmd(tmp_echo_dir, "cjk_composer.lua", [=[
 local uv = vim.uv
 local out = uv.new_tty(1, false)
-local inp = uv.new_tty(0, true)
 for i = 0, 99 do
   io.write("history " .. i .. "\n")
 end
@@ -307,24 +306,15 @@ local function draw()
   io.write(string.format("\27[%d;1H\27[2K%s\27[%d;1H\27[2Kfooter %dx%d\27[%d;%dH", h - 1, comp, h, w, h, h - 1, w))
   io.flush()
 end
-local sig = uv.new_signal()
-sig:start("sigwinch", draw)
--- Let the parent drain the history burst before positioning the footer.
+-- An initial SIGWINCH can overwrite the ready marker with the footer.
+-- Read the parent's acknowledgement before enabling resize redraws.
 io.write("COMPOSER_READY\n")
 io.flush()
-if inp then
-  inp:read_start(function(err, data)
-    if err or not data then os.exit(0) end
-    draw()
-  end)
-  uv.run()
-else
-  while true do
-    local line = io.read("*l")
-    if not line then break end
-    draw()
-  end
-end
+assert(io.read("*l"))
+local sig = assert(uv.new_signal())
+sig:start("sigwinch", draw)
+draw()
+uv.run()
 ]=])
   local b, w = agent_term.open({ enter = true })
   check(vim.wait(2000, function()
