@@ -35,6 +35,7 @@ _G._inkstone_agent_term_state = _G._inkstone_agent_term_state or {
   auto_resumed_saved = false,
   launch_ts_ms = 0,
   retry_launch = nil,
+  starting = false,
 }
 local term_state = _G._inkstone_agent_term_state
 term_state.parked = term_state.parked or {}
@@ -59,6 +60,7 @@ term_state.conv_confirmed = term_state.conv_confirmed == true
 term_state.auto_resumed_saved = term_state.auto_resumed_saved == true
 term_state.launch_ts_ms = tonumber(term_state.launch_ts_ms) or 0
 term_state.retry_launch = nil
+term_state.starting = term_state.starting == true
 if term_state.ready_for_input == nil then
   term_state.ready_for_input = true
 end
@@ -1524,6 +1526,10 @@ local function setup_term_buf(buf)
       if buf ~= term_state.buf or term_state.attach_gen ~= gen then
         return true
       end
+      if term_state.starting then
+        term_state.starting = false
+        notify_statusline()
+      end
       if is_job_alive() then
         if is_dsh(term_state.raw_bin) and not term_state.conv_id then
           local now_dsh = vim.uv.now()
@@ -1667,7 +1673,9 @@ local function start_term_in_buf(buf, cmd, cwd, raw_bin, provider, mode)
           and (vim.uv.now() - (term_state.launch_ts_ms or 0)) < 10000
           and retry ~= nil
         term_state.job_id = nil
+        term_state.starting = false
         term_state.osc_status = nil
+        notify_statusline()
         vim.schedule(function()
           if term_state.buf ~= buf or term_state.lookup then return end
           if should_retry and not is_job_alive() then
@@ -1772,6 +1780,7 @@ function M.stop(opts)
   term_state.conv_confirmed = false
   term_state.auto_resumed_saved = false
   term_state.retry_launch = nil
+  term_state.starting = false
   stop_activity_timers()
   clear_unread_reply()
   if term_state.snap_timer and not term_state.snap_timer:is_closing() then
@@ -1813,6 +1822,7 @@ local function activate_terminal(raw_base, jid, buf, hidden, has_agy_prompt)
   term_state.raw_bin = raw_base[1]
   term_state.sent_prompt = has_agy_prompt
   term_state.job_id = jid
+  term_state.starting = buf_content_sig(buf) == ""
   term_state.osc_seen = false
   term_state.osc_status = nil
   term_state.osc_startup_idle_seen = false
@@ -1826,6 +1836,7 @@ local function activate_terminal(raw_base, jid, buf, hidden, has_agy_prompt)
   if hidden then
     term_state.hidden_sig = buf_content_sig(buf)
   end
+  notify_statusline()
   setup_term_buf(buf)
   if has_agy_prompt then
     begin_dispatched_turn(buf, { submit_pending = false })
@@ -2130,6 +2141,16 @@ launch = function(raw_base, cwd, want_conv, enter, mode, background, initial_pro
   end
 
   activate_terminal(raw_base, jid, buf, background and not win, has_agy_prompt)
+
+  if auto_resumed_saved and is_dsh(raw_base[1]) and want_conv and type(want_conv) == "string" then
+    vim.schedule(function()
+      if term_state.buf ~= buf or not is_job_alive() then return end
+      vim.notify(
+        "[InkstoneDev] 已恢复 dsh 会话；历史默认折叠为最近 120 行，按 Ctrl+E 展开全部",
+        vim.log.levels.INFO
+      )
+    end)
+  end
 
   if old_buf and old_buf ~= buf and vim.api.nvim_buf_is_valid(old_buf) then
     pcall(vim.api.nvim_buf_delete, old_buf, { force = true })
@@ -2483,6 +2504,9 @@ function M.statusline_hints(mode)
       { "q/<M-q>", "隐藏" },
     }
   end
+  if is_term and is_dsh(term_state.raw_bin or "") and is_job_alive() then
+    table.insert(hints, 2, { "<C-e>", "dsh展开历史" })
+  end
   if vim.o.columns >= 90 then
     hints[#hints + 1] = { ":InkstoneReload", "热重载" }
   end
@@ -2503,6 +2527,10 @@ function M.setup()
   term_state.auto_resumed_saved = term_state.auto_resumed_saved == true
   term_state.launch_ts_ms = tonumber(term_state.launch_ts_ms) or 0
   term_state.retry_launch = nil
+  if term_state.starting and is_buf_valid() and buf_content_sig(term_state.buf) ~= "" then
+    term_state.starting = false
+    notify_statusline()
+  end
   if term_state.osc_expected == nil then
     term_state.osc_expected = is_osc_expected(term_state.raw_bin)
   end
@@ -2587,6 +2615,10 @@ end
 
 function M.is_busy()
   return (term_state.busy == true or term_state.osc_status == "working" or term_state.awaiting_osc_turn == true) and is_job_alive()
+end
+
+function M.is_starting()
+  return term_state.starting == true and is_job_alive() and is_win_open()
 end
 
 function M.has_unread_reply()

@@ -138,6 +138,7 @@ do
   local mock_dsh = helpers.make_mock_cli(helpers.tempdir(), "dsh", helpers.pty_io_preamble() .. [=[
 local args = {}
 for i = 1, #_G.arg do args[#args + 1] = _G.arg[i] end
+if vim.env.INKSTONE_MOCK_DSH_START_DELAY == "1" then vim.uv.sleep(250) end
 pty_write("DSH_LAUNCH " .. table.concat(args, " ") .. "\n")
 if vim.env.INKSTONE_MOCK_DSH_FAIL == "1" then
   os.exit(1)
@@ -174,12 +175,29 @@ end
   check(agent_term._load_saved_conv(dsh_cwd, "dsh") == tui_id
     and agent_term._load_saved_conv(dsh_cwd) == agy_id,
     "#179: stop() persists dsh TUI session ID ignoring pre-existing and ACP sessions without clobbering agy ID")
+  local orig_notify = vim.notify
+  local notices = {}
+  vim.notify = function(msg) notices[#notices + 1] = tostring(msg) end
   agent_term.open({ cwd = dsh_cwd, enter = false })
   local ok_resume = saw_dsh("DSH_LAUNCH --profile dsh-tui --resume ") and saw_dsh(tui_id)
+  local hint_notice = vim.wait(1500, function()
+    local joined = table.concat(notices, "\n")
+    return joined:find("Ctrl+E", 1, true) ~= nil and joined:find("120", 1, true) ~= nil
+  end, 20)
+  vim.notify = orig_notify
+  local stl_hints = agent_term.statusline_hints("t")
+  local ctrl_e_hint = false
+  for _, h in ipairs(stl_hints.hints or {}) do
+    if h[1] == "<C-e>" and tostring(h[2]):find("dsh", 1, true) then
+      ctrl_e_hint = true
+    end
+  end
   local dbg_lines = agent_term._state().buf and vim.api.nvim_buf_get_lines(agent_term._state().buf, 0, -1, false) or {}
   check(ok_resume and agent_term._state().conv_id == tui_id,
     "#179: reopening dsh drawer automatically passes --resume <saved_id> (got conv="
       .. tostring(agent_term._state().conv_id) .. " lines=" .. vim.inspect(dbg_lines) .. ")")
+  check(hint_notice and ctrl_e_hint,
+    "#179 #F1: dsh auto-resume explains 120-row fold with Ctrl+E in notice and statusline hint")
   -- Simulate stale resume failing on startup: auto-clears and falls back without --resume
   agent_term.stop()
   vim.env.INKSTONE_MOCK_DSH_FAIL = "1"
@@ -193,6 +211,22 @@ end
   agent_term.open({ cwd = dsh_cwd, mode = "new", enter = false })
   check(agent_term._load_saved_conv(dsh_cwd, "dsh") == nil and saw_dsh("DSH_LAUNCH --profile dsh-tui"),
     "#179: :InkstoneDev new clears saved dsh session ID")
+  agent_term.stop()
+  agent_term._save_conv(dsh_cwd, tui_id, "dsh")
+  vim.env.INKSTONE_MOCK_DSH_START_DELAY = "1"
+  local orig_notify2 = vim.notify
+  vim.notify = function() end
+  agent_term.open({ cwd = dsh_cwd, enter = false })
+  local was_starting = agent_term.is_starting()
+  local started = vim.wait(3000, function()
+    local buf = agent_term._state().buf
+    local text = buf and table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "") or ""
+    return not agent_term.is_starting() and text:find("DSH_LAUNCH --profile dsh-tui --resume ", 1, true) ~= nil
+  end, 20)
+  vim.notify = orig_notify2
+  vim.env.INKSTONE_MOCK_DSH_START_DELAY = nil
+  check(was_starting and started,
+    "#179 #F1: dsh startup keeps starting state until first TUI output")
   agent_term.stop()
   agent_term._clear_saved_conv(dsh_cwd)
   agent_term._clear_saved_conv(dsh_cwd, "dsh")

@@ -223,7 +223,10 @@ local function query_ai_activity()
   local osync = package.loaded["inkstone.plugins.org_sync"]
   local kaiju_mod = package.loaded["inkstone.plugins.kaiju"]
   local tel = package.loaded["inkstone.plugins.telemetry"]
-  local dev_busy = type(at) == "table" and type(at.is_busy) == "function" and at.is_busy() == true
+  local dev_busy = type(at) == "table" and (
+    (type(at.is_busy) == "function" and at.is_busy() == true)
+    or (type(at.is_starting) == "function" and at.is_starting() == true)
+  )
   local chat_busy = type(ac) == "table" and type(ac.is_busy) == "function" and ac.is_busy() == true
   local analyse_busy = (type(ai_mod) == "table" and type(ai_mod.is_analyse_busy) == "function" and ai_mod.is_analyse_busy() == true)
     or (type(org_mod) == "table" and type(org_mod.is_ai_busy) == "function" and org_mod.is_ai_busy() == true)
