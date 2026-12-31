@@ -617,32 +617,29 @@ local uv = vim.uv
 local inp = uv.new_tty(0, true)
 if inp then pcall(function() inp:set_mode(1) end) end
 for i = 0, 49 do io.write("HIST_" .. i .. "\r\n") end
-for i = 0, 19 do io.write("DETAIL_" .. i .. "\r\n") end
-io.write("INPUT_BAR> ")
-io.flush()
-uv.sleep(250)
-io.write("\r\27[20A\27[J")
-for i = 0, 7 do io.write("SHORT_" .. i .. "\r\n") end
-io.write("INPUT_BAR> ")
-io.flush()
-uv.sleep(250)
-io.write("\r\27[8A\27[J")
-for i = 0, 8 do io.write("STREAM1_" .. i .. "\r\n") end
-io.write("INPUT_BAR> ")
-io.flush()
-uv.sleep(250)
-io.write("\r\27[9A\27[J")
-for i = 0, 9 do io.write("STREAM2_" .. i .. "\r\n") end
-io.write("INPUT_BAR> ")
-io.flush()
-if inp then
-  inp:read_start(function(err, ch)
-    if err or not ch then os.exit(0) end
+local frames = { { "DETAIL", 20 }, { "SHORT", 8 }, { "STREAM1", 9 }, { "STREAM2", 10 } }
+local frame = 1
+local function draw()
+  if frame > 1 then io.write("\r\27[" .. frames[frame-1][2] .. "A\27[J") end
+  local prefix, count = unpack(frames[frame])
+  for i = 0, count-1 do io.write(prefix .. "_" .. i .. "\r\n") end
+  io.write("INPUT_BAR> ")
+  io.flush()
+end
+draw()
+assert(inp):read_start(function(err, ch)
+  if err or not ch then os.exit(0) end
+  if frame < #frames then
+    if ch == ">" then
+      frame = frame + 1
+      draw()
+    end
+  else
     io.write(ch)
     io.flush()
-  end)
-  uv.run()
-end
+  end
+end)
+uv.run()
 ]=], "\n"), tui_lua)
 
   local dev_cmd_lua = vim.inspect({ vim.v.progpath, "--headless", "--clean", "-u", "NONE", "-l", tui_lua })
@@ -688,25 +685,46 @@ local function record(tag)
   }
 end
 
-vim.defer_fn(function() record("T1_tall") end, 180)
-vim.defer_fn(function() record("T2_shrink") end, 430)
-vim.defer_fn(function() record("T3_stream1") end, 680)
-vim.defer_fn(function()
-  record("T4_stream2")
-  vim.api.nvim_feedkeys("hello", "t", false)
-end, 930)
-vim.defer_fn(function()
-  record("T5_typed")
-  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true), "nx", false)
-end, 1180)
-vim.defer_fn(function()
-  vim.api.nvim_feedkeys("gg", "nx", false)
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b })
-  record("T6_normal_gg")
+local function finish()
   vim.fn.writefile({ vim.json.encode(out) }, %q)
   at.stop({ force = true })
   vim.cmd("qa!")
-end, 1260)
+end
+-- Each frame stays visible until sampled. Never mistake the previous prompt for a new frame.
+local stages = {
+  { "T1_tall", "DETAIL_19" }, { "T2_shrink", "SHORT_7" },
+  { "T3_stream1", "STREAM1_8" }, { "T4_stream2", "STREAM2_9" },
+  { "T5_typed", "INPUT_BAR> hello" },
+}
+local function sample(i, deadline)
+  local tag, marker = unpack(stages[i])
+  local tail = vim.api.nvim_buf_get_lines(b, -41, -1, false)
+  local seen = table.concat(tail, "\n"):find(marker, 1, true) ~= nil
+  record(tag)
+  local s = out[tag]
+  if not seen or s.mode ~= "t" or s.wbot ~= s.ne or s.bot ~= (i == 5 and marker or "INPUT_BAR>") then
+    if vim.uv.now() >= deadline then
+      out.timeout = tag .. " waiting for " .. marker .. " (seen=" .. tostring(seen) .. ")"
+      return finish()
+    end
+    return vim.defer_fn(function() sample(i, deadline) end, 20)
+  end
+  if i < 4 then
+    vim.fn.chansend(at._state().job_id, ">")
+  elseif i == 4 then
+    vim.api.nvim_feedkeys("hello", "t", false)
+  else
+    vim.api.nvim_feedkeys(vim.keycode("<C-\\><C-n>"), "nx", false)
+    return vim.defer_fn(function()
+      vim.api.nvim_feedkeys("gg", "nx", false)
+      vim.api.nvim_exec_autocmds("CursorMoved", { buffer = b })
+      record("T6_normal_gg")
+      finish()
+    end, 80)
+  end
+  vim.defer_fn(function() sample(i+1, vim.uv.now() + 1200) end, 20)
+end
+vim.defer_fn(function() sample(1, vim.uv.now() + 2000) end, 20)
 ]=], dev_cmd_lua, result_json), "\n"), inner_lua)
 
   vim.o.columns = 120
@@ -729,6 +747,7 @@ end, 1260)
   end
   check(ok_j and type(data) == "table", "real-PTY #175 harness produced result JSON")
   if ok_j and type(data) == "table" then
+    check(not data.timeout, data.timeout or "real-PTY observed each distinct frame")
     for _, tag in ipairs({ "T1_tall", "T2_shrink", "T3_stream1", "T4_stream2" }) do
       local s = data[tag] or {}
       check(s.mode == "t" and s.wbot == s.ne and s.bot == "INPUT_BAR>",

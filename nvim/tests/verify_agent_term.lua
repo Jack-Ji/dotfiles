@@ -140,7 +140,9 @@ end
 -- Both ACP and TUI are "vscode" here, just as in the local Codex thread index.
 do
   local dir = helpers.tempdir()
-  local mock = helpers.make_mock_cli(dir, "codex", [=[
+  local old_cwd = vim.g.inkstone_dev_cwd
+  vim.g.inkstone_dev_cwd = dir
+  local mock = helpers.make_mock_cli(dir, "codex", "local workspace = " .. vim.inspect(dir) .. "\n" .. [=[
 local function send(obj)
   io.write(vim.json.encode(obj) .. "\n")
   io.flush()
@@ -179,8 +181,15 @@ elseif mode == "error" then
 elseif mode == "empty" then
   send({ id = req.id, result = { data = {}, nextCursor = vim.NIL } })
 else
+  -- Windows lists across roots and matches paths locally, without a cwd filter.
+  if vim.fn.has("win32") == 1 then
+    assert(p.cwd == nil)
+    workspace = workspace:upper():gsub("/", "\\")
+  else
+    assert(p.cwd == workspace)
+  end
   local function mk(over)
-    local t = { id = "11111111-1111-4111-8111-111111111111", originator = "codex-tui", cwd = p.cwd, source = "vscode" }
+    local t = { id = "11111111-1111-4111-8111-111111111111", originator = "codex-tui", cwd = workspace, source = "vscode" }
     for k, v in pairs(over or {}) do t[k] = v end
     return t
   end
@@ -216,8 +225,10 @@ end
   agent_term.open({ enter = false })
   local enter = platform.is_win and "\r" or "\n"
   agent_term.send_text("PENDING_TOKEN" .. enter .. "SECOND_TOKEN", { enter = false })
-  check(saw("LAUNCH resume " .. sid) and agent_term._state().conv_id == sid and saw("RECEIVED PENDING_TOKEN") and saw("RECEIVED SECOND_TOKEN"),
-    "cold drawer skips ACP, other roots, children and invalid IDs across pages, then delivers queued input")
+  check(saw("LAUNCH resume " .. sid) and agent_term._state().conv_id == sid,
+    "cold drawer skips ACP, other roots, children and invalid IDs across pages")
+  check(saw("RECEIVED PENDING_TOKEN") and saw("RECEIVED SECOND_TOKEN"),
+    "resumed drawer delivers both queued lines")
   local live = agent_term._state().job_id
   for _, arg in ipairs({ "sned", "--all", "new extra", sid .. " extra" }) do
     vim.cmd("InkstoneDev " .. arg)
@@ -243,6 +254,7 @@ end
   vim.cmd("InkstoneDev new")
   check(saw("LAUNCH new") and not _G._inkstone_agent_term_state.lookup, "new supersedes pending resume")
   agent_term.stop()
+  vim.g.inkstone_dev_cwd = old_cwd
   if vim.fn.has("unix") == 1 then
     local pidfile = dir .. "/child.pid"
     vim.g.inkstone_dev_cmd = { "sh", "-c", 'sleep 10 & echo $! > "$1"; wait', "sh", pidfile }
@@ -864,6 +876,7 @@ do
     and vim.api.nvim_win_get_width(dwin) == w0,
     "post-reload Outline toggle closes cleanly without duplicate window or Dev width drift (got " .. vim.api.nvim_win_get_width(dwin) .. ")")
 
+  agent_term_after = require("inkstone.plugins.agent_term")
   agent_term_after.hide()
   vim.cmd("tabclose")
   check(agent_term_after._state().job_id == st_after_reload.job_id, "closing the tab keeps the hidden PTY alive")
@@ -876,6 +889,10 @@ agent_term_after.stop({ force = true })
 local stop_ms = (vim.uv.hrtime() - t_stop0) / 1e6
 check(agent_term_after._state().job_id == nil and agent_term_after._state().win == nil and stop_ms < 150,
   string.format("stop({ force = true }) terminated drawer quickly (%.1fms)", stop_ms))
+io.stdout:flush()
+check(vim.wait(2000, function()
+  return not vim.api.nvim_buf_is_valid(st_after_reload.buf)
+end, 20), "stopped PTY buffer released before fixture cleanup")
 check(vim.fn.jobwait({ st_after_reload.job_id }, 2000)[1] ~= -1, "PTY exited before fixture cleanup")
 pcall(vim.fn.delete, tmp_echo_dir, "rf")
 io.stdout:write("AGENT TERM E2E SUMMARY: " .. #failures .. " failure(s)\n")

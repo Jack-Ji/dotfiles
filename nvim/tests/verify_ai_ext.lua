@@ -453,12 +453,12 @@ end)()
       "11: acp.stop() drains queued prompt callbacks with error and clears busy state")
   end
 
-  -- RPC timeout fires -32001 when backend never responds
-  vim.g.inkstone_acp_request_timeout_ms = 80
+  -- Give the mock its normal handshake budget before timing the silent request.
   local ready_err = "waiting"
   acp.ensure_ready(function(e) ready_err = e end)
-  vim.wait(3000, function() return ready_err ~= "waiting" end, 20)
-  -- Temporarily replace stdin send to simulate a silent unresponsive backend
+  check(vim.wait(5000, function() return ready_err ~= "waiting" end, 20) and not ready_err,
+    "11: mock ACP handshake completed before timeout test")
+  vim.g.inkstone_acp_request_timeout_ms = 80
   local to_err = "waiting"
   acp.request("inkstone/test_never_replies", {}, function(e) to_err = e end)
   local timed_out = vim.wait(1000, function() return to_err ~= "waiting" end, 20)

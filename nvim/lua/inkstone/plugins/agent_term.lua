@@ -1452,6 +1452,14 @@ local function start_term_in_buf(buf, cmd, cwd, raw_bin)
   local job_opts = {
     cwd = cwd,
     on_exit = function(ev_id, exit_code)
+      if platform.is_win and ev_id ~= term_state.job_id then
+        vim.schedule(function()
+          if term_state.buf ~= buf and vim.api.nvim_buf_is_valid(buf) then
+            vim.api.nvim_buf_delete(buf, { force = true })
+          end
+        end)
+        return
+      end
       if ev_id == term_state.job_id then
         local retry = term_state.retry_launch
         local should_retry = term_state.auto_resumed_saved == true
@@ -1554,6 +1562,7 @@ function M.stop(opts)
   end
   term_state.snap_timer = nil
   snap_pending = false
+  local defer_delete = false
   if jid and jid > 0 then
     if opts.force then
       -- Let Neovim own ConPTY shutdown. Only Unix needs a separate group kill.
@@ -1564,14 +1573,16 @@ function M.stop(opts)
           pcall(vim.uv.kill, pid, "sigkill")
         end
       end
-      pcall(vim.fn.jobstop, jid)
+      local ok, stopped = pcall(vim.fn.jobstop, jid)
+      -- ConPTY shutdown is asynchronous. The exit callback releases the old buffer.
+      defer_delete = platform.is_win and ok and stopped == 1
     else
       pcall(vim.fn.jobstop, jid)
       pcall(vim.fn.jobwait, { jid }, 250)
     end
   end
   M.hide()
-  if is_buf_valid() then
+  if not defer_delete and is_buf_valid() then
     pcall(vim.api.nvim_buf_delete, term_state.buf, { force = true })
   end
   term_state.buf = nil

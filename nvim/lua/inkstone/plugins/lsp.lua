@@ -309,8 +309,10 @@ local function configure_and_enable_servers()
   })
   for name, cfg in pairs(M.servers) do
     local markers = cfg.root_markers
+    -- Reuse the PATH lookup for Windows wrapper resolution and activation.
+    local exe = vim.fn.exepath(cfg.cmd[1])
     local server_cfg = {
-      cmd = platform.resolve_cmd(cfg.cmd),
+      cmd = platform.resolve_cmd(cfg.cmd, false, exe),
       filetypes = cfg.filetypes,
       root_markers = markers,
       root_dir = function(bufnr, on_dir)
@@ -339,7 +341,7 @@ local function configure_and_enable_servers()
       }
     end
     vim.lsp.config[name] = server_cfg
-    vim.lsp.enable(name, vim.fn.executable(cfg.cmd[1]) == 1)
+    vim.lsp.enable(name, exe ~= "")
   end
 end
 
