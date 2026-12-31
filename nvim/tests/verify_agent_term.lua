@@ -879,10 +879,16 @@ do
   agent_term_after = require("inkstone.plugins.agent_term")
   agent_term_after.hide()
   vim.cmd("tabclose")
-  check(agent_term_after._state().job_id == st_after_reload.job_id, "closing the tab keeps the hidden PTY alive")
+  -- A job id alone does not prove the PTY survived pending resize and tab events.
+  local jid = agent_term_after._state().job_id
+  check(jid == st_after_reload.job_id and vim.fn.chansend(jid, "AFTER_TAB_CLOSE\r") > 0
+    and vim.wait(2000, function()
+      local lines = vim.api.nvim_buf_get_lines(st_after_reload.buf, -20, -1, false)
+      return vim.tbl_contains(lines, "ACK:AFTER_TAB_CLOSE")
+    end, 20), "hidden PTY processed input after resize, reload and tab close")
 end
 
-
+local stopped_buf = st_after_reload.buf
 io.stdout:flush()
 local t_stop0 = vim.uv.hrtime()
 agent_term_after.stop({ force = true })
@@ -890,10 +896,11 @@ local stop_ms = (vim.uv.hrtime() - t_stop0) / 1e6
 check(agent_term_after._state().job_id == nil and agent_term_after._state().win == nil and stop_ms < 150,
   string.format("stop({ force = true }) terminated drawer quickly (%.1fms)", stop_ms))
 io.stdout:flush()
-check(vim.wait(2000, function()
-  return not vim.api.nvim_buf_is_valid(st_after_reload.buf)
-end, 20), "stopped PTY buffer released before fixture cleanup")
 check(vim.fn.jobwait({ st_after_reload.job_id }, 2000)[1] ~= -1, "PTY exited before fixture cleanup")
+io.stdout:flush()
+check(vim.wait(2000, function()
+  return not vim.api.nvim_buf_is_valid(stopped_buf)
+end, 20), "stopped PTY buffer released before fixture cleanup")
 pcall(vim.fn.delete, tmp_echo_dir, "rf")
 io.stdout:write("AGENT TERM E2E SUMMARY: " .. #failures .. " failure(s)\n")
 if #failures > 0 then vim.cmd("cquit 1") else vim.cmd("qa!") end
