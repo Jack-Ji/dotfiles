@@ -157,7 +157,7 @@ local function ensure_modal_backdrop()
   local height = math.max(1, vim.o.lines - 1)
   if not (modal_backdrop.buf and vim.api.nvim_buf_is_valid(modal_backdrop.buf)) then
     local buf = vim.api.nvim_create_buf(false, true)
-    vim.bo[buf].bufhidden = "hide"
+    vim.bo[buf].bufhidden = "wipe"
     vim.bo[buf].buftype = "nofile"
     vim.bo[buf].swapfile = false
     vim.b[buf].inkstone_no_scrollbar = true

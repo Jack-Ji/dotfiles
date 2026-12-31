@@ -197,6 +197,7 @@ function M.preview_hunk()
     vim.notify("No hunk at cursor.", vim.log.levels.INFO)
     return
   end
+  local old_lines = split_lines(info.index_text)
   local new_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local diff_lines = {
     string.format("@@ -%d,%d +%d,%d @@", h.start_old, h.count_old, h.start_new, h.count_new),
