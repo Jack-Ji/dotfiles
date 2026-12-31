@@ -92,7 +92,7 @@
 
 #### Dev 抽屉与 Kaiju
 
-- `vim.g.inkstone_dev_cmd`（`string[] | string`）：auto 模式下固定 `:InkstoneDev` 命令，未设置时按 `agy`、`codex`、`dsh` 自动选择。
+- `vim.g.inkstone_dev_cmd`（`string[] | string`）：auto 模式下固定 `:InkstoneDev` 命令，未设置时按 `agy`、`codex`、`dsh-tui` 自动选择。
 - `vim.g.inkstone_dev_cwd`（`string`）：`:InkstoneDev` 工作目录覆盖。
 - `vim.g.inkstone_dev_width`（`number`）：`:InkstoneDev` 右侧抽屉初始列宽。
 - `vim.g.inkstone_dev_submit_delay_ms`（`number`）：向运行中 Dev TUI 补发 `\r` 的延迟（毫秒），默认 `250`。
@@ -276,7 +276,7 @@ nvim/
 ### 6.5 标准 ACP 协议与实时 AI 助手（`acp.lua` / `ai.lua` / `ai_context.lua` / `ai_chat.lua` / `ai_store.lua` / `ai_quota.lua` / `ai_app_server.lua`）
 
 - **协议与命名解耦**：AI 模块与测试文件按职责命名，文件名不含具体 Agent 或厂商名。标准对话通过 ACP，`vim.g.inkstone_acp_cmd` 选择后端。非标准能力由对应功能模块适配，主流程只消费统一结果。
-- **后端选择**：`ai_backend.lua` 独立选择 ACP（`agy acp --stdio`、`codex-acp`、`dsh --profile acp`）和 Dev（`agy`、`codex`、`dsh-tui`（未安装时用 `dsh --profile dsh-tui`））。自动模式下显式命令固定对应入口。可执行文件探测缓存 5 秒，PATH 变化即失效。启动失败只将该入口的候选暂避 60 秒；已识别的服务离线、认证和配额错误同时影响新开的抽屉。全部不可用时回到 agy，命令缺失仍报告不可用。
+- **后端选择**：`ai_backend.lua` 独立选择 ACP（`agy acp --stdio`、`codex-acp`、`dsh --profile acp`）和 Dev（`agy`、`codex`、`dsh-tui`）。自动模式下显式命令固定对应入口。可执行文件探测缓存 5 秒，PATH 变化即失效。启动失败只将该入口的候选暂避 60 秒；已识别的服务离线、认证和配额错误同时影响新开的抽屉。全部不可用时回到 agy，命令缺失仍报告不可用。
 - **服务菜单**：`:AI switch` 用 picker 紧凑菜单原位更新各行。`active_index` 指定当前选择和初始光标，沿用 Chat 的独立光标与生效项标记，刷新延时与额度时不移动光标；标题与服务名高亮，握手成功但剩余额度为 0% 时标记已耗尽。各行按固定的状态、延时、额度显示列宽对齐并在尾部拼接诊断，异步文本超宽时自动放宽浮窗宽度并保持居中。仅打开菜单时并行启动独立 ACP 探测进程与可用配额适配器查询（`agy usage --json` / `codex app-server`，`dsh` 无独立配额适配器，显示 `额度 无适配`），复用切换检查，所有服务均在 initialize 后新建无 MCP 空会话。探测中的延时列与查询中的额度列分别显示 120ms 独立动画帧（Braille，非 TrueColor Windows 回退 ASCII），完成或失败后替换为结果，关闭菜单立即停止动画计时器。配额查询单次超时取 `inkstone_ai_quota_timeout_ms`（默认 12 秒），`agy` 与自定义用量命令超时或失败自动重试一次。各服务用单调时钟记录 `session/new` 请求至回复的耗时：当后端声明 `sessionCapabilities.close` 时，关闭首个冷会话后再发一次热 `session/new` 作为稳态 RTT，首轮耗时 `>= 1s` 或 stderr 出现模型列表失败/超时时在行尾附带 `冷启动 ...` 诊断说明（仅提取已知错误类别，不回显原文）；未声明 `close` 或二次探测超时则平滑回退首轮结果。`dsh` 的冷启动等待来自 ACP 建会话阶段 `deepseek-account` 拉取 `/models` 模型目录（默认单次 5 秒，凭据隔离的进程内缓存默认 10 分钟刷新，ACP 无目录注入接口，客户端不以持久化目录代替实时验证），额度列不会发起查询。关闭菜单回收全部探测与配额进程和计时器，不改变自动避让记录或当前连接，选中后仍在后台复查。
 - **手动切换**：`:AI switch [agy|codex|dsh|auto]` 同时切换 ACP 和 Dev，保留原配置。`auto` 恢复原配置。`acp.lua` 区分前台请求与 `background = true` 可抢占后台任务（自动 L1 代码分析与后台遥测自诊）：切换期间抑制新自动 L1 派发，若仅有后台任务则主动取消并让位（终止旧进程时将已取消后台回合归一为 `stopReason = "cancelled"`、不报错误）；若存在初始化、另一次切换或前台请求（Chat/审查/重构/手动分析）则拒绝并点名阻塞任务及 `:AI cancel` 提示。空闲或抢占后隔离启动候选，并行通过异步回调验证 `initialize`、无 MCP 的 `session/new`以及可用配额适配器（单次查询超时取 `inkstone_ai_quota_timeout_ms` 并按切换总期限为两次尝试分配预算，用量命令超时或失败自动重试一次；出错/超时不误拦截健康 ACP），不派发提示。若查得候选当前模型剩余额度为 `0%`：`auto` 模式标记避让并自动顺延下一候选，固定服务模式直接拒绝切换并提示恢复倒计时（保留原连接与已保存模式）。切换成功时写入预查配额缓存。手动切换的所有候选共享一个总期限，菜单每个并行探测各用同样的期限。默认 30 秒，取正数 `inkstone_acp_request_timeout_ms` 与 30000 的较小值。dsh 建会话可能串行查询账号和 API Key 模型列表，两次各等 5 秒再加进程启动就会超过 10 秒。超时按单调时钟报告当前候选、等待阶段和各阶段耗时，候选 stderr 仅提取已知错误类别，不回显原文。重复选择当前模式直接成功，不探测、不重建会话、不改写状态。状态栏用 `AI:switch` 动画与目标替代常规 AI 徽标，`:AI cancel`、重启或卸载回收候选及配额进程并忽略迟到回调。成功后直接接管候选进程并通知旧会话失效。失败、取消或等待期间出现前台请求则放弃候选。
 - **服务选择持久化**：切换完成后由 `ai_backend.lua` 用 `core.file.replace` 原子替换 `stdpath("state")/inkstone_ai_backend.json`，只写 mode，跨项目共享，以最后一次成功写入为准。重启仅恢复已知服务，缺失或无效时使用 auto。探测、取消、失败和自动避让均不改写。保存失败提示仅本次生效。

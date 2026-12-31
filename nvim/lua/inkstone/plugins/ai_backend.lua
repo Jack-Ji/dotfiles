@@ -3,7 +3,7 @@ local M = {}
 local providers = {
   { name = "agy", acp = { "agy", "acp", "--stdio" }, dev = { "agy" } },
   { name = "codex", acp = { "codex-acp" }, dev = { "codex" } },
-  { name = "dsh", acp = { "dsh", "--profile", "acp" }, dev = { "dsh", "--profile", "dsh-tui" } },
+  { name = "dsh", acp = { "dsh", "--profile", "acp" }, dev = { "dsh-tui" } },
 }
 
 local state_dir = vim.fn.stdpath("state")
@@ -52,13 +52,6 @@ local function available(bin)
   return hit.ok
 end
 
-local function provider_cmd(p, kind)
-  if kind == "dev" and p.name == "dsh" and available("dsh-tui") then
-    return { "dsh-tui" }
-  end
-  return p[kind]
-end
-
 -- Only an automatically selected, healthy candidate gets a retry identity.
 function M.choose(kind, tried, target)
   if target then cache = {} end -- Manual checks must see newly installed executables.
@@ -66,7 +59,7 @@ function M.choose(kind, tried, target)
   if target ~= "auto" then
     for _, p in ipairs(providers) do
       if p.name == target then
-        local cmd = provider_cmd(p, kind)
+        local cmd = p[kind]
         return vim.list_slice(cmd), available(cmd[1])
       end
     end
@@ -80,7 +73,7 @@ function M.choose(kind, tried, target)
     return cfg, available(cfg[1])
   end
   for _, p in ipairs(providers) do
-    local cmd = provider_cmd(p, kind)
+    local cmd = p[kind]
     if not (tried and tried[p.name]) and available(cmd[1]) and (blocked[kind][p.name] or 0) <= vim.uv.now() then
       return vim.list_slice(cmd), true, p.name
     end

@@ -191,7 +191,7 @@ end
   local function tui(name)
     return helpers.pty_io_preamble() .. "pty_write('任务：修复切换\\n进度：验证中\\n" .. name .. "_READY\\n')\nwhile pty_readline() do end\n"
   end
-  helpers.make_mock_cli(other, "dsh", 'if arg[2] == "dsh-tui" then\n' .. tui("DSH") .. 'else\n' .. login .. 'end')
+  helpers.make_mock_cli(other, "dsh", login)
   helpers.make_mock_cli(other, "dsh-tui", tui("DSH"))
   helpers.make_mock_cli(other, "codex", codex_limits .. tui("CODEX"))
   helpers.make_mock_cli(other, "agy", agy_usage .. login)

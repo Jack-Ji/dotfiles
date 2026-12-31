@@ -98,7 +98,7 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 | --- | --- | --- |
 | 1. Antigravity | `agy acp --stdio` | `agy` |
 | 2. Codex | `codex-acp` | `codex` |
-| 3. DeepSeek Harness | `dsh --profile acp` | `dsh-tui`（未安装时用 `dsh --profile dsh-tui`） |
+| 3. DeepSeek Harness | `dsh --profile acp` | `dsh-tui` |
 
 两种入口独立查找 PATH，缺少 `codex-acp` 时仍可在抽屉使用 `codex`。全部不可用时回到 `agy`，缺少命令则提示不可用。
 启动失败自动尝试下一项。服务离线、认证失败或额度耗尽后，下一次请求可切换后端。已发送的任务不会自动转发。

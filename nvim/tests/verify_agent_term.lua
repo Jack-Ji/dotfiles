@@ -41,14 +41,10 @@ do
   end
   helpers.make_mock_cli(dir, "agy", marker("agy") .. "os.exit(1)")
   helpers.make_mock_cli(dir, "codex", marker("codex") .. "os.exit(1)")
-  helpers.make_mock_cli(dir, "dsh", marker("dsh") .. helpers.pty_io_preamble() .. [=[
-assert(arg[1] == "--profile" and arg[2] == "dsh-tui")
-pty_write("DSH_READY\n")
-while pty_readline() do end
-]=])
+  helpers.make_mock_cli(dir, "dsh", marker("dsh"))
   vim.env.PATH = dir
-  check(vim.deep_equal(require("inkstone.plugins.ai_backend").choose("dev", nil, "dsh"),
-    { "dsh", "--profile", "dsh-tui" }), "#187: dsh profile when standalone launcher is missing")
+  local cmd, available = require("inkstone.plugins.ai_backend").choose("dev", nil, "dsh")
+  check(not available and vim.deep_equal(cmd, { "dsh-tui" }), "#187: missing Dev launcher despite installed ACP")
   helpers.make_mock_cli(dir, "dsh-tui", marker("dsh-tui") .. helpers.pty_io_preamble() .. [=[
 assert(not arg[1])
 pty_write("DSH_READY\n")
@@ -124,8 +120,6 @@ vim.g.inkstone_dev_cmd = { "codex", "--no-alt-screen" }
 check_launch({}, { "codex", "--no-alt-screen" })
 vim.g.inkstone_dev_cmd = { "dsh-tui" }
 check_launch({ conv_id = sid }, { "dsh-tui", "--resume", sid })
-vim.g.inkstone_dev_cmd = { "dsh", "--profile", "dsh-tui" }
-check_launch({ conv_id = sid }, { "dsh", "--profile", "dsh-tui", "--resume", sid })
 -- #179: DSh project key encoding and cross-restart session discovery/resume
 do
   local dsh_home = helpers.tempdir()
@@ -145,7 +139,7 @@ do
   agent_term._save_conv(dsh_cwd, agy_id)
   local sess_root = platform.join(dsh_home, "sessions", pkey)
   vim.fn.mkdir(platform.join(sess_root, pre_id), "p", 0x1ed)
-  local mock_dsh = helpers.make_mock_cli(helpers.tempdir(), "dsh", helpers.pty_io_preamble() .. [=[
+  local mock_dsh = helpers.make_mock_cli(helpers.tempdir(), "dsh-tui", helpers.pty_io_preamble() .. [=[
 local args = {}
 for i = 1, #_G.arg do args[#args + 1] = _G.arg[i] end
 if vim.env.INKSTONE_MOCK_DSH_START_DELAY == "1" then vim.uv.sleep(250) end
@@ -159,7 +153,7 @@ while true do
   pty_write("DSH_ECHO " .. vim.trim((line:gsub("\r$", ""))) .. "\n")
 end
 ]=])
-  vim.g.inkstone_dev_cmd = { mock_dsh, "--profile", "dsh-tui" }
+  vim.g.inkstone_dev_cmd = { mock_dsh }
   vim.o.columns = 180
   agent_term.open({ cwd = dsh_cwd, enter = false })
   local function saw_dsh(text)
@@ -170,7 +164,7 @@ end
       return joined:find(text, 1, true) ~= nil
     end, 15)
   end
-  check(saw_dsh("DSH_LAUNCH --profile dsh-tui") and not saw_dsh("--resume"),
+  check(saw_dsh("DSH_LAUNCH") and not saw_dsh("--resume"),
     "#179: cold dsh drawer starts fresh when no saved dsh session exists")
   local drawer = agent_term._state()
   vim.api.nvim_win_call(drawer.win, function()
@@ -196,7 +190,7 @@ end
   local notices = {}
   vim.notify = function(msg) notices[#notices + 1] = tostring(msg) end
   agent_term.open({ cwd = dsh_cwd, enter = false })
-  local ok_resume = saw_dsh("DSH_LAUNCH --profile dsh-tui --resume ") and saw_dsh(tui_id)
+  local ok_resume = saw_dsh("DSH_LAUNCH --resume ") and saw_dsh(tui_id)
   local hint_notice = vim.wait(1500, function()
     local joined = table.concat(notices, "\n")
     return joined:find("Ctrl+E", 1, true) ~= nil and joined:find("120", 1, true) ~= nil
@@ -226,7 +220,7 @@ end
   -- :InkstoneDev new clears saved dsh session ID
   agent_term._save_conv(dsh_cwd, tui_id, "dsh")
   agent_term.open({ cwd = dsh_cwd, mode = "new", enter = false })
-  check(agent_term._load_saved_conv(dsh_cwd, "dsh") == nil and saw_dsh("DSH_LAUNCH --profile dsh-tui"),
+  check(agent_term._load_saved_conv(dsh_cwd, "dsh") == nil and saw_dsh("DSH_LAUNCH"),
     "#179: :InkstoneDev new clears saved dsh session ID")
   agent_term.stop()
   agent_term._save_conv(dsh_cwd, tui_id, "dsh")
@@ -238,7 +232,7 @@ end
   local started = vim.wait(3000, function()
     local buf = agent_term._state().buf
     local text = buf and table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "") or ""
-    return not agent_term.is_starting() and text:find("DSH_LAUNCH --profile dsh-tui --resume ", 1, true) ~= nil
+    return not agent_term.is_starting() and text:find("DSH_LAUNCH --resume ", 1, true) ~= nil
   end, 20)
   vim.notify = orig_notify2
   vim.env.INKSTONE_MOCK_DSH_START_DELAY = nil
