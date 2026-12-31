@@ -571,6 +571,14 @@ end
   vim.g.inkstone_ai_quota_timeout_ms = nil
   vim.cmd("AI switch")
   menu = picker._active()
+  local function muted(row)
+    local line = rows()[row]
+    local parts = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(menu.results_buf, -1, {row-1, 0}, {row-1, -1}, { details = true })) do
+      if mark[4].hl_group == "Comment" then parts[#parts+1] = line:sub(mark[3]+1, mark[4].end_col) end
+    end
+    return table.concat(parts)
+  end
   local seen_probe, seen_quota = {}, {}
   local got_probe_anim, got_quota_anim = false, false
   vim.wait(2500, function()
@@ -588,6 +596,10 @@ end
     end
     return got_probe_anim and got_quota_anim
   end, 30)
+  check(muted(3):find("探测") and muted(1):find("查询") and not muted(3):find("无适配"),
+    "#182: only pending cells are dimmed after animation refresh")
+  check(vim.wait(3500, function() return not ai.is_analyse_busy() end) and muted(1) == "" and muted(3) == "",
+    "#182: completed rows restore normal text")
   check(got_probe_anim and got_quota_anim,
     "#182: switch menu animates pending probe latency and quota query separately")
   picker.close()

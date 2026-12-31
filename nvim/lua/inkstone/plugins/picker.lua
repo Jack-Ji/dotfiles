@@ -1846,9 +1846,10 @@ function M.select(items, opts, on_choice)
     local function highlight_item(i)
       local start = #prefix(i)
       ui.add_hl(buf, ns, "Special", i - 1, 0, start)
-      if opts.item_title then
-        local label = opts.item_title(wrapped[i].raw)
-        ui.add_hl(buf, ns, "Title", i - 1, start, start + #label)
+      if opts.item_highlights then
+        for _, span in ipairs(opts.item_highlights(wrapped[i].raw, wrapped[i].display)) do
+          ui.add_hl(buf, ns, span[1], i - 1, start + span[2], start + span[3])
+        end
       end
     end
     for i = 1, #wrapped do highlight_item(i) end

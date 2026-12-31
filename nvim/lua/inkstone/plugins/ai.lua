@@ -5830,7 +5830,14 @@ local function service_menu(services, switch_service)
   local menu = require("inkstone.plugins.picker").select(services, {
     prompt = "AI 服务 | ACP 延时 | 剩余额度",
     title_hl = "InkstonePickerPrompt",
-    item_title = function(name) return name end,
+    item_highlights = function(name, row)
+      local spans = { { "Title", 0, #name } }
+      for _, pattern in ipairs({ "检查中 +%S+ 探测", "额度 %S+ 查询" }) do
+        local first, last = row:find(pattern)
+        if first then spans[#spans + 1] = { "Comment", first - 1, last } end
+      end
+      return spans
+    end,
     active_index = vim.fn.index(services, mode) + 1,
     format_item = render_row,
   }, function(choice)
