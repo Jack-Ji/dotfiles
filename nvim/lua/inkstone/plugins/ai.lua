@@ -6310,6 +6310,9 @@ function M.setup()
     range = true,
     complete = function(arg_lead, cmd_line)
       local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
+      if words[1] and words[1]:match("AI!$") then
+        return #words == (arg_lead == "" and 1 or 2) and vim.startswith("clear", arg_lead) and { "clear" } or {}
+      end
       if words[2] == "switch" and #words == (arg_lead == "" and 2 or 3) then
         return vim.tbl_filter(function(s) return vim.startswith(s, arg_lead) end, services)
       end
@@ -6340,6 +6343,7 @@ function M.setup()
   map("v", "<leader>ac", function() M.ask({ visual = true }) end, { desc = "AI: chat about selection" })
   map("n", "<leader>at", M.toggle_auto, { desc = "AI: toggle auto-analysis" })
   map("n", "<leader>am", function() M.select_model() end, { desc = "AI: switch model" })
+  map("n", "<leader>aX", function() M.clear(0, true) end, { desc = "AI: clear all suggestions and dismissals" })
   map("n", "<leader>ax", function() M.clear(0, false) end, { desc = "AI: clear diagnostics" })
   map("n", "<leader>as", M.show_status, { desc = "AI: ACP status" })
 end

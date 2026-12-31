@@ -671,6 +671,7 @@ local cmd_order = {
   "InkstoneNote",
   "InkstoneReload",
   "AI",
+  "AI!",
   "Org",
   "Lsp",
   "Kaiju",
@@ -719,13 +720,20 @@ local cmd_hints = {
       { "[module]", "重载指定模块" },
     },
   },
+  ["AI!"] = {
+    category = "AI (ACP)",
+    sig = ":AI! clear",
+    desc = "清理 AI 建议记录",
+    needs_arg = true,
+    subcommands = { { "clear", "清全部建议与忽略指纹", key = "<leader>aX" } },
+  },
   AI = {
     category = "AI (ACP)",
-    sig = ":AI[!] [sub] [args]",
+    sig = ":AI [sub] [args]",
     desc = "ACP 代码分析、多轮对话与模型管理",
     subcommands = {
       { "status", "状态与配额", default = true, key = "<leader>as" },
-      { "clear", "清当前诊断", usage = "clear (加!清忽略指纹)", key = "<leader>ax" },
+      { "clear", "清当前诊断", key = "<leader>ax" },
       { "cancel", "取消切换或在途请求" },
       { "restart", "重启ACP" },
       { "switch", "检查并切换 AI 服务", sub = {
@@ -896,7 +904,7 @@ function M.audit_command_surfaces()
       if type(spec.category) ~= "string" or vim.trim(spec.category) == "" then
         fail("missing category in cmd_hints: " .. name)
       end
-      if vim.fn.exists(":" .. name) ~= 2 then
+      if vim.fn.exists(":" .. name:gsub("!$", "")) ~= 2 then
         fail("SSOT command not registered in Neovim: :" .. name)
       end
     end
@@ -1263,7 +1271,7 @@ function M._cmdline_context_spec(cmdline)
   if not cmd_name then
     return nil
   end
-  local spec = cmd_hints[cmd_name]
+  local spec = cmd_hints[cmd_name .. bang] or cmd_hints[cmd_name]
   if not spec or type(spec.subcommands) ~= "table" then
     return nil
   end

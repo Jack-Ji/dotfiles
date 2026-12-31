@@ -2023,7 +2023,8 @@ check(exp_ok and #ai._get_suggestions(pbuf) == 2,
   "9f: modifying target line auto-expired dismissed fingerprint (got " .. #ai._get_suggestions(pbuf) .. ")")
 
 -- Workspace review_findings persistence across cold restart
-ai.clear(0, true)
+vim.api.nvim_feedkeys(vim.keycode("<Space>aX"), "mx", false)
+check(#ai._get_suggestions(pbuf) == 0, "#186: aX clears suggestions")
 ai.review({ focus = "persist review test" })
 local rrev_ok = vim.wait(4000, function()
   return #ai._review_findings() == 2 and not ai._spinner_running()

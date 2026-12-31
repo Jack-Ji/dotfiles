@@ -2806,6 +2806,7 @@ local function keymap_sections()
         { "<leader>al", "Suggestions (Y/U/D/S, /)" },
         { "<leader>ar (n/v)", "Refactor block / sel" },
         { "<leader>am", "Switch AI model" },
+        { "<leader>aX", "Clear all AI suggestions" },
         { "<leader>at / ax", "Toggle auto / clear diag" },
         { "<leader>as", "ACP status, tokens, quota" },
       },

@@ -1556,7 +1556,7 @@ function M._build_command_palette_items()
           end
         end
         -- Every command has exactly one depth-1 root entry using canonical spec.desc.
-        items[#items + 1] = make_item(name, spec.desc or "", root_key, false, { name:lower() })
+        items[#items + 1] = make_item(name, spec.desc or "", root_key, spec.needs_arg, { name:lower() })
 
         for _, sub in ipairs(spec.subcommands or {}) do
           local sname = tostring(sub[1] or "")
@@ -1711,7 +1711,8 @@ function M._filter_command_palette(all_items, raw_query)
   local min_depth = trailing_space and (#segs + 1) or math.max(2, #segs)
   local scored = {}
   for idx, it in ipairs(all_items) do
-    if it.depth >= min_depth then
+    -- Require an explicit bang before offering destructive command variants.
+    if it.depth >= min_depth and (not it.parts[1]:match("!$") or segs[1]:match("!$")) then
       local total_score = 0
       local all_ok = true
       local mapped_pos = {}

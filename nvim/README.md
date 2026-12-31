@@ -73,7 +73,8 @@
 | `<leader>ac`（n/v） | 多会话持久对话（`<C-a>` 模式 · `S` 会话 · `N` 新建 · `F` 文件（`d` 移除） · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
 | `:AI switch [服务]` | 省略参数打开服务列表，查看可用性、往返延时与剩余额度，选中后在后台复查 |
 | `<leader>am` / `:AI model` | 切换模型（按 ACP 后端顺序列出，`*` 标记当前模型） |
-| `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹；`:AI! clear` 全清） |
+| `<leader>at` / `<leader>ax` | 开关自动分析 / 清当前文件诊断（保留忽略指纹） |
+| `<leader>aX` / `:AI! clear` | 清空全部 AI 建议和忽略指纹 |
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-d>` 后台 Dev 解决全部 · `<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见 · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
