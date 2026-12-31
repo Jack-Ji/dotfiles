@@ -203,30 +203,34 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
 end
 assert_ok(lspinfo_ok, ":Lsp info opened and closed cleanly")
 
-local test_c = tmp_test_dir .. "/test.c"
-vim.fn.writefile({
-  "int add(int a, int b) {",
-  "    return a + b;",
-  "}",
-  "int main(void) {",
-  "    return add(1, 2);",
-  "}",
-}, test_c)
-vim.cmd("edit " .. vim.fn.fnameescape(test_c))
-local attached = vim.wait(3000, function()
-  return #vim.lsp.get_clients({ bufnr = vim.api.nvim_get_current_buf() }) > 0
-end, 50)
-local client_names = {}
-for _, c in ipairs(vim.lsp.get_clients({ bufnr = vim.api.nvim_get_current_buf() })) do
-  client_names[#client_names + 1] = c.name
-end
-assert_ok(attached, "clangd attached to temp test.c (clients=" .. table.concat(client_names, ",") .. ")")
+if vim.fn.executable("clangd") == 1 then
+  local test_c = tmp_test_dir .. "/test.c"
+  vim.fn.writefile({
+    "int add(int a, int b) {",
+    "    return a + b;",
+    "}",
+    "int main(void) {",
+    "    return add(1, 2);",
+    "}",
+  }, test_c)
+  vim.cmd("edit " .. vim.fn.fnameescape(test_c))
+  local attached = vim.wait(3000, function()
+    return #vim.lsp.get_clients({ bufnr = vim.api.nvim_get_current_buf() }) > 0
+  end, 50)
+  local client_names = {}
+  for _, c in ipairs(vim.lsp.get_clients({ bufnr = vim.api.nvim_get_current_buf() })) do
+    client_names[#client_names + 1] = c.name
+  end
+  assert_ok(attached, "clangd attached to temp test.c (clients=" .. table.concat(client_names, ",") .. ")")
 
--- Stop LSP gracefully before continuing
-for _, c in ipairs(vim.lsp.get_clients()) do
-  c:stop()
+  -- Stop LSP gracefully before continuing
+  for _, c in ipairs(vim.lsp.get_clients()) do
+    c:stop()
+  end
+  vim.wait(300, function() return #vim.lsp.get_clients() == 0 end, 20)
+else
+  io.stdout:write("SKIP: clangd not found in PATH\n")
 end
-vim.wait(300, function() return #vim.lsp.get_clients() == 0 end, 20)
 
 -- 12. Cross-platform unit tests (Windows & macOS paths, CRLF, .cmd wrappers, pure-Lua grep)
 local platform = require("inkstone.core.platform")
@@ -1351,6 +1355,241 @@ end)()
   end
   assert_ok(#offenders == 0,
     "no deprecated Neovim 0.13 APIs in Inkstone Lua (offenders=" .. table.concat(offenders, ", ") .. ") (#176)")
+end)()
+
+-- 18. Functional gap coverage: completion doc/lifecycle, editing auto-pairs, git hunks/blame/diff, indent & ftplugin
+;(function()
+  local prev_win = vim.api.nvim_get_current_win()
+  local prev_buf = vim.api.nvim_get_current_buf()
+
+  -- 18a. completion.lua: path completion, CompleteDone same-tick suppression, doc float scroll & orphan sweep
+  local comp = require("inkstone.plugins.completion")
+  local path_dir = vim.fs.joinpath(tmp_test_dir, "comp_paths")
+  vim.fs.mkdir(path_dir, { parents = true, mode = 0x1ed })
+  local pf1 = vim.fs.joinpath(path_dir, "alpha_item.lua")
+  local pf2 = vim.fs.joinpath(path_dir, "alpha_other.txt")
+  vim.fn.writefile({ "-- a" }, pf1)
+  vim.fn.writefile({ "b" }, pf2)
+
+  local doc_lines = {}
+  for i = 1, 18 do doc_lines[i] = "Doc line " .. i end
+  local dwin = comp._open_doc_for_test(table.concat(doc_lines, "\n"))
+  assert_ok(dwin ~= nil and vim.api.nvim_win_is_valid(dwin) and comp._doc_win() == dwin,
+    "completion doc float opens and is tracked")
+  local top0 = vim.fn.line("w0", dwin)
+  local cf_fn = vim.fn.maparg("<C-f>", "i", false, true)
+  local cb_fn = vim.fn.maparg("<C-b>", "i", false, true)
+  assert_ok(type(cf_fn) == "table" and type(cf_fn.callback) == "function"
+    and type(cb_fn) == "table" and type(cb_fn.callback) == "function",
+    "completion registers insert <C-f>/<C-b> doc scroll callbacks")
+  cf_fn.callback()
+  local top1 = vim.fn.line("w0", dwin)
+  assert_ok(top1 > top0, "completion <C-f> scrolls long doc float down (w0 " .. top0 .. " -> " .. top1 .. ")")
+  cb_fn.callback()
+  local top2 = vim.fn.line("w0", dwin)
+  assert_ok(top2 < top1, "completion <C-b> scrolls long doc float back up (w0 " .. top1 .. " -> " .. top2 .. ")")
+
+  -- Short doc float consumes <C-f> without moving buffer cursor
+  local scratch = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(prev_win, scratch)
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "abcdef" })
+  vim.api.nvim_win_set_cursor(prev_win, { 1, 1 })
+  local short_dwin = comp._open_doc_for_test("short")
+  assert_ok(short_dwin ~= nil and vim.api.nvim_win_is_valid(short_dwin), "short completion doc float opened")
+  cf_fn.callback()
+  local cur_after = vim.api.nvim_win_get_cursor(prev_win)
+  assert_ok(cur_after[1] == 1 and cur_after[2] == 1,
+    "short completion doc float consumes <C-f> without moving cursor")
+
+  -- Orphan-tagged completion doc float gets swept on CompleteDone / InsertLeave
+  local orphan_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[orphan_buf].bufhidden = "wipe"
+  vim.b[orphan_buf].inkstone_completion_doc = true
+  local orphan_win = vim.api.nvim_open_win(orphan_buf, false, {
+    relative = "editor", row = 3, col = 3, width = 12, height = 2, style = "minimal", border = "rounded",
+  })
+  vim.api.nvim_exec_autocmds("CompleteDone", { buffer = scratch })
+  vim.wait(100, function()
+    return not vim.api.nvim_win_is_valid(short_dwin) and not vim.api.nvim_win_is_valid(orphan_win)
+  end, 10)
+  assert_ok(comp._doc_win() == nil and not vim.api.nvim_win_is_valid(orphan_win),
+    "CompleteDone closes active and orphaned completion doc floats")
+
+  -- CompleteDone same-tick suppression: TextChangedI at same changedtick must not trigger completion
+  local orig_complete = vim.fn.complete
+  local complete_calls = 0
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "helloWorld helloTwo hel" })
+  vim.api.nvim_win_set_cursor(prev_win, { 1, 23 })
+  vim.api.nvim_exec_autocmds("CompleteDone", { buffer = scratch })
+  local orig_trigger = comp.trigger
+  comp.trigger = function() complete_calls = complete_calls + 1 end
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = scratch })
+  vim.wait(140)
+  comp.trigger = orig_trigger
+  vim.fn.complete = orig_complete
+  assert_ok(complete_calls == 0, "TextChangedI at same changedtick after CompleteDone does not re-trigger")
+
+  -- 18b. editing.lua: auto-pairs, closing skip, word apostrophe, <BS> pair delete, smart_cr, disabled contexts
+  local editing = require("inkstone.plugins.editing")
+  vim.bo[scratch].buftype = ""
+  vim.b[scratch].inkstone_prompt = nil
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "" })
+  vim.api.nvim_win_set_cursor(prev_win, { 1, 0 })
+  local function eval_imap(lhs)
+    local info = vim.fn.maparg(lhs, "i", false, true)
+    if type(info) == "table" and type(info.callback) == "function" then
+      return info.callback()
+    end
+    return nil
+  end
+  assert_ok(eval_imap("(") == "()<Left>", "editing auto-pairs ( -> ()<Left>")
+  assert_ok(eval_imap("[") == "[]<Left>", "editing auto-pairs [ -> []<Left>")
+  assert_ok(eval_imap("{") == "{}<Left>", "editing auto-pairs { -> {}<Left>")
+  assert_ok(eval_imap('"') == '""<Left>', 'editing auto-pairs " -> ""<Left>')
+  assert_ok(eval_imap("'") == "''<Left>", "editing auto-pairs ' -> ''<Left>")
+
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "()" })
+  vim.api.nvim_win_set_cursor(prev_win, { 1, 1 })
+  assert_ok(eval_imap(")") == "<Right>", "editing skips closing ) when next char matches")
+  assert_ok(eval_imap("<BS>") == "<BS><Del>", "editing <BS> deletes empty () pair")
+
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "don" })
+  vim.api.nvim_win_set_cursor(prev_win, { 1, 3 })
+  assert_ok(eval_imap("'") == "'", "editing does not auto-pair apostrophe inside word")
+
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, { "{}" })
+  vim.api.nvim_win_set_cursor(prev_win, { 1, 1 })
+  assert_ok(editing.smart_cr() == "<CR><Esc>O", "editing.smart_cr expands empty {}")
+
+  vim.b[scratch].inkstone_prompt = true
+  assert_ok(eval_imap("(") == "(", "editing disables auto-pair when inkstone_prompt is true")
+  vim.b[scratch].inkstone_prompt = nil
+  vim.bo[scratch].buftype = "nofile"
+  assert_ok(eval_imap("(") == "(", "editing disables auto-pair when buftype is non-empty")
+
+  vim.api.nvim_win_set_buf(prev_win, prev_buf)
+  vim.api.nvim_buf_delete(scratch, { force = true })
+
+  -- 18c. git.lua: ]h/[h navigation, preview_hunk, blame_line, diff_this in isolated temp git repo
+  if vim.fn.executable("git") == 1 then
+    local git_mod = require("inkstone.plugins.git")
+    local grepo = vim.fs.joinpath(tmp_test_dir, "git_cov_repo")
+    vim.fs.mkdir(grepo, { parents = true, mode = 0x1ed })
+    local function gsys(args)
+      return vim.system(vim.list_extend({ "git", "-C", grepo }, args), { text = true }):wait()
+    end
+    gsys({ "init" })
+    gsys({ "config", "user.email", "inkstone@test.local" })
+    gsys({ "config", "user.name", "Inkstone Tester" })
+    local gfile = vim.fs.joinpath(grepo, "sample.txt")
+    local base_lines = {}
+    for i = 1, 10 do base_lines[i] = "line " .. i end
+    vim.fn.writefile(base_lines, gfile)
+    gsys({ "add", "sample.txt" })
+    local cres = gsys({ "commit", "-m", "initial sample commit" })
+    assert_ok(cres.code == 0, "temp git repo initial commit succeeded")
+
+    local mod_lines = vim.deepcopy(base_lines)
+    mod_lines[2] = "line 2 MODIFIED"
+    mod_lines[8] = "line 8 MODIFIED"
+    vim.cmd("edit " .. vim.fn.fnameescape(gfile))
+    local gbuf = vim.api.nvim_get_current_buf()
+    vim.api.nvim_buf_set_lines(gbuf, 0, -1, false, mod_lines)
+    git_mod.refresh_index(gbuf)
+    local hunks_ready = vim.wait(2000, function()
+      local sum = git_mod.status_summary(gbuf)
+      return sum ~= nil and (sum.changed or 0) >= 2
+    end, 25)
+    assert_ok(hunks_ready, "git.refresh_index computed 2 modified hunks")
+
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    local next_hunk_map = vim.fn.maparg("]h", "n", false, true)
+    local prev_hunk_map = vim.fn.maparg("[h", "n", false, true)
+    if type(next_hunk_map) == "table" and next_hunk_map.callback then next_hunk_map.callback() end
+    local l1 = vim.api.nvim_win_get_cursor(0)[1]
+    if type(next_hunk_map) == "table" and next_hunk_map.callback then next_hunk_map.callback() end
+    local l2 = vim.api.nvim_win_get_cursor(0)[1]
+    if type(prev_hunk_map) == "table" and prev_hunk_map.callback then prev_hunk_map.callback() end
+    local l3 = vim.api.nvim_win_get_cursor(0)[1]
+    assert_ok(l1 == 2 and l2 == 8 and l3 == 2,
+      string.format("git ]h/[h jumps between hunks (l1=%d l2=%d l3=%d)", l1, l2, l3))
+
+    git_mod.preview_hunk()
+    local pwin = nil
+    for _, w in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_win_get_config(w).relative ~= "" and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "diff" then
+        pwin = w
+        break
+      end
+    end
+    local ptext = pwin and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(pwin), 0, -1, false), "\n") or ""
+    assert_ok(pwin ~= nil and ptext:find("MODIFIED", 1, true) ~= nil, "git.preview_hunk opens float with diff text")
+    if pwin and vim.api.nvim_win_is_valid(pwin) then vim.api.nvim_win_close(pwin, true) end
+    vim.api.nvim_set_current_win(prev_win)
+    vim.api.nvim_win_set_buf(prev_win, gbuf)
+
+    vim.api.nvim_win_set_cursor(prev_win, { 1, 0 })
+    git_mod.blame_line()
+    local bwin = nil
+    vim.wait(2000, function()
+      for _, w in ipairs(vim.api.nvim_list_wins()) do
+        if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "inkstone_blame" then
+          bwin = w
+          return true
+        end
+      end
+      return false
+    end, 25)
+    local btext = bwin and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(bwin), 0, -1, false), "\n") or ""
+    assert_ok(bwin ~= nil and btext:find("Inkstone Tester", 1, true) ~= nil and btext:find("initial sample commit", 1, true) ~= nil,
+      "git.blame_line opens inkstone_blame float with author and summary")
+    if bwin and vim.api.nvim_win_is_valid(bwin) then vim.api.nvim_win_close(bwin, true) end
+    vim.api.nvim_set_current_win(prev_win)
+    vim.api.nvim_win_set_buf(prev_win, gbuf)
+
+    git_mod.diff_this()
+    local dsplit_win = vim.api.nvim_get_current_win()
+    local dsplit_buf = vim.api.nvim_get_current_buf()
+    local dsplit_name = vim.api.nvim_buf_get_name(dsplit_buf)
+    assert_ok(dsplit_name:find("index://", 1, true) == 1 and vim.wo[dsplit_win].diff == true,
+      "git.diff_this opens index:// diff split")
+    pcall(vim.api.nvim_win_close, dsplit_win, true)
+    pcall(vim.cmd, "diffoff!")
+    vim.api.nvim_win_set_buf(prev_win, prev_buf)
+    pcall(vim.api.nvim_buf_delete, gbuf, { force = true })
+  end
+
+  -- 18d. indent/*.vim & ftplugin/*.lua load guards and expected local options
+  for _, ift in ipairs({ "glsl", "hlsl", "templ" }) do
+    local ib = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_call(ib, function()
+      vim.b.did_indent = nil
+      vim.bo.filetype = ift
+      vim.cmd("runtime! indent/" .. ift .. ".vim")
+    end)
+    assert_ok(vim.b[ib].did_indent == 1, "indent/" .. ift .. ".vim sets b:did_indent")
+    vim.api.nvim_buf_delete(ib, { force = true })
+  end
+
+  local ft_checks = {
+    { ft = "c", fn = function(b) return vim.bo[b].cinoptions:find(":0", 1, true) ~= nil end },
+    { ft = "cpp", fn = function(b) return vim.bo[b].cinoptions:find("g0", 1, true) ~= nil end },
+    { ft = "dart", fn = function(b) return vim.bo[b].shiftwidth == 2 and vim.bo[b].tabstop == 2 and vim.bo[b].expandtab == true end },
+    { ft = "php", fn = function(b) return vim.bo[b].iskeyword:find("%$") ~= nil end },
+    { ft = "go", fn = function()
+      local m = vim.fn.maparg("<leader>r", "n", false, true)
+      return type(m) == "table" and (m.buffer == 1 or m.buffer == true or m.desc == "Go: run current file")
+    end },
+  }
+  for _, tc in ipairs(ft_checks) do
+    local fb = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_win_set_buf(prev_win, fb)
+    vim.bo[fb].filetype = tc.ft
+    vim.cmd("runtime! ftplugin/" .. tc.ft .. ".lua")
+    assert_ok(tc.fn(fb), "ftplugin/" .. tc.ft .. ".lua applied expected buffer-local settings")
+    vim.api.nvim_win_set_buf(prev_win, prev_buf)
+    vim.api.nvim_buf_delete(fb, { force = true })
+  end
 end)()
 
 -- Check vim.v.errmsg

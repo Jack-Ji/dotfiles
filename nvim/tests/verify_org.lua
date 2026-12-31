@@ -29,10 +29,8 @@ vim.fn.mkdir(bare_remote, "p", 0x1ed)
 vim.g.inkstone_org_dir = notes_dir
 vim.g.inkstone_org_include_repo = true
 vim.g.inkstone_org_auto_sync = false
-vim.g.inkstone_acp_cmd = {
-  "python3",
-  tests_dir .. "/mock_acp.py",
-}
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
 
 -- 1. Consolidated :Org command & Highlight groups
 check(vim.fn.exists(":Org") == 2, "consolidated :Org command registered")

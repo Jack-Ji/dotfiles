@@ -591,3 +591,26 @@ func TestMouseButtonsAndScroll(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkMouseScrollAccumulator(b *testing.B) {
+	w := Workspace{
+		cols:   120,
+		rows:   40,
+		active: true,
+		grid:   newGrid(metrics{width: 8, height: 16, baseline: 12, size: 12}),
+	}
+	var m windowing.Mouse
+	var kb windowing.Keyboard
+	m.SetPosition(16, 40, 160, 200)
+	noop := func(string, string, string, int, int) {}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i%2 == 0 {
+			m.SetScroll(0, 0.4)
+		} else {
+			m.SetScroll(0, 0.8)
+		}
+		w.handleMouse(&m, &kb, nil, noop)
+		m.EndUpdate()
+	}
+}

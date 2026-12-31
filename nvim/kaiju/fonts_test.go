@@ -61,3 +61,12 @@ func TestSymbolFallback(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkFontFaceForMixed(b *testing.B) {
+	g := newGrid(scaled(1))
+	sample := []rune("func handleMouse() { /* 中文注释与符号 */ } ⠋▸●→✓")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = g.faceFor(sample[i%len(sample)])
+	}
+}

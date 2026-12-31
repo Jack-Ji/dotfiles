@@ -16,10 +16,8 @@ local tmp_dir = vim.fn.tempname()
 vim.fn.mkdir(tmp_dir, "p", 0x1ed)
 local fb_path = tmp_dir .. "/FEEDBACK.md"
 
-vim.g.inkstone_acp_cmd = {
-  "python3",
-  tests_dir .. "/mock_acp.py",
-}
+local helpers = dofile(tests_dir .. "/test_helpers.lua")
+vim.g.inkstone_acp_cmd = helpers.mock_acp_cmd(tests_dir)
 vim.g.inkstone_telemetry_headless = true
 vim.g.inkstone_telemetry_enabled = true
 vim.g.inkstone_telemetry_auto_analyze = true

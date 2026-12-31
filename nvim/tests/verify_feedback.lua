@@ -644,7 +644,9 @@ local function verify()
     -- #148: agent_term.send_feedback_all runs in background without opening a split window
     local old_dev_cmd = vim.g.inkstone_dev_cmd
     local old_dev_cwd = vim.g.inkstone_dev_cwd
-    vim.g.inkstone_dev_cmd = { "sh", "-c", "sleep 5" }
+    local fb_helpers = dofile(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/test_helpers.lua")
+    local sleep_dir = vim.fn.tempname()
+    vim.g.inkstone_dev_cmd = fb_helpers.sleep_cmd(sleep_dir, "fb_sleep.lua", 5000)
     vim.g.inkstone_dev_cwd = vim.fn.getcwd()
     agent_term.stop({ force = true })
     local wins_before = #api.nvim_list_wins()
@@ -654,6 +656,7 @@ local function verify()
     check(ok_bg == true and #api.nvim_list_wins() == wins_before and agent_term.is_busy() == true,
       "agent_term.send_feedback_all launches in background without opening split (#148)")
     agent_term.stop({ force = true })
+    pcall(vim.fn.delete, sleep_dir, "rf")
     vim.g.inkstone_dev_cmd = old_dev_cmd
     vim.g.inkstone_dev_cwd = old_dev_cwd
 
