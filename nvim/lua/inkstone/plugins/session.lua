@@ -13,7 +13,7 @@ local side_fts = {
 local function session_dir()
   local dir = platform.join(vim.fn.stdpath("state"), "sessions")
   if vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, "p", 0x1ed)
+    vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
   end
   return dir
 end

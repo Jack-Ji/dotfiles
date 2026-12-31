@@ -242,7 +242,7 @@ local function save_model_cache(list)
   local path, dir = model_cache_path()
   pcall(function()
     if vim.fn.isdirectory(dir) == 0 then
-      vim.fn.mkdir(dir, "p", 0x1ed)
+      vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
     end
     local encoded = vim.json.encode(map)
     assert(require("inkstone.core.file").replace(path, encoded .. "\n"))

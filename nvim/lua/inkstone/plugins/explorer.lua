@@ -301,9 +301,9 @@ local function create_item(view)
     end
     local target = platform.join(base, name)
     if name:sub(-1) == "/" then
-      vim.fn.mkdir(target, "p", 0x1ed)
+      vim.fs.mkdir(target, { parents = true, mode = 0x1ed })
     else
-      vim.fn.mkdir(vim.fn.fnamemodify(target, ":h"), "p", 0x1ed)
+      vim.fs.mkdir(vim.fn.fnamemodify(target, ":h"), { parents = true, mode = 0x1ed })
       local f = io.open(target, "a")
       if f then f:close() end
     end
@@ -361,7 +361,7 @@ local function close_view(view)
 end
 
 local function setup_keymaps(buf, view)
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   local map = vim.keymap.set
   map("n", "<CR>", function() open_entry(view, nil) end, o)
   map("n", "l", function() open_entry(view, nil) end, o)
@@ -555,7 +555,7 @@ function M.open_dir_in_win(dir, target_win, raw_buf)
   end
 
   vim.api.nvim_create_autocmd("BufWipeout", {
-    buffer = buf,
+    buf = buf,
     once = true,
     callback = function()
       dir_views[buf] = nil

@@ -84,16 +84,6 @@ M.servers = {
   },
 }
 
-local function build_capabilities()
-  local caps = vim.lsp.protocol.make_client_capabilities()
-  caps.textDocument.completion.completionItem.snippetSupport = true
-  caps.textDocument.completion.completionItem.insertReplaceSupport = true
-  caps.textDocument.completion.completionItem.resolveSupport = {
-    properties = { "documentation", "detail", "additionalTextEdits" },
-  }
-  return caps
-end
-
 local function smart_list_handler(title)
   return {
     on_list = function(options)
@@ -315,7 +305,6 @@ end
 
 local function configure_and_enable_servers()
   vim.lsp.config("*", {
-    capabilities = build_capabilities(),
     exit_timeout = 1000,
   })
   for name, cfg in pairs(M.servers) do

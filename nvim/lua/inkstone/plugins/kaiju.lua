@@ -373,7 +373,7 @@ local function save_sync_state(st)
   local path = sync_state_path()
   local dir = vim.fn.fnamemodify(path, ":h")
   if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, "p", 0x1ed)
+    vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
   end
   local ok, encoded = pcall(vim.json.encode, st or {})
   if not ok or type(encoded) ~= "string" then return false end
@@ -1198,7 +1198,7 @@ local function show_float(sub, data, token)
   })
   vim.keymap.set("n", "r", function()
     dispatch(sub)
-  end, { buffer = buf, silent = true, nowait = true, desc = "Refresh Kaiju " .. sub })
+  end, { buf = buf, silent = true, nowait = true, desc = "Refresh Kaiju " .. sub })
 end
 
 local function show_action_result(sub, data, cfg)

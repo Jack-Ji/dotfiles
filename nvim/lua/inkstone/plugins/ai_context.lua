@@ -2085,7 +2085,7 @@ function M.open_tray(opts)
     render_tray(st)
   end
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "q", finish_close, o)
   vim.keymap.set("n", "<Esc>", finish_close, o)
   vim.keymap.set("n", "<C-c>", finish_close, o)

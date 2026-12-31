@@ -12,7 +12,7 @@
 | **尽可能依托 Neovim 原生能力** | 使用内置 Lua、`vim.lsp`、`vim.diagnostic`、`vim.snippet`、`vim.diff`、`vim.system`、`vim.fs`、`vim.ui` 与 Treesitter。 |
 | **无强制外部 CLI / 字体依赖** | 不强制要求 `rg`、`fd`、`fzf` 或 Nerd Font；UI 使用通用 Unicode 符号（`▸` `▾` `▎` `┃` `│` `●`），搜索有则优先加速、无则自动回退。 |
 | **跨平台一致体验** | 同时支持 Linux、macOS（含 Bash 3.2 与 `Apple_Terminal`）及 Windows（PowerShell 5.1/7+、NTFS、CRLF、`.cmd`/`.bat` 包装器）。 |
-| **默认目录权限 `0755`** | 仓库内及代码运行时新建目录均显式保证 `0755`（`umask 022` / `mkdir -m 0755` / `vim.fn.mkdir(..., "p", 0x1ed)`）。 |
+| **默认目录权限 `0755`** | 仓库内及代码运行时新建目录均显式保证 `0755`（`umask 022` / `mkdir -m 0755` / `vim.fs.mkdir(..., { parents = true, mode = 0x1ed })`）。 |
 | **高可维护、故障隔离** | 全部自研代码统一收敛在 `inkstone` 命名空间，模块独立且通过 `pcall` 隔离加载，单点故障不阻塞启动。 |
 | **个人专用 / 无历史包袱** | 面向单人自用，不保留向后兼容层或旧名称别名；重构时直接清理到位，保持实现简洁。 |
 | **功能与入口正交** | 严控命令、快捷键与功能入口数量，避免同义别名和碎片化指令引发功能爆炸；同类操作优先收敛为单一主命令（子命令补全）或面板内局部按键。 |
@@ -178,10 +178,12 @@ nvim/
 | 诊断跳转 | `vim.diagnostic.jump({ count = dir })` + `vim.diagnostic.config({ jump = { on_jump = ... } })` |
 | 浮窗与菜单样式 | 全局 `winborder = "rounded"`、`pumborder = "rounded"`、`pummaxwidth = 60` 与 `diffopt`（`linematch:40`、`indent-heuristic`、`inline:char`）；无框浮窗（遮罩/滚动条）显式设置 `border = "none"` |
 | 操作高亮与事件 | `TextYankPost` + `TextPutPost` 调用 `vim.hl.hl_op()`；外部变更依赖 0.13 原生文件监听 `autoread`（`FocusGained`/`TermLeave`） |
-| 常用现代化 API | `vim.text.diff`、`vim.uri.to_fname`、`vim.api.nvim_win_resize`、`vim.api.nvim_ui_send`、`jobstart(..., { term = true })`、统一 `ui.add_hl()` extmark 高亮（替代 `nvim_buf_add_highlight`） |
+| 常用现代化 API | `vim.text.diff`、`vim.uri.to_fname` / `vim.uri.from_fname`、`vim.fs.mkdir(..., { parents = true, mode = 0x1ed })`、autocmd/keymap `buf =` 键、原生 `make_client_capabilities()`（无冗余 `build_capabilities()` 覆写）、`nvim_win_resize`、`vim.api.nvim_ui_send`、`jobstart(..., { term = true })`、统一 `ui.add_hl()` extmark 高亮（替代 `nvim_buf_add_highlight`）；内置 `:browse oldfiles`/`:recover`/`:tselect`/`z=` 自动委托 `vim.ui.select`，保留原生 `Q` 多光标与 `al`/`il` 文本对象 |
 | 遥测错误采集 | `telemetry._extract_message_errors()` 同步兼容传统 `Error detected while processing` / `Error executing` 与 0.12/0.13 精简前缀 `Error in` / `Lua:` |
 | 消息界面（可选） | `vim.g.inkstone_ui2 = true` 时按需启用实验性 `vim._core.ui2` |
 | 主题高亮组 | 补齐 `PmenuBorder`、`ComplMatchIns`、`DiffTextAdd`、`SnippetTabstopActive`、`LspReferenceTarget`、`Dimmed`、`OkMsg`、`StderrMsg`、`StdoutMsg`、`CursorLineSign`、`CursorLineFold` |
+
+**版本升级核查准则**：优先使用 Neovim 原生内置能力而非重复造轮子；每次升级 Neovim 基线版本时，必须核对运行时 `news.txt` 与 `deprecated.txt`，迁移废弃 API、清理已被内置覆盖的封装，并同步更新 `nvim/tests/verify_nvim.lua` 的废弃 API 静态守卫。
 
 ---
 

@@ -684,7 +684,7 @@ local function save_workspace_sessions(cwd)
   local path = store_path_for(target_cwd)
   pcall(function()
     if vim.fn.isdirectory(dir) == 0 then
-      vim.fn.mkdir(dir, "p", 0x1ed)
+      vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
     end
     local payload = {
       cwd = target_cwd,
@@ -2299,7 +2299,7 @@ function M.open_sessions_manager(opts)
     return (st.indices and st.indices[st.cursor]) or nil
   end
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "q", function()
     if st.pending_delete_id then clear_confirm(); return end
     finish(st.reopen_chat)
@@ -2700,7 +2700,7 @@ function M.open_files_viewer(opts)
     end
   end
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "q", function() finish(st.reopen_chat) end, o)
   vim.keymap.set("n", "<Esc>", function() finish(st.reopen_chat) end, o)
   vim.keymap.set("n", "<C-c>", function() finish(st.reopen_chat) end, o)
@@ -3862,7 +3862,7 @@ function M.open(opts)
   end
 
   local function bind_common_normal(buf)
-    local o = { buffer = buf, silent = true, nowait = true }
+    local o = { buf = buf, silent = true, nowait = true }
     vim.keymap.set("n", "q", M.hide, o)
     vim.keymap.set("n", "<Esc>", M.hide, o)
     vim.keymap.set("n", "<C-c>", function()
@@ -3887,7 +3887,7 @@ function M.open(opts)
   bind_common_normal(input_buf)
   bind_common_normal(transcript_buf)
 
-  local io_opts = { buffer = input_buf, silent = true, nowait = true }
+  local io_opts = { buf = input_buf, silent = true, nowait = true }
   local function insert_input_newline()
     if not input_buf or not vim.api.nvim_buf_is_valid(input_buf)
       or not input_win or not vim.api.nvim_win_is_valid(input_win) then
@@ -3981,7 +3981,7 @@ function M.open(opts)
   vim.keymap.set("n", "k", focus_transcript_bottom, io_opts)
   vim.keymap.set("n", "<Up>", focus_transcript_bottom, io_opts)
 
-  local to_opts = { buffer = transcript_buf, silent = true, nowait = true }
+  local to_opts = { buf = transcript_buf, silent = true, nowait = true }
   vim.keymap.set("n", "i", focus_input_insert, to_opts)
   vim.keymap.set("n", "a", focus_input_insert, to_opts)
   vim.keymap.set("n", "<CR>", jump_from_transcript, to_opts)
@@ -4000,13 +4000,13 @@ function M.open(opts)
   vim.keymap.set("n", "<Down>", transcript_down, to_opts)
 
   vim.api.nvim_create_autocmd({ "InsertEnter", "InsertLeave" }, {
-    buffer = input_buf,
+    buf = input_buf,
     callback = function()
       vim.schedule(update_input_chrome)
     end,
   })
   vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
-    buffer = input_buf,
+    buf = input_buf,
     callback = function()
       if hist_applied_tick ~= nil and vim.b[input_buf].changedtick == hist_applied_tick then
         return

@@ -162,7 +162,7 @@ local function ensure_modal_backdrop()
     vim.bo[buf].swapfile = false
     vim.b[buf].inkstone_no_scrollbar = true
     vim.b[buf].inkstone_modal_backdrop = true
-    local mopts = { buffer = buf, silent = true, nowait = true }
+    local mopts = { buf = buf, silent = true, nowait = true }
     for _, key in ipairs({
       "<LeftMouse>", "<RightMouse>", "<MiddleMouse>",
       "<2-LeftMouse>", "<3-LeftMouse>", "<4-LeftMouse>",
@@ -887,7 +887,7 @@ function M.lock_float_keys(buf, opts)
   local mode = opts.mode or "readonly"
   local fallback = opts.on_fallback or "<Nop>"
   local allow = opts.allow
-  local map_opts = { buffer = buf, silent = true, nowait = true }
+  local map_opts = { buf = buf, silent = true, nowait = true }
 
   local function block(lhs, modes)
     if allow and allow[lhs] then
@@ -1075,13 +1075,13 @@ function M.float_win(lines, opts)
         if vim.api.nvim_win_is_valid(win) then
           vim.api.nvim_win_close(win, true)
         end
-      end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
+      end, { buf = buf, silent = true, nowait = true, desc = "Close floating window" })
       vim.keymap.set("n", "<Esc>", function()
         M.pop_modal(modal_id)
         if vim.api.nvim_win_is_valid(win) then
           vim.api.nvim_win_close(win, true)
         end
-      end, { buffer = buf, silent = true, nowait = true, desc = "Close floating window" })
+      end, { buf = buf, silent = true, nowait = true, desc = "Close floating window" })
     end
   end
 
@@ -1393,7 +1393,7 @@ function M.attach_panel_scroll(buf)
     return
   end
   vim.b[buf].inkstone_panel_scroll = true
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "<C-f>", function() M.page_scroll(0, 1, false, vim.v.count1) end, o)
   vim.keymap.set("n", "<C-b>", function() M.page_scroll(0, -1, false, vim.v.count1) end, o)
   vim.keymap.set("n", "<C-d>", function() M.page_scroll(0, 1, true, vim.v.count1) end, o)
@@ -1422,7 +1422,7 @@ function M.attach_pane_mouse(buf, panes)
         end
       end
       return key
-    end, { buffer = buf, silent = true, nowait = true, expr = true })
+    end, { buf = buf, silent = true, nowait = true, expr = true })
   end
 end
 
@@ -1435,7 +1435,7 @@ function M.attach_preview_scroll(buf, get_preview_win, close_preview_fn)
   if not buf or not vim.api.nvim_buf_is_valid(buf) or type(get_preview_win) ~= "function" then
     return
   end
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   for _, sk in ipairs({ { "<M-j>", 1 }, { "<A-j>", 1 }, { "<M-k>", -1 }, { "<A-k>", -1 } }) do
     vim.keymap.set("n", sk[1], function()
       local pwin = get_preview_win()
@@ -1520,7 +1520,7 @@ function M.attach_readline(buf, opts)
   vim.b[buf].inkstone_prompt = true
 
   -- Eliminate the global `jk -> <Esc>` timeoutlen lag while typing in prompts.
-  vim.keymap.set("i", "jk", "jk", { buffer = buf, nowait = true, silent = true })
+  vim.keymap.set("i", "jk", "jk", { buf = buf, nowait = true, silent = true })
 
   local function read_state()
     local cur = vim.api.nvim_win_get_cursor(0)
@@ -1608,7 +1608,7 @@ function M.attach_readline(buf, opts)
   local rl_augroup = vim.api.nvim_create_augroup("InkstoneReadlineUndo_" .. tostring(buf), { clear = true })
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
     group = rl_augroup,
-    buffer = buf,
+    buf = buf,
     callback = function()
       if rl_restoring then
         return
@@ -1627,7 +1627,7 @@ function M.attach_readline(buf, opts)
   })
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = rl_augroup,
-    buffer = buf,
+    buf = buf,
     once = true,
     callback = function()
       pcall(vim.api.nvim_del_augroup_by_id, rl_augroup)
@@ -1733,7 +1733,7 @@ function M.attach_readline(buf, opts)
     if skip[lhs] then
       return
     end
-    vim.keymap.set("i", lhs, fn, { buffer = buf, silent = true, nowait = true })
+    vim.keymap.set("i", lhs, fn, { buf = buf, silent = true, nowait = true })
   end
 
   local function move_bol()
@@ -1994,7 +1994,7 @@ function M.attach_readline(buf, opts)
   -- Undo via <C-/> / <C-_> in both Insert and Normal modes (blocks Neovim reverse-input, #48).
   for _, ukey in ipairs({ "<C-/>", "<C-_>" }) do
     if not skip[ukey] then
-      vim.keymap.set({ "i", "n" }, ukey, undo_readline, { buffer = buf, silent = true, nowait = true })
+      vim.keymap.set({ "i", "n" }, ukey, undo_readline, { buf = buf, silent = true, nowait = true })
     end
   end
 end
@@ -2146,7 +2146,7 @@ local function install_ui_input()
       end or nil,
     })
 
-    local o = { buffer = buf, silent = true, nowait = true }
+    local o = { buf = buf, silent = true, nowait = true }
     for _, mkey in ipairs({ "<RightMouse>", "<MiddleMouse>", "<ScrollWheelUp>", "<ScrollWheelDown>" }) do
       vim.keymap.set({ "i", "n" }, mkey, "<Nop>", o)
     end
@@ -2205,7 +2205,7 @@ local function install_ui_input()
       local ch_grp = vim.api.nvim_create_augroup("InkstoneUiInputChange_" .. buf, { clear = true })
       vim.api.nvim_create_autocmd("CompleteDone", {
         group = ch_grp,
-        buffer = buf,
+        buf = buf,
         callback = function()
           if vim.api.nvim_buf_is_valid(buf) then
             last_done_tick = vim.b[buf].changedtick or -1
@@ -2214,7 +2214,7 @@ local function install_ui_input()
       })
       vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
         group = ch_grp,
-        buffer = buf,
+        buf = buf,
         callback = function()
           if finished or not vim.api.nvim_buf_is_valid(buf) then return end
           local tick = vim.b[buf].changedtick or 0
@@ -2374,7 +2374,7 @@ function M.confirm(prompt, opts, on_decision)
   end
 
   M.lock_float_keys(buf, { mode = "strict" })
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   local function move_row(delta)
     if not vim.api.nvim_win_is_valid(win) then return end
     local r = vim.api.nvim_win_get_cursor(win)[1]
@@ -2563,7 +2563,7 @@ function M.choose(prompt, choices, opts, on_choice)
   end
 
   M.lock_float_keys(buf, { mode = "strict" })
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   local function move_row(delta)
     if not vim.api.nvim_win_is_valid(win) or #choices == 0 then return end
     local r = vim.api.nvim_win_get_cursor(win)[1]
@@ -3121,7 +3121,7 @@ function M.show_keymaps_help(opts)
     pcall(vim.cmd, "redrawstatus")
   end
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "<Tab>", function()
     apply_tab(cur_tab == "keymaps" and "commands" or "keymaps")
   end, o)
@@ -3286,7 +3286,7 @@ end
 -- Keep native G unbound. Follow its physical jump with a buffer-local action
 -- before the next typed key (e.g. G<CR>), including on single-line prompts.
 function M.attach_item_edges(buf, jump)
-  local opts = { buffer = buf, silent = true, nowait = true }
+  local opts = { buf = buf, silent = true, nowait = true }
   local tail = "<Plug>(InkstoneLastItem)"
   local keys = vim.keycode(tail)
   vim.keymap.set("n", "gg", function() jump(false) end, opts)
@@ -3297,7 +3297,7 @@ function M.attach_item_edges(buf, jump)
     end
   end)
   vim.api.nvim_create_autocmd("BufWipeout", {
-    buffer = buf, once = true, callback = function() vim.on_key(nil, ns) end,
+    buf = buf, once = true, callback = function() vim.on_key(nil, ns) end,
   })
 end
 
@@ -3347,7 +3347,7 @@ function M.attach_item_navigation(buf, win, key, on_move)
     end
     select_item(math.max(1, math.min(#starts, index + delta * vim.v.count1)))
   end
-  local opts = { buffer = buf, silent = true, nowait = true }
+  local opts = { buf = buf, silent = true, nowait = true }
   for _, lhs in ipairs({ "j", "<Down>" }) do vim.keymap.set("n", lhs, function() move(1) end, opts) end
   for _, lhs in ipairs({ "k", "<Up>" }) do vim.keymap.set("n", lhs, function() move(-1) end, opts) end
   nav.move = move

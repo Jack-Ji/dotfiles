@@ -343,7 +343,7 @@ function M.diff_this()
   vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, src_lines)
   vim.bo[dbuf].modifiable = false
   vim.b[dbuf].inkstone_status_hints = { label = "Git Index", hints = { { "]c/[c", "差异" }, { "q", "关闭" } } }
-  vim.keymap.set("n", "q", "<cmd>close<CR>", { buffer = dbuf })
+  vim.keymap.set("n", "q", "<cmd>close<CR>", { buf = dbuf })
   vim.api.nvim_buf_set_name(dbuf, "index://" .. dbuf .. "/" .. info.rel_path)
   vim.cmd("diffthis")
 end
@@ -410,7 +410,7 @@ function M.status_panel()
         return entries[row]
       end
 
-      local o = { buffer = buf, silent = true, nowait = true }
+      local o = { buf = buf, silent = true, nowait = true }
       vim.keymap.set("n", "s", function()
         local rel = current_path()
         if not rel then return end

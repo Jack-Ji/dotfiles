@@ -684,7 +684,7 @@ function M.open(spec)
   end }
   if preview_win then panes[preview_win] = function(dir) scroll_preview(s, dir * 3) end end
   ui.attach_pane_mouse(prompt_buf, panes)
-  local map_opts = { buffer = prompt_buf, silent = true, nowait = true }
+  local map_opts = { buf = prompt_buf, silent = true, nowait = true }
   vim.keymap.set("n", "i", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
   vim.keymap.set("n", "a", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
   vim.keymap.set("n", "/", function() vim.cmd.startinsert({ bang = true }) end, map_opts)
@@ -732,7 +732,7 @@ function M.open(spec)
   end
 
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
-    buffer = prompt_buf,
+    buf = prompt_buf,
     callback = function()
       if active ~= s then
         return
@@ -1489,7 +1489,7 @@ function M.directories(opts)
         end
         set_prompt(s, target)
       end
-    end, { buffer = s.prompt_buf, silent = true, nowait = true })
+    end, { buf = s.prompt_buf, silent = true, nowait = true })
   end
   return s
 end

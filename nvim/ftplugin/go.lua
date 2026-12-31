@@ -31,4 +31,4 @@ vim.keymap.set("n", "<leader>r", function()
   local cmd = { "go", "run", file }
   vim.fn.jobstart(cmd, { cwd = dir, term = true })
   vim.cmd("wincmd p")
-end, { buffer = 0, desc = "Go: run current file" })
+end, { buf = 0, desc = "Go: run current file" })

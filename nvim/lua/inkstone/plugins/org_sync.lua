@@ -27,7 +27,7 @@ end
 
 local function ensure_dir(dir)
   if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, "p", 0x1ed)
+    vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
   end
 end
 
@@ -522,7 +522,7 @@ function M.show_status(org_dir)
       })
       vim.keymap.set("n", "s", function()
         M.sync(org_dir, { manual = true })
-      end, { buffer = buf, silent = true, nowait = true })
+      end, { buf = buf, silent = true, nowait = true })
     end
   end
 

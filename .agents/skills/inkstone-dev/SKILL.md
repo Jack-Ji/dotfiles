@@ -19,6 +19,8 @@ description: 处理 Inkstone 的功能开发、缺陷修复、重构、源码调
 
 简单文案直接核对。修改共享逻辑时用[影响分析](../inkstone-impact/SKILL.md)查隐含依赖。涉及跨模块状态、进程边界、数据安全或反复失败时先用[架构分析](../inkstone-architect/SKILL.md)。
 
+新增或修改辅助函数前先核对 Neovim 内置 API 是否已覆盖；升级 Neovim 基线版本时须核查运行时 `news.txt`/`deprecated.txt`，迁移废弃接口并同步 `nvim/tests/verify_nvim.lua` 静态守卫。
+
 代码变更用[验证](../inkstone-verify/SKILL.md)复查原场景并运行完整回归。报告行为差异、证据和未验证范围。Lua 或主题变更提醒 :InkstoneReload。只读调查到结论即止，后台自诊断不写文件。普通任务不自动授权提交、推送或并行代理；处理 `FEEDBACK.md` 条目时按反馈流程在验证通过后每条单独本地 commit（仍不自动 push）。
 
 用户要求复盘或同类遗漏重复时用[复盘](../inkstone-reflect/SKILL.md)提炼建议。需要比较提示词、模型或技能效果时用[评估](../inkstone-eval/SKILL.md)。

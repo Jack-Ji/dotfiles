@@ -79,7 +79,7 @@ end
 
 local function ensure_dir(dir)
   if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, "p", 0x1ed)
+    vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
   end
 end
 
@@ -944,7 +944,7 @@ local function date_input_validated(prompt, default_val, on_done, opts)
   end
 
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged", "InsertEnter" }, {
-    buffer = buf,
+    buf = buf,
     callback = update_validation_footer,
   })
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -955,7 +955,7 @@ local function date_input_validated(prompt, default_val, on_done, opts)
     end,
   })
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set({ "i", "n" }, "<CR>", function()
     local cur = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
     local valid, resolved, msg = M._validate_date_preview(cur)
@@ -1477,7 +1477,7 @@ function M.capture(opts)
     end
   end
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set({ "i", "n" }, "<CR>", function()
     local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
     local t, p, r, ob = capture_state.target, capture_state.prio, capture_state.ref, capture_state.origin_buf
@@ -2359,19 +2359,19 @@ function M.open_agenda(opts)
   local agrp = vim.api.nvim_create_augroup("InkstoneOrgAgendaPreview", { clear = true })
   vim.api.nvim_create_autocmd({ "BufWipeout", "WinClosed", "BufLeave" }, {
     group = agrp,
-    buffer = buf,
+    buf = buf,
     callback = close_agenda_preview,
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
     group = agrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       update_agenda_active_hl()
       schedule_agenda_preview()
     end,
   })
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "<CR>", function()
     local row = vim.api.nvim_win_get_cursor(win)[1]
     local entry = agenda_state.rows[row]
@@ -3086,7 +3086,7 @@ function M.find_notes()
     dynamic_query = filter_and_render_notes,
   })
   if st and st.prompt_buf and vim.api.nvim_buf_is_valid(st.prompt_buf) then
-    local po = { buffer = st.prompt_buf, silent = true, nowait = true }
+    local po = { buf = st.prompt_buf, silent = true, nowait = true }
     vim.keymap.set({ "i", "n" }, "<C-a>", function()
       local choice = st.filtered[st.cursor]
       if choice and choice.path then
@@ -3596,13 +3596,13 @@ function M.ai_report(period, opts)
         local out = platform.join(rdir, org_parser.today_str(0) .. "-" .. period .. ".md")
         pcall(vim.fn.writefile, rlines, out)
         vim.notify("Saved report to " .. out, vim.log.levels.INFO)
-      end, { buffer = buf, silent = true, nowait = true })
+      end, { buf = buf, silent = true, nowait = true })
       vim.keymap.set("n", "y", function()
         local joined = table.concat(rlines, "\n")
         pcall(vim.fn.setreg, '"', joined)
         pcall(vim.fn.setreg, "+", joined)
         vim.notify("Report copied to clipboard.", vim.log.levels.INFO)
-      end, { buffer = buf, silent = true, nowait = true })
+      end, { buf = buf, silent = true, nowait = true })
     end
     if opts.on_done then opts.on_done(nil, { buf = buf, win = win, lines = rlines }) end
   end)
@@ -3680,7 +3680,7 @@ function M.ai_breakdown(opts)
           vim.notify(string.format("Inserted %d subtask(s) (press 'u' to undo).", #new_sub), vim.log.levels.INFO)
         end
       end
-      local o = { buffer = fbuf, silent = true, nowait = true }
+      local o = { buf = fbuf, silent = true, nowait = true }
       vim.keymap.set("n", "<CR>", apply, o)
       vim.keymap.set("n", "a", apply, o)
     end
@@ -3798,7 +3798,7 @@ local function attach_markdown_buffer(bufnr)
     pcall(vim.api.nvim_win_set_cursor, 0, { tl, tc })
   end
 
-  local o = { buffer = bufnr, silent = true, nowait = true }
+  local o = { buf = bufnr, silent = true, nowait = true }
   -- `#53` & `#27`: NEVER hijack <C-i> on non-table lines!
   -- `#101`: Normal <Tab> moves across cells/rows without extending a new column.
   vim.keymap.set("n", "<Tab>", function()

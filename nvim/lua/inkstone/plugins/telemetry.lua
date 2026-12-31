@@ -235,7 +235,7 @@ end
 local function atomic_writefile(lines, target)
   local parent = vim.fn.fnamemodify(target, ":h")
   if parent and parent ~= "" and vim.fn.isdirectory(parent) == 0 then
-    vim.fn.mkdir(parent, "p", 0x1ed)
+    vim.fs.mkdir(parent, { parents = true, mode = 0x1ed })
   end
   local data = #lines > 0 and (table.concat(lines, "\n") .. "\n") or ""
   assert(require("inkstone.core.file").replace(target, data))
@@ -397,7 +397,7 @@ end
 
 local function ensure_dir(dir)
   if dir and dir ~= "" and vim.fn.isdirectory(dir) == 0 then
-    vim.fn.mkdir(dir, "p", 0x1ed)
+    vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
   end
 end
 
@@ -4466,7 +4466,7 @@ function M.open_panel()
   local wgrp = vim.api.nvim_create_augroup("InkstoneTelemetryPanelWatch", { clear = true })
   vim.api.nvim_create_autocmd({ "BufWipeout", "WinClosed" }, {
     group = wgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       if not is_active_env() then
         stop_panel_watcher()
@@ -4477,7 +4477,7 @@ function M.open_panel()
   })
   vim.api.nvim_create_autocmd("BufLeave", {
     group = wgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       panel.pending_delete = nil
       if not panel.preview_pinned then
@@ -4487,7 +4487,7 @@ function M.open_panel()
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
     group = wgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       panel.pending_delete = nil
       update_panel_active_hl()
@@ -4568,7 +4568,7 @@ function M.open_panel()
     end)
   end
 
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "A", function()
     M.analyze({ force = true, manual = true })
   end, o)

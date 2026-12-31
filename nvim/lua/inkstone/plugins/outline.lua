@@ -270,7 +270,7 @@ local function toggle_fold()
 end
 
 local function setup_keymaps(buf)
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   vim.keymap.set("n", "<CR>", function() jump(false) end, o)
   vim.keymap.set("n", "o", function() jump(true) end, o)
   vim.keymap.set("n", "za", toggle_fold, o)

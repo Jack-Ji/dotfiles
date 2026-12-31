@@ -1736,7 +1736,7 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
       ["<C-e>"] = true, ["<C-y>"] = true,
     },
   })
-  local o = { buffer = fbuf, silent = true, nowait = true }
+  local o = { buf = fbuf, silent = true, nowait = true }
   -- Keep bare `g`/`G` unbound for `gg`/`G` while blocking mutating/LSP `g*` combos.
   for _, gkey in ipairs({ "gd", "gD", "gy", "gi", "gr", "gu", "gU", "g~", "gq", "gw", "gJ" }) do
     vim.keymap.set("n", gkey, "<Nop>", o)
@@ -2569,7 +2569,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
       ["<C-e>"] = true, ["<C-y>"] = true,
     },
   })
-  local o = { buffer = list_buf, silent = true, nowait = true }
+  local o = { buf = list_buf, silent = true, nowait = true }
   for _, gkey in ipairs({ "gd", "gD", "gy", "gi", "gr", "gu", "gU", "g~", "gq", "gw", "gJ" }) do
     vim.keymap.set("n", gkey, "<Nop>", o)
   end
@@ -2604,7 +2604,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   local grp = vim.api.nvim_create_augroup("InkstoneAiRefactor_" .. tostring(list_buf), { clear = true })
   vim.api.nvim_create_autocmd("CursorMoved", {
     group = grp,
-    buffer = list_buf,
+    buf = list_buf,
     callback = function()
       if updating_list or closing or not vim.api.nvim_win_is_valid(list_win) then
         return
@@ -4550,7 +4550,7 @@ function M.list_suggestions(opts)
     update_prompt_title(p)
   end
 
-  local o = { buffer = prompt_buf, silent = true, nowait = true }
+  local o = { buf = prompt_buf, silent = true, nowait = true }
   -- Normal mode: action-first workflow (Y/y apply, U/u revert, D/d delete, / search).
   -- During any pending confirmation, pressing any non-matching key only cancels confirmation.
   vim.keymap.set("n", "<Esc>", function()
@@ -4748,7 +4748,7 @@ function M.list_suggestions(opts)
   end, o)
 
   vim.api.nvim_create_autocmd({ "InsertEnter", "InsertLeave" }, {
-    buffer = prompt_buf,
+    buf = prompt_buf,
     callback = function()
       if active_popup == p then
         vim.schedule(function()
@@ -4761,7 +4761,7 @@ function M.list_suggestions(opts)
   })
 
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
-    buffer = prompt_buf,
+    buf = prompt_buf,
     callback = function()
       if active_popup ~= p then
         return
@@ -5554,7 +5554,7 @@ function M.show_status()
   }
   vim.keymap.set("n", "R", function()
     fetch_quota(true)
-  end, { buffer = buf, silent = true, nowait = true, desc = "Refresh AI quota usage" })
+  end, { buf = buf, silent = true, nowait = true, desc = "Refresh AI quota usage" })
   fetch_quota(false)
 end
 

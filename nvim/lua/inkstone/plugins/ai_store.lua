@@ -332,7 +332,7 @@ function M.save_workspace(root)
   local dir = M.store_dir()
   local ok = pcall(function()
     if vim.fn.isdirectory(dir) == 0 then
-      vim.fn.mkdir(dir, "p", 0x1ed)
+      vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
     end
     assert(ws.save(payload))
   end)

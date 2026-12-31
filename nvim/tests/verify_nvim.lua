@@ -1283,7 +1283,7 @@ end
   if ps then
     ps.spec.dynamic_query(ps, "old_q")
     ps.spec.dynamic_query(ps, "new_q")
-    captured_cbs["new_q"](nil, { { name = "NewSymbol", kind = 12, location = { uri = vim.uri_from_fname(big_f), range = { start = { line = 10, character = 0 } } } } })
+    captured_cbs["new_q"](nil, { { name = "NewSymbol", kind = 12, location = { uri = vim.uri.from_fname(big_f), range = { start = { line = 10, character = 0 } } } } })
     vim.wait(100, function()
       return ps.items and #ps.items == 1 and ps.items[1].display and ps.items[1].display:find("NewSymbol", 1, true) ~= nil
     end, 10)
@@ -1303,6 +1303,54 @@ end
     and readme_txt:find(":OrgSync", 1, true) == nil
     and readme_txt:find(":LspInfo", 1, true) == nil,
     "README.md contains no stale :AiReview/:OrgSync/:LspInfo commands")
+end)()
+
+-- Neovim 0.13 static deprecation guard & default LSP capabilities (#176)
+;(function()
+  local caps = vim.lsp.protocol.make_client_capabilities()
+  local resolve_props = vim.tbl_get(caps, "textDocument", "completion", "completionItem", "resolveSupport", "properties") or {}
+  assert_ok(vim.tbl_contains(resolve_props, "command"),
+    "default make_client_capabilities() preserves resolveSupport.properties.command (#176)")
+  local lsp_src = table.concat(vim.fn.readfile("/home/jack/dev/dotfiles/nvim/lua/inkstone/plugins/lsp.lua"), "\n")
+  assert_ok(lsp_src:find("build_capabilities", 1, true) == nil,
+    "lsp.lua does not redefine redundant build_capabilities() (#176)")
+
+  local banned = {
+    { "nvim_win_set_width", "nvim_win_set_width" },
+    { "nvim_win_set_height", "nvim_win_set_height" },
+    { "vim%.hl%.on_yank", "vim.hl.on_yank" },
+    { "vim%.diff%(", "vim.diff()" },
+    { "vim%.uri_to_", "vim.uri_to_*" },
+    { "vim%.uri_from_", "vim.uri_from_*" },
+    { "vim%.uri_encode", "vim.uri_encode" },
+    { "vim%.uri_decode", "vim.uri_decode" },
+    { "get_captures_at_pos", "get_captures_at_pos" },
+    { "nvim_buf_add_highlight", "nvim_buf_add_highlight" },
+    { "vim%.tbl_islist", "vim.tbl_islist" },
+    { "vim%.tbl_flatten", "vim.tbl_flatten" },
+    { "vim%.loop", "vim.loop" },
+    { "BufModifiedSet", "BufModifiedSet" },
+    { "termopen%(", "termopen()" },
+    { "vim%.fn%.mkdir%(", "vim.fn.mkdir()" },
+    { "%f[%w_]buffer%s*=%s*[^=]", "buffer = option key" },
+  }
+  local root = "/home/jack/dev/dotfiles/nvim"
+  local files = vim.fn.globpath(root .. "/lua/inkstone", "**/*.lua", false, true)
+  vim.list_extend(files, vim.fn.globpath(root .. "/ftplugin", "*.lua", false, true))
+  local offenders = {}
+  for _, path in ipairs(files) do
+    for lnum, line in ipairs(vim.fn.readfile(path)) do
+      if not line:match("^%s*%-%-") then
+        for _, rule in ipairs(banned) do
+          if line:match(rule[1]) then
+            offenders[#offenders + 1] = string.format("%s:%d(%s)", vim.fn.fnamemodify(path, ":t"), lnum, rule[2])
+          end
+        end
+      end
+    end
+  end
+  assert_ok(#offenders == 0,
+    "no deprecated Neovim 0.13 APIs in Inkstone Lua (offenders=" .. table.concat(offenders, ", ") .. ") (#176)")
 end)()
 
 -- Check vim.v.errmsg

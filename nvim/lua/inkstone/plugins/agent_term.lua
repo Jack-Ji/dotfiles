@@ -919,7 +919,7 @@ local function setup_term_buf(buf)
   vim.bo[buf].buflisted = false
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "inkstone_agent_term"
-  local o = { buffer = buf, silent = true, nowait = true }
+  local o = { buf = buf, silent = true, nowait = true }
   -- Explicitly preserve native terminal escapes so t-mode <C-n> never intercepts <C-\><C-n>.
   vim.keymap.set("t", "<C-\\><C-n>", "<C-\\><C-n>", o)
   vim.keymap.set("t", "<C-\\><C-o>", "<C-\\><C-o>", o)
@@ -945,7 +945,7 @@ local function setup_term_buf(buf)
   install_clamp_provider()
   vim.api.nvim_create_autocmd("TermRequest", {
     group = fgrp,
-    buffer = buf,
+    buf = buf,
     callback = function(ev)
       local seq = type(ev) == "table" and type(ev.data) == "table" and ev.data.sequence or nil
       local st = parse_osc_7501(seq)
@@ -956,7 +956,7 @@ local function setup_term_buf(buf)
   })
   vim.api.nvim_create_autocmd("TermEnter", {
     group = fgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       term_state.in_term_mode = true
       term_state.follow = true
@@ -972,7 +972,7 @@ local function setup_term_buf(buf)
   })
   vim.api.nvim_create_autocmd("TermLeave", {
     group = fgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       term_state.in_term_mode = false
       record_input_anchor(buf)
@@ -1017,7 +1017,7 @@ local function setup_term_buf(buf)
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
     group = fgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       if #vim.api.nvim_list_uis() > 0 and term_state.in_term_mode
         and vim.fn.mode(1):sub(1, 1) ~= "t" then
@@ -1057,7 +1057,7 @@ local function setup_term_buf(buf)
   })
   vim.api.nvim_create_autocmd("WinLeave", {
     group = fgrp,
-    buffer = buf,
+    buf = buf,
     callback = function()
       if is_win_open() and vim.api.nvim_get_current_win() == term_state.win then
         if term_state.in_term_mode or (term_state.follow and is_viewport_at_bottom(term_state.win, buf)) then
@@ -1090,7 +1090,7 @@ local function setup_term_buf(buf)
 
   vim.api.nvim_create_autocmd({ "WinEnter", "BufEnter", "BufWinEnter" }, {
     group = fgrp,
-    buffer = buf,
+    buf = buf,
     callback = on_dev_visible,
   })
   vim.api.nvim_create_autocmd("FocusGained", {
