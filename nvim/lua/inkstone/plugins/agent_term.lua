@@ -130,6 +130,10 @@ local function is_codex(bin)
   return cli_name(bin) == "codex"
 end
 
+local function is_dsh(bin)
+  return cli_name(bin) == "dsh"
+end
+
 local function is_tui_cli(bin)
   local name = cli_name(bin)
   return name == "agy" or name == "codex" or name == "dsh"
@@ -151,7 +155,7 @@ if term_state.osc_expected == nil then
   term_state.osc_expected = is_osc_expected(term_state.raw_bin)
 end
 
-local is_job_alive, set_busy, schedule_activity_idle
+local is_job_alive, set_busy, schedule_activity_idle, notify_statusline
 local stop_turn_start_timer, start_turn_start_timer, begin_dispatched_turn
 local is_buf_valid, is_win_open, buf_content_sig
 
@@ -287,7 +291,14 @@ local function sessions_store_path()
   return platform.join(dir, "inkstone_dev_sessions.json"), dir
 end
 
-local function load_saved_conv(cwd)
+local function conv_field(provider)
+  if provider == "dsh" then
+    return "dsh_conv_id", "dsh_updated_at"
+  end
+  return "conv_id", "updated_at"
+end
+
+local function load_saved_conv(cwd, provider)
   if type(cwd) ~= "string" or cwd == "" then
     return nil
   end
@@ -304,7 +315,8 @@ local function load_saved_conv(cwd)
     return nil
   end
   local entry = data.sessions[platform.path_key(cwd)]
-  local cid = type(entry) == "table" and entry.conv_id or nil
+  local field = conv_field(provider)
+  local cid = type(entry) == "table" and entry[field] or nil
   if type(cid) == "string" then
     local lower = cid:lower()
     if valid_id(lower) then
@@ -350,7 +362,7 @@ local function update_saved_conv(cwd, updater)
   return false
 end
 
-local function save_conv(cwd, conv_id)
+local function save_conv(cwd, conv_id, provider)
   if type(cwd) ~= "string" or cwd == "" or type(conv_id) ~= "string" then
     return false
   end
@@ -358,20 +370,21 @@ local function save_conv(cwd, conv_id)
   if not valid_id(lower) then
     return false
   end
+  local field, ts_field = conv_field(provider)
   return update_saved_conv(cwd, function(sessions, key)
     local cur = sessions[key]
-    if type(cur) == "table" and type(cur.conv_id) == "string" and cur.conv_id:lower() == lower then
+    if type(cur) == "table" and type(cur[field]) == "string" and cur[field]:lower() == lower then
       return false
     end
-    sessions[key] = {
-      conv_id = lower,
-      updated_at = os.time(),
-    }
+    local entry = type(cur) == "table" and vim.deepcopy(cur) or {}
+    entry[field] = lower
+    entry[ts_field] = os.time()
+    sessions[key] = entry
     return true
   end)
 end
 
-local function clear_saved_conv(cwd)
+local function clear_saved_conv(cwd, provider)
   if type(cwd) ~= "string" or cwd == "" then
     return false
   end
@@ -379,13 +392,171 @@ local function clear_saved_conv(cwd)
   if vim.fn.filereadable(path) ~= 1 then
     return true
   end
+  local field, ts_field = conv_field(provider)
   return update_saved_conv(cwd, function(sessions, key)
-    if sessions[key] == nil then
+    local cur = sessions[key]
+    if type(cur) ~= "table" or cur[field] == nil then
       return false
     end
-    sessions[key] = nil
+    local entry = vim.deepcopy(cur)
+    entry[field] = nil
+    entry[ts_field] = nil
+    if next(entry) == nil then
+      sessions[key] = nil
+    else
+      sessions[key] = entry
+    end
     return true
   end)
+end
+
+-- Matches @deepseek-ai/dsh-session-persistence-jsonl/src/format.ts projectKey().
+local function dsh_project_key(cwd)
+  if type(cwd) ~= "string" or cwd == "" then
+    return nil
+  end
+  local readable = {}
+  local sep_run = false
+  local n = vim.fn.strchars(cwd)
+  for i = 0, n - 1 do
+    local ch = vim.fn.strcharpart(cwd, i, 1)
+    if ch == "/" or ch == "\\" or ch == ":" then
+      if not sep_run then
+        readable[#readable + 1] = "-"
+        sep_run = true
+      end
+    elseif ch ~= "~" and ch:match("^[A-Za-z0-9._-]$") then
+      readable[#readable + 1] = ch
+      sep_run = false
+    else
+      local code = vim.fn.char2nr(ch)
+      if code <= 0xFFFF then
+        readable[#readable + 1] = string.format("~%04X", code)
+      else
+        local cp = code - 0x10000
+        local hi = 0xD800 + math.floor(cp / 0x400)
+        local lo = 0xDC00 + (cp % 0x400)
+        readable[#readable + 1] = string.format("~%04X~%04X", hi, lo)
+      end
+      sep_run = false
+    end
+  end
+  local slug = table.concat(readable):gsub("^%-+", "")
+  if slug == "" then
+    slug = "root"
+  end
+  return "--" .. slug:sub(1, 251) .. "--"
+end
+
+local function dsh_project_sessions_dirs(cwd)
+  if type(cwd) ~= "string" or cwd == "" then
+    return {}
+  end
+  local dsh_home = (type(vim.env.DSH_HOME) == "string" and vim.trim(vim.env.DSH_HOME) ~= "")
+    and vim.trim(vim.env.DSH_HOME)
+    or platform.join(vim.uv.os_homedir() or "", ".dsh")
+  if dsh_home == "" then
+    return {}
+  end
+  local dirs, seen = {}, {}
+  for _, candidate in ipairs({ cwd, resolve_realpath(cwd) }) do
+    if candidate and candidate ~= "" then
+      local key = dsh_project_key(candidate)
+      if key then
+        local dir = platform.join(dsh_home, "sessions", key)
+        local pk = platform.path_key(dir)
+        if not seen[pk] then
+          seen[pk] = true
+          dirs[#dirs + 1] = dir
+        end
+      end
+    end
+  end
+  return dirs
+end
+
+local function snapshot_dsh_sessions(cwd)
+  local seen = {}
+  for _, dir in ipairs(dsh_project_sessions_dirs(cwd)) do
+    local iter = vim.fs.dir(dir)
+    if iter then
+      for name, ftype in iter do
+        if ftype == "directory" then
+          local lower = name:lower()
+          if valid_id(lower) then
+            seen[lower] = true
+          end
+        end
+      end
+    end
+  end
+  return seen
+end
+
+local function dsh_session_mtime(sess_dir)
+  local best = 0
+  local has_marker = false
+  local st_dir = vim.uv.fs_stat(sess_dir)
+  if st_dir and st_dir.mtime then
+    best = st_dir.mtime.sec * 1e9 + (st_dir.mtime.nsec or 0)
+  end
+  local iter = vim.fs.dir(sess_dir)
+  if iter then
+    for name in iter do
+      if name == "session.lock" or name:find("%.jsonl$") or name:find("%.jsonl%.zstd$") then
+        has_marker = true
+        local st = vim.uv.fs_stat(platform.join(sess_dir, name))
+        if st and st.mtime then
+          local ts = st.mtime.sec * 1e9 + (st.mtime.nsec or 0)
+          if ts > best then best = ts end
+        end
+      end
+    end
+  end
+  return has_marker, best
+end
+
+local function probe_dsh_conv_id(buf)
+  if not buf or buf ~= term_state.buf or not is_dsh(term_state.raw_bin) then
+    return nil
+  end
+  if term_state.conv_id and valid_id(term_state.conv_id) then
+    return term_state.conv_id
+  end
+  if type(term_state.cwd) ~= "string" or term_state.cwd == "" then
+    return nil
+  end
+  local acp_mod = package.loaded["inkstone.plugins.acp"]
+  local acp_ids = (type(acp_mod) == "table" and type(acp_mod.known_session_ids) == "function")
+    and acp_mod.known_session_ids()
+    or {}
+  local before = term_state.dsh_known_before or {}
+  local best_id, best_has_marker, best_mtime = nil, false, -1
+  for _, dir in ipairs(dsh_project_sessions_dirs(term_state.cwd)) do
+    local iter = vim.fs.dir(dir)
+    if iter then
+      for name, ftype in iter do
+        if ftype == "directory" then
+          local lower = name:lower()
+          if valid_id(lower) and not before[lower] and not acp_ids[lower] then
+            local has_marker, mt = dsh_session_mtime(platform.join(dir, name))
+            if (has_marker and not best_has_marker)
+              or (has_marker == best_has_marker and mt > best_mtime) then
+              best_id, best_has_marker, best_mtime = lower, has_marker, mt
+            end
+          end
+        end
+      end
+    end
+  end
+  if best_id then
+    term_state.conv_id = best_id
+    term_state.conv_confirmed = true
+    term_state.retry_launch = nil
+    save_conv(term_state.cwd, best_id, "dsh")
+    notify_statusline()
+  end
+  return best_id
 end
 
 local function has_arg_prefix(args, prefix)
@@ -594,7 +765,7 @@ buf_content_sig = function(buf)
   return table.concat(out, "\n")
 end
 
-local function notify_statusline()
+notify_statusline = function()
   local stl = package.loaded["inkstone.plugins.statusline"]
   if type(stl) == "table" and type(stl.notify_activity_change) == "function" then
     pcall(stl.notify_activity_change)
@@ -1354,6 +1525,13 @@ local function setup_term_buf(buf)
         return true
       end
       if is_job_alive() then
+        if is_dsh(term_state.raw_bin) and not term_state.conv_id then
+          local now_dsh = vim.uv.now()
+          if (now_dsh - (term_state.dsh_probe_ts_ms or 0)) >= 1500 then
+            term_state.dsh_probe_ts_ms = now_dsh
+            probe_dsh_conv_id(buf)
+          end
+        end
         if not term_state.ready_for_input and type(term_state.pending_sends) == "table" and #term_state.pending_sends > 0 then
           schedule_ready_flush(math.max(40, tonumber(vim.g.inkstone_dev_ready_settle_ms) or 200))
         end
@@ -1495,7 +1673,7 @@ local function start_term_in_buf(buf, cmd, cwd, raw_bin, provider, mode)
           if should_retry and not is_job_alive() then
             term_state.retry_launch = nil
             term_state.auto_resumed_saved = false
-            clear_saved_conv(retry.cwd)
+            clear_saved_conv(retry.cwd, is_dsh(retry.raw_base[1]) and "dsh" or "agy")
             launch(retry.raw_base, retry.cwd, nil, retry.enter, nil, retry.background, retry.initial_prompt, {
               auto_resumed_saved = false, provider = provider,
             })
@@ -1544,6 +1722,9 @@ end
 
 function M.hide()
   cancel_lookup()
+  if is_dsh(term_state.raw_bin) then
+    probe_dsh_conv_id(term_state.buf)
+  end
   if is_buf_valid() then
     term_state.hidden_sig = buf_content_sig(term_state.buf)
   end
@@ -1569,6 +1750,9 @@ function M.stop(opts)
   opts = opts or {}
   clear_clamp_provider()
   cancel_lookup()
+  if is_dsh(term_state.raw_bin) then
+    probe_dsh_conv_id(term_state.buf)
+  end
   for id, session in pairs(parked) do
     parked[id] = nil
     pcall(vim.fn.jobstop, id)
@@ -1697,6 +1881,9 @@ function M.switch_service(target)
   end
 
   local cwd, win = term_state.cwd, resolve_term_win()
+  if is_dsh(current[1]) then
+    probe_dsh_conv_id(term_state.buf)
+  end
   local previous = { buf = term_state.buf, cwd = cwd, raw = current, conv_id = term_state.conv_id,
     sent_prompt = term_state.sent_prompt, unread = term_state.unread_reply }
   local buf, jid, resumed
@@ -1708,6 +1895,12 @@ function M.switch_service(target)
     end
   end
   if not resumed and not available then return "找不到 Dev 命令 " .. raw[1] end
+  if not resumed and is_dsh(raw[1]) then
+    term_state.dsh_known_before = snapshot_dsh_sessions(cwd)
+    term_state.dsh_probe_ts_ms = 0
+  elseif resumed then
+    term_state.dsh_known_before = nil
+  end
   local cmd = not resumed and build_launch_cmd({ mode = "new" }, raw)
   buf = buf or vim.api.nvim_create_buf(false, true)
   if win then vim.api.nvim_win_set_buf(win, buf) end
@@ -1803,6 +1996,12 @@ launch = function(raw_base, cwd, want_conv, enter, mode, background, initial_pro
   term_state.conv_confirmed = false
   term_state.auto_resumed_saved = auto_resumed_saved
   term_state.launch_ts_ms = vim.uv.now()
+  if is_dsh(raw_base[1]) and want_conv == nil then
+    term_state.dsh_known_before = snapshot_dsh_sessions(cwd)
+    term_state.dsh_probe_ts_ms = 0
+  else
+    term_state.dsh_known_before = nil
+  end
   term_state.retry_launch = auto_resumed_saved and {
     raw_base = vim.deepcopy(raw_base),
     cwd = cwd,
@@ -1963,11 +2162,27 @@ function M.open(opts)
         launch_extra.auto_resumed_saved = true
       end
     end
+  elseif is_dsh(raw_base[1]) then
+    local has_explicit_flag = has_arg_prefix(raw_base, "--resume") or has_arg_prefix(raw_base, "-r")
+    if opts.mode == "new" then
+      clear_saved_conv(cwd, "dsh")
+      want_conv = nil
+      explicit_conv = nil
+    elseif want_conv == nil and not opts.skip_saved_conv and not has_explicit_flag then
+      local active = (term_state.raw_bin and is_dsh(term_state.raw_bin) and term_state.cwd == cwd and valid_id(term_state.conv_id)) and term_state.conv_id or nil
+      local resolved = active or load_saved_conv(cwd, "dsh")
+      if resolved then
+        want_conv = resolved
+        launch_extra.auto_resumed_saved = true
+      end
+    end
   end
 
   local buf, win = launch(raw_base, cwd, want_conv, enter, opts.mode, background, opts.initial_prompt, launch_extra)
   if buf and is_agy(raw_base[1]) and explicit_conv then
     save_conv(cwd, explicit_conv)
+  elseif buf and is_dsh(raw_base[1]) and explicit_conv then
+    save_conv(cwd, explicit_conv, "dsh")
   end
   return buf, win
 end
@@ -2305,5 +2520,7 @@ M._parse_osc_title_conv = parse_osc_title_conv
 M._load_saved_conv = load_saved_conv
 M._save_conv = save_conv
 M._clear_saved_conv = clear_saved_conv
+M._dsh_project_key = dsh_project_key
+M._probe_dsh_conv_id = probe_dsh_conv_id
 
 return M

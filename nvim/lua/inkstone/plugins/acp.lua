@@ -34,6 +34,7 @@ local available_models = {}
 local models_source = nil -- "available_models" | "config_options" | nil
 local current_model_id = nil
 local session_models = {} -- session_id -> model_id
+local owned_session_ids = {} -- lower(session_id) -> true (survives stop/reconnect to exclude ACP sessions from Dev DSh scan)
 local session_ctx_usage = {} -- session_id -> { used = int|nil, size = int|nil }
 local session_commands = {} -- session_id -> { [cmd_name_lower] = cmd_obj }
 local model_cache_mem = nil -- map: cmd_key -> { models = table[], updated_at = number }
@@ -1404,6 +1405,7 @@ function M.resume_session(session_id, cwd, cb)
         return
       end
       update_models_from_session(res, session_id)
+      owned_session_ids[session_id:lower()] = true
       session_cwds[session_id] = platform.normalize(cwd)
       cb(nil, session_id, res)
     end)
@@ -1445,6 +1447,7 @@ function M.load_session(session_id, cwd, opts)
         return
       end
       update_models_from_session(res, session_id)
+      owned_session_ids[session_id:lower()] = true
       session_cwds[session_id] = platform.normalize(cwd)
       on_done(nil, res)
     end)
@@ -1509,6 +1512,7 @@ function M.fork_session(session_id, cwd, cb)
         return
       end
       update_models_from_session(res, sid)
+      owned_session_ids[sid:lower()] = true
       session_cwds[sid] = platform.normalize(cwd)
       if current_model_id and not session_models[sid] then
         session_models[sid] = current_model_id
@@ -1571,6 +1575,7 @@ local function new_session(cwd, cb, opts, tried)
         return
       end
       update_models_from_session(res, sid)
+      owned_session_ids[sid:lower()] = true
       session_cwds[sid] = platform.normalize(cwd)
       if current_model_id and not session_models[sid] then
         session_models[sid] = current_model_id
@@ -1866,6 +1871,7 @@ local function begin_check(id, probe, done)
     end
     local sid = type(result) == "table" and (result.sessionId or result.session_id)
     if type(sid) ~= "string" or sid == "" then return finish(nil, "无法建立 ACP 会话", ms) end
+    owned_session_ids[sid:lower()] = true
     local caps = info.agentCapabilities or info.agent_capabilities
     local sessions = type(caps) == "table" and caps.sessionCapabilities
     if type(sessions) == "table" and sessions.close then send("session/close", { sessionId = sid }) end
@@ -2123,6 +2129,10 @@ function M.restart(cb)
   vim.defer_fn(function()
     M.ensure_ready(cb or function() end)
   end, 100)
+end
+
+function M.known_session_ids()
+  return vim.deepcopy(owned_session_ids)
 end
 
 function M.status()

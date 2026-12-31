@@ -2564,6 +2564,29 @@ end)()
     and rs.acp_attached == false
     and rs.acp_sid == nil,
     "Normal u recalls unreplied multiline prompt, expands input_win, and detaches sid (#126/#126 #F1/#126 #F2/#168)")
+  -- #179: session_writers must survive :InkstoneReload so chat history is still persisted on restart
+  do
+    local reload_cwd = dofile(tests_dir .. "/test_helpers.lua").tempdir()
+    chat.reload_workspace(reload_cwd)
+    local s_r = _G._inkstone_ai_chat_state.sessions[1]
+    s_r.acp_backend = "dsh"
+    s_r.history = {
+      { role = "user", text = "before reload" },
+      { role = "assistant", text = "dsh reply 1" },
+    }
+    chat.flush()
+    vim.cmd("InkstoneReload")
+    chat = require("inkstone.plugins.ai_chat")
+    local s_r2 = _G._inkstone_ai_chat_state.sessions[1]
+    s_r2.history[#s_r2.history + 1] = { role = "user", text = "after reload" }
+    s_r2.history[#s_r2.history + 1] = { role = "assistant", text = "dsh reply 2" }
+    chat.flush()
+    chat.reload_workspace(reload_cwd)
+    local s_loaded = _G._inkstone_ai_chat_state.sessions[1]
+    check(#s_loaded.history == 4 and s_loaded.history[4].text == "dsh reply 2" and s_loaded.acp_backend == "dsh",
+      "#179: AI Chat persists history and dsh backend across :InkstoneReload and restart")
+    pcall(vim.fn.delete, reload_cwd, "rf")
+  end
   chat.hide()
 end)()
 

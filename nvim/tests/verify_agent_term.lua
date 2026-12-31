@@ -116,6 +116,88 @@ vim.g.inkstone_dev_cmd = { "codex", "--no-alt-screen" }
 check_launch({}, { "codex", "--no-alt-screen" })
 vim.g.inkstone_dev_cmd = { "dsh", "--profile", "dsh-tui" }
 check_launch({ conv_id = sid }, { "dsh", "--profile", "dsh-tui", "--resume", sid })
+-- #179: DSh project key encoding and cross-restart session discovery/resume
+do
+  local dsh_home = helpers.tempdir()
+  local dsh_cwd = helpers.tempdir()
+  local prev_dsh_home = vim.env.DSH_HOME
+  vim.env.DSH_HOME = dsh_home
+  local pkey = agent_term._dsh_project_key(dsh_cwd)
+  check(type(pkey) == "string" and pkey:match("^%-%-.+%-%-$") ~= nil,
+    "#179: dsh_project_key wraps slug in --...-- (" .. tostring(pkey) .. ")")
+  check(agent_term._dsh_project_key("/home/user/a~b/中文") == "--home-user-a~007Eb-~4E2D~6587--",
+    "#179: dsh_project_key escapes tilde and non-ASCII characters identically to dsh")
+  -- Preserve separate agy and dsh session IDs for the same cwd
+  local agy_id = "11111111-1111-4111-8111-111111111111"
+  local pre_id = "22222222-2222-4222-8222-222222222222"
+  local acp_id = "33333333-3333-4333-8333-333333333333"
+  local tui_id = "44444444-4444-4444-8444-444444444444"
+  agent_term._save_conv(dsh_cwd, agy_id)
+  local sess_root = platform.join(dsh_home, "sessions", pkey)
+  vim.fn.mkdir(platform.join(sess_root, pre_id), "p", 0x1ed)
+  local mock_dsh = helpers.make_mock_cli(helpers.tempdir(), "dsh", helpers.pty_io_preamble() .. [=[
+local args = {}
+for i = 1, #_G.arg do args[#args + 1] = _G.arg[i] end
+pty_write("DSH_LAUNCH " .. table.concat(args, " ") .. "\n")
+if vim.env.INKSTONE_MOCK_DSH_FAIL == "1" then
+  os.exit(1)
+end
+while true do
+  local line = pty_readline()
+  if not line then break end
+  pty_write("DSH_ECHO " .. vim.trim((line:gsub("\r$", ""))) .. "\n")
+end
+]=])
+  vim.g.inkstone_dev_cmd = { mock_dsh, "--profile", "dsh-tui" }
+  vim.o.columns = 180
+  agent_term.open({ cwd = dsh_cwd, enter = false })
+  local function saw_dsh(text)
+    return vim.wait(3000, function()
+      local buf = agent_term._state().buf
+      if not buf then return false end
+      local joined = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "")
+      return joined:find(text, 1, true) ~= nil
+    end, 15)
+  end
+  check(saw_dsh("DSH_LAUNCH --profile dsh-tui") and not saw_dsh("--resume"),
+    "#179: cold dsh drawer starts fresh when no saved dsh session exists")
+  -- Simulate an ACP session directory and a TUI session directory appearing after launch
+  local acp_mod = require("inkstone.plugins.acp")
+  local orig_known = acp_mod.known_session_ids
+  acp_mod.known_session_ids = function() return { [acp_id] = true } end
+  vim.fn.mkdir(platform.join(sess_root, acp_id), "p", 0x1ed)
+  vim.fn.writefile({}, platform.join(sess_root, acp_id, "session.lock"))
+  vim.fn.mkdir(platform.join(sess_root, tui_id), "p", 0x1ed)
+  vim.fn.writefile({}, platform.join(sess_root, tui_id, "session.lock"))
+  agent_term.stop()
+  acp_mod.known_session_ids = orig_known
+  check(agent_term._load_saved_conv(dsh_cwd, "dsh") == tui_id
+    and agent_term._load_saved_conv(dsh_cwd) == agy_id,
+    "#179: stop() persists dsh TUI session ID ignoring pre-existing and ACP sessions without clobbering agy ID")
+  agent_term.open({ cwd = dsh_cwd, enter = false })
+  local ok_resume = saw_dsh("DSH_LAUNCH --profile dsh-tui --resume ") and saw_dsh(tui_id)
+  local dbg_lines = agent_term._state().buf and vim.api.nvim_buf_get_lines(agent_term._state().buf, 0, -1, false) or {}
+  check(ok_resume and agent_term._state().conv_id == tui_id,
+    "#179: reopening dsh drawer automatically passes --resume <saved_id> (got conv="
+      .. tostring(agent_term._state().conv_id) .. " lines=" .. vim.inspect(dbg_lines) .. ")")
+  -- Simulate stale resume failing on startup: auto-clears and falls back without --resume
+  agent_term.stop()
+  vim.env.INKSTONE_MOCK_DSH_FAIL = "1"
+  agent_term.open({ cwd = dsh_cwd, enter = false })
+  check(vim.wait(3000, function() return agent_term._load_saved_conv(dsh_cwd, "dsh") == nil end, 20),
+    "#179: failed auto-resume clears stale dsh session ID")
+  vim.env.INKSTONE_MOCK_DSH_FAIL = nil
+  agent_term.stop()
+  -- :InkstoneDev new clears saved dsh session ID
+  agent_term._save_conv(dsh_cwd, tui_id, "dsh")
+  agent_term.open({ cwd = dsh_cwd, mode = "new", enter = false })
+  check(agent_term._load_saved_conv(dsh_cwd, "dsh") == nil and saw_dsh("DSH_LAUNCH --profile dsh-tui"),
+    "#179: :InkstoneDev new clears saved dsh session ID")
+  agent_term.stop()
+  agent_term._clear_saved_conv(dsh_cwd)
+  agent_term._clear_saved_conv(dsh_cwd, "dsh")
+  vim.env.DSH_HOME = prev_dsh_home
+end
 vim.g.inkstone_dev_cmd = { "sh", "-c", "cat" }
 check_launch({}, { "sh", "-c", "cat" })
 

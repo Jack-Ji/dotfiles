@@ -196,6 +196,7 @@ _G._inkstone_ai_chat_state = _G._inkstone_ai_chat_state or {
   next_session_id = 1,
   loaded_cwd = nil,
   loaded_cwd_key = nil,
+  session_writers = {},
   transcript_buf = nil,
   transcript_win = nil,
   input_buf = nil,
@@ -646,7 +647,8 @@ local function hydrate_session(raw, fallback_cwd)
   return sess
 end
 
-local session_writers = {}
+state.session_writers = state.session_writers or {}
+local session_writers = state.session_writers
 local function save_workspace_sessions(cwd)
   local target_cwd = platform.normalize(cwd or loaded_cwd or vim.fn.getcwd())
   if #sessions == 0 then
@@ -708,6 +710,11 @@ local function load_workspace_sessions(cwd, opts)
   local norm = platform.normalize(cwd or vim.fn.getcwd())
   local key = platform.path_key(norm)
   if not opts.force and loaded_cwd_key == key and #sessions > 0 then
+    local path = store_path_for(norm)
+    if not session_writers[path] then
+      local _, writer = require("inkstone.core.file").snapshot(path)
+      session_writers[path] = writer
+    end
     return
   end
   if not opts.skip_save and loaded_cwd and #sessions > 0 and loaded_cwd_key ~= key then
