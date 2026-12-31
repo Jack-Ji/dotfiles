@@ -125,7 +125,7 @@ io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVers
 io.flush()
 req = vim.json.decode(io.read("*l"))
 assert(req.method == "session/new")
-if arg[1] == "--profile" then vim.uv.sleep(120) end -- delayed model discovery
+if arg[1] == "--profile" then vim.uv.sleep(tonumber(vim.env.INKSTONE_MOCK_DSH_DELAY_MS) or 120) end -- delayed model discovery
 local reply = { jsonrpc = "2.0", id = req.id }
 if arg[1] == "acp" then
   reply.error = { code = -32000, message = "login required" }
@@ -152,6 +152,13 @@ io.read("*a")
 ]=]
   local agy_usage = [=[
 if arg[1] == "usage" and arg[2] == "--json" then
+  local fail_once = vim.env.INKSTONE_MOCK_AGY_FAIL_ONCE
+  if fail_once and fail_once ~= "" and vim.fn.filereadable(fail_once) == 0 then
+    vim.fn.writefile({ "1" }, fail_once)
+    os.exit(1)
+  end
+  local delay = tonumber(vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS)
+  if delay and delay > 0 then vim.uv.sleep(delay) end
   local pct = tonumber(vim.env.INKSTONE_MOCK_AGY_PCT) or 0.72
   local reset = os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + 7260)
   io.write(vim.json.encode({ status = "SUCCESS", command = { data = { groups = {
@@ -244,6 +251,15 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[3] == "dsh-tui")
     and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms +额度 无适配") and rows()[4]:find("自动选择")
     and rows()[2]:find("^▸    2%. codex") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 2 and acp.status().job_id == live,
     "switch menu renders ACP round trips and remaining quotas without changing selection or active job (#178)")
+  local function display_col(line, needle)
+    local b = line:find(needle, 1, true)
+    if not b then return nil end
+    return vim.fn.strdisplaywidth(line:sub(1, b - 1))
+  end
+  local menu_lines = rows()
+  local qcol1, qcol2, qcol3 = display_col(menu_lines[1], "额度"), display_col(menu_lines[2], "额度"), display_col(menu_lines[3], "额度")
+  check(qcol1 and qcol1 == qcol2 and qcol2 == qcol3,
+    "#182: switch menu aligns service, status, latency, quota and detail columns")
   picker.close()
   vim.wait(100, function() return not vim.api.nvim_win_is_valid(menu.results_win) end)
   vim.env.PATH = dir .. sep .. path
@@ -517,6 +533,57 @@ end
   check(not dispatched, "auto-L1 analysis is suppressed while switch is pending (#181)")
   vim.cmd("AI cancel")
   pcall(vim.api.nvim_buf_delete, sup_buf, { force = true })
+  -- #182: agy quota timeout extension, auto retry, and separate menu spinners
+  local prev_quota_timeout = vim.g.inkstone_ai_quota_timeout_ms
+  local prev_req_timeout = vim.g.inkstone_acp_request_timeout_ms
+  local fail_marker = helpers.tempdir() .. "/agy_usage_failed_once"
+  vim.env.PATH = other .. sep .. path
+  vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS = "420"
+  vim.env.INKSTONE_MOCK_AGY_FAIL_ONCE = fail_marker
+  vim.env.INKSTONE_MOCK_DSH_DELAY_MS = "420"
+  vim.g.inkstone_acp_request_timeout_ms = 150
+  vim.g.inkstone_ai_quota_timeout_ms = 2000
+  vim.cmd("AI switch")
+  menu = picker._active()
+  local retry_ok = vim.wait(4000, function()
+    return (rows()[1] or ""):find("额度 72%", 1, true) ~= nil
+      and vim.fn.filereadable(fail_marker) == 1
+  end, 25)
+  check(retry_ok, "#182: agy quota uses its own extended timeout and retries once after failure")
+  picker.close()
+  vim.wait(300, function() return not vim.api.nvim_win_is_valid(menu.results_win) end)
+  vim.env.INKSTONE_MOCK_AGY_FAIL_ONCE = nil
+  vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS = "600"
+  vim.env.INKSTONE_MOCK_DSH_DELAY_MS = "600"
+  vim.g.inkstone_acp_request_timeout_ms = nil
+  vim.g.inkstone_ai_quota_timeout_ms = nil
+  vim.cmd("AI switch")
+  menu = picker._active()
+  local seen_probe, seen_quota = {}, {}
+  local got_probe_anim, got_quota_anim = false, false
+  vim.wait(2500, function()
+    local lines = rows()
+    local r3, r1 = lines[3] or "", lines[1] or ""
+    local pg = r3:match("([^ ]+) 探测")
+    if pg then
+      seen_probe[pg] = true
+      got_probe_anim = vim.tbl_count(seen_probe) >= 2
+    end
+    local qg = r1:match("额度 ([^ ]+) 查询")
+    if qg then
+      seen_quota[qg] = true
+      got_quota_anim = vim.tbl_count(seen_quota) >= 2
+    end
+    return got_probe_anim and got_quota_anim
+  end, 30)
+  check(got_probe_anim and got_quota_anim,
+    "#182: switch menu animates pending probe latency and quota query separately")
+  picker.close()
+  vim.wait(1000, function() return not ai.is_analyse_busy() end)
+  vim.env.INKSTONE_MOCK_AGY_USAGE_DELAY_MS = nil
+  vim.env.INKSTONE_MOCK_DSH_DELAY_MS = nil
+  vim.g.inkstone_acp_request_timeout_ms = prev_req_timeout
+  vim.g.inkstone_ai_quota_timeout_ms = prev_quota_timeout
   backend.set_mode("auto")
   vim.notify = saved_notify
   acp.stop({ force = true })

@@ -1885,6 +1885,12 @@ local function check_timeout_ms()
   return ms > 0 and math.min(30000, ms) or 30000
 end
 
+local function quota_check_timeout_ms()
+  local deadline = check_timeout_ms()
+  local per_attempt = math.floor(math.max(1000, deadline - 1000) / 2)
+  return math.max(100, math.min(ai_quota.timeout_ms(), per_attempt, deadline))
+end
+
 local function timeout_detail(probe)
   local now = vim.uv.hrtime()
   local init, session = probe.initialize, probe.session
@@ -2222,7 +2228,7 @@ function M.switch(target, cb, before_commit)
     op.probe = probe
     local qsource = ai_quota.resolve(cmd[1])
     if qsource then
-      local qtimeout = math.min(check_timeout_ms(), 5000)
+      local qtimeout = quota_check_timeout_ms()
       local ok_q, qjob = pcall(qsource.start, qtimeout, function(res, groups, qerr)
         if checking ~= op or op.probe ~= probe then return end
         op.quota_job = nil

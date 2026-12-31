@@ -5640,7 +5640,7 @@ fetch_quota = function(force)
     refresh_status_popup()
     refresh_statusline()
   end
-  local ok, job = pcall(source.start, 30000, finish)
+  local ok, job = pcall(source.start, ai_quota.timeout_ms(), finish)
   if not ok then
     finish({ code = 1 }, nil, tostring(job))
     return
@@ -5729,16 +5729,41 @@ function M.status_badge(bufnr)
   return { text = prefix .. ")" .. (count_str or ""), hl = base_hl }
 end
 
+local SERVICE_SPINNER_FRAMES = (platform.is_win and not platform.supports_truecolor())
+  and { "|", "/", "-", "\\" }
+  or { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local service_spin_timer = nil
+local service_spin_idx = 1
+
+local function stop_service_spin_timer()
+  if service_spin_timer then
+    if not service_spin_timer:is_closing() then
+      pcall(function()
+        service_spin_timer:stop()
+        service_spin_timer:close()
+      end)
+    end
+    service_spin_timer = nil
+  end
+end
+
+local function service_spin_frame(offset)
+  local n = #SERVICE_SPINNER_FRAMES
+  return SERVICE_SPINNER_FRAMES[((service_spin_idx - 1 + (offset or 0)) % n) + 1]
+end
+
 local function stop_service_scan()
+  stop_service_spin_timer()
   if not service_scan then return end
   for _, cancel in ipairs(service_scan) do cancel() end
   service_scan = nil
   sync_spinner()
 end
 
-local function format_service_quota(qinfo)
-  if not qinfo then
-    return "额度查询中"
+local function format_service_quota(qinfo, spin)
+  local frame = spin or "…"
+  if not qinfo or qinfo.state == "loading" then
+    return "额度 " .. frame .. " 查询"
   end
   if qinfo.state == "none" then
     return "额度 无适配"
@@ -5757,7 +5782,7 @@ local function format_service_quota(qinfo)
     end
     return "额度 --"
   end
-  return "额度查询中"
+  return "额度 " .. frame .. " 查询"
 end
 
 local function service_menu(services, switch_service)
@@ -5765,7 +5790,9 @@ local function service_menu(services, switch_service)
   local backend = require("inkstone.plugins.ai_backend")
   local scan, probe_state, quota_state = {}, {}, {}
   local remaining = 0
+  service_spin_idx = 1
   local mode = acp.status().mode
+  local STATUS_COL_W, LATENCY_COL_W, QUOTA_COL_W = 6, 9, 18
   local function pad_col(text, width)
     local pad = math.max(0, width - vim.fn.strdisplaywidth(text))
     return text .. string.rep(" ", pad)
@@ -5776,10 +5803,11 @@ local function service_menu(services, switch_service)
     end
     local ps = probe_state[name]
     local st_text = ps and ps.status or "检查中"
-    local lat_text = ps and ps.latency or "--"
-    local q_text = format_service_quota(quota_state[name])
+    local lat_text = ps and ps.latency or (service_spin_frame(0) .. " 探测")
+    local q_text = format_service_quota(quota_state[name], service_spin_frame(3))
     local detail = ps and ps.detail
-    local row = string.format("%-5s  %s  %s  %s", name, pad_col(st_text, 6), pad_col(lat_text, 7), q_text)
+    local row = string.format("%-5s  %s  %s  %s", name,
+      pad_col(st_text, STATUS_COL_W), pad_col(lat_text, LATENCY_COL_W), pad_col(q_text, QUOTA_COL_W))
     if detail and detail ~= "" then
       row = row .. "  " .. detail
     end
@@ -5811,14 +5839,37 @@ local function service_menu(services, switch_service)
   end
   service_scan = scan
   sync_spinner()
+  stop_service_spin_timer()
+  service_spin_idx = 1
+  local timer = vim.uv.new_timer()
+  service_spin_timer = timer
+  if timer then
+    timer:start(120, 120, vim.schedule_wrap(function()
+      if service_scan ~= scan then
+        stop_service_spin_timer()
+        return
+      end
+      service_spin_idx = (service_spin_idx % #SERVICE_SPINNER_FRAMES) + 1
+      if type(menu.refresh_item) == "function" then
+        for i, name in ipairs(services) do
+          if name ~= "auto" then
+            local ps = probe_state[name]
+            local qs = quota_state[name]
+            if ps == nil or (qs and qs.state == "loading") then
+              pcall(menu.refresh_item, i)
+            end
+          end
+        end
+      end
+    end))
+  end
   local function tick_done()
     remaining = remaining - 1
     if remaining <= 0 then
       stop_service_scan()
     end
   end
-  local cfg_timeout = tonumber(vim.g.inkstone_acp_request_timeout_ms)
-  local q_timeout = (cfg_timeout and cfg_timeout > 0) and math.min(5000, cfg_timeout) or 5000
+  local q_timeout = ai_quota.timeout_ms()
   for i, name in ipairs(services) do
     if name ~= "auto" and not (probe_state[name] and probe_state[name].status == "未安装") then
       scan[#scan + 1] = acp.probe_service(name, function(status, ms, detail, model_id)

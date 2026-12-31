@@ -334,6 +334,36 @@ io.flush()
   end)
   check(usage_source.tracks_health and vim.wait(3000, function() return remaining == 42 end),
     "usage adapter queries the configured executable and normalizes its quota")
+  -- #182: timeout configuration and one automatic retry after timeout
+  local retry_dir = helpers.tempdir()
+  local retry_marker = retry_dir .. "/timed_out_once"
+  local retry_bin = helpers.make_mock_cli(retry_dir, "agy", [=[
+if vim.fn.filereadable(vim.env.INKSTONE_MOCK_AGY_TIMEOUT_ONCE) == 0 then
+  vim.fn.writefile({ "1" }, vim.env.INKSTONE_MOCK_AGY_TIMEOUT_ONCE)
+  vim.uv.sleep(1500)
+end
+io.write(vim.json.encode({ status = "SUCCESS", command = { data = { groups = {
+  { name = "Retry", buckets = { { window = "5h", remaining_fraction = 0.42 } } },
+} } } }) .. "\n")
+io.flush()
+]=])
+  vim.env.INKSTONE_MOCK_AGY_TIMEOUT_ONCE = retry_marker
+  local retry_remaining
+  quota.resolve(retry_bin).start(500, function(_, data)
+    if data then retry_remaining = quota.remaining_pct(data) end
+  end)
+  check(vim.wait(4000, function()
+    return retry_remaining == 42 and vim.fn.filereadable(retry_marker) == 1
+  end), "#182: timed-out usage query retries once and succeeds")
+  vim.env.INKSTONE_MOCK_AGY_TIMEOUT_ONCE = nil
+  local prev_quota_timeout = vim.g.inkstone_ai_quota_timeout_ms
+  vim.g.inkstone_ai_quota_timeout_ms = nil
+  local default_timeout = quota.timeout_ms()
+  vim.g.inkstone_ai_quota_timeout_ms = 12345
+  local custom_timeout = quota.timeout_ms()
+  vim.g.inkstone_ai_quota_timeout_ms = prev_quota_timeout
+  check(default_timeout == 12000 and custom_timeout == 12345,
+    "#182: quota timeout defaults to 12s and honors inkstone_ai_quota_timeout_ms")
   check(not quota.parse_usage('{"command":{"data":{"groups":[{"buckets":null}]}}}'),
     "unexpected quota structures return a parse error")
   ai._reset_health_for_test()

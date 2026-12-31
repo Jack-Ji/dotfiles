@@ -103,6 +103,7 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 启动失败自动尝试下一项。服务离线、认证失败或额度耗尽后，下一次请求可切换后端。已发送的任务不会自动转发。
 失败项暂避 60 秒，新连接按优先级重新选择。自动故障切换不影响运行中的抽屉。用 `:AI status` 查看 ACP 命令，需固定服务时设置下方对应命令。
 `:AI switch` 并行检查三项服务的 ACP 连接与可用剩余额度（无配额适配器显示 `额度 无适配`），打开时定位到当前选择。`▸` 跟随光标，`●` 标记生效的服务或自动模式。
+探测延时与额度查询期间分别显示行内动画并保持各列对齐；`agy` 配额查询默认单次 12 秒超时，超时或失败自动重试一次，可用 `vim.g.inkstone_ai_quota_timeout_ms` 调整。
 延时为 ACP 创建空会话的往返时间（含错误响应），不含进程启动时间。未收到响应时显示 `--`。
 按数字或回车选择，按 `q` 或 `Esc` 取消。关闭菜单即停止剩余检查，不改变当前连接。
 `:AI switch agy`、`:AI switch codex` 或 `:AI switch dsh` 同时切换 ACP 和 Dev。用 `:AI switch auto` 恢复原配置和自动选择。
@@ -207,6 +208,7 @@ vim.g.inkstone_ai_auto = true                        -- 默认开启实时 AI �
 vim.g.inkstone_ai_debounce_ms = 3000                 -- 自动分析基础等待时间。编辑使结果过期后延长至 2 倍、4 倍，成功后恢复
 -- vim.g.inkstone_ai_model = "gemini-pro-orchestrator-neon" -- 默认模型（Orchestrator），设为 "" 跟随后端，可用 <leader>am 切换
 vim.g.inkstone_ai_context_budget = 200000            -- AI 上下文预算（字符数）
+-- vim.g.inkstone_ai_quota_timeout_ms = 12000         -- AI 配额查询单次超时（毫秒，超时或失败自动重试一次）
 -- vim.g.inkstone_ai_session_token_limit = 200000    -- Chat 会话 token 警戒上限（未设时跟随 ACP 上报窗口）
 -- vim.g.inkstone_ai_auto_compact_pct = 90           -- Chat 达上下文占比阈值时自动压缩（0/false 关闭）
 -- vim.g.inkstone_ai_chat_default_mode = "ask"       -- AI Chat 新会话默认模式：ask（只读）/ agent（审批读写）/ auto（自动放行常规操作）

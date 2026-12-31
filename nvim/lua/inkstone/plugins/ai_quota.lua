@@ -248,6 +248,19 @@ function M.format_countdown(reset_at, now)
   return string.format("%ds", rem)
 end
 
+local DEFAULT_TIMEOUT_MS = 12000
+local RETRY_DELAY_MS = 300
+local MAX_ATTEMPTS = 2
+
+---@return number
+function M.timeout_ms()
+  local raw = tonumber(vim.g.inkstone_ai_quota_timeout_ms)
+  if not raw or raw <= 0 then
+    raw = DEFAULT_TIMEOUT_MS
+  end
+  return math.max(100, math.min(60000, math.floor(raw)))
+end
+
 local function query_usage(cmd, timeout, done)
   return vim.system(cmd, { text = true, timeout = timeout }, vim.schedule_wrap(function(res)
     if res.code ~= 0 then return done(res) end
@@ -259,6 +272,81 @@ end
 
 local function query_limits(cmd, timeout, done)
   return require("inkstone.plugins.ai_app_server").request(cmd, timeout, "account/rateLimits/read", nil, M.parse_limits, done)
+end
+
+-- Retry usage queries once on timeout or transient/parse failure. Each attempt
+-- receives the full caller timeout; the handle cancels both the job and timer.
+local function start_with_retry(query, cmd, timeout, done)
+  local cancelled = false
+  local attempt = 0
+  local current_job, retry_timer
+  local function stop_timer()
+    if retry_timer then
+      if not retry_timer:is_closing() then
+        pcall(function()
+          retry_timer:stop()
+          retry_timer:close()
+        end)
+      end
+      retry_timer = nil
+    end
+  end
+  local function finish(res, groups, err)
+    if cancelled then return end
+    cancelled = true
+    stop_timer()
+    current_job = nil
+    done(res, groups, err)
+  end
+  local function attempt_once()
+    if cancelled then return end
+    attempt = attempt + 1
+    local ok, job = pcall(query, platform.resolve_cmd(cmd), timeout, function(res, groups, err)
+      if cancelled then return end
+      current_job = nil
+      local succeeded = res and res.code == 0 and type(groups) == "table" and err == nil
+      if not succeeded and attempt < MAX_ATTEMPTS then
+        retry_timer = vim.uv.new_timer()
+        if retry_timer then
+          retry_timer:start(RETRY_DELAY_MS, 0, vim.schedule_wrap(function()
+            stop_timer()
+            if not cancelled then attempt_once() end
+          end))
+          return
+        end
+      end
+      finish(res, groups, err)
+    end)
+    if not ok then
+      current_job = nil
+      if attempt < MAX_ATTEMPTS then
+        retry_timer = vim.uv.new_timer()
+        if retry_timer then
+          retry_timer:start(RETRY_DELAY_MS, 0, vim.schedule_wrap(function()
+            stop_timer()
+            if not cancelled then attempt_once() end
+          end))
+          return
+        end
+      end
+      finish({ code = 1 }, nil, tostring(job))
+      return
+    end
+    current_job = job
+  end
+  attempt_once()
+  return {
+    kill = function()
+      if cancelled then return end
+      cancelled = true
+      stop_timer()
+      local job = current_job
+      current_job = nil
+      if job and type(job.kill) == "function" then
+        pcall(job.kill, job, "sigkill")
+      end
+    end,
+  }
 end
 
 -- An independent account query can fail even when ACP is healthy.
@@ -273,16 +361,17 @@ local adapters = {
 
 function M.resolve(bin)
   local override = vim.g.inkstone_ai_usage_cmd
-  local cmd, query, tracks_health
+  local cmd, query, tracks_health, retries
   if type(override) == "string" and override ~= "" then
-    cmd, query, tracks_health = { override }, query_usage, true
+    cmd, query, tracks_health, retries = { override }, query_usage, true, 1
   elseif type(override) == "table" and #override > 0 then
-    cmd, query, tracks_health = override, query_usage, true
+    cmd, query, tracks_health, retries = override, query_usage, true, 1
   else
     local base = vim.fn.fnamemodify(bin or "", ":t"):lower():gsub("%.exe$", ""):gsub("%.cmd$", ""):gsub("%.bat$", "")
     local adapter = adapters[base]
     if not adapter then return nil end
     cmd, query, tracks_health = adapter(bin)
+    retries = query == query_usage and 1 or 0
   end
   if type(cmd[1]) ~= "string" or vim.fn.executable(cmd[1]) ~= 1 then
     return nil, tostring(cmd[1]) .. " CLI not found in PATH"
@@ -291,6 +380,9 @@ function M.resolve(bin)
     key = { backend = bin, command = cmd, query = query },
     tracks_health = tracks_health,
     start = function(timeout, done)
+      if retries > 0 then
+        return start_with_retry(query, cmd, timeout, done)
+      end
       return query(platform.resolve_cmd(cmd), timeout, done)
     end,
   }
