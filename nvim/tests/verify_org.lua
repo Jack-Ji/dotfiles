@@ -521,6 +521,27 @@ check(parser.smart_newline_template("- [ ] hello") == "- [ ] "
   and parser.is_table_sep_line("| --- | :---: |") == true
   and parser.is_table_sep_line("| a | b |") == false,
   "org_parser.smart_newline_template & is_table_sep_line work (#16/#27)")
+do
+  local slash = string.char(92)
+  check(parser.smart_newline_template("  + [/] 中文" .. slash .. "  ") == string.rep(" ", 8)
+    and parser.smart_newline_template("12. [ ] 任务" .. slash) == string.rep(" ", 8)
+    and parser.smart_newline_template("## TODO 标题" .. slash) == string.rep(" ", 8)
+    and parser.smart_newline_template("- [ ] 路径" .. slash .. slash) == "- [ ] ",
+    "#198: continuation aligns with task text and respects escaped backslashes")
+  local path = notes_dir .. "/continuation.md"
+  local first = "  - [ ] 第一行" .. slash
+  vim.fn.writefile({ first, "- [ ] 独立任务" }, path)
+  vim.cmd("edit! " .. vim.fn.fnameescape(path))
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("A<CR>第二行") .. slash .. vim.keycode("<CR>第三行<Esc>"), "tx", false)
+  local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  check(vim.deep_equal(lines, { first, "        第二行" .. slash, "        第三行", "- [ ] 独立任务" }),
+    "#198: Insert CR preserves the marker and continues one task without nesting: " .. vim.inspect(lines))
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("o补充<Esc>"), "tx", false)
+  check(vim.fn.getline(2) == "        补充", "#198: Normal o uses the same continuation indent")
+  vim.cmd("edit!")
+end
 local tbl_out, _, tbl_col, tbl_ch = parser.table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
 check(tbl_ch and select(2, tbl_out[3]:gsub("|", "")) == 4 and tbl_col > 0,
   "org_parser.table_cell_step formatted and added column past last cell (#27)")

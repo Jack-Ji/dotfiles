@@ -1356,6 +1356,19 @@ function M.smart_newline_template(line)
     for _ = 1, cols do cells[#cells + 1] = "  " end
     return "|" .. table.concat(cells, "|") .. "|"
   end
+  -- An unescaped Markdown hard break continues the body, not the list marker.
+  local slashes = line:match("(\\+)%s*$")
+  if slashes and #slashes % 2 == 1 then
+    local prefix = line:match("^%s*[%-%*%+]%s+") or line:match("^%s*%d+%.%s+")
+    if prefix then
+      local box = line:sub(#prefix + 1):match("^%[[ /xX%-]%]%s*")
+      return ((prefix .. (box or "")):gsub("%S", " "))
+    end
+    local heading, state = line:match("^(#+%s+(%u+)%s+)")
+    if CHECKBOX_BY_STATE[state] then return string.rep(" ", #heading) end
+    local indent = line:match("^(%s+)")
+    if indent and not line:match("^%s*>") then return indent end
+  end
   local indent, bullet, rest = line:match("^(%s*)([%-%*%+])%s+%[[ /xX%-]%]%s*(.*)$")
   if indent then
     if vim.trim(rest) == "" then return "" end
