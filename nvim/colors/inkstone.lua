@@ -553,6 +553,8 @@ hi("InkstoneFeedbackArchiveTitle", "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "
 hi("InkstoneFeedbackMetricsTitle", "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bold")
 hi("InkstoneFeedbackModule",       "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "NONE")
 hi("InkstoneFeedbackDetail",       "#828bb8", "NONE", 103, "NONE", 8,  "NONE", "NONE")
+hi("InkstoneFeedbackQuestion",     "#b7bde2", "NONE", 146, "NONE", 7,  "NONE", "NONE")
+hi("InkstoneFeedbackReply",        "#9fc8bb", "NONE", 109, "NONE", 6,  "NONE", "NONE")
 hi("InkstoneFeedbackMuted",        "#6c7693", "NONE", 243, "NONE", 8,  "NONE", "NONE")
 hi("InkstoneFeedbackBracket",      "#4c566a", "NONE", 240, "NONE", 8,  "NONE", "NONE")
 hi("InkstonePanelActiveItem",      "NONE",    "#2f374f", "NONE", 238, "NONE", 8, "NONE")

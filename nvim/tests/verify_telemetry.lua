@@ -103,6 +103,8 @@ for _, hg in ipairs({
   "InkstoneFeedbackModule",
   "InkstoneFeedbackDetail",
   "InkstoneFeedbackMuted",
+  "InkstoneFeedbackQuestion",
+  "InkstoneFeedbackReply",
 }) do
   local info = vim.api.nvim_get_hl(0, { name = hg, link = false })
   check(type(info) == "table" and (info.fg ~= nil or info.ctermfg ~= nil),
@@ -1101,6 +1103,9 @@ do
     vim.api.nvim_feedkeys("K", "mx", false)
   end
   check(tel._preview_win() ~= nil, "opening K preview for multiline note/followup succeeds without buffer error (#48 #F1)")
+  local colors = collect_panel_hls(vim.api.nvim_win_get_buf(tel._preview_win()))
+  check(colors.InkstoneFeedbackQuestion and colors.InkstoneFeedbackReply,
+    "#188: detail distinguishes followup text and replies")
   pcall(vim.api.nvim_win_close, pwin, true)
   vim.wait(30, function() return false end)
 end

@@ -3672,19 +3672,21 @@ local function build_panel_content()
       local frow = add_line(fprefix .. " " .. fu.text)
       row_map[#lines] = { kind = entry_kind, item = item }
       if is_archived or fu.status == "done" then
-        push_hl(frow, 0, -1, "InkstoneFeedbackMuted")
+        push_hl(frow, 0, -1, "InkstoneFeedbackQuestion")
       else
         local fhl = fu.status == "review" and "DiagnosticInfo" or "WarningMsg"
         push_hl(frow, 0, #fprefix, fhl)
+        push_hl(frow, #fprefix + 1, -1, "InkstoneFeedbackQuestion")
       end
       if (fu.resolution or "") ~= "" then
         local rprefix = string.format("        处理 #F%d:", fu.id)
         local rrow = add_line(rprefix .. " " .. fu.resolution)
         row_map[#lines] = { kind = entry_kind, item = item }
         if is_archived or fu.status == "done" then
-          push_hl(rrow, 0, -1, "InkstoneFeedbackMuted")
+          push_hl(rrow, 0, -1, "InkstoneFeedbackReply")
         else
           push_hl(rrow, 0, #rprefix, "DiagnosticOk")
+          push_hl(rrow, #rprefix + 1, -1, "InkstoneFeedbackReply")
         end
       end
     end
@@ -3800,6 +3802,7 @@ local function build_panel_content()
           local fx_row = add_line("      处理说明: " .. it.resolution)
           row_map[#lines] = { kind = "insight", item = it }
           push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
+          push_hl(fx_row, #"      处理说明: ", -1, "InkstoneFeedbackReply")
         end
         if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
           local rstr = format_note_ids(it.related_note_ids)
@@ -3833,6 +3836,7 @@ local function build_panel_content()
           local fx_row = add_line("      处理说明: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
           push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
+          push_hl(fx_row, #"      处理说明: ", -1, "InkstoneFeedbackReply")
         end
         render_followup_rows(n, "note", false)
       end
@@ -3870,7 +3874,7 @@ local function build_panel_content()
           local rs_row = add_line("      上次处理: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
           push_hl(rs_row, 0, #"      上次处理:", "InkstoneFeedbackMuted")
-          push_hl(rs_row, #"      上次处理:" + 1, -1, "Comment")
+          push_hl(rs_row, #"      上次处理:" + 1, -1, "InkstoneFeedbackReply")
         end
         render_followup_rows(n, "note", false)
       end
@@ -3942,7 +3946,7 @@ local function build_panel_content()
         if it.resolution and it.resolution ~= "" then
           local rs_row = add_line("      处理说明: " .. it.resolution)
           row_map[#lines] = { kind = "insight", item = it }
-          push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
+          push_hl(rs_row, 0, -1, "InkstoneFeedbackReply")
         end
         render_followup_rows(it, "insight", true)
       else
@@ -3963,7 +3967,7 @@ local function build_panel_content()
         if n.resolution and n.resolution ~= "" then
           local rs_row = add_line("      处理说明: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          push_hl(rs_row, 0, -1, "InkstoneFeedbackMuted")
+          push_hl(rs_row, 0, -1, "InkstoneFeedbackReply")
         end
         render_followup_rows(n, "note", true)
       end
@@ -4198,22 +4202,14 @@ local function show_preview_for_cursor(force, popts)
     end
   end
 
-  local function add_multiline(prefix, text, hl_group, prefix_hl_len, cont_indent)
+  local function add_history(prefix, text, label_hl, body_hl, indent)
     local raw_lines = vim.split(tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"), "\n", { plain = true })
-    local indent = cont_indent or "  "
     for idx, ln in ipairs(raw_lines) do
       local r = #p_lines
-      if idx == 1 then
-        p_lines[#p_lines + 1] = prefix .. ln
-        if hl_group then
-          p_hls[#p_hls + 1] = { r, 0, prefix_hl_len or #prefix, hl_group }
-        end
-      else
-        p_lines[#p_lines + 1] = indent .. ln
-        if hl_group and not prefix_hl_len then
-          p_hls[#p_hls + 1] = { r, 0, -1, hl_group }
-        end
-      end
+      local lead = idx == 1 and (prefix .. " ") or indent
+      p_lines[r + 1] = lead .. ln
+      if idx == 1 then p_hls[#p_hls + 1] = { r, 0, #prefix, label_hl } end
+      if ln ~= "" then p_hls[#p_hls + 1] = { r, #lead, -1, body_hl } end
     end
   end
 
@@ -4239,15 +4235,15 @@ local function show_preview_for_cursor(force, popts)
   if #fus > 0 then
     add_p("── 完整处理记录 ──", "InkstoneFeedbackHeader")
     if has_res then
-      add_p("初始处理: " .. it.resolution, "DiagnosticOk", #"初始处理:")
+      add_history("初始处理:", it.resolution, "DiagnosticOk", "InkstoneFeedbackReply", "  ")
     end
     for _, fu in ipairs(fus) do
       local fhl = fu.status == "done" and "InkstoneFeedbackMuted" or (fu.status == "review" and "DiagnosticInfo" or "WarningMsg")
       local fprefix = string.format("[%s] 追问 #F%d (%s):", format_time(fu.ts), fu.id, followup_status_cn(fu.status))
-      add_multiline(fprefix .. " ", fu.text, fhl, #fprefix, "  ")
+      add_history(fprefix, fu.text, fhl, "InkstoneFeedbackQuestion", "  ")
       if (fu.resolution or "") ~= "" then
         local rprefix = string.format("  ↳ 处理 #F%d [%s]:", fu.id, format_time(fu.resolved_at or fu.ts))
-        add_multiline(rprefix .. " ", fu.resolution, fu.status == "done" and "InkstoneFeedbackMuted" or "DiagnosticOk", #rprefix, "    ")
+        add_history(rprefix, fu.resolution, "DiagnosticOk", "InkstoneFeedbackReply", "    ")
       end
     end
   elseif type(it.history) == "table" and #it.history > 0 then
@@ -4256,11 +4252,11 @@ local function show_preview_for_cursor(force, popts)
       local lbl = HISTORY_ROLE_LABELS[h.role] or "提出"
       local hhl = h.role == "fix" and "DiagnosticOk" or (h.role == "followup" and "WarningMsg" or "DiagnosticInfo")
       local prefix_txt = string.format("[%s] %s:", format_time(h.ts), lbl)
-      add_multiline(prefix_txt .. " ", tostring(h.text or ""), hhl, #prefix_txt, "  ")
+      add_history(prefix_txt, h.text, hhl, h.role == "fix" and "InkstoneFeedbackReply" or "InkstoneFeedbackQuestion", "  ")
     end
   else
     if has_res then
-      add_p("处理说明: " .. it.resolution, "DiagnosticOk", #"处理说明:")
+      add_history("处理说明:", it.resolution, "DiagnosticOk", "InkstoneFeedbackReply", "  ")
     end
   end
 
