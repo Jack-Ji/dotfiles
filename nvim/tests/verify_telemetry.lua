@@ -828,6 +828,51 @@ do
   check(by_id[144] and by_id[144].status == "open",
     "sync_from_markdown keeps open insight #144 when it has its own active followup (#193)")
 
+  -- A diagnostic may describe an existing improvement's follow-up as a new bug.
+  local parent = by_id[144]
+  local prompt = tel._build_diagnostic_prompt()
+  local payload = vim.json.decode(prompt:match("Telemetry Summary %(JSON%) %-%-%-\n(.*)$"))
+  local found = false
+  for _, item in ipairs(payload.existing_insights) do
+    if item.id == parent.id and item.followups[1].id == 1 then found = true end
+  end
+  check(found and prompt:find("related_followup_id", 1, true), "diagnosis exposes parent and follow-up IDs")
+  local function diagnose(fields)
+    local candidate = vim.tbl_extend("force", {
+      kind = "improvement", module = "org", title = "不同标题", evidence = "构建错误 128",
+      detail = "new diagnosis", suggestion = "new suggestion",
+    }, fields)
+    local items = tel._parse_insights(vim.json.encode({ candidate }))
+    return tel._merge_insights(items)
+  end
+  local ref = { related_insight_id = parent.id, related_followup_id = 1 }
+  local original = vim.deepcopy(parent)
+  local added, updated = diagnose(ref)
+  check(added == 0 and updated == 1 and parent.title == original.title and parent.kind == original.kind
+    and parent.detail == original.detail and parent.evidence:find(original.evidence, 1, true)
+    and parent.evidence:find("#F1", 1, true) and parent.evidence:find("构建错误 128", 1, true)
+    and vim.deep_equal(parent.followups, original.followups), "linked evidence preserves parent and follow-up")
+  local count = parent.seen_count
+  check(diagnose(ref) == 0 and parent.seen_count == count, "replaying linked evidence is idempotent")
+  local quoted = { evidence = "新的错误，追问 #F1「仍有独立问题待处理」。" }
+  check(diagnose(quoted) == 0 and parent.evidence:find("新的错误", 1, true), "unique quoted follow-up matches without explicit IDs")
+  tel.export_markdown()
+  tel.sync_from_markdown({ force = true })
+  for _, item in ipairs(tel._state().insights) do if item.id == 144 then parent = item end end
+  check(parent.evidence:find("构建错误 128", 1, true) and parent.followups[1].status == "open",
+    "linked evidence survives feedback round trip")
+  check(diagnose({ related_insight_id = 143, evidence = "补充父项依据" }) == 0, "parent-only reference updates the existing insight")
+  check(diagnose({ related_insight_id = 144, related_followup_id = 99, title = "失效追问" }) == 1
+    and diagnose({ related_insight_id = 144, module = "ai", title = "跨模块" }) == 1,
+    "invalid or cross-module references cannot swallow an independent issue")
+  local sibling = tel._state().insights[#tel._state().insights - 1]
+  sibling.followups = vim.deepcopy(parent.followups)
+  check(diagnose(quoted) == 1, "ambiguous follow-up references stay separate")
+  parent.status, parent.followups[1].status = "review", "review"
+  local reviewed = vim.deepcopy(parent)
+  check(diagnose(vim.tbl_extend("force", ref, { evidence = "迟到的证据", title = "迟到的分析" })) == 0
+    and vim.deep_equal(parent, reviewed), "late analysis cannot reopen a reviewed follow-up")
+
   tel.set_note_status(192, "done")
   tel.sync_from_markdown({ force = true })
   local still_open = {}
