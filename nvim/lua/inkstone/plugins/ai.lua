@@ -2889,16 +2889,17 @@ local function should_inject_l1_context(cwd, org_hash)
 end
 
 -- Keep only the latest edit time. An edit never cancels a dispatched turn.
-local function schedule_auto(bufnr, trigger)
+local function schedule_auto(bufnr, trigger, settled)
   if not config.auto or not is_interactive() or is_excluded_buf(bufnr) then return end
   local s = get_state(bufnr)
   s.timer = stop_timer(s.timer)
-  if trigger ~= "pending" then s.edited_at = vim.uv.now() end
-  if s.in_flight or not s.edited_at then return end
+  if trigger ~= "pending" and not settled then s.edited_at = vim.uv.now() end
+  local edited_at = settled and settled.edited_at or s.edited_at
+  if s.in_flight or not edited_at then return end
   local streak = s.stale_streak or 0
-  local delay = config.debounce_ms * 2 ^ math.min(streak, 2)
+  local delay = config.debounce_ms * (settled and 4 or 2 ^ math.min(streak, 2))
   if trigger == "save" and streak == 0 then delay = 0 end
-  local remaining = math.max(0, delay - (vim.uv.now() - s.edited_at))
+  local remaining = settled and delay or math.max(0, delay - (vim.uv.now() - edited_at))
   local timer = vim.uv.new_timer()
   s.timer = timer
   timer:start(remaining, 0, vim.schedule_wrap(function()
@@ -2908,9 +2909,12 @@ local function schedule_auto(bufnr, trigger)
       or is_excluded_buf(bufnr) or handoff or acp.switch_target() ~= nil then return end
     -- InsertLeave re-arms the timer after typing or accepting completion.
     if bufnr == vim.api.nvim_get_current_buf() and (vim.fn.mode():sub(1, 1) == "i" or vim.fn.pumvisible() == 1) then return end
-    local edited_at = s.edited_at
+    -- A wider pass is optional. Never rotate or interrupt another session for it.
+    if settled and (bufnr ~= vim.api.nvim_get_current_buf() or vim.b[bufnr].changedtick ~= settled.tick
+      or analysis_session.sid ~= settled.sid or analysis_session.turns ~= settled.turn
+      or will_rotate_l1(find_root(bufnr))) then return end
     s.edited_at = nil
-    M.analyze(bufnr, { manual = false, debounce_ms = delay, edited_at = edited_at })
+    M.analyze(bufnr, { manual = false, debounce_ms = delay, edited_at = edited_at, settled = settled ~= nil })
   end))
 end
 
@@ -2938,10 +2942,15 @@ function M.analyze(bufnr, opts)
   end
 
   local total = vim.api.nvim_buf_line_count(bufnr)
+  local normal_max = math.max(focused.lines, tonumber(vim.g.inkstone_ai_auto_max_lines) or 600)
   local cwd = find_root(bufnr)
   local first_turn = analysis_session.turns == 0 or will_rotate_l1(cwd)
+  local s = get_state(bufnr)
+  -- If the previous request outlasted two capped debounce windows, editing already settled.
+  local retry = not opts.manual and not first_turn and opts.edited_at and (s.stale_streak or 0) >= 2
+    and vim.uv.now() - opts.edited_at < 8 * config.debounce_ms
   local focus
-  if not opts.manual and first_turn then
+  if not opts.manual and (first_turn or retry) then
     local changed = vim.api.nvim_buf_get_mark(bufnr, ".")[1]
     if changed == 0 and bufnr == vim.api.nvim_get_current_buf() then changed = vim.api.nvim_win_get_cursor(0)[1] end
     focus = math.max(1, math.min(total, changed))
@@ -2950,7 +2959,7 @@ function M.analyze(bufnr, opts)
   local end_line = opts.end_line
   if not end_line then
     if not opts.manual and not opts.start_line then
-      local auto_max = focus and focused.lines or math.max(120, tonumber(vim.g.inkstone_ai_auto_max_lines) or 600)
+      local auto_max = focus and focused.lines or normal_max
       if total > auto_max then
         local cur_win = vim.api.nvim_get_current_win()
         local cur_line = focus or (vim.api.nvim_win_get_buf(cur_win) == bufnr) and vim.api.nvim_win_get_cursor(cur_win)[1] or 1
@@ -2971,7 +2980,6 @@ function M.analyze(bufnr, opts)
 
   local slice = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
   local hash = vim.fn.sha256(string.format("%d:%d:%s", start_line, end_line, table.concat(slice, "\n")))
-  local s = get_state(bufnr)
   if not opts.force and s.last_hash == hash then
     return
   end
@@ -3093,6 +3101,8 @@ function M.analyze(bufnr, opts)
           if not this_turn then return end
           local sample = metrics or {}
           sample.focused = focus ~= nil
+          sample.focus_reason = focus and (first_turn and "first_turn" or "edited_retry")
+          sample.settled = opts.settled
           sample.manual = opts.manual == true
           sample.prompt_chars = vim.fn.strchars(prompt)
           sample.visible_chars = visible_chars
@@ -3221,6 +3231,11 @@ function M.analyze(bufnr, opts)
             end
           end
           apply_diagnostics(bufnr, filtered)
+          if ok_parsed and retry and not s.edited_at and focused.lines < math.min(total, normal_max)
+            and vim.b[bufnr].changedtick == my_tick and not will_rotate_l1(cwd) then
+            schedule_auto(bufnr, "settled", { edited_at = opts.edited_at, tick = my_tick,
+              sid = sid, turn = this_turn })
+          end
           if opts.manual then
             local suffix = suppressed > 0 and string.format(" (%d dismissed hidden)", suppressed) or ""
             notify_or_defer(string.format("AI analysis done: %d suggestion(s).%s", #filtered, suffix), vim.log.levels.INFO)

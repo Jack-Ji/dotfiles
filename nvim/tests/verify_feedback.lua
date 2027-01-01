@@ -508,10 +508,13 @@ local function verify()
         "L1 backs off and dispatches only the latest version (#120)")
     end
     finish(3)
+    check(not calls[2].low and calls[3].low, "#146 focus only after two consecutive edited results")
     edit("version_4")
     check(vim.wait(500, function() return #calls == 4 end, 5), "L1 resumes after success (#120)")
     finish(4)
     local samples = tel._state().stats.ai.l1_turn_latency
+    check(samples[#samples - 1].focus_reason == "edited_retry" and not calls[4].low,
+      "#146 retain retry attribution after success and reset scope")
     check(samples[#samples].debounce_ms == 40 and samples[#samples].stale_streak == 0
       and samples[#samples].edit_to_result_ms >= 35
       and ai._config().max_turns_per_session == 8, "L1 resets debounce and retains eight turns (#120)")
@@ -623,6 +626,38 @@ local function verify()
       finish(13)
       os.time, acp.current_bin, acp.failover, vim.notify = clock, current_bin, failover, notify
     end
+    ai.toggle_auto()
+    ai._set_analysis_session_for_test("retry-l1", cwd, 2, true)
+    local state = ai._get_buf_state(b)
+    state.stale_streak = 2
+    api.nvim_buf_set_lines(b, 0, -1, false, lines)
+    api.nvim_win_set_cursor(0, { 380, 0 })
+    vim.cmd("normal! A_retry")
+    api.nvim_exec_autocmds("TextChanged", { buffer = b, group = "InkstoneAi" })
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    assert(vim.wait(800, function() return #calls == 14 end))
+    check(calls[14].low and calls[14].text:find("row_380_retry", 1, true)
+      and not calls[14].text:find("row_200", 1, true), "#146 retry follows the edit after cursor movement")
+    finish(14)
+    check(vim.wait(800, function() return #calls == 15 end) and not calls[15].low
+      and calls[15].text:find("row_200", 1, true), "#146 settled buffer regains normal coverage")
+    finish(15)
+    check(samples[#samples].settled and samples[#samples - 1].prompt_chars < samples[#samples].prompt_chars,
+      "#146 identify settled pass and smaller retry on identical source")
+    state.stale_streak = 2
+    ai.analyze(b, { force = true, edited_at = vim.uv.now() - 400 })
+    check(not calls[16].low, "#146 already idle edits skip focused retry")
+    finish(16)
+    state.stale_streak = 2
+    ai.analyze(b, { force = true, edited_at = vim.uv.now() })
+    finish(17)
+    edit("replace_settled")
+    assert(vim.wait(500, function() return #calls == 18 end))
+    finish(18)
+    vim.wait(200)
+    check(#calls == 18 and calls[18].text:find("replace_settled", 1, true) and not samples[#samples].settled,
+      "#146 fresh edits replace the pending wider pass")
+    ai.toggle_auto()
     acp.prompt, acp.is_available = prompt, available
   end
   -- #127: gopls InlayHint missing package metadata throttling with telemetry & recovery.
