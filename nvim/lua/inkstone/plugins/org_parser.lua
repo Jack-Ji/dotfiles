@@ -1386,6 +1386,23 @@ function M.list_template(line)
   end
 end
 
+--- Follow only aligned hard breaks, stopping before notes and nested lists.
+function M.task_title_end(lines, first)
+  local row = first
+  while lines[row + 1] do
+    local line = lines[row] or ""
+    if row == first and line:find("\\", 1, true) then
+      -- State changes and archival may append metadata after the hard break.
+      line = line:gsub("%s+@[%w_]+%b()", "")
+    end
+    local indent = M.continuation_indent(line)
+    local next_line = lines[row + 1]
+    if not indent or next_line:match("^(%s+)%S") ~= indent or M.list_template(next_line) then break end
+    row = row + 1
+  end
+  return row
+end
+
 --- Return contextual auto-prefix template for a new line created after `line` (`#27`, `#16`).
 ---@param line string
 ---@return string|nil prefix

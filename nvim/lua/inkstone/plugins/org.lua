@@ -2030,7 +2030,7 @@ local function indent_width(line)
 end
 
 --- Extract complete task body, parent heading (for checkboxes), and raw first line (`#92`).
-local function extract_task_detail_body(entry)
+local function extract_task_detail_body(entry, titles)
   if not entry or not entry.file then
     return {}, nil, ""
   end
@@ -2042,18 +2042,26 @@ local function extract_task_detail_body(entry)
   local parent_heading = nil
   local start_l = entry.is_archived and (entry.start_lnum or 1) or (entry.task and entry.task.lnum or 1)
   local raw_first = file_lines[start_l] or ""
+  local last = org_parser.task_title_end(file_lines, start_l)
+  if last > start_l then
+    titles[1] = titles[1]:gsub("%s*@clock%b()", ""):gsub("%s*@src%b()", ""):gsub("%s*@src_line%b()", "")
+    for i = start_l + 1, last do
+      titles[#titles] = titles[#titles]:gsub("%s*\\%s*$", "")
+      titles[#titles + 1] = vim.trim(file_lines[i])
+    end
+  end
 
   if entry.is_archived then
     local s = entry.start_lnum or start_l
     local e = math.min(#file_lines, entry.end_lnum or s)
-    for i = s + 1, e do
+    for i = last + 1, e do
       body[#body + 1] = file_lines[i]
     end
   elseif entry.task and entry.task.kind == "heading" then
     local s, e = org_parser.subtree_range(file_lines, entry.task.lnum)
     local ss = s or entry.task.lnum
     local ee = e or ss
-    for i = ss + 1, ee do
+    for i = last + 1, ee do
       body[#body + 1] = file_lines[i]
     end
   else
@@ -2066,7 +2074,7 @@ local function extract_task_detail_body(entry)
     end
     local base_ind = indent_width(file_lines[lnum] or "")
     local pending_blanks = {}
-    for i = lnum + 1, #file_lines do
+    for i = last + 1, #file_lines do
       local l = file_lines[i] or ""
       if l:match("^#+%s+") then
         break
@@ -2114,7 +2122,8 @@ local function show_agenda_preview(force)
   end
 
   local t = entry.task
-  local body, parent_heading, raw_first = extract_task_detail_body(entry)
+  local titles = { tostring(t.title or "") }
+  local body, parent_heading, raw_first = extract_task_detail_body(entry, titles)
   local scope_lbl = entry.scope == "project" and "[Project]" or "[Global]"
   local clocked = (not entry.is_archived) and is_clocked_task(entry.file, t.lnum, t.title)
   local clock_tag = raw_first:match("@clock%(([^%)]+)%)")
@@ -2140,7 +2149,7 @@ local function show_agenda_preview(force)
     entry.is_archived and (entry.start_lnum or 1) or (t.lnum or 1),
     clocked and "  [CLK] 计时中" or "")
   add_p(hdr, entry.is_archived and "InkstoneOrgDone" or state_hl_for(t.state))
-  add_p(tostring(t.title or ""), "Title")
+  for _, title in ipairs(titles) do add_p(title, "Title") end
 
   local meta_parts = {}
   if t.due then meta_parts[#meta_parts + 1] = "@due(" .. t.due .. ")" end

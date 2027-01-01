@@ -870,6 +870,14 @@ vim.fn.writefile({
   "First paragraph explaining task details.",
   "- [ ] sub step one",
   "- [x] sub step two",
+  "## TODO 多行标题 @due(" .. org._parser.today_str(0) .. ")\\",
+  "        标题续行\\",
+  "        标题末行",
+  "说明段落",
+  "  + [/] 多行检查\\",
+  "        检查续行",
+  "    检查说明",
+  "  - [ ] 同级任务",
   "## TODO Next Task",
 }, dt_file)
 org.open_agenda({ mode = "active", scope = "all", filter = "" })
@@ -917,6 +925,30 @@ if drow then
   check(org._agenda_preview_win() ~= nil, "re-opened Agenda detail float before K toggle")
   vim.api.nvim_feedkeys("K", "tx", false)
   check(org._agenda_preview_win() == nil, "pressing K again closes forced task detail float (#92)")
+end
+do
+  local function detail(title)
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(db, 0, -1, false)) do
+      if line:find(title, 1, true) then
+        vim.api.nvim_win_set_cursor(dw, { i, 0 })
+        vim.api.nvim_feedkeys("K", "tx", false)
+        local win = org._agenda_preview_win()
+        if not win then break end
+        local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false)
+        vim.api.nvim_feedkeys("K", "tx", false)
+        return table.concat(lines, "\n")
+      end
+    end
+    return ""
+  end
+  local heading = detail("多行标题")
+  check(heading:find("\n多行标题\n标题续行\n标题末行\n@due(", 1, true)
+    and heading:find("说明段落", 1, true) and vim.fn.count(heading, "标题续行") == 1,
+    "Agenda K renders multiline headings before metadata exactly once (#198 #F2)")
+  local box = detail("多行检查")
+  check(box:find("\n多行检查\n检查续行\n所属:", 1, true) and vim.fn.count(box, "检查续行") == 1
+    and box:find("检查说明", 1, true) and not box:find("同级任务", 1, true),
+    "Agenda K separates checkbox continuations from notes and siblings (#198 #F2)")
 end
 if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
 
