@@ -172,6 +172,27 @@ local sdir = vim.fn.fnamemodify(spath, ":h")
 assert_ok(helpers.check_dir_mode_0755(sdir), "session dir mode is 0755 (got " .. vim.fn.getfperm(sdir) .. ")")
 assert_ok(session.delete(sname), "session deleted")
 assert_ok(not vim.tbl_contains(session.list(), sname), "session removed from list()")
+-- :Session delete <name> requires danger ui.confirm
+local ui_mod_sess = require("inkstone.plugins.ui")
+local sname_cf = "verify_confirm_del_test"
+vim.cmd("Session save " .. sname_cf)
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+assert_ok(not vim.tbl_contains(session.list(), sname_cf), ":Session save defaults to cancel")
+vim.cmd("Session save " .. sname_cf)
+vim.api.nvim_feedkeys("2", "mx", false)
+assert_ok(vim.tbl_contains(session.list(), sname_cf), ":Session save confirmed creates session")
+vim.cmd("Session load " .. sname_cf)
+assert_ok(ui_mod_sess._active_confirm() ~= nil, ":Session load confirms before restoring windows")
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+vim.cmd("Session delete " .. sname_cf)
+local scf = ui_mod_sess._active_confirm()
+assert_ok(scf ~= nil and vim.wo[scf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+  ":Session delete opens danger ui.confirm")
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+assert_ok(vim.tbl_contains(session.list(), sname_cf), ":Session delete default cancel preserves session")
+vim.cmd("Session delete " .. sname_cf)
+vim.api.nvim_feedkeys("2", "mx", false)
+assert_ok(not vim.tbl_contains(session.list(), sname_cf), ":Session delete confirmed removes session")
 
 -- 10. Completion buffer-word fallback & editing.smart_cr
 local completion = require("inkstone.plugins.completion")
@@ -618,7 +639,8 @@ end
 do
   local saved_c = vim.o.columns
   local sbuf = vim.api.nvim_create_buf(true, false)
-  vim.api.nvim_buf_set_name(sbuf, tmp_test_dir .. "/nested/deep/module/statusline_narrow_test.lua")
+  -- Keep the displayed path constant even when the runner has a long temporary root.
+  vim.api.nvim_buf_set_name(sbuf, "nested/deep/module/statusline_narrow_test.lua")
   vim.bo[sbuf].filetype = "lua"
   vim.bo[sbuf].modified = true
   local swin = vim.api.nvim_get_current_win()

@@ -152,7 +152,7 @@ end
 while true do
   local line = pty_readline()
   if not line then break end
-  pty_write("DSH_ECHO " .. vim.trim((line:gsub("\r$", ""))) .. "\n")
+  pty_write("DSH_ECHO " .. vim.trim((line:gsub("\27", "<ESC>"))) .. "\n")
 end
 ]=])
   vim.g.inkstone_dev_cmd = { mock_dsh }
@@ -169,12 +169,26 @@ end
   check(saw_dsh("DSH_LAUNCH") and not saw_dsh("--resume"),
     "#179: cold dsh drawer starts fresh when no saved dsh session exists")
   local drawer = agent_term._state()
-  vim.api.nvim_win_call(drawer.win, function()
+  -- ConPTY interprets paging sequences before a line-mode mock can echo them.
+  -- Observe successful writes to the live channel, including ordering and ESC.
+  local send, pages = vim.fn.chansend, {}
+  vim.fn.chansend = function(id, data)
+    local n = send(id, data)
+    if id == drawer.job_id and n > 0 then pages[#pages + 1] = data end
+    return n
+  end
+  local ok, err = pcall(vim.api.nvim_win_call, drawer.win, function()
     vim.cmd.stopinsert()
     vim.api.nvim_feedkeys(vim.keycode("<C-u><C-d>"), "mx", false)
   end)
-  vim.fn.chansend(drawer.job_id, "\r")
-  check(saw_dsh("[5~") and saw_dsh("[6~"), "#185: single-screen dsh receives both page keys")
+  vim.fn.chansend = send
+  if not ok then error(err) end
+  check(vim.deep_equal(pages, { "\27[5~", "\27[6~" }),
+    "#185: single-screen dsh sends PageUp then PageDown to the live PTY: " .. vim.inspect(pages))
+  if not platform.is_win then
+    send(drawer.job_id, "\r")
+    check(saw_dsh("DSH_ECHO <ESC>[5~<ESC>[6~"), "#185: Unix PTY child read both page keys in order")
+  end
   -- Simulate an ACP session directory and a TUI session directory appearing after launch
   local acp_mod = require("inkstone.plugins.acp")
   local orig_known = acp_mod.known_session_ids
@@ -446,7 +460,7 @@ if vim.fn.has("unix") == 1 then
 local uv = vim.uv
 local out = uv.new_tty(1, false)
 for i = 0, 99 do
-  io.write("history " .. i .. "\n")
+  io.write("history " .. i .. "\r\n")
 end
 io.flush()
 local function draw()
@@ -472,7 +486,7 @@ local function draw()
 end
 -- An initial SIGWINCH can overwrite the ready marker with the footer.
 -- Read the parent's acknowledgement before enabling resize redraws.
-io.write("COMPOSER_READY\n")
+io.write("\r\27[2KCOMPOSER_READY")
 io.flush()
 assert(io.read("*l"))
 local sig = assert(uv.new_signal())
@@ -481,9 +495,12 @@ draw()
 uv.run()
 ]=])
   local b, w = agent_term.open({ enter = true })
-  check(vim.wait(2000, function()
-    return table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "\n"):find("COMPOSER_READY", 1, true)
-  end, 15), "composer started and history rendered")
+  local ready = vim.wait(4000, function()
+    local text = table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "")
+    return text:find("history 99", 1, true) and text:find("COMPOSER_READY", 1, true)
+  end, 15)
+  check(ready, "composer started and history rendered" ..
+    (ready and "" or " tail=" .. vim.inspect(api.nvim_buf_get_lines(b, -6, -1, false))))
   vim.fn.chansend(agent_term._state().job_id, "\r")
   local function aligned()
     local width, height = api.nvim_win_get_width(w), api.nvim_win_get_height(w)

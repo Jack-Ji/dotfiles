@@ -653,7 +653,9 @@ local function sync_spinner()
   refresh_statusline()
 end
 
+local activity_seq = 0
 local function set_activity(activity)
+  activity_seq = activity_seq + 1
   active_activity = activity
   sync_spinner()
 end
@@ -1849,8 +1851,17 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
     end
   end
 
-  vim.keymap.set("n", "<CR>", apply, o)
-  vim.keymap.set("n", "a", apply, o)
+  local function confirm_apply()
+    ui.confirm(string.format("应用 AI 修复「%s」(L%d)？", title or "AI Diff", start_line or 1), {
+      confirm_label = "确认应用",
+      cancel_label = "取消",
+      cancel_msg = "[AI] 已取消应用修复",
+    }, function(confirmed)
+      if confirmed then apply() end
+    end)
+  end
+  vim.keymap.set("n", "<CR>", confirm_apply, o)
+  vim.keymap.set("n", "a", confirm_apply, o)
   vim.keymap.set("n", "q", function() ui.close_win_safe(fwin) end, o)
   vim.keymap.set("n", "<Esc>", function() ui.close_win_safe(fwin) end, o)
   return fbuf, fwin
@@ -2671,12 +2682,64 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   vim.keymap.set("n", "[h", function() select_hunk(cur_hunk - 1, true) end, o)
   vim.keymap.set("n", "<C-p>", function() select_hunk(cur_hunk - 1, true) end, o)
   vim.keymap.set("n", "p", function() select_hunk(cur_hunk - 1, true) end, o)
-  vim.keymap.set("n", "y", function() apply_hunk(cur_hunk) end, o)
-  vim.keymap.set("n", "<CR>", function() apply_hunk(cur_hunk) end, o)
-  vim.keymap.set("n", "u", function() revert_hunk(cur_hunk) end, o)
-  vim.keymap.set("n", "A", apply_all, o)
-  vim.keymap.set("n", "a", apply_all, o)
-  vim.keymap.set("n", "U", revert_all, o)
+  local function confirm_apply_hunk(idx)
+    local h = hunks[idx]
+    if not h or h.applied then return end
+    ui.confirm(string.format("应用重构块 #%d (L%d) 到当前缓冲区？", idx, h.cur_start or 1), {
+      confirm_label = "确认应用",
+      cancel_label = "取消",
+      cancel_msg = "[AI] 已取消应用重构块",
+    }, function(confirmed)
+      if confirmed then apply_hunk(idx) end
+    end)
+  end
+  local function confirm_revert_hunk(idx)
+    local h = hunks[idx]
+    if not h or not h.applied then return end
+    ui.confirm(string.format("撤销重构块 #%d (L%d) 的已应用修改？", idx, h.cur_start or 1), {
+      confirm_label = "确认撤销",
+      cancel_label = "取消",
+      cancel_msg = "[AI] 已取消撤销重构块",
+      danger = true,
+    }, function(confirmed)
+      if confirmed then revert_hunk(idx) end
+    end)
+  end
+  local function confirm_apply_all()
+    local pending_n = 0
+    for _, h in ipairs(hunks) do
+      if not h.applied then pending_n = pending_n + 1 end
+    end
+    if pending_n == 0 then return end
+    ui.confirm(string.format("应用全部 %d 个未应用的重构块？", pending_n), {
+      confirm_label = "确认全部应用",
+      cancel_label = "取消",
+      cancel_msg = "[AI] 已取消应用重构块",
+    }, function(confirmed)
+      if confirmed then apply_all() end
+    end)
+  end
+  local function confirm_revert_all()
+    local applied_n = 0
+    for _, h in ipairs(hunks) do
+      if h.applied then applied_n = applied_n + 1 end
+    end
+    if applied_n == 0 then return end
+    ui.confirm(string.format("撤销全部 %d 个已应用的重构块？", applied_n), {
+      confirm_label = "确认全部撤销",
+      cancel_label = "取消",
+      cancel_msg = "[AI] 已取消撤销重构块",
+      danger = true,
+    }, function(confirmed)
+      if confirmed then revert_all() end
+    end)
+  end
+  vim.keymap.set("n", "y", function() confirm_apply_hunk(cur_hunk) end, o)
+  vim.keymap.set("n", "<CR>", function() confirm_apply_hunk(cur_hunk) end, o)
+  vim.keymap.set("n", "u", function() confirm_revert_hunk(cur_hunk) end, o)
+  vim.keymap.set("n", "A", confirm_apply_all, o)
+  vim.keymap.set("n", "a", confirm_apply_all, o)
+  vim.keymap.set("n", "U", confirm_revert_all, o)
   vim.keymap.set("n", "<Up>", function() scroll_win_lines(reason_win, -3) end, o)
   vim.keymap.set("n", "<Down>", function() scroll_win_lines(reason_win, 3) end, o)
   vim.keymap.set("n", "<M-j>", function() scroll_diff(1) end, o)
@@ -3656,11 +3719,11 @@ local function update_prompt_title(p)
   if mode:sub(1, 1) == "i" then
     title = " > AI Filter [SEARCH] (<Esc>: 返回操作) "
   elseif can_apply(rec) then
-    title = " > AI Filter (/: 检索  Y/y: 同意  D/d: 删除) "
+    title = " > AI Filter (/: 检索  y: 同意  d: 删除) "
   elseif can_revert(rec) then
-    title = " > AI Filter (/: 检索  U/u: 回退  D/d: 删除) "
+    title = " > AI Filter (/: 检索  u: 回退  d: 删除) "
   else
-    title = " > AI Filter (/: 检索  D/d: 删除) "
+    title = " > AI Filter (/: 检索  d: 删除) "
   end
   if p.last_prompt_title ~= title then
     p.last_prompt_title = title
@@ -3749,35 +3812,23 @@ local function render_popup_detail(p, rec)
   end
 
   local status_row = nil
-  local confirm_row = nil
   lines[#lines + 1] = ""
   if f.accepted then
     status_row = #lines
-    lines[#lines + 1] = "✓ 已同意并应用修改（按 U/u 可回退，D/d 可清理）"
+    lines[#lines + 1] = "✓ 已同意并应用修改（按 u 可回退，d 可清理）"
   elseif f.suggestion then
     status_row = #lines
     lines[#lines + 1] = "✓ 已生成修复建议（右侧已展示 Diff）"
   end
 
-  if p.pending_confirm and p.pending_confirm.id == rec.id then
-    confirm_row = #lines
-    if p.pending_confirm.action == "apply" then
-      lines[#lines + 1] = "[!] 再按 y 确认应用此修复，按其他键取消"
-    elseif p.pending_confirm.action == "revert" then
-      lines[#lines + 1] = "[!] 再按 u 确认回退此修改，按其他键取消"
-    else
-      lines[#lines + 1] = "[!] 再按 d 确认删除此建议，按其他键取消"
-    end
-  end
-
   local footer_row = #lines
   local scope_hint = p.has_workspace_findings and "  S 切换范围" or ""
   if can_apply(rec) then
-    lines[#lines + 1] = "Y 同意  y 确认同意  D 删除  d 确认删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
+    lines[#lines + 1] = "y 同意  d 删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
   elseif can_revert(rec) then
-    lines[#lines + 1] = "U 回退  u 确认回退  D 删除  d 确认删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
+    lines[#lines + 1] = "u 回退  d 删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
   else
-    lines[#lines + 1] = "D 删除  d 确认删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
+    lines[#lines + 1] = "d 删除  / 检索  <CR> 跳转" .. scope_hint .. "  q 退出"
   end
 
   vim.bo[p.detail_buf].modifiable = true
@@ -3787,9 +3838,6 @@ local function render_popup_detail(p, rec)
   local ui_hl = require("inkstone.plugins.ui")
   if status_row then
     ui_hl.add_hl(p.detail_buf, popup_ns, "InkstoneGitAdd", status_row, 0, -1)
-  end
-  if confirm_row then
-    ui_hl.add_hl(p.detail_buf, popup_ns, "WarningMsg", confirm_row, 0, -1)
   end
   ui_hl.add_hl(p.detail_buf, popup_ns, "FloatFooter", footer_row, 0, -1)
 
@@ -4435,9 +4483,9 @@ function M.list_suggestions(opts)
       { "<C-n>/<C-p>", "选" },
       { "<Up>/<Down>", "滚说明" },
       { "<M-h/j/k/l>", "预览" },
-      { "Y/y", "应用" },
-      { "U/u", "回退" },
-      { "D/d", "删" },
+      { "y", "应用" },
+      { "u", "回退" },
+      { "d", "删" },
       { "S", "范围" },
       { "/", "检索" },
       { "<CR>", "跳转" },
@@ -4575,23 +4623,10 @@ function M.list_suggestions(opts)
     cursor = 1,
     query = "",
     selected_id = nil,
-    pending_confirm = nil,
     last_prompt_title = nil,
     preview_timer = nil,
   }
   active_popup = p
-
-  local function clear_confirm(announce)
-    if p.pending_confirm ~= nil then
-      p.pending_confirm = nil
-      render_popup_detail(p, p.filtered[p.cursor])
-      if announce then
-        pcall(vim.api.nvim_echo, { { "[AI] 已取消确认", "Comment" } }, false, {})
-      else
-        pcall(vim.api.nvim_echo, { { "" } }, false, {})
-      end
-    end
-  end
 
   local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if ui_ok then
@@ -4599,20 +4634,12 @@ function M.list_suggestions(opts)
       p.modal_id = ui.push_modal({ wins = { prompt_win }, primary_win = prompt_win, restore_insert = false })
     end
     if type(ui.lock_float_keys) == "function" then
-      ui.lock_float_keys(prompt_buf, {
-        mode = "strict",
-        on_fallback = function()
-          if p.pending_confirm ~= nil then
-            clear_confirm(true)
-          end
-        end,
-      })
+      ui.lock_float_keys(prompt_buf, { mode = "strict" })
     end
     if type(ui.attach_readline) == "function" then
       ui.attach_readline(prompt_buf, {
         on_change = function(line)
           if active_popup == p then
-            p.pending_confirm = nil
             filter_popup(p, line)
           end
         end,
@@ -4624,7 +4651,6 @@ function M.list_suggestions(opts)
     if #p.filtered == 0 then
       return
     end
-    p.pending_confirm = nil
     p.cursor = p.cursor + delta
     if p.cursor < 1 then
       p.cursor = #p.filtered
@@ -4635,7 +4661,6 @@ function M.list_suggestions(opts)
   end
 
   ui.attach_item_edges(prompt_buf, function(last)
-    if p.pending_confirm then clear_confirm(true); return end
     move_selection((last and #p.filtered or 1) - p.cursor)
   end)
 
@@ -4691,7 +4716,6 @@ function M.list_suggestions(opts)
       return
     end
     rec.target.bufnr = target_bufnr
-    p.pending_confirm = nil
     local prev_cursor = p.cursor
     local target_line = rec.finding.line
     local f = rec.finding
@@ -4726,7 +4750,6 @@ function M.list_suggestions(opts)
       return
     end
     rec.target.bufnr = target_bufnr
-    p.pending_confirm = nil
     local prev_cursor = p.cursor
     local target_line = rec.finding.line
     if not revert_finding_fix(target_bufnr, rec.finding) then
@@ -4747,7 +4770,6 @@ function M.list_suggestions(opts)
     if not rec then
       return
     end
-    p.pending_confirm = nil
     local prev_cursor = p.cursor
     local target_bufnr = (rec.target and rec.target.bufnr) or find_loaded_buf_by_path(rec.target and rec.target.path)
     if dismiss_finding(target_bufnr, rec.finding, rec.idx) then
@@ -4755,8 +4777,65 @@ function M.list_suggestions(opts)
     end
   end
 
+  local function confirm_apply_selected()
+    local rec = p.filtered[p.cursor]
+    if not can_apply(rec) then return end
+    if not rec.preview_cache then apply_popup_preview(p, rec) end
+    pcall(vim.cmd.stopinsert)
+    require("inkstone.plugins.ui").confirm(
+      string.format("应用 AI 修复「%s」(L%d)？", rec.finding.title, rec.finding.line),
+      {
+        confirm_label = "确认应用",
+        cancel_label = "取消",
+        cancel_msg = "[AI] 已取消应用修复",
+      },
+      function(confirmed)
+        if confirmed and active_popup == p then
+          apply_selected_fix()
+        end
+      end
+    )
+  end
+
+  local function confirm_revert_selected()
+    local rec = p.filtered[p.cursor]
+    if not can_revert(rec) then return end
+    require("inkstone.plugins.ui").confirm(
+      string.format("回退 AI 修复「%s」(L%d)？", rec.finding.title, rec.finding.line),
+      {
+        confirm_label = "确认回退",
+        cancel_label = "取消",
+        cancel_msg = "[AI] 已取消回退修改",
+        danger = true,
+      },
+      function(confirmed)
+        if confirmed and active_popup == p then
+          revert_selected_fix()
+        end
+      end
+    )
+  end
+
+  local function confirm_delete_selected()
+    local rec = p.filtered[p.cursor]
+    if not rec then return end
+    require("inkstone.plugins.ui").confirm(
+      string.format("删除 AI 建议「%s」(L%d)？", rec.finding.title, rec.finding.line),
+      {
+        confirm_label = "确认删除",
+        cancel_label = "取消",
+        cancel_msg = "[AI] 已取消删除建议",
+        danger = true,
+      },
+      function(confirmed)
+        if confirmed and active_popup == p then
+          delete_selected_suggestion()
+        end
+      end
+    )
+  end
+
   local function enter_search_mode()
-    clear_confirm(false)
     local line = vim.api.nvim_buf_get_lines(prompt_buf, 0, 1, false)[1] or ""
     pcall(vim.api.nvim_win_set_cursor, prompt_win, { 1, #line })
     vim.cmd.startinsert({ bang = true })
@@ -4764,29 +4843,10 @@ function M.list_suggestions(opts)
   end
 
   local o = { buf = prompt_buf, silent = true, nowait = true }
-  -- Normal mode: action-first workflow (Y/y apply, U/u revert, D/d delete, / search).
-  -- During any pending confirmation, pressing any non-matching key only cancels confirmation.
-  vim.keymap.set("n", "<Esc>", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    close_suggestions_popup()
-  end, o)
-  vim.keymap.set("n", "q", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    close_suggestions_popup()
-  end, o)
-  vim.keymap.set({ "i", "n" }, "<C-c>", function()
-    if vim.fn.mode(1):sub(1, 1) == "n" and p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    close_suggestions_popup()
-  end, o)
+  -- Normal mode: action-first workflow (y/Y apply, u/U revert, d/D delete via ui.confirm, / search).
+  vim.keymap.set("n", "<Esc>", close_suggestions_popup, o)
+  vim.keymap.set("n", "q", close_suggestions_popup, o)
+  vim.keymap.set({ "i", "n" }, "<C-c>", close_suggestions_popup, o)
   vim.keymap.set("i", "<Esc>", "<C-\\><C-n>", o)
 
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_selection(1) end, o)
@@ -4846,119 +4906,27 @@ function M.list_suggestions(opts)
   vim.keymap.set({ "i", "n" }, "<Up>", function() scroll_detail(-3) end, o)
   vim.keymap.set({ "i", "n" }, "<S-Up>", function() scroll_detail(-4) end, o)
 
-  vim.keymap.set("n", "<CR>", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    jump_to_selected()
-  end, o)
+  vim.keymap.set("n", "<CR>", jump_to_selected, o)
   vim.keymap.set("i", "<CR>", jump_to_selected, o)
-  vim.keymap.set("i", "<M-a>", apply_selected_fix, o)
-  vim.keymap.set("i", "<A-a>", apply_selected_fix, o)
-  vim.keymap.set("i", "<C-g>", apply_selected_fix, o)
+  vim.keymap.set("i", "<M-a>", confirm_apply_selected, o)
+  vim.keymap.set("i", "<A-a>", confirm_apply_selected, o)
+  vim.keymap.set("i", "<C-g>", confirm_apply_selected, o)
 
-  local function guard_search_mode()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    enter_search_mode()
-  end
-  vim.keymap.set("n", "/", guard_search_mode, o)
-  vim.keymap.set("n", "i", guard_search_mode, o)
-  vim.keymap.set("n", "a", guard_search_mode, o)
+  vim.keymap.set("n", "/", enter_search_mode, o)
+  vim.keymap.set("n", "i", enter_search_mode, o)
+  vim.keymap.set("n", "a", enter_search_mode, o)
 
   vim.keymap.set("n", "S", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
     p.scope = (p.scope == "all") and "buffer" or "all"
     refresh_popup_records(1)
   end, o)
 
-  vim.keymap.set("n", "Y", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    apply_selected_fix()
-  end, o)
-  vim.keymap.set("n", "y", function()
-    local rec = p.filtered[p.cursor]
-    if p.pending_confirm ~= nil then
-      if rec and p.pending_confirm.id == rec.id and p.pending_confirm.action == "apply" and can_apply(rec) then
-        apply_selected_fix()
-        return
-      end
-      clear_confirm(true)
-      return
-    end
-    if not can_apply(rec) then
-      return
-    end
-    if not rec.preview_cache then apply_popup_preview(p, rec) end
-    p.pending_confirm = { id = rec.id, action = "apply" }
-    render_popup_detail(p, rec)
-    pcall(vim.api.nvim_echo, {
-      { string.format('[AI] 确认应用修复 "%s" (L%d)？再按 y 确认，其他键取消', rec.finding.title, rec.finding.line), "WarningMsg" },
-    }, false, {})
-  end, o)
-
-  vim.keymap.set("n", "U", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    revert_selected_fix()
-  end, o)
-  vim.keymap.set("n", "u", function()
-    local rec = p.filtered[p.cursor]
-    if p.pending_confirm ~= nil then
-      if rec and p.pending_confirm.id == rec.id and p.pending_confirm.action == "revert" and can_revert(rec) then
-        revert_selected_fix()
-        return
-      end
-      clear_confirm(true)
-      return
-    end
-    if not can_revert(rec) then
-      return
-    end
-    p.pending_confirm = { id = rec.id, action = "revert" }
-    render_popup_detail(p, rec)
-    pcall(vim.api.nvim_echo, {
-      { string.format('[AI] 确认回退修改 "%s" (L%d)？再按 u 确认，其他键取消', rec.finding.title, rec.finding.line), "WarningMsg" },
-    }, false, {})
-  end, o)
-
-  vim.keymap.set("n", "D", function()
-    if p.pending_confirm ~= nil then
-      clear_confirm(true)
-      return
-    end
-    delete_selected_suggestion()
-  end, o)
-  vim.keymap.set("n", "d", function()
-    local rec = p.filtered[p.cursor]
-    if p.pending_confirm ~= nil then
-      if rec and p.pending_confirm.id == rec.id and p.pending_confirm.action == "delete" then
-        delete_selected_suggestion()
-        return
-      end
-      clear_confirm(true)
-      return
-    end
-    if not rec then
-      return
-    end
-    p.pending_confirm = { id = rec.id, action = "delete" }
-    render_popup_detail(p, rec)
-    pcall(vim.api.nvim_echo, {
-      { string.format('[AI] 确认删除建议 "%s" (L%d)？再按 d 确认，其他键取消', rec.finding.title, rec.finding.line), "WarningMsg" },
-    }, false, {})
-  end, o)
+  vim.keymap.set("n", "Y", confirm_apply_selected, o)
+  vim.keymap.set("n", "y", confirm_apply_selected, o)
+  vim.keymap.set("n", "U", confirm_revert_selected, o)
+  vim.keymap.set("n", "u", confirm_revert_selected, o)
+  vim.keymap.set("n", "D", confirm_delete_selected, o)
+  vim.keymap.set("n", "d", confirm_delete_selected, o)
 
   vim.api.nvim_create_autocmd({ "InsertEnter", "InsertLeave" }, {
     buf = prompt_buf,
@@ -4979,7 +4947,6 @@ function M.list_suggestions(opts)
       if active_popup ~= p then
         return
       end
-      p.pending_confirm = nil
       local line = vim.api.nvim_buf_get_lines(prompt_buf, 0, 1, false)[1] or ""
       filter_popup(p, line)
     end,
@@ -6596,17 +6563,32 @@ function M.setup()
       M.show_status()
     elseif sub == "clear" or sub == "clear!" then
       M.clear_with_confirm(0, sub == "clear!")
-    elseif sub == "cancel" then
-      M.cancel()
-    elseif sub == "restart" then
-      acp.restart(function(err)
-        if err then
-          M.report_service_error(err)
-          vim.notify("ACP restart failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
-        else
-          M.report_service_ok({ clear_quota = false })
-          vim.notify("ACP restarted.", vim.log.levels.INFO)
+    elseif sub == "cancel" or sub == "restart" then
+      local restart = sub == "restart"
+      if not restart and not (handoff or acp.switch_target() or active_activity or any_buf_in_flight() or ai_chat.is_busy()) then
+        return vim.notify("当前没有可取消的 AI 任务")
+      end
+      local op, seq = handoff, activity_seq
+      local same_acp, same_chat = acp.task_guard(), ai_chat.task_guard()
+      require("inkstone.plugins.ui").confirm(restart and "重启 ACP 并中断当前请求？" or "取消当前 AI 任务？", {
+        confirm_label = restart and "确认重启" or "确认取消任务",
+        cancel_label = "保持运行",
+        danger = true,
+      }, function(confirmed)
+        if not confirmed then return end
+        if op ~= handoff or seq ~= activity_seq or not same_acp() or not same_chat() then
+          return vim.notify("AI 任务已变化，未执行操作。")
         end
+        if not restart then return M.cancel() end
+        acp.restart(function(err)
+          if err then
+            M.report_service_error(err)
+            vim.notify("ACP restart failed: " .. tostring(err.message or err), vim.log.levels.ERROR)
+          else
+            M.report_service_ok({ clear_quota = false })
+            vim.notify("ACP restarted.", vim.log.levels.INFO)
+          end
+        end)
       end)
     elseif sub == "switch" then
       if rest == "" then

@@ -2972,7 +2972,7 @@ local function keymap_sections()
         { "<leader>aA", "Deep repo review (read)" },
         { "<leader>aD", "Review uncommitted diff" },
         { "<leader>af", "Preview Diff & apply fix" },
-        { "<leader>al", "Suggestions (Y/U/D/S, /)" },
+        { "<leader>al", "Suggestions (y/u/d/S, /)" },
         { "<leader>ar (n/v)", "Refactor block / sel" },
         { "<leader>am", "Switch AI model" },
         { "<leader>aX", "Clear all AI suggestions" },

@@ -2144,9 +2144,27 @@ function M.open_tray(opts)
     render_tray(st)
   end, o)
   vim.keymap.set("n", "C", function()
-    M.tray_clear(st.tray)
-    notify_changed()
-    render_tray(st)
+    local cur_tray = resolve_tray(st.tray)
+    local cnt = type(cur_tray) == "table" and #cur_tray or 0
+    if cnt == 0 then
+      pcall(vim.api.nvim_echo, { { "[AI] 当前没有已勾选的上下文", "Comment" } }, false, {})
+      return
+    end
+    require("inkstone.plugins.ui").confirm(
+      string.format("清空当前已勾选的 %d 项上下文？", cnt),
+      {
+        confirm_label = "确认清空",
+        cancel_label = "取消",
+        cancel_msg = "[AI] 已取消清空上下文",
+        danger = true,
+      },
+      function(confirmed)
+        if not confirmed then return end
+        M.tray_clear(st.tray)
+        notify_changed()
+        render_tray(st)
+      end
+    )
   end, o)
 
   vim.api.nvim_create_autocmd("WinClosed", {

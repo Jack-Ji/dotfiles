@@ -103,8 +103,11 @@ io.read("*a")
   acp.switch("dsh", function(bin, err) switched, busy = bin, err end)
   check(not switched and busy:find("正忙"), "switch refuses to interrupt pending initialization")
   acp.ensure_ready(connected)
-  check(vim.wait(4000, function() return calls == 2 end) and errors == 0
-    and acp.status().cmd[1] == "codex-acp", "failed agy handshake moves both waiters to one Codex ACP")
+  local connected_both = vim.wait(4000, function() return calls == 2 end)
+  local status = acp.status()
+  check(connected_both and errors == 0 and status.active_bin == "codex-acp" and status.state == "ready",
+    ("failed agy handshake moves both waiters to one Codex ACP (calls=%d errors=%d state=%s bin=%s err=%s stderr=%s)")
+      :format(calls, errors, status.state, tostring(status.active_bin), tostring(status.last_error), vim.inspect(status.stderr_tail)))
   check(ai.status_badge(0).text == "AI(codex)", "automatic failover labels Codex without unreported model or quota")
   ai.report_service_error({ code = -32800, message = "cancelled" })
   check(acp.status().state == "ready", "cancellation keeps the connected backend")
@@ -120,10 +123,14 @@ io.read("*a")
   acp.stop({ force = true })
   local other = helpers.tempdir()
   local login = [=[
-local req = vim.json.decode(io.read("*l"))
+local line = io.read("*l")
+if not line then return end -- probe cancelled before initialization
+local req = vim.json.decode(line)
 io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = { protocolVersion = 1 } }) .. "\n")
 io.flush()
-req = vim.json.decode(io.read("*l"))
+line = io.read("*l")
+if not line then return end
+req = vim.json.decode(line)
 assert(req.method == "session/new")
 if arg[1] == "--profile" then vim.uv.sleep(tonumber(vim.env.INKSTONE_MOCK_DSH_DELAY_MS) or 120) end -- delayed model discovery
 local reply = { jsonrpc = "2.0", id = req.id }
@@ -222,9 +229,10 @@ end
   -- Observe the actual deadlines without spending 30 seconds in the suite.
   local defer, deadlines = vim.defer_fn, {}
   local inherited, jobstart = vim.env.NODE_OPTIONS, vim.fn.jobstart
-  local child_options = {}
+  local child_options, detached = {}, {}
   vim.env.NODE_OPTIONS = "--no-warnings"
   vim.fn.jobstart = function(cmd, opts)
+    detached[#detached + 1] = opts.detach == true
     child_options[#child_options + 1] = opts.env and opts.env.NODE_OPTIONS or vim.env.NODE_OPTIONS
     return jobstart(cmd, opts)
   end
@@ -240,6 +248,8 @@ end
   vim.fn.jobstart, vim.env.NODE_OPTIONS = jobstart, inherited
   vim.defer_fn = defer
   cancel_probe()
+  check(vim.deep_equal(detached, { not helpers.is_win, false }),
+    "only a persistent Unix ACP job detaches from the terminal")
   check(vim.deep_equal(deadlines, { 45000, 45000 }), "#181: dsh menu and switch allow two 20s catalog waits")
   local argv = backend.choose("acp", nil, "dsh")
   local patch = table.concat(vim.fn.readfile(argv[5]), "\n")
@@ -386,6 +396,10 @@ io.read("*a")
     return vim.tbl_count(frames) >= 2
   end, 20), "switch spinner advances and names the target service")
   vim.cmd("AI cancel")
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+  check(acp.switch_target() == "codex", "AI cancel defaults to keeping the pending switch")
+  vim.cmd("AI cancel")
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(ai.status_badge(0) ~= nil and not acp.is_busy() and not statusline._spinner_running() and acp.status().job_id == live
     and notice:find("已取消"), "cancel stops the switch spinner and keeps the active service")
   vim.g.inkstone_acp_request_timeout_ms = 600
@@ -454,6 +468,7 @@ io.read("*a")
   check(not review and ai.is_handoff_busy() and acp.status().job_id == dsh_acp,
     "#180: choosing source summary directly starts the request")
   vim.cmd("AI cancel")
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(vim.wait(2000, function() return not acp.is_busy() end) and acp.status().job_id == dsh_acp
     and not ai.is_handoff_busy(), "#180: cancellation discards late session creation")
   vim.cmd("AI switch codex")
@@ -487,7 +502,7 @@ io.read("*a")
   end
   vim.cmd("AI switch dsh")
   acp.new_session = new_session
-  check(finished() and vim.wait(1500, function() return review.default:find("CODEX_READY") end),
+  check(finished() and vim.wait(1500, function() return review and review.default and review.default:find("CODEX_READY") end),
     "#180: failed summary previews the local excerpt without submitting")
   review, accept = nil, nil
   vim.ui.select = function(_, _, cb) cb(nil, nil) end
@@ -640,6 +655,7 @@ end
   acp.new_session, acp.prompt = orig_ns, orig_pr
   check(not dispatched, "auto-L1 analysis is suppressed while switch is pending (#181)")
   vim.cmd("AI cancel")
+  vim.api.nvim_feedkeys("2", "mx", false)
   pcall(vim.api.nvim_buf_delete, sup_buf, { force = true })
   -- #182: agy quota timeout extension, auto retry, and separate menu spinners
   local prev_quota_timeout = vim.g.inkstone_ai_quota_timeout_ms
@@ -1171,45 +1187,49 @@ if pop then
       send("j")
     end
     local nf_detail = table.concat(vim.api.nvim_buf_get_lines(pop.detail_buf, 0, -1, false), "\n")
-    check(nf_detail:find("Y 同意", 1, true) == nil and nf_detail:find("y 确认同意", 1, true) == nil,
-      "non-fix detail footer hides Y/y shortcuts")
-    check(not (pop.last_prompt_title or ""):find("Y/y", 1, true),
-      "non-fix prompt title hides Y/y shortcuts")
+    check(nf_detail:find("y 同意", 1, true) == nil,
+      "non-fix detail footer hides y shortcut")
+    check(not (pop.last_prompt_title or ""):find("y: 同意", 1, true),
+      "non-fix prompt title hides y shortcut")
+    local ui_mod = require("inkstone.plugins.ui")
     send("y")
-    check(pop.pending_confirm == nil, "non-fix ignores y (no pending_confirm)")
+    check(ui_mod._active_confirm() == nil, "non-fix ignores y (no confirm dialog)")
     send("Y")
-    check(pop.filtered[pop.cursor] and not pop.filtered[pop.cursor].finding.accepted, "non-fix ignores Y")
+    check(ui_mod._active_confirm() == nil and pop.filtered[pop.cursor] and not pop.filtered[pop.cursor].finding.accepted, "non-fix ignores Y")
   end
 
-  -- Move to fix item: test y confirmation + <Esc> cancel + yy apply (kept in list & marked green)
+  -- Move to fix item: test y/Y unified ui.confirm + <Esc> cancel + y2 apply (kept in list & marked green)
   local fix_idx = nil
   for i, rec in ipairs(pop.filtered) do
     if rec.finding.suggestion then fix_idx = i end
   end
   check(fix_idx ~= nil, "found fix item in popup")
   if fix_idx then
+    local ui_mod = require("inkstone.plugins.ui")
     while pop.cursor ~= fix_idx do
       send("j")
     end
     local f_detail = table.concat(vim.api.nvim_buf_get_lines(pop.detail_buf, 0, -1, false), "\n")
-    check(f_detail:find("Y 同意", 1, true) ~= nil and f_detail:find("y 确认同意", 1, true) ~= nil,
-      "fix detail footer shows Y/y shortcuts")
+    check(f_detail:find("y 同意", 1, true) ~= nil,
+      "fix detail footer shows y shortcut")
     send("y")
-    check(pop.pending_confirm ~= nil and pop.pending_confirm.action == "apply",
-      "first y enters apply confirmation without mutating buffer")
-    check(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    return a / b;", "buffer unchanged after first y")
+    check(ui_mod._active_confirm() ~= nil,
+      "y opens ui.confirm without mutating buffer")
+    check(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    return a / b;", "buffer unchanged before confirm")
     send("<Esc>")
-    check(ai._suggestions_popup() ~= nil and pop.pending_confirm == nil,
+    check(ai._suggestions_popup() ~= nil and ui_mod._active_confirm() == nil,
       "<Esc> cancels y confirmation without closing popup")
 
-    -- Confirm apply with yy
-    send("yy")
+    -- Confirm apply with y + 2
+    send("y")
+    check(ui_mod._active_confirm() ~= nil, "y opens apply confirm")
+    send("2")
     vim.wait(100, function() return false end)
     local after_pop_fix = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
     local still_pop = ai._suggestions_popup()
     check(still_pop ~= nil and vim.api.nvim_get_current_win() == still_pop.prompt_win,
-      "popup yy kept AI suggestions popup open and focused")
-    check(after_pop_fix[2] == "    if (b == 0) return 0;", "popup yy applied fix directly in-buffer")
+      "popup y+2 kept AI suggestions popup open and focused")
+    check(after_pop_fix[2] == "    if (b == 0) return 0;", "popup y+2 applied fix directly in-buffer")
     check(#still_pop.records == 2 and #still_pop.filtered == 2,
       "popup kept accepted suggestion in list (count=" .. #still_pop.records .. ")")
     local acc_rec = still_pop.filtered[still_pop.cursor]
@@ -1224,10 +1244,10 @@ if pop then
       if hg == "InkstoneAiAccepted" or hg == "InkstoneAiAcceptedCursor" then saw_green = true end
     end
     check(saw_green, "accepted suggestion row highlighted green (InkstoneAiAccepted*)")
-    -- Verify Y/y hidden after applied & detail says applied
+    -- Verify y hidden after applied & detail says applied
     local acc_detail = table.concat(vim.api.nvim_buf_get_lines(still_pop.detail_buf, 0, -1, false), "\n")
-    check(acc_detail:find("已同意", 1, true) ~= nil and acc_detail:find("Y 同意", 1, true) == nil,
-      "applied detail hides Y/y and shows applied status")
+    check(acc_detail:find("已同意", 1, true) ~= nil and acc_detail:find("y 同意", 1, true) == nil,
+      "applied detail hides y and shows applied status")
     -- Verify other suggestion shifted from line 3 -> 4
     local other_rec = nil
     for _, r in ipairs(still_pop.filtered) do
@@ -1241,33 +1261,34 @@ if pop then
     local ptitle = type(pcfg.title) == "string" and pcfg.title or (type(pcfg.title) == "table" and pcfg.title[1][1] or "")
     check(ptitle:find("Applied Preview", 1, true) ~= nil, "preview title switched to Applied Preview (got '" .. ptitle .. "')")
 
-    -- Verify U/u rollback shortcuts shown on applied item & non-closing confirm cancel on stray keys
-    check(acc_detail:find("U 回退", 1, true) ~= nil and acc_detail:find("u 确认回退", 1, true) ~= nil,
-      "applied detail shows U/u revert shortcuts")
-    check((still_pop.last_prompt_title or ""):find("U/u: 回退", 1, true) ~= nil,
-      "applied prompt title shows U/u: 回退")
+    -- Verify u rollback shortcut shown on applied item & unified danger ui.confirm
+    check(acc_detail:find("u 回退", 1, true) ~= nil,
+      "applied detail shows u revert shortcut")
+    check((still_pop.last_prompt_title or ""):find("u: 回退", 1, true) ~= nil,
+      "applied prompt title shows u: 回退")
 
-    for _, cancel_key in ipairs({ "n", "x", "q", "<Esc>", "<Space>" }) do
+    for _, cancel_key in ipairs({ "1", "q", "<Esc>", "<CR>" }) do
       send("u")
-      check(still_pop.pending_confirm ~= nil and still_pop.pending_confirm.action == "revert",
-        "first u enters revert confirmation before " .. cancel_key)
+      local ucf = ui_mod._active_confirm()
+      check(ucf ~= nil and vim.wo[ucf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+        "u opens danger ui.confirm before " .. cancel_key)
       send(cancel_key)
-      check(ai._suggestions_popup() ~= nil and still_pop.pending_confirm == nil,
+      check(ai._suggestions_popup() ~= nil and ui_mod._active_confirm() == nil,
         "pressing " .. cancel_key .. " during confirm cancels without closing popup")
       check(vim.fn.mode(1) == "n" and vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    if (b == 0) return 0;",
-        "pressing " .. cancel_key .. " did not leak into editing buffer")
+        "pressing " .. cancel_key .. " did not revert or leak into editing buffer")
     end
 
-    -- Confirm revert with uu
-    send("uu")
+    -- Confirm revert with u + 2
+    send("u2")
     vim.wait(100, function() return false end)
-    check(ai._suggestions_popup() ~= nil, "uu kept popup open")
+    check(ai._suggestions_popup() ~= nil, "u+2 kept popup open")
     check(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    return a / b;",
-      "uu reverted buffer line back to original")
+      "u+2 reverted buffer line back to original")
     check(still_pop.filtered[still_pop.cursor].finding.accepted == false,
-      "uu restored accepted=false")
+      "u+2 restored accepted=false")
     check(#vim.diagnostic.get(buf, { namespace = ai._diag_ns }) == 2,
-      "uu restored editor diagnostics back to 2")
+      "u+2 restored editor diagnostics back to 2")
     ai._apply_popup_preview_now(still_pop)
     local rtitle = ""
     if still_pop.preview_win and vim.api.nvim_win_is_valid(still_pop.preview_win) then
@@ -1280,27 +1301,36 @@ if pop then
       end
     end
     check(rtitle:find("Diff Preview", 1, true) ~= nil and rtitle:find("<M-h/j/k/l>", 1, true) ~= nil,
-      "uu switched preview back to Diff Preview with <M-h/j/k/l> title hint (got '" .. rtitle .. "')")
+      "u+2 switched preview back to Diff Preview with <M-h/j/k/l> title hint (got '" .. rtitle .. "')")
 
-    -- Test immediate Y apply -> immediate U revert
+    -- Test Y and U ALSO require ui.confirm
     send("Y")
+    check(ui_mod._active_confirm() ~= nil and vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    return a / b;",
+      "Y also opens ui.confirm before applying")
+    send("2")
     vim.wait(50, function() return false end)
     check(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    if (b == 0) return 0;",
-      "Y re-applied fix immediately")
+      "Y+2 applied fix")
     send("U")
+    check(ui_mod._active_confirm() ~= nil and vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    if (b == 0) return 0;",
+      "U also opens danger ui.confirm before reverting")
+    send("2")
     vim.wait(50, function() return false end)
     check(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    return a / b;",
-      "U reverted fix immediately without confirmation")
+      "U+2 reverted fix")
 
-    -- Test d double-confirm delete & D immediate delete
+    -- Test d and D both require danger ui.confirm
     send("d")
-    check(still_pop.pending_confirm ~= nil and still_pop.pending_confirm.action == "delete",
-      "first d enters delete confirmation")
-    check(#still_pop.records == 2, "first d does not delete yet")
-    send("d")
-    check(#still_pop.records == 1, "second d deletes selected suggestion")
+    local dcf = ui_mod._active_confirm()
+    check(dcf ~= nil and vim.wo[dcf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+      "d opens danger ui.confirm")
+    check(#still_pop.records == 2, "d does not delete before confirm")
+    send("2")
+    check(#still_pop.records == 1, "d+2 deletes selected suggestion")
     send("D")
-    check(#still_pop.records == 0, "D deletes remaining suggestion immediately without confirm")
+    check(ui_mod._active_confirm() ~= nil and #still_pop.records == 1, "D also opens danger ui.confirm")
+    send("2")
+    check(#still_pop.records == 0, "D+2 deletes remaining suggestion")
 
     ai._close_suggestions_popup()
     -- Clear dismissed fingerprints from the D/d popup test above so step 4 receives fresh suggestions
@@ -1322,7 +1352,12 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
   end
 end
 check(diff_win ~= nil, "AiFix opened diff preview float")
+local ui_mod_fix = require("inkstone.plugins.ui")
 vim.api.nvim_feedkeys("a", "tx", false)
+check(ui_mod_fix._active_confirm() ~= nil, "AiFix 'a' opens ui.confirm")
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+check(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "    return a / b;", "AiFix default cancel leaves buffer untouched")
+vim.api.nvim_feedkeys("a2", "tx", false)
 vim.wait(100, function() return false end)
 local fixed_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 check(fixed_lines[2] == "    if (b == 0) return 0;" and fixed_lines[3] == "    return a / b;", "AiFix applied replacement in-buffer")
@@ -1331,7 +1366,7 @@ vim.cmd("undo")
 local undone_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 check(undone_lines[2] == "    return a / b;" and #undone_lines == 3, "AiFix is undoable with u")
 
--- 5. AiRefactor -> hunk review preview -> apply all -> close
+-- 5. AiRefactor -> hunk review preview -> confirm apply all -> close
 ai.refactor({ start_line = 1, end_line = 3, instruction = "handle divide by zero" })
 local ref_win_id = nil
 local ref_win = vim.wait(3000, function()
@@ -1347,6 +1382,10 @@ local ref_win = vim.wait(3000, function()
 end, 50)
 check(ref_win, "AiRefactor opened hunk review preview float")
 vim.api.nvim_feedkeys("a", "tx", false)
+check(ui_mod_fix._active_confirm() ~= nil, "AiRefactor 'a' opens ui.confirm")
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+check(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]:find("safe_div", 1, true) == nil, "AiRefactor default cancel leaves buffer untouched")
+vim.api.nvim_feedkeys("a2", "tx", false)
 vim.wait(100, function() return false end)
 local ref_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
 check(ref_lines[1]:find("safe_div", 1, true) ~= nil, "AiRefactor applied new code in-buffer")
@@ -1577,7 +1616,7 @@ vim.api.nvim_feedkeys("t", "tx", false)
 check(#ctx.tray_items() == 0 and vim.api.nvim_win_get_height(tst.win) == tray_h0, "AiContext tray 't' toggled @tree off with fixed height")
 vim.api.nvim_feedkeys("b", "tx", false)
 check(#ctx.tray_items() == 1, "AiContext tray 'b' toggled @buffers on")
-vim.api.nvim_feedkeys("C", "tx", false)
+vim.api.nvim_feedkeys("C2", "tx", false)
 check(#ctx.tray_items() == 0, "AiContext tray 'C' cleared all items")
 vim.api.nvim_feedkeys("q", "tx", false)
 check(ctx._tray_state() == nil, "AiContext tray 'q' closed cleanly")
@@ -1961,7 +2000,7 @@ if mpop then
     check(ptitle:find("mock_other_file.c", 1, true) ~= nil, "multi-file preview title shows target file ('" .. ptitle .. "')")
 
     -- Apply cross-file fix with Y (popup MUST stay open & focused!)
-    vim.api.nvim_feedkeys("Y", "tx", false)
+    vim.api.nvim_feedkeys("Y2", "tx", false)
     vim.wait(100, function() return false end)
     check(ai._suggestions_popup() ~= nil and vim.api.nvim_get_current_win() == mpop.prompt_win,
       "cross-file Y kept popup open and focused")
@@ -1970,7 +2009,7 @@ if mpop then
       "cross-file Y edited mock_other_file.c buffer in-place")
 
     -- Revert cross-file fix with U
-    vim.api.nvim_feedkeys("U", "tx", false)
+    vim.api.nvim_feedkeys("U2", "tx", false)
     vim.wait(100, function() return false end)
     check(vim.api.nvim_buf_get_lines(obuf, 1, 2, false)[1] == "    return x;",
       "cross-file U reverted mock_other_file.c buffer cleanly")
@@ -2054,7 +2093,7 @@ if spop then
   while fix_i and spop.cursor ~= fix_i do
     vim.api.nvim_feedkeys("j", "tx", false)
   end
-  vim.api.nvim_feedkeys("Y", "tx", false)
+  vim.api.nvim_feedkeys("Y2", "tx", false)
   vim.wait(80, function() return false end)
   ai._close_suggestions_popup()
 end
@@ -2092,7 +2131,7 @@ if spop then
   while acc_i and spop.cursor ~= acc_i do
     vim.api.nvim_feedkeys("j", "tx", false)
   end
-  vim.api.nvim_feedkeys("U", "tx", false)
+  vim.api.nvim_feedkeys("U2", "tx", false)
   vim.wait(80, function() return false end)
   ai._close_suggestions_popup()
 end
@@ -2141,7 +2180,7 @@ if spop then
   while fix_i and spop.cursor ~= fix_i do
     vim.api.nvim_feedkeys("j", "tx", false)
   end
-  vim.api.nvim_feedkeys("D", "tx", false)
+  vim.api.nvim_feedkeys("D2", "tx", false)
   vim.wait(80, function() return false end)
   ai._close_suggestions_popup()
 end
@@ -2916,9 +2955,17 @@ end)()
   cu_i.callback()
   check(vim.api.nvim_buf_get_lines(ib, 0, 1, false)[1] == "keep" and #rs.history == 2,
     "Insert <C-u> kills from cursor to BOL without recalling turn (#168)")
-  -- Unreplied / cancelled turn CAN be recalled via Normal u
+  -- Normal u recalls unreplied multiline prompt (with danger ui.confirm)
   rs.history[2].text = ""
+  local ui_chat_cf = require("inkstone.plugins.ui")
   u_n.callback()
+  local ucf = ui_chat_cf._active_confirm()
+  check(ucf ~= nil and vim.wo[ucf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+    "Normal u in AI Chat opens danger ui.confirm")
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+  check(#rs.history == 2, "Normal u default cancel keeps chat history")
+  u_n.callback()
+  vim.api.nvim_feedkeys("2", "mx", false)
   local ib_lines = vim.api.nvim_buf_get_lines(ib, 0, -1, false)
   check(table.concat(ib_lines, "\n") == "first q\nsecond line"
     and #ib_lines == 2
@@ -2927,6 +2974,51 @@ end)()
     and rs.acp_attached == false
     and rs.acp_sid == nil,
     "Normal u recalls unreplied multiline prompt, expands input_win, and detaches sid (#126/#126 #F1/#126 #F2/#168)")
+  -- <C-c> while streaming requires danger ui.confirm
+  do
+    local cc_map = vim.api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-c>", "n", false, true) end)
+    local orig_chat_cancel = chat.cancel
+    local cancel_called = 0
+    chat.cancel = function(s) cancel_called = cancel_called + 1; if s then s.streaming = false end end
+    rs.streaming = true
+    cc_map.callback()
+    local ccf = ui_chat_cf._active_confirm()
+    check(ccf ~= nil and vim.wo[ccf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+      "AI Chat <C-c> while streaming opens danger ui.confirm")
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+    check(rs.streaming == true and cancel_called == 0, "AI Chat <C-c> default cancel keeps streaming")
+    cc_map.callback()
+    vim.api.nvim_feedkeys("2", "mx", false)
+    check(cancel_called == 1 and rs.streaming == false, "AI Chat <C-c> confirmed cancels streaming")
+    rs.streaming = true
+    local insert_cc = vim.api.nvim_buf_call(ib, function() return vim.fn.maparg("<C-c>", "i", false, true) end)
+    insert_cc.callback()
+    rs.turn_seq = (rs.turn_seq or 0) + 1
+    vim.api.nvim_feedkeys("2", "mx", false)
+    check(rs.streaming and cancel_called == 1, "An old Insert <C-c> confirmation cannot cancel a new turn")
+    rs.streaming = false
+    chat.cancel = orig_chat_cancel
+  end
+  -- Context Tray C with checked items requires danger ui.confirm
+  do
+    local ctx_mod = require("inkstone.plugins.ai_context")
+    local tray_tbl = {}
+    ctx_mod.tray_toggle("buffers", vim.fn.getcwd(), tray_tbl)
+    local tray_ui = ctx_mod.open_tray({ tray = tray_tbl, root = vim.fn.getcwd() })
+    local tc_map = vim.api.nvim_buf_call(tray_ui.buf, function() return vim.fn.maparg("C", "n", false, true) end)
+    tc_map.callback()
+    local tcf = ui_chat_cf._active_confirm()
+    check(tcf ~= nil and vim.wo[tcf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+      "Context Tray C opens danger ui.confirm")
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+    check(#tray_tbl == 1, "Context Tray C default cancel keeps checked items")
+    tc_map.callback()
+    vim.api.nvim_feedkeys("2", "mx", false)
+    check(#tray_tbl == 0, "Context Tray C confirmed clears tray")
+    if tray_ui.win and vim.api.nvim_win_is_valid(tray_ui.win) then
+      pcall(vim.api.nvim_win_close, tray_ui.win, true)
+    end
+  end
   -- #179: session_writers must survive :InkstoneReload so chat history is still persisted on restart
   do
     local reload_cwd = dofile(tests_dir .. "/test_helpers.lua").tempdir()

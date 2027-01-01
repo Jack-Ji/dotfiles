@@ -1146,7 +1146,8 @@ local function spawn(raw_cmd, probe)
   return pcall(vim.fn.jobstart, platform.resolve_cmd(raw_cmd), {
     env = env,
     rpc = false,
-    detach = not (probe and probe.temporary),
+    -- SIGTSTP isolation is Unix-only. Keep Windows stdio jobs attached like probes.
+    detach = not platform.is_win and not (probe and probe.temporary),
     on_stdout = function(id, data)
       if (id ~= job_id and not probe) or not data then
         return
@@ -2232,6 +2233,14 @@ local function end_switch(op)
   if not op.timer:is_closing() then op.timer:close() end
   discard_candidate(op)
   notify_busy()
+end
+
+-- A confirmation may outlive a switch, a prompt, or even the ACP process.
+function M.task_guard()
+  local job, switch, token, busy = job_id, checking, next_turn_token, M.is_busy()
+  return function()
+    return job == job_id and switch == checking and token == next_turn_token and busy == M.is_busy()
+  end
 end
 
 function M.cancel_switch()

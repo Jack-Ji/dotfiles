@@ -235,7 +235,8 @@ local function update_preview(s)
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
-  if vim.bo[buf].filetype ~= (ft or "") then vim.bo[buf].filetype = ft or "" end
+  -- Reusing a preview must not install and undo editing mappings on each result.
+  if vim.bo[buf].syntax ~= (ft or "") then vim.bo[buf].syntax = ft or "" end
   if lnum and lnum >= 1 and lnum <= #lines then
     if type(item) == "table" and item.lnum then mark_target(buf, item, lnum - 1, lines[lnum]) end
   else

@@ -1313,8 +1313,6 @@ local function union_note_ids(a, b)
   return normalize_note_ids(merged)
 end
 
-local active_followup
-
 local function extract_note_refs_from_evidence(text, valid_note_ids)
   if type(text) ~= "string" or text == "" or type(valid_note_ids) ~= "table" then
     return {}
@@ -1335,80 +1333,15 @@ local function extract_note_refs_from_evidence(text, valid_note_ids)
   return normalize_note_ids(found)
 end
 
-local function sync_related_notes_for_insight(item)
-  if not item or type(item.related_note_ids) ~= "table" or #item.related_note_ids == 0 then
-    return 0
-  end
-  if item.status ~= "review" and item.status ~= "done" then
-    return 0
-  end
-  local id_set = {}
-  for _, nid in ipairs(normalize_note_ids(item.related_note_ids)) do
-    id_set[nid] = true
-  end
-  local changed = 0
-  local now = os.time()
-  for _, n in ipairs(state.notes) do
-    if id_set[n.id] and (n.status == "open" or n.status == "review") then
-      n.prev_status = n.status
-      n.status = "done"
-      if not n.resolution or n.resolution == "" then
-        n.resolution = "已合并至 #" .. tostring(item.id)
-      end
-      n.updated_at = now
-      changed = changed + 1
+-- Links are metadata only. Each note and insight has its own approval state.
+local function infer_note_links()
+  local ids = {}
+  for _, note in ipairs(state.notes) do ids[note.id] = true end
+  for _, item in ipairs(state.insights) do
+    if item.status == "open" and #(item.related_note_ids or {}) == 0 then
+      item.related_note_ids = extract_note_refs_from_evidence(item.evidence, ids)
     end
   end
-  return changed
-end
-
-local function reconcile_related_links()
-  local changed = 0
-  local now = os.time()
-  -- Pass 1: Insight -> Note
-  for _, it in ipairs(state.insights or {}) do
-    if it.status == "review" or it.status == "done" then
-      changed = changed + sync_related_notes_for_insight(it)
-    end
-  end
-  -- Pass 2: Note -> Insight
-  local note_status_by_id = {}
-  for _, n in ipairs(state.notes or {}) do
-    if n.id then
-      note_status_by_id[n.id] = n.status
-    end
-  end
-  for _, it in ipairs(state.insights or {}) do
-    if it.status == "open" and not (active_followup and active_followup(it, "open") ~= nil) then
-      local nids = normalize_note_ids(it.related_note_ids)
-      if #nids == 0 then
-        nids = extract_note_refs_from_evidence(it.evidence, note_status_by_id)
-        if #nids > 0 then
-          it.related_note_ids = nids
-        end
-      end
-      if #nids > 0 then
-        local all_handled = true
-        for _, nid in ipairs(nids) do
-          local nst = note_status_by_id[nid]
-          if nst ~= "review" and nst ~= "done" then
-            all_handled = false
-            break
-          end
-        end
-        if all_handled then
-          it.prev_status = it.status
-          it.status = "done"
-          if not it.resolution or it.resolution == "" then
-            it.resolution = "已合并至笔记 " .. format_note_ids(nids)
-          end
-          it.updated_at = now
-          changed = changed + 1
-        end
-      end
-    end
-  end
-  return changed
 end
 
 function M._parse_insights(text)
@@ -1575,7 +1508,6 @@ local function merge_insights(new_items, opts)
       end
     end
   end
-  reconcile_related_links()
   roll_archived_entries(state.insights, "insight")
   return added, updated
 end
@@ -1949,7 +1881,7 @@ local function normalize_followups(item)
   return item.followups
 end
 
-active_followup = function(item, want_status)
+local function active_followup(item, want_status)
   local list = normalize_followups(item)
   if want_status then
     for i = #list, 1, -1 do
@@ -2058,20 +1990,13 @@ function M.export_markdown(path_override)
   sort_insights(open_imps)
   sort_insights(resolved)
 
-  local covered_review_notes = {}
-  for _, it in ipairs(review_insights) do
-    for _, nid in ipairs(normalize_note_ids(it.related_note_ids)) do
-      covered_review_notes[nid] = true
-    end
-  end
-
   local review_notes, open_notes, resolved_notes = {}, {}, {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
       open_notes[#open_notes + 1] = n
     elseif n.status == "review" then
       review_notes[#review_notes + 1] = n
-      if not covered_review_notes[n.id] then review_count = review_count + 1 end
+      review_count = review_count + 1
     else
       resolved_notes[#resolved_notes + 1] = n
       if n.status == "done" then
@@ -2820,11 +2745,11 @@ function M.sync_from_markdown(opts)
   if (parsed.last_analyzed_at or 0) > (state.meta.last_analyzed_at or 0) then
     state.meta.last_analyzed_at = parsed.last_analyzed_at
   end
-  local reconciled = reconcile_related_links()
+  infer_note_links()
   last_md_sig = sig
   dirty = true
 
-  if (parsed.had_bare_items or reconciled > 0) and opts.normalize ~= false then
+  if parsed.had_bare_items and opts.normalize ~= false then
     M.export_markdown(path)
   end
   notify_statusline_review()
@@ -2859,19 +2784,11 @@ function M.pending_review_count()
     return 0
   end
   local count = 0
-  local covered = {}
-  for _, it in ipairs(state.insights or {}) do
-    if it.status == "review" then
-      count = count + 1
-      for _, nid in ipairs(normalize_note_ids(it.related_note_ids)) do
-        covered[nid] = true
-      end
-    end
+  for _, it in ipairs(state.insights) do
+    if it.status == "review" then count = count + 1 end
   end
-  for _, n in ipairs(state.notes or {}) do
-    if n.status == "review" and not covered[n.id] then
-      count = count + 1
-    end
+  for _, n in ipairs(state.notes) do
+    if n.status == "review" then count = count + 1 end
   end
   return count
 end
@@ -3416,9 +3333,6 @@ function M.set_note_status(note_id, status)
     if n.id == note_id then
       n.status = status
       n.updated_at = os.time()
-      if status == "review" or status == "done" then
-        reconcile_related_links()
-      end
       M.flush()
       if not M.export_markdown() then return false end
       if refresh_panel then
@@ -3464,7 +3378,6 @@ function M.mark_review(kind, id, resolution)
       end
       item.updated_at = now
       item._file_order = 0
-      reconcile_related_links()
       M.flush()
       if not M.export_markdown() then return false end
       if refresh_panel then
@@ -3690,22 +3603,13 @@ local function build_panel_content()
   sort_insights(open_imps)
   sort_insights(archived_insights)
 
-  local covered_review_notes = {}
-  for _, it in ipairs(review_insights) do
-    for _, nid in ipairs(normalize_note_ids(it.related_note_ids)) do
-      covered_review_notes[nid] = true
-    end
-  end
-
   local review_notes, open_notes, archived_notes = {}, {}, {}
   for _, n in ipairs(state.notes) do
     if n.status == "open" then
       open_notes[#open_notes + 1] = n
     elseif n.status == "review" then
-      if not covered_review_notes[n.id] then
-        review_notes[#review_notes + 1] = n
-        review_total = review_total + 1
-      end
+      review_notes[#review_notes + 1] = n
+      review_total = review_total + 1
     else
       archived_notes[#archived_notes + 1] = n
       if n.status == "done" then
@@ -4586,9 +4490,6 @@ local function cycle_status(entry)
     end
     item.followup = ""
   end
-  if item.status == "done" or item.status == "review" then
-    reconcile_related_links()
-  end
   if not M.export_markdown() then
     M.sync_from_markdown({ force = true, normalize = false })
     refresh_panel()
@@ -4902,9 +4803,35 @@ function M.open_panel()
     end
     local row = vim.api.nvim_win_get_cursor(panel.win)[1]
     local entry = panel.rows[row]
-    if entry and (entry.kind == "insight" or entry.kind == "note") then
-      cycle_status(entry)
+    if not (entry and (entry.kind == "insight" or entry.kind == "note") and entry.item) then
+      return
     end
+    local id_s = tostring(entry.item.id)
+    local st = entry.item.status
+    local prompt, clabel, danger
+    if st == "review" then
+      prompt = string.format("确认验收并归档 #%s？", id_s)
+      clabel = "确认归档"
+      danger = false
+    elseif st == "open" then
+      prompt = string.format("将 #%s 标记为已处理并归档？", id_s)
+      clabel = "确认归档"
+      danger = false
+    else
+      prompt = string.format("撤销归档并恢复 #%s？", id_s)
+      clabel = "确认恢复"
+      danger = true
+    end
+    require("inkstone.plugins.ui").confirm(prompt, {
+      confirm_label = clabel,
+      cancel_label = "取消",
+      cancel_msg = "[Feedback] 已取消操作",
+      danger = danger,
+    }, function(confirmed)
+      if confirmed then
+        cycle_status(entry)
+      end
+    end)
   end
   vim.keymap.set("n", "x", toggle_cursor, o)
   vim.keymap.set("n", "<CR>", toggle_cursor, o)
@@ -4994,18 +4921,33 @@ function M.open_panel()
     if not entry or not entry.item then
       return
     end
-    if vim.fn.filereadable(feedback_path()) == 1 then
-      M.sync_from_markdown({ normalize = false })
-    end
-    local target_list = entry.kind == "note" and state.notes or state.insights
-    local item = find_by_id(target_list, entry.item.id) or entry.item
-    local restore_st = restore_target_status(item)
-    item.status = restore_st
-    item.updated_at = os.time()
-    M.flush()
-    M.export_markdown()
-    refresh_panel()
-    safe_notify(string.format("Restored #%s to %s.", tostring(item.id), restore_st == "review" and "待确认 [?]" or "待处理 [ ]"), vim.log.levels.INFO)
+    local id_s = tostring(entry.item.id)
+    local target_st = restore_target_status(entry.item)
+    local target_label = target_st == "review" and "待确认 [?]" or "待处理 [ ]"
+    require("inkstone.plugins.ui").confirm(
+      string.format("撤销归档并恢复 #%s 至%s？", id_s, target_label),
+      {
+        confirm_label = "确认恢复",
+        cancel_label = "取消",
+        cancel_msg = "[Feedback] 已取消恢复",
+        danger = true,
+      },
+      function(confirmed)
+        if not confirmed then return end
+        if vim.fn.filereadable(feedback_path()) == 1 then
+          M.sync_from_markdown({ normalize = false })
+        end
+        local target_list = entry.kind == "note" and state.notes or state.insights
+        local item = find_by_id(target_list, entry.item.id) or entry.item
+        local restore_st = restore_target_status(item)
+        item.status = restore_st
+        item.updated_at = os.time()
+        M.flush()
+        M.export_markdown()
+        refresh_panel()
+        safe_notify(string.format("Restored #%s to %s.", tostring(item.id), restore_st == "review" and "待确认 [?]" or "待处理 [ ]"), vim.log.levels.INFO)
+      end
+    )
   end, o)
   vim.keymap.set("n", "D", function()
     if not panel.win or not vim.api.nvim_win_is_valid(panel.win) then
@@ -5022,6 +4964,7 @@ function M.open_panel()
       cancel_label = "取消",
       confirm_msg = "[Feedback] 已删除 #" .. id_s,
       cancel_msg = "[Feedback] 已取消删除 #" .. id_s,
+      danger = true,
     }, function(confirmed)
       if confirmed then
         delete_entry(entry)
@@ -5521,8 +5464,20 @@ function M.setup()
       M.analyze({ force = true, manual = true })
     elseif sub == "clear" or sub == "clear!" then
       local full = args.bang or sub == "clear!"
-      M.clear(full)
-      safe_notify(full and "Inkstone telemetry fully cleared." or "Inkstone telemetry events & notes cleared.", vim.log.levels.INFO)
+      require("inkstone.plugins.ui").confirm(
+        full and "清空全部遥测、状态与笔记？" or "清空遥测事件与未归档笔记？",
+        {
+          confirm_label = "确认清空",
+          cancel_label = "取消",
+          cancel_msg = "[Feedback] 已取消清空",
+          danger = true,
+        },
+        function(confirmed)
+          if not confirmed then return end
+          M.clear(full)
+          safe_notify(full and "Inkstone telemetry fully cleared." or "Inkstone telemetry events & notes cleared.", vim.log.levels.INFO)
+        end
+      )
     else
       safe_notify("Usage: :InkstoneFeedback [analyze|clear] (:InkstoneFeedback! clear resets all)", vim.log.levels.WARN)
     end

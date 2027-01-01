@@ -2403,16 +2403,56 @@ function M.open_agenda(opts)
     vim.cmd("normal! zz")
   end, o)
   vim.keymap.set("n", "t", function()
-    mutate_agenda_item(function(lines, lnum)
-      return org_parser.edit_task(lines, lnum, org_parser.cycle_todo_line)
-    end)
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    local entry = agenda_state.rows[row]
+    if not entry or not entry.task or agenda_state.mode == "archived" then return end
+    local lines = read_file_lines(entry.file)
+    if not lines or not lines[entry.task.lnum] then return end
+    local nl, ch = org_parser.cycle_todo_line(lines[entry.task.lnum])
+    if not ch then return end
+    local parsed_next = org_parser.parse_lines({ nl }, entry.file).tasks[1]
+    local next_lbl = (parsed_next and parsed_next.state and parsed_next.state ~= "") and parsed_next.state or "无状态"
+    require("inkstone.plugins.ui").confirm(
+      string.format("将任务「%s」状态切换为 %s？", tostring(entry.task.title or ""), next_lbl),
+      {
+        confirm_label = "确认切换",
+        cancel_label = "取消",
+        cancel_msg = "[Org] 已取消切换状态",
+      },
+      function(confirmed)
+        if not confirmed then return end
+        mutate_agenda_item(function(ls, lnum)
+          return org_parser.edit_task(ls, lnum, org_parser.cycle_todo_line)
+        end)
+      end
+    )
   end, o)
   vim.keymap.set("n", "p", function()
-    mutate_agenda_item(function(lines, lnum)
-      local nl, ch = org_parser.cycle_priority_line(lines[lnum])
-      if ch then lines[lnum] = nl end
-      return ch
-    end)
+    local row = vim.api.nvim_win_get_cursor(win)[1]
+    local entry = agenda_state.rows[row]
+    if not entry or not entry.task or agenda_state.mode == "archived" then return end
+    local lines = read_file_lines(entry.file)
+    if not lines or not lines[entry.task.lnum] then return end
+    local nl, ch = org_parser.cycle_priority_line(lines[entry.task.lnum])
+    if not ch then return end
+    local parsed_next = org_parser.parse_lines({ nl }, entry.file).tasks[1]
+    local next_lbl = (parsed_next and parsed_next.priority and parsed_next.priority ~= "") and ("#" .. parsed_next.priority) or "无优先级"
+    require("inkstone.plugins.ui").confirm(
+      string.format("将任务「%s」优先级切换为 %s？", tostring(entry.task.title or ""), next_lbl),
+      {
+        confirm_label = "确认切换",
+        cancel_label = "取消",
+        cancel_msg = "[Org] 已取消切换优先级",
+      },
+      function(confirmed)
+        if not confirmed then return end
+        mutate_agenda_item(function(ls, lnum)
+          local nline, changed = org_parser.cycle_priority_line(ls[lnum])
+          if changed then ls[lnum] = nline end
+          return changed
+        end)
+      end
+    )
   end, o)
   vim.keymap.set("n", "d", function()
     local row = vim.api.nvim_win_get_cursor(win)[1]
@@ -2488,12 +2528,39 @@ function M.open_agenda(opts)
     local row = vim.api.nvim_win_get_cursor(win)[1]
     local entry = agenda_state.rows[row]
     if not entry or not entry.task or agenda_state.mode == "archived" then return end
-    M.clock_in_entry(entry)
-    refresh_agenda()
+    require("inkstone.plugins.ui").confirm(
+      string.format("开始为「%s」计时打卡？", tostring(entry.task.title or "")),
+      {
+        confirm_label = "确认开始",
+        cancel_label = "取消",
+        cancel_msg = "[Org] 已取消计时打卡",
+      },
+      function(confirmed)
+        if not confirmed then return end
+        M.clock_in_entry(entry)
+        refresh_agenda()
+      end
+    )
   end, o)
   vim.keymap.set("n", "O", function()
-    M.clock_out(false)
-    refresh_agenda()
+    if not M.active_clock() then
+      M.clock_out(false)
+      refresh_agenda()
+      return
+    end
+    require("inkstone.plugins.ui").confirm(
+      "结束当前任务计时打卡？",
+      {
+        confirm_label = "确认结束",
+        cancel_label = "取消",
+        cancel_msg = "[Org] 继续计时",
+      },
+      function(confirmed)
+        if not confirmed then return end
+        M.clock_out(false)
+        refresh_agenda()
+      end
+    )
   end, o)
   vim.keymap.set("n", "a", function()
     if agenda_state.mode == "archived" then return end
@@ -2524,21 +2591,18 @@ function M.open_agenda(opts)
       -- `#9`: ALWAYS refresh Agenda regardless of whether source file was open in a buffer!
       refresh_agenda()
     end
-    if #vim.api.nvim_list_uis() == 0 then
-      do_archive()
-    else
-      local ui = require("inkstone.plugins.ui")
-      ui.confirm(string.format("归档子任务树 '%s'（共 %d 行）？", tostring(entry.task.title or ""), line_cnt), {
-        confirm_label = "确认归档",
-        cancel_label = "取消",
-        confirm_msg = string.format("[Org] 已归档子任务树 '%s'", tostring(entry.task.title or "")),
-        cancel_msg = "[Org] 已取消归档",
-      }, function(confirmed)
-        if confirmed then
-          do_archive()
-        end
-      end)
-    end
+    local ui = require("inkstone.plugins.ui")
+    ui.confirm(string.format("归档子任务树 '%s'（共 %d 行）？", tostring(entry.task.title or ""), line_cnt), {
+      confirm_label = "确认归档",
+      cancel_label = "取消",
+      confirm_msg = string.format("[Org] 已归档子任务树 '%s'", tostring(entry.task.title or "")),
+      cancel_msg = "[Org] 已取消归档",
+      danger = true,
+    }, function(confirmed)
+      if confirmed then
+        do_archive()
+      end
+    end)
   end, o)
   vim.keymap.set("n", "<Tab>", function()
     close_agenda_preview()
@@ -2562,118 +2626,151 @@ function M.open_agenda(opts)
   end, o)
   vim.keymap.set("n", "u", function()
     if agenda_state.mode ~= "archived" then
-      agenda_undo_last()
+      if #agenda_state.undo_stack == 0 then
+        vim.notify("[Org] No agenda change to undo.", vim.log.levels.INFO)
+        return
+      end
+      require("inkstone.plugins.ui").confirm(
+        "撤销上一次 Agenda 修改？",
+        {
+          confirm_label = "确认撤销",
+          cancel_label = "取消",
+          cancel_msg = "[Org] 已取消撤销",
+          danger = true,
+        },
+        function(confirmed)
+          if confirmed then
+            agenda_undo_last()
+          end
+        end
+      )
       return
     end
     local row = vim.api.nvim_win_get_cursor(win)[1]
     local entry = agenda_state.rows[row]
     if not entry or not entry.is_archived then return end
-    local arch_lines = read_file_lines(entry.file)
-    if not arch_lines then return end
-    local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
-    local raw_first = org_parser.task_line(arch_lines, s)
+    local function do_restore()
+      local arch_lines = read_file_lines(entry.file)
+      if not arch_lines then return end
+      local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
+      local raw_first = org_parser.task_line(arch_lines, s)
 
-    -- `#36` / `#83`: Match session undo stack first for exact original position & lines.
-    local matched_idx = nil
-    local norm_arch = platform.path_key(entry.file)
-    for idx = #archive_undo_stack, 1, -1 do
-      local rec = archive_undo_stack[idx]
-      if platform.path_key(rec.arch_path or "") == norm_arch and rec.first_line == raw_first then
-        matched_idx = idx
+      -- `#36` / `#83`: Match session undo stack first for exact original position & lines.
+      local matched_idx = nil
+      local norm_arch = platform.path_key(entry.file)
+      for idx = #archive_undo_stack, 1, -1 do
+        local rec = archive_undo_stack[idx]
+        if platform.path_key(rec.arch_path or "") == norm_arch and rec.first_line == raw_first then
+          matched_idx = idx
+          break
+        end
+      end
+      local matched_rec = matched_idx and table.remove(archive_undo_stack, matched_idx) or nil
+
+      local src_line = (matched_rec and matched_rec.src_lnum) or tonumber(raw_first:match("@src_line%((%d+)%)"))
+      local restored
+      local from_undo_rec = matched_rec and type(matched_rec.orig_lines) == "table"
+      if from_undo_rec then
+        -- Preserve exact verbatim orig_lines (including any original trailing blank separator, #131).
+        restored = vim.deepcopy(matched_rec.orig_lines)
+      else
+        -- Snapshot body lines BEFORE removing [s..rem_e] from arch_lines!
+        restored = vim.list_slice(arch_lines, s, e)
+        local first = raw_first
+          :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
+          :gsub("%s*@src_line%b()", "")
+          :gsub("%s*@src%b()", "")
+        org_parser.edit_task(restored, 1, function() return first end)
+        -- Strip at most ONE trailing blank separator line appended during archiving (#83 / #131).
+        if #restored > 1 and vim.trim(restored[#restored] or "") == "" then
+          table.remove(restored)
+        end
+      end
+
+      -- Prepare shrunken archive contents without writing until destination restore succeeds.
+      local rem_e = e
+      while rem_e < #arch_lines and vim.trim(arch_lines[rem_e + 1] or "") == "" do
+        rem_e = rem_e + 1
         break
       end
-    end
-    local matched_rec = matched_idx and table.remove(archive_undo_stack, matched_idx) or nil
-
-    local src_line = (matched_rec and matched_rec.src_lnum) or tonumber(raw_first:match("@src_line%((%d+)%)"))
-    local restored
-    local from_undo_rec = matched_rec and type(matched_rec.orig_lines) == "table"
-    if from_undo_rec then
-      -- Preserve exact verbatim orig_lines (including any original trailing blank separator, #131).
-      restored = vim.deepcopy(matched_rec.orig_lines)
-    else
-      -- Snapshot body lines BEFORE removing [s..rem_e] from arch_lines!
-      restored = vim.list_slice(arch_lines, s, e)
-      local first = raw_first
-        :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
-        :gsub("%s*@src_line%b()", "")
-        :gsub("%s*@src%b()", "")
-      org_parser.edit_task(restored, 1, function() return first end)
-      -- Strip at most ONE trailing blank separator line appended during archiving (#83 / #131).
-      if #restored > 1 and vim.trim(restored[#restored] or "") == "" then
-        table.remove(restored)
+      for i = rem_e, s, -1 do
+        table.remove(arch_lines, i)
       end
-    end
 
-    -- Prepare shrunken archive contents without writing until destination restore succeeds.
-    local rem_e = e
-    while rem_e < #arch_lines and vim.trim(arch_lines[rem_e + 1] or "") == "" do
-      rem_e = rem_e + 1
-      break
-    end
-    for i = rem_e, s, -1 do
-      table.remove(arch_lines, i)
-    end
-
-    local dst = matched_rec and matched_rec.src_path or nil
-    if (not dst or dst == "") and entry.src and entry.src ~= "" then
-      if entry.src:match("^/") or entry.src:match("^%a:[/\\]") then
-        dst = platform.normalize(entry.src)
+      local dst = matched_rec and matched_rec.src_path or nil
+      if (not dst or dst == "") and entry.src and entry.src ~= "" then
+        if entry.src:match("^/") or entry.src:match("^%a:[/\\]") then
+          dst = platform.normalize(entry.src)
+        else
+          dst = platform.join(org_dir(), entry.src)
+        end
+      end
+      if not dst or vim.fn.filereadable(dst) == 0 then
+        ensure_dir(org_dir())
+        dst = platform.join(org_dir(), "inbox.md")
+      end
+      local dst_lines, dst_buf = read_file_lines(dst)
+      local prev_dst_lines = dst_lines and vim.deepcopy(dst_lines) or nil
+      if not dst_lines then dst_lines = read_or_create(dst, { "# Inbox", "" }) end
+      if not dst_lines then return end
+      local insert_at
+      if src_line and src_line >= 1 then
+        insert_at = math.max(1, math.min(#dst_lines + 1, src_line))
       else
-        dst = platform.join(org_dir(), entry.src)
+        insert_at = #dst_lines + 1
       end
-    end
-    if not dst or vim.fn.filereadable(dst) == 0 then
-      ensure_dir(org_dir())
-      dst = platform.join(org_dir(), "inbox.md")
-    end
-    local dst_lines, dst_buf = read_file_lines(dst)
-    local prev_dst_lines = dst_lines and vim.deepcopy(dst_lines) or nil
-    if not dst_lines then dst_lines = read_or_create(dst, { "# Inbox", "" }) end
-    if not dst_lines then return end
-    local insert_at
-    if src_line and src_line >= 1 then
-      insert_at = math.max(1, math.min(#dst_lines + 1, src_line))
-    else
-      insert_at = #dst_lines + 1
-    end
-    if insert_at > #dst_lines then
-      if #dst_lines > 0 and vim.trim(dst_lines[#dst_lines] or "") ~= "" and vim.trim(restored[1] or "") ~= "" then
-        table.insert(restored, 1, "")
+      if insert_at > #dst_lines then
+        if #dst_lines > 0 and vim.trim(dst_lines[#dst_lines] or "") ~= "" and vim.trim(restored[1] or "") ~= "" then
+          table.insert(restored, 1, "")
+        end
+      elseif not from_undo_rec then
+        if (dst_lines[insert_at] or ""):match("^#+%s+") and vim.trim(restored[#restored] or "") ~= "" then
+          restored[#restored + 1] = ""
+        end
       end
-    elseif not from_undo_rec then
-      if (dst_lines[insert_at] or ""):match("^#+%s+") and vim.trim(restored[#restored] or "") ~= "" then
-        restored[#restored + 1] = ""
-      end
-    end
-    if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
-      vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1, false, restored)
-      update_cookies_in_buf(dst_buf)
-      refresh_buf_decorations(dst_buf)
-    else
-      for i = #restored, 1, -1 do
-        table.insert(dst_lines, insert_at, restored[i])
-      end
-      local ok_dst, derr = write_file_lines(dst, dst_lines)
-      if not ok_dst then
-        vim.notify("[Org] 恢复目标文件写入失败，已保留归档记录: " .. tostring(derr or dst), vim.log.levels.ERROR)
-        return
-      end
-    end
-    local ok_arch, aerr = write_file_lines(entry.file, arch_lines)
-    if not ok_arch then
       if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
-        vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1 + #restored, false, {})
+        vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1, false, restored)
         update_cookies_in_buf(dst_buf)
         refresh_buf_decorations(dst_buf)
-      elseif prev_dst_lines then
-        pcall(write_file_lines, dst, prev_dst_lines)
+      else
+        for i = #restored, 1, -1 do
+          table.insert(dst_lines, insert_at, restored[i])
+        end
+        local ok_dst, derr = write_file_lines(dst, dst_lines)
+        if not ok_dst then
+          vim.notify("[Org] 恢复目标文件写入失败，已保留归档记录: " .. tostring(derr or dst), vim.log.levels.ERROR)
+          return
+        end
       end
-      vim.notify("[Org] 归档文件更新失败，已回滚恢复操作: " .. tostring(aerr or entry.file), vim.log.levels.ERROR)
-      return
+      local ok_arch, aerr = write_file_lines(entry.file, arch_lines)
+      if not ok_arch then
+        if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
+          vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1 + #restored, false, {})
+          update_cookies_in_buf(dst_buf)
+          refresh_buf_decorations(dst_buf)
+        elseif prev_dst_lines then
+          pcall(write_file_lines, dst, prev_dst_lines)
+        end
+        vim.notify("[Org] 归档文件更新失败，已回滚恢复操作: " .. tostring(aerr or entry.file), vim.log.levels.ERROR)
+        return
+      end
+      vim.notify("Restored to " .. vim.fn.fnamemodify(dst, ":t"), vim.log.levels.INFO)
+      refresh_agenda()
     end
-    vim.notify("Restored to " .. vim.fn.fnamemodify(dst, ":t"), vim.log.levels.INFO)
-    refresh_agenda()
+    require("inkstone.plugins.ui").confirm(
+      string.format("撤销归档并恢复「%s」？", tostring(entry.task and entry.task.title or "")),
+      {
+        confirm_label = "确认恢复",
+        cancel_label = "取消",
+        cancel_msg = "[Org] 已取消恢复",
+        danger = true,
+      },
+      function(confirmed)
+        if confirmed then
+          do_restore()
+        end
+      end
+    )
   end, o)
   vim.keymap.set("n", "D", function()
     if agenda_state.mode ~= "archived" then return end
@@ -2690,20 +2787,17 @@ function M.open_agenda(opts)
       if not persist_lines(entry.file, arch_lines) then return end
       refresh_agenda()
     end
-    if #vim.api.nvim_list_uis() == 0 then
-      do_del()
-    else
-      require("inkstone.plugins.ui").confirm("永久删除该归档记录？", {
-        confirm_label = "确认删除",
-        cancel_label = "取消",
-        confirm_msg = "[Org] 已永久删除归档记录",
-        cancel_msg = "[Org] 已取消删除归档记录",
-      }, function(confirmed)
-        if confirmed then
-          do_del()
-        end
-      end)
-    end
+    require("inkstone.plugins.ui").confirm("永久删除该归档记录？", {
+      confirm_label = "确认删除",
+      cancel_label = "取消",
+      confirm_msg = "[Org] 已永久删除归档记录",
+      cancel_msg = "[Org] 已取消删除归档记录",
+      danger = true,
+    }, function(confirmed)
+      if confirmed then
+        do_del()
+      end
+    end)
   end, o)
   vim.keymap.set("n", "f", function()
     if agenda_state.scope == "all" then agenda_state.scope = "global"
@@ -2778,7 +2872,7 @@ function M.open_agenda(opts)
     M.capture()
   end, o)
   vim.keymap.set("n", "<C-s>", function()
-    org_sync.sync(org_dir(), { manual = true }, function()
+    org_sync.confirm_sync(org_dir(), function()
       refresh_agenda()
     end)
   end, o)
@@ -3619,10 +3713,16 @@ function M.ai_report(period, opts)
       })
       vim.keymap.set("n", "s", function()
         local rdir = platform.join(org_dir(), "reports")
-        ensure_dir(rdir)
         local out = platform.join(rdir, org_parser.today_str(0) .. "-" .. period .. ".md")
-        pcall(vim.fn.writefile, rlines, out)
-        vim.notify("Saved report to " .. out, vim.log.levels.INFO)
+        local exists = vim.fn.filereadable(out) == 1
+        ui.confirm((exists and "覆盖报告 " or "保存报告 ") .. out .. "？", {
+          confirm_label = exists and "确认覆盖" or "确认保存",
+          danger = exists,
+        }, function(confirmed)
+          if not confirmed then return end
+          ensure_dir(rdir)
+          if persist_lines(out, rlines) then vim.notify("Saved report to " .. out, vim.log.levels.INFO) end
+        end)
       end, { buf = buf, silent = true, nowait = true })
       vim.keymap.set("n", "y", function()
         local joined = table.concat(rlines, "\n")
@@ -3707,9 +3807,18 @@ function M.ai_breakdown(opts)
           vim.notify(string.format("Inserted %d subtask(s) (press 'u' to undo).", #new_sub), vim.log.levels.INFO)
         end
       end
+      local function confirm_apply()
+        require("inkstone.plugins.ui").confirm("将 AI 拆分的子任务写入当前文件？", {
+          confirm_label = "确认写入",
+          cancel_label = "取消",
+          cancel_msg = "[Org] 已取消写入拆分结果",
+        }, function(confirmed)
+          if confirmed then apply() end
+        end)
+      end
       local o = { buf = fbuf, silent = true, nowait = true }
-      vim.keymap.set("n", "<CR>", apply, o)
-      vim.keymap.set("n", "a", apply, o)
+      vim.keymap.set("n", "<CR>", confirm_apply, o)
+      vim.keymap.set("n", "a", confirm_apply, o)
     end
     if opts.on_done then opts.on_done(nil, { buf = fbuf, win = fwin, subtasks = new_sub }) end
   end)
@@ -4108,8 +4217,25 @@ local function attach_markdown_buffer(bufnr)
   vim.keymap.set("n", "<leader>np", function() M.cycle_priority(bufnr) end, o)
   vim.keymap.set("n", "<leader>nd", function() M.set_deadline() end, o)
   vim.keymap.set("n", "<leader>ns", function() M.set_schedule() end, o)
-  vim.keymap.set("n", "<leader>nA", M.archive_subtree, o)
-  vim.keymap.set("n", "<leader>nU", M.unarchive_last, o)
+  vim.keymap.set("n", "<leader>nA", function()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+    require("inkstone.plugins.ui").confirm("归档当前子树并修改源文件？", {
+      confirm_label = "确认归档", danger = true,
+    }, function(confirmed)
+      if confirmed and vim.api.nvim_get_current_buf() == bufnr and vim.api.nvim_win_get_cursor(0)[1] == row
+        and vim.api.nvim_buf_get_changedtick(bufnr) == tick then M.archive_subtree() end
+    end)
+  end, o)
+  vim.keymap.set("n", "<leader>nU", function()
+    local rec = archive_undo_stack[#archive_undo_stack]
+    if not rec then return M.unarchive_last() end
+    require("inkstone.plugins.ui").confirm("撤销最近归档并恢复源文件？", {
+      confirm_label = "确认撤销", danger = true,
+    }, function(confirmed)
+      if confirmed and archive_undo_stack[#archive_undo_stack] == rec then M.unarchive_last() end
+    end)
+  end, o)
   vim.keymap.set("n", "<leader>ni", M.clock_in, o)
   vim.keymap.set("n", "<leader>nb", M.show_backlinks, o)
   vim.keymap.set("n", "<leader>nB", function() M.ai_breakdown() end, o)
@@ -4288,10 +4414,16 @@ function M.setup()
       local s2, remote = rest:match("^(%S+)%s*(.*)$")
       remote = vim.trim(remote or "")
       if s2 == nil or s2 == "" then
-        org_sync.sync(org_dir(), { manual = true })
+        org_sync.confirm_sync(org_dir())
       elseif s2 == "init" then
-        org_sync.init_repo(org_dir(), remote ~= "" and remote or nil, function(_, msg)
-          vim.notify("[Org Sync] " .. tostring(msg), vim.log.levels.INFO)
+        local dir = org_dir()
+        require("inkstone.plugins.ui").confirm("初始化 Org 仓库并提交笔记？", {
+          confirm_label = "确认初始化",
+        }, function(confirmed)
+          if not confirmed then return end
+          org_sync.init_repo(dir, remote ~= "" and remote or nil, function(_, msg)
+            vim.notify("[Org Sync] " .. tostring(msg), vim.log.levels.INFO)
+          end)
         end)
       elseif s2 == "status" then
         org_sync.show_status(org_dir())
@@ -4332,7 +4464,7 @@ function M.setup()
   map("n", "<leader>fn", M.find_notes, { desc = "Find: Org notes & headings" })
   map("n", "<leader>n?", M.show_help, { desc = "Org: quick reference help" })
   map("n", "<leader>n？", M.show_help, { desc = "Org: quick reference help (fullwidth ?)" })
-  map("n", "<leader>nS", function() org_sync.sync(org_dir(), { manual = true }) end, { desc = "Org: git sync" })
+  map("n", "<leader>nS", function() org_sync.confirm_sync(org_dir()) end, { desc = "Org: git sync" })
   map("n", "<leader>nw", function() M.ai_report("weekly") end, { desc = "Org: AI weekly report" })
 end
 

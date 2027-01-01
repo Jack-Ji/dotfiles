@@ -95,7 +95,7 @@ nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 
 | `:Kaiju play [debug|release]` | 构建并运行（默认 `debug`） |
 | `:Kaiju playtest [1..600]` | 以 `default` profile 运行 Playtest，可选指定 1–600 秒超时上限 |
 | `:Kaiju rebuild` | 通过 MCP 重编译已启用 Go 插件并重启编辑器（经 `ui.confirm` 确认） |
-| `:Kaiju sync [status]` | 拉取本地 Kaiju 源码并检查接口，打开实时详情窗（无强制超时，`c` 取消 / `r` 重试 / `q` 后台运行） |
+| `:Kaiju sync [status]` | 确认后拉取 Kaiju 源码并检查接口，打开实时详情窗（无强制超时，`c` 确认取消 / `r` 重试 / `q` 后台运行） |
 
 ### 状态栏显示
 
@@ -116,7 +116,7 @@ nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 
 - **末窗保护与会话保活**：嵌入模式下最后一个编辑窗执行 `:q`/`:wq`/`:x`/`:qa`/`:wqa`、`ZZ`/`ZQ`、`<C-w>q/c` 仅关闭缓冲区并保留窗口；Kaiju 退出或重编译重启时自动保存与恢复工程会话及对话状态。
 - **上游同步与接口追踪**：嵌入模式下每日（24h 节流）自动检查本地 Kaiju 源码（`KAIJU_SOURCE_DIR` 或 `~/dev/kaiju`）。
   - 执行 `git fetch --progress`（无强制超时，透传 Git 自身网络报错并支持手动取消）；仅在已追踪文件干净且不领先上游时执行 `git merge --ff-only`（未追踪产物不阻塞合并）。
-  - 运行 `:Kaiju sync` 或 `:Kaiju sync status` 可打开详情窗查看当前阶段、命令、已耗时、实时进度与最近输出；按 `c` 取消当前拉取，按 `q`/`<Esc>` 转后台运行，完成后按 `r` 立即同步。
+  - 空闲时 `:Kaiju sync` 确认后启动，`:Kaiju sync status` 只显示阶段、命令、耗时、进度与输出；按 `c` 经二次确认后取消当前拉取，按 `q`/`<Esc>` 转后台运行，完成后按 `r` 确认重试。
   - 若新增提交涉及 MCP/Actions 或 Go 插件/工作区/输入接口，自动在 `FEEDBACK.md` 原位更新待适配条目；可用 `.agents/skills/kaiju-upstream-sync/SKILL.md` 技能执行适配与验证。
 - **独立运行模式**：设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 `39393`）。
 - 启用编辑器 MCP 后，匹配工程的新建、恢复、加载与派生 ACP 会话会自动获得 Kaiju MCP 服务配置；请仅使用可信的 Neovim 配置与 ACP 后端。

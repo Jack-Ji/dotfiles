@@ -218,14 +218,31 @@ function M.preview_hunk()
   })
 end
 
-function M.reset_hunk()
+local function confirm_hunk(action, danger, apply)
   local bufnr = vim.api.nvim_get_current_buf()
   local info = cache[bufnr]
   local h = hunk_at_cursor(bufnr)
-  if not info or not h then
+  if not h or not info.git_root then
     vim.notify("No hunk at cursor.", vim.log.levels.INFO)
     return
   end
+  local tick, raw = info.tick, info.raw
+  require("inkstone.plugins.ui").confirm(
+    string.format("%s Git Hunk（L%d）？", action, h.start_new),
+    { confirm_label = "确认" .. action, danger = danger },
+    function(confirmed)
+      if not confirmed then return end
+      if not vim.api.nvim_buf_is_loaded(bufnr) or cache[bufnr] ~= info or info.raw ~= raw
+        or vim.api.nvim_buf_get_changedtick(bufnr) ~= tick or vim.api.nvim_buf_get_name(bufnr) ~= info.file then
+        vim.notify("Git Hunk 已变化，请重新选择。", vim.log.levels.WARN)
+        return
+      end
+      apply(bufnr, info, h)
+    end
+  )
+end
+
+local function reset_hunk(bufnr, info, h)
   local old_lines = split_lines(info.index_text)
   local replacement = {}
   for i = h.start_old, h.start_old + h.count_old - 1 do
@@ -245,14 +262,11 @@ function M.reset_hunk()
   M.update_hunks(bufnr)
 end
 
-function M.stage_hunk()
-  local bufnr = vim.api.nvim_get_current_buf()
-  local info = cache[bufnr]
-  local h = hunk_at_cursor(bufnr)
-  if not info or not h or not info.git_root then
-    vim.notify("No hunk at cursor.", vim.log.levels.INFO)
-    return
-  end
+function M.reset_hunk()
+  confirm_hunk("重置", true, reset_hunk)
+end
+
+local function stage_hunk(bufnr, info, h)
   local new_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local patch = {
     "diff --git a/" .. info.rel_path .. " b/" .. info.rel_path,
@@ -289,6 +303,10 @@ function M.stage_hunk()
       end)
     end
   )
+end
+
+function M.stage_hunk()
+  confirm_hunk("暂存", false, stage_hunk)
 end
 
 function M.blame_line()
@@ -452,12 +470,35 @@ function M.status_panel()
       vim.keymap.set("n", "s", function()
         local rel = current_path()
         if not rel then return end
-        vim.system({ "git", "-C", git_root, "add", "--", rel }, {}, function() vim.schedule(reload) end)
+        require("inkstone.plugins.ui").confirm(
+          "暂存文件 " .. rel .. " (git add)？",
+          {
+            confirm_label = "确认暂存",
+            cancel_label = "取消",
+            cancel_msg = "[Git] 已取消暂存",
+          },
+          function(confirmed)
+            if not confirmed then return end
+            vim.system({ "git", "-C", git_root, "add", "--", rel }, {}, function() vim.schedule(reload) end)
+          end
+        )
       end, o)
       vim.keymap.set("n", "u", function()
         local rel = current_path()
         if not rel then return end
-        vim.system({ "git", "-C", git_root, "reset", "HEAD", "--", rel }, {}, function() vim.schedule(reload) end)
+        require("inkstone.plugins.ui").confirm(
+          "取消暂存文件 " .. rel .. " (git reset HEAD)？",
+          {
+            confirm_label = "确认取消暂存",
+            cancel_label = "取消",
+            cancel_msg = "[Git] 已取消操作",
+            danger = true,
+          },
+          function(confirmed)
+            if not confirmed then return end
+            vim.system({ "git", "-C", git_root, "reset", "HEAD", "--", rel }, {}, function() vim.schedule(reload) end)
+          end
+        )
       end, o)
       vim.keymap.set("n", "d", function()
         local rel = current_path()

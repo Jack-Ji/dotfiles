@@ -485,6 +485,17 @@ function M.schedule_auto_sync(org_dir, debounce_ms)
   end))
 end
 
+function M.confirm_sync(org_dir, cb)
+  if sync_state.in_flight or not has_git_dir(org_dir) then
+    return M.sync(org_dir, { manual = true }, cb)
+  end
+  require("inkstone.plugins.ui").confirm("提交笔记修改并双向同步 Org 仓库？", {
+    confirm_label = "确认同步",
+  }, function(confirmed)
+    if confirmed then M.sync(org_dir, { manual = true }, cb) end
+  end)
+end
+
 function M.show_status(org_dir)
   local function render(logs, branch, remote)
     local last_str = sync_state.last_sync_at > 0 and os.date("%Y-%m-%d %H:%M:%S", sync_state.last_sync_at) or "never"
@@ -522,7 +533,7 @@ function M.show_status(org_dir)
       })
       ui.style_kv_buf(buf)
       vim.keymap.set("n", "s", function()
-        M.sync(org_dir, { manual = true })
+        M.confirm_sync(org_dir)
       end, { buf = buf, silent = true, nowait = true })
     end
   end

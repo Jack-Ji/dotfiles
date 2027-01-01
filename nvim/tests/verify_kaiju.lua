@@ -1098,6 +1098,10 @@ local function test()
     held_fetch = nil
     held_merge = nil
     vim.cmd("Kaiju sync")
+    press("<CR>")
+    assert(not mod.is_syncing() and not held_fetch, "default cancel skips manual sync")
+    vim.cmd("Kaiju sync")
+    press("2")
     assert(vim.wait(1000, function() return held_fetch ~= nil and vim.bo.filetype == "inkstone_kaiju_sync" end),
       "expected :Kaiju sync to start fetch and open inkstone_kaiju_sync detail panel (#195)")
     local busy_hints = status.render()
@@ -1136,16 +1140,27 @@ local function test()
     assert(buf_text(vim.api.nvim_get_current_buf()):find("pulled", 1, true), "panel should show pulled status (#195)")
     press("q")
 
-    -- 8b. Press c in detail panel to cancel active fetch without writing fetch_error.
+    -- 8b. Press c in detail panel opens danger ui.confirm; cancel keeps running; confirm cancels without fetch_error.
     held_fetch = nil
     fetch_kills = 0
     local pre_cancel_state = vim.json.decode(table.concat(vim.fn.readfile(sync_state), "\n"))
     vim.cmd("Kaiju sync")
+    press("2")
     assert(vim.wait(1000, function() return held_fetch ~= nil and vim.bo.filetype == "inkstone_kaiju_sync" end))
     local cancelled_fetch = held_fetch
+    local ui_mod = require("inkstone.plugins.ui")
     press("c")
+    local cf = assert(ui_mod._active_confirm(), "pressing c in sync panel must open ui.confirm")
+    assert(vim.wo[cf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+      "cancel sync confirm must use danger border")
+    press("<CR>")
+    assert(mod.is_syncing() == true and fetch_kills == 0,
+      "default confirm choice must keep sync running")
+    press("c")
+    assert(ui_mod._active_confirm() ~= nil)
+    press("2")
     assert(vim.wait(1000, function() return not mod.is_syncing() and fetch_kills >= 1 end),
-      "pressing c must cancel active fetch subprocess (#195)")
+      "confirming cancel must stop active fetch subprocess (#195)")
     local cancel_txt = buf_text(vim.api.nvim_get_current_buf())
     assert(cancel_txt:find("cancelled", 1, true) and cancel_txt:find("已由用户手动取消", 1, true), cancel_txt)
     local cancel_stl = status.render()
@@ -1162,10 +1177,29 @@ local function test()
     assert(buf_text(vim.api.nvim_get_current_buf()):find("late fatal error", 1, true) == nil,
       "late fetch callback after cancel must be ignored (#195)")
 
+    -- 8b-2. Idempotency: if sync finishes while cancel confirmation dialog is open, pressing 2 must not overwrite state.
+    held_fetch = nil
+    held_merge = nil
+    press("r")
+    press("2")
+    assert(vim.wait(1000, function() return held_fetch ~= nil end))
+    press("c")
+    assert(ui_mod._active_confirm() ~= nil)
+    held_fetch.closed = true
+    held_fetch.cb({ code = 0, stdout = "", stderr = "" })
+    assert(vim.wait(1000, function() return held_merge ~= nil end))
+    held_merge.closed = true
+    held_merge.cb({ code = 0, stdout = "Fast-forward\n", stderr = "" })
+    assert(vim.wait(1000, function() return not mod.is_syncing() end))
+    press("2")
+    assert(buf_text(vim.api.nvim_get_current_buf()):find("pulled", 1, true),
+      "late cancel confirm after sync completed must stay pulled")
+
     -- 8c. Real git error (non-zero exit) surfaces actual git stderr instead of timeout.
     notes = {}
     held_fetch = nil
     press("r")
+    press("2")
     assert(vim.wait(1000, function() return held_fetch ~= nil end), "r in idle sync panel should start new sync (#195)")
     held_fetch.opts.stderr(nil, "fatal: unable to access upstream\n")
     held_fetch.closed = true

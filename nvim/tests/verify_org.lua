@@ -356,9 +356,13 @@ vim.wait(4000, function() return bd_done end, 40)
 check(bd_done and bd_res and #bd_res.subtasks == 3, "OrgAiBreakdown opened diff preview with 3 subtasks")
 if bd_res and bd_res.win and vim.api.nvim_win_is_valid(bd_res.win) then
   vim.api.nvim_feedkeys("a", "tx", false)
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+  check(table.concat(vim.api.nvim_buf_get_lines(mbuf, 0, -1, false), "\n"):find("梳理核心数据结构", 1, true) == nil,
+    "OrgAiBreakdown 'a' + <CR> cancels insertion by default")
+  vim.api.nvim_feedkeys("a2", "tx", false)
   vim.wait(80, function() return false end)
   local after_bd = table.concat(vim.api.nvim_buf_get_lines(mbuf, 0, -1, false), "\n")
-  check(after_bd:find("梳理核心数据结构", 1, true) ~= nil, "OrgAiBreakdown 'a' inserted subtasks into buffer")
+  check(after_bd:find("梳理核心数据结构", 1, true) ~= nil, "OrgAiBreakdown 'a' + '2' inserted subtasks into buffer")
 end
 
 -- 9. Git Two-Way Async Sync (init -> push -> remote edit -> pull/rebase -> status)
@@ -509,12 +513,16 @@ vim.cmd("edit " .. vim.fn.fnameescape(notes_dir .. "/sample.md"))
 local src_before = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 local arch_before = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
 vim.api.nvim_win_set_cursor(0, { 3, 0 })
-org.archive_subtree()
+vim.api.nvim_feedkeys(vim.keycode(" nA<CR>"), "mx", false)
+check(table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n") == arch_before, "archive defaults to cancel")
+vim.api.nvim_feedkeys(" nA2", "mx", false)
 local src_mid = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 local arch_mid = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
 check(src_mid ~= src_before and arch_mid ~= arch_before and arch_mid:find("@src(", 1, true) ~= nil,
   "feedback #5: archive_subtree stamped @src and modified both files")
-org.unarchive_last()
+vim.api.nvim_feedkeys(vim.keycode(" nU<CR>"), "mx", false)
+check(table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n") == arch_mid, "undo archive defaults to cancel")
+vim.api.nvim_feedkeys(" nU2", "mx", false)
 local src_after = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 local arch_after = table.concat(vim.fn.readfile(notes_dir .. "/archive.md"), "\n")
 check(src_after:find("Beta Task", 1, true) ~= nil and arch_after == arch_before,
@@ -691,7 +699,13 @@ end
 check(ag_row ~= nil, "agenda displays Disappear Now before archiving (#9)")
 if ag_row then
   vim.api.nvim_win_set_cursor(org._agenda_win(), { ag_row, 0 })
+  local ui_mod = require("inkstone.plugins.ui")
   vim.api.nvim_feedkeys("a", "tx", false)
+  check(ui_mod._active_confirm() ~= nil, "agenda 'a' opens ui.confirm even without UI")
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+  local still_before = table.concat(vim.api.nvim_buf_get_lines(ag_b, 0, -1, false), "\n")
+  check(still_before:find("Disappear Now", 1, true) ~= nil, "agenda 'a' default cancel keeps task unarchived")
+  vim.api.nvim_feedkeys("a2", "tx", false)
   local ag_after_lines = vim.api.nvim_buf_get_lines(ag_b, 0, -1, false)
   local still_has_task = false
   for _, l in ipairs(ag_after_lines) do
@@ -839,7 +853,7 @@ for i, l in ipairs(vim.api.nvim_buf_get_lines(ab, 0, -1, false)) do
 end
 if r_row then
   vim.api.nvim_win_set_cursor(aw, { r_row, 0 })
-  vim.api.nvim_feedkeys("u", "tx", false)
+  vim.api.nvim_feedkeys("u2", "tx", false)
 end
 vim.api.nvim_feedkeys("q", "tx", false)
 local restored_lines = vim.api.nvim_buf_get_lines(abuf, 0, -1, false)
@@ -1413,7 +1427,7 @@ do
   end
   if hd_row then
     vim.api.nvim_win_set_cursor(aw, { hd_row, 0 })
-    vim.api.nvim_feedkeys("a", "tx", false)
+    vim.api.nvim_feedkeys("a2", "tx", false)
   end
   local after_arch = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
   check(#after_arch == 2, "Agenda 'a' archives heading subtree cleanly (#131)")
@@ -1424,7 +1438,7 @@ do
   end
   if rr1 then
     vim.api.nvim_win_set_cursor(aw, { rr1, 0 })
-    vim.api.nvim_feedkeys("u", "tx", false)
+    vim.api.nvim_feedkeys("u2", "tx", false)
   end
   local rest1 = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
   check(#rest1 == 6 and rest1[2] == "        归档末行 @due(" .. today_s .. ")" and rest1[4] == "" and rest1[5]:find("SiblingHeading131", 1, true) ~= nil,
@@ -1437,7 +1451,7 @@ do
   end
   if hd_row2 then
     vim.api.nvim_win_set_cursor(aw, { hd_row2, 0 })
-    vim.api.nvim_feedkeys("a", "tx", false)
+    vim.api.nvim_feedkeys("a2", "tx", false)
   end
   org._archive_undo_clear()
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
@@ -1447,7 +1461,7 @@ do
   end
   if rr2 then
     vim.api.nvim_win_set_cursor(aw, { rr2, 0 })
-    vim.api.nvim_feedkeys("u", "tx", false)
+    vim.api.nvim_feedkeys("u2", "tx", false)
   end
   local rest2 = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
   check(#rest2 == 6 and rest2[2] == "        归档末行 @due(" .. today_s .. ")" and rest2[4] == "" and rest2[5]:find("SiblingHeading131", 1, true) ~= nil,

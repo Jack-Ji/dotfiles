@@ -74,7 +74,7 @@
 | L1 | 主浮窗、Picker、Chat、补全菜单 | `#252936` | `236` | `InkstoneFloatCursorLine1` `#30374f`（1.23x） | `FloatBorder` `#677394`（焦点窗用 `InkstoneFloatBorderFocus` `#7aa2f7`） |
 | L2 | 二级叠窗（AI 建议叠窗、会话/文件/Tray、二级确认） | `#2d3348` | `237` | `InkstoneFloatCursorLine2` `#38415e`（1.24x） | `InkstoneFloatBorder2` `#7aa2f7` / `InkstoneFloatTitle2` |
 | L3 | 三级叠窗（中性冰蓝，映射高对比语义前景） | `#363d54` | `238` | `InkstoneFloatCursorLine3` `#414b6a`（1.25x） | `InkstoneFloatBorder3` `#a9c4ff` / `InkstoneFloatTitle3` |
-| Danger | 高危确认（删文件/目录、删会话、放弃重构、清建议、重启 Kaiju） | 复用 L1/L2/L3 | `236`/`237`/`238` | 同层 `FloatCursorLine` | `FloatBorderDanger1..3` / `TitleDanger` |
+| Danger | 高危确认（删文件/目录、删会话、回退/撤销/重置、中止在途任务、放弃重构、清建议、重启 Kaiju） | 复用 L1/L2/L3 | `236`/`237`/`238` | 同层 `FloatCursorLine` | `FloatBorderDanger1..3` / `TitleDanger` |
 | Detail | Feedback `K` 详情与追问参考浮窗 | `#14252b`（轮次 `#172c32`/`#20263a`） | `234` | `FeedbackPreviewCL` `#1d353d` | `FeedbackPreviewBorder`/`Title`/`Footer` |
 
 - 所有浮窗（含 AI Chat 与 Feedback `K` 详情 `theme = "feedback_preview"`）必须通过 `ui.float_winhighlight(layer, title_hl, opts)` 生成 `winhighlight`，

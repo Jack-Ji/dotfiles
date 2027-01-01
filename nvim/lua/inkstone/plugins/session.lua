@@ -184,6 +184,26 @@ local function pick_session(prompt, cb)
   end)
 end
 
+local function confirm_session(action, name)
+  if not name or name == "" then name = M.cwd_session_name() end
+  local exists = vim.fn.filereadable(session_path(name)) == 1
+  if action ~= "save" and not exists then
+    vim.notify("Session not found: " .. name, vim.log.levels.WARN)
+    return
+  end
+  local labels = { save = exists and "覆盖" or "保存", load = "恢复", delete = "永久删除" }
+  local label = labels[action]
+  require("inkstone.plugins.ui").confirm(string.format("%s会话「%s」？", label, name), {
+    confirm_label = "确认" .. label,
+    danger = action ~= "save" or exists,
+  }, function(confirmed)
+    if confirmed then M[action](name) end
+  end)
+end
+
+local function confirm_load(name) confirm_session("load", name) end
+local function confirm_delete(name) confirm_session("delete", name) end
+
 function M.setup()
   local session_subcmds = { "save", "load", "restore", "delete" }
   vim.api.nvim_create_user_command("Session", function(args)
@@ -192,20 +212,20 @@ function M.setup()
     sub = sub or "load"
     name = vim.trim(name or "")
     if sub == "save" then
-      M.save(name ~= "" and name or nil)
+      confirm_session("save", name)
     elseif sub == "load" then
       if name ~= "" then
-        M.load(name)
+        confirm_load(name)
       else
-        pick_session("Load session", M.load)
+        pick_session("Load session", confirm_load)
       end
     elseif sub == "restore" then
-      M.load(M.cwd_session_name())
+      confirm_load(M.cwd_session_name())
     elseif sub == "delete" then
       if name ~= "" then
-        M.delete(name)
+        confirm_delete(name)
       else
-        pick_session("Delete session", M.delete)
+        pick_session("Delete session", confirm_delete)
       end
     else
       vim.notify("Usage: :Session <save|load|restore|delete> [name]", vim.log.levels.WARN)
@@ -229,10 +249,10 @@ function M.setup()
     desc = "Manage sessions (:Session <save|load|restore|delete> [name])",
   })
 
-  vim.keymap.set("n", "<leader>ss", function() M.save() end, { desc = "Session: save cwd session" })
-  vim.keymap.set("n", "<leader>sl", function() pick_session("Load session", M.load) end, { desc = "Session: load" })
-  vim.keymap.set("n", "<leader>sr", function() M.load(M.cwd_session_name()) end, { desc = "Session: restore cwd" })
-  vim.keymap.set("n", "<leader>sd", function() pick_session("Delete session", M.delete) end, { desc = "Session: delete" })
+  vim.keymap.set("n", "<leader>ss", function() confirm_session("save") end, { desc = "Session: save cwd session" })
+  vim.keymap.set("n", "<leader>sl", function() pick_session("Load session", confirm_load) end, { desc = "Session: load" })
+  vim.keymap.set("n", "<leader>sr", function() confirm_load(M.cwd_session_name()) end, { desc = "Session: restore cwd" })
+  vim.keymap.set("n", "<leader>sd", function() pick_session("Delete session", confirm_delete) end, { desc = "Session: delete" })
 end
 
 return M

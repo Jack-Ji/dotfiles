@@ -959,6 +959,17 @@ local function ensure_sync_panel_timer()
   end))
 end
 
+local function confirm_sync(show_panel)
+  local seq = sync_seq
+  require("inkstone.plugins.ui").confirm("拉取 Kaiju 上游源码并尝试快进合并？", {
+    confirm_label = "确认同步",
+  }, function(confirmed)
+    if confirmed and not sync_in_flight and seq == sync_seq then
+      M.sync_upstream({ force = true, show_panel = show_panel })
+    end
+  end)
+end
+
 function M.open_sync_panel()
   if sync_win and vim.api.nvim_win_is_valid(sync_win) then
     pcall(vim.api.nvim_set_current_win, sync_win)
@@ -994,17 +1005,36 @@ function M.open_sync_panel()
     end,
   })
   vim.keymap.set("n", "c", function()
-    if sync_in_flight then
-      M.cancel_sync()
-    else
+    if not sync_in_flight then
       pcall(vim.api.nvim_echo, { { "[Kaiju] 当前无进行中的同步任务", "Comment" } }, false, {})
+      return
     end
+    local my_seq = sync_seq
+    local stage = (sync_run and sync_run.stage) or "同步中"
+    local elapsed = M.sync_elapsed_sec()
+    require("inkstone.plugins.ui").confirm(
+      string.format("取消当前 Kaiju 上游同步（%s，已耗时 %ds）？", stage, elapsed),
+      {
+        confirm_label = "确认取消同步",
+        cancel_label = "继续同步",
+        cancel_msg = "[Kaiju] 继续同步上游源码",
+        danger = true,
+      },
+      function(confirmed)
+        if not confirmed then return end
+        if sync_in_flight and sync_seq == my_seq then
+          M.cancel_sync()
+        else
+          pcall(vim.api.nvim_echo, { { "[Kaiju] 同步已结束，无需取消", "Comment" } }, false, {})
+        end
+      end
+    )
   end, { buf = buf, silent = true, nowait = true, desc = "Cancel Kaiju upstream sync" })
   vim.keymap.set("n", "r", function()
     if sync_in_flight then
       render_sync_panel()
     else
-      M.sync_upstream({ force = true })
+      confirm_sync(false)
     end
   end, { buf = buf, silent = true, nowait = true, desc = "Run Kaiju upstream sync" })
   ensure_sync_panel_timer()
@@ -1923,7 +1953,7 @@ dispatch = function(raw_args)
     if sync_in_flight then
       return M.open_sync_panel()
     end
-    return M.sync_upstream({ force = true, show_panel = true })
+    return confirm_sync(true)
   elseif #parts > 1 then
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
   end

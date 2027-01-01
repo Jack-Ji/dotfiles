@@ -133,9 +133,14 @@ end
     '  out.uis = #vim.api.nvim_list_uis()',
     '  press("<Space>ff")',
     'end)',
-    'step("s2_type_beta", 420, function()',
+    'step("s2_type_work", 420, function()',
     '  out.picker_opened = require("inkstone.plugins.picker")._active() ~= nil',
-    '  press("beta")',
+    '  press("work")',
+    'end)',
+    'step("preview_markdown", 520, function()',
+    '  local p = require("inkstone.plugins.picker")._active()',
+    '  out.markdown_preview = p and p.preview_buf and vim.bo[p.preview_buf].syntax == "markdown" and vim.bo[p.preview_buf].filetype == ""',
+    '  press("<C-w>beta")',
     'end)',
     'step("s3_retype_alpha", 620, function()',
     '  local p = require("inkstone.plugins.picker")._active()',
@@ -271,6 +276,7 @@ end
   check(data ~= nil, "Part A: nested real-UI PTY simulation completed and wrote result JSON")
   if data then
     check(data.uis == 1, "Part A: nested nvim had active UI (uis=" .. tostring(data.uis) .. ")")
+    check(data.markdown_preview == true, "Part A: Markdown preview highlights without loading filetype mappings")
     check(data.picker_opened == true, "Part A: <Space>ff opened fuzzy file picker")
     check(type(data.beta_matches) == "number" and data.beta_matches >= 1,
       "Part A: typing 'beta' filtered picker candidates (matches=" .. tostring(data.beta_matches) .. ")")

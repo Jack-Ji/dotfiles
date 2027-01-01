@@ -175,7 +175,7 @@ end
 check(bug_row ~= nil, "found bug insight row in panel")
 if bug_row then
   vim.api.nvim_win_set_cursor(pwin, { bug_row, 0 })
-  vim.api.nvim_feedkeys("x", "tx", false)
+  vim.api.nvim_feedkeys("x2", "tx", false)
 end
 
 -- Archived items are hidden in default view (#23); press 'a' to toggle archived view!
@@ -248,9 +248,12 @@ check(tel.mark_review("note", 1, "已优化跳转防抖并验证通过"), "re-ma
 rv_row = find_panel_row("光标跳转有点卡")
 vim.api.nvim_win_set_cursor(pwin, { rv_row, 0 })
 
--- Confirm [?] -> done with 'x'
+-- Confirm [?] -> done with 'x' (default Cancel via <CR>, '2' confirms)
 vim.api.nvim_feedkeys("x", "tx", false)
-check(tel._state().notes[1].status == "done", "pressing 'x' on review note confirmed it to done")
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "tx", false)
+check(tel._state().notes[1].status == "review", "pressing 'x' + <CR> cancels archiving by default")
+vim.api.nvim_feedkeys("x2", "tx", false)
+check(tel._state().notes[1].status == "done", "pressing 'x' + '2' on review note confirmed it to done")
 local md_note_done = table.concat(vim.fn.readfile(fb_path), "\n")
 check(md_note_done:find("### 已归档体验笔记", 1, true) ~= nil
   and md_note_done:find("- [x] `#1`", 1, true) ~= nil
@@ -278,7 +281,7 @@ check(tel.set_note_status(1, "wontfix") == false, "set_note_status rejects remov
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 local nrow_done = find_panel_row("光标跳转有点卡")
 vim.api.nvim_win_set_cursor(pwin, { nrow_done, 0 })
-vim.api.nvim_feedkeys("x", "tx", false)
+vim.api.nvim_feedkeys("x2", "tx", false)
 check(tel._state().notes[1].status == "review", "pressing 'x' on archived note with resolution restored it directly to review (#164/#78)")
 
 -- Switch back to active view and mark note done again before persistence test
@@ -287,7 +290,7 @@ local nrow_re, line_reopen = find_panel_row("光标跳转有点卡")
 check(nrow_re ~= nil and line_reopen and line_reopen:find("[?] #1 ", 1, true) ~= nil,
   "reopened review note appears in active view with [?] (#78)")
 vim.api.nvim_win_set_cursor(pwin, { nrow_re, 0 })
-vim.api.nvim_feedkeys("x", "tx", false)
+vim.api.nvim_feedkeys("x2", "tx", false)
 check(tel._state().notes[1].status == "done", "re-marked note done before persistence test")
 
 -- 5. Edit (#11), wider 8-line wrapped note input (#22), R sync (#45), delete ('D'), close ('q')
@@ -532,12 +535,12 @@ if pw2 and target_r then
     vim.api.nvim_feedkeys("E", "tx", false)
     check(vim.api.nvim_get_current_win() == prev_win, "pressing E on [?] review item is blocked (#13/#71)")
     -- Archive review item, switch to archive view, press u -> must return to 'review' [?] (#78)
-    vim.api.nvim_feedkeys("x", "tx", false)
+    vim.api.nvim_feedkeys("x2", "tx", false)
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
     local ar_r = find_row_in(pb2, "非常长的体验笔记内容")
     if ar_r then
       vim.api.nvim_win_set_cursor(pw2, { ar_r, 0 })
-      vim.api.nvim_feedkeys("u", "tx", false)
+      vim.api.nvim_feedkeys("u2", "tx", false)
       local restored_item = nil
       for _, n in ipairs(tel._state().notes) do
         if n.id == nid_long then restored_item = n end
@@ -660,6 +663,7 @@ vim.g.inkstone_telemetry_auto_analyze = saved_auto
 tel._reset_for_test()
 local saved_auto2 = vim.g.inkstone_telemetry_auto_analyze
 vim.g.inkstone_telemetry_auto_analyze = false
+vim.fn.writefile({ "# Inkstone 体验反馈与改进清单", "" }, fb_path)
 local linked_note_obj = tel.add_note("测试重复关联问题")
 local linked_nid = linked_note_obj and linked_note_obj.id
 local prompt_txt = tel._build_diagnostic_prompt()
@@ -690,19 +694,27 @@ local linked_note = nil
 for _, n in ipairs(tel._state().notes) do
   if n.id == linked_nid then linked_note = n end
 end
-check(linked_note ~= nil and linked_note.status == "done" and linked_note.resolution == "已合并至 #" .. tostring(ins_id),
-  "mark_review archives linked note as merged so only one [?] appears (#27/#80)")
+check(linked_note and linked_note.status == "open" and (linked_note.resolution or "") == "",
+  "marking an insight for review leaves its note open")
+tel.mark_review("note", linked_nid, "笔记单独验收")
 local rt_md = table.concat(vim.fn.readfile(fb_path), "\n")
 local rev_section = rt_md:match("## 待确认验收\n(.-)\n## 待处理 Bug") or ""
-check(rt_md:find("- **关联笔记**：#" .. tostring(linked_nid), 1, true) ~= nil
-  and rev_section:find("`#" .. tostring(linked_nid) .. "`", 1, true) == nil,
-  "FEEDBACK.md persists related_note_ids and omits duplicate [?] note in 待确认验收 (#27/#80)")
+check(rev_section:find("- **关联笔记**：#" .. linked_nid, 1, true)
+  and rev_section:find("- [?] `#" .. linked_nid .. "`", 1, true)
+  and rt_md:find("待确认 2", 1, true) and tel.pending_review_count() == 2,
+  "linked items remain independently reviewable in Markdown and statusline")
+tel.open_panel()
+local linked_panel = table.concat(vim.api.nvim_buf_get_lines(tel._panel_buf(), 0, -1, false), "\n")
+check(linked_panel:find("测试重复关联问题", 1, true) and linked_panel:find("关联去重测试项", 1, true),
+  "feedback panel exposes both linked review entries")
+vim.api.nvim_feedkeys("q", "tx", false)
+tel.set_note_status(linked_nid, "done")
 tel.sync_from_markdown({ force = true })
 local synced_ins = nil
 for _, it in ipairs(tel._state().insights) do
   if it.id == ins_id or it.title == "关联去重测试项" then synced_ins = it end
 end
-check(synced_ins ~= nil and synced_ins.related_note_ids and synced_ins.related_note_ids[1] == linked_nid,
+check(synced_ins and synced_ins.status == "review" and synced_ins.related_note_ids and synced_ins.related_note_ids[1] == linked_nid,
   "sync_from_markdown round-trips related_note_ids (#27)")
 
 -- #193: Bidirectional Note -> Insight reconciliation, evidence fallback, safeguards, handled_notes & merge skip
@@ -711,7 +723,7 @@ do
   local saved_auto_193 = vim.g.inkstone_telemetry_auto_analyze
   vim.g.inkstone_telemetry_auto_analyze = false
 
-  -- 1) mark_review("note", ...) merges redundant open insight linked to that note
+  -- 1) Review and confirmation only affect the selected item.
   local n_fix = tel.add_note("重复关联待修复问题")
   tel._merge_insights({
     {
@@ -728,11 +740,11 @@ do
   for _, it in ipairs(tel._state().insights) do
     if it.title == "重复待处理 Bug" then dup_ins = it end
   end
-  check(dup_ins ~= nil and dup_ins.status == "done"
-    and dup_ins.resolution == "已合并至笔记 #" .. tostring(n_fix.id)
+  check(dup_ins ~= nil and dup_ins.status == "open"
+    and (dup_ins.resolution or "") == ""
     and rev_193:find("`#" .. tostring(n_fix.id) .. "`", 1, true) ~= nil
-    and bug_193:find("重复待处理 Bug", 1, true) == nil,
-    "mark_review('note') merges redundant open insight and leaves only [?] note (#193)")
+    and bug_193:find("重复待处理 Bug", 1, true) ~= nil,
+    "reviewing a note keeps its linked bug open")
 
   -- 2) build_diagnostic_prompt includes handled_notes; merge_insights skips already-handled note refs without open_note_ids_at_start
   local p_193 = tel._build_diagnostic_prompt()
@@ -801,12 +813,14 @@ do
   tel.sync_from_markdown({ force = true })
   local by_id = {}
   for _, it in ipairs(tel._state().insights) do by_id[it.id] = it end
+  check(vim.deep_equal(vim.fn.readfile(fb_path), disk_md_193), "link inference does not rewrite the source file")
+  tel.export_markdown()
   local norm_md = table.concat(vim.fn.readfile(fb_path), "\n")
   local norm_bugs = norm_md:match("## 待处理 Bug\n(.-)\n## 体验改进建议") or ""
-  check(by_id[140] and by_id[140].status == "done" and norm_bugs:find("#140", 1, true) == nil,
-    "sync_from_markdown merges explicit open duplicate #140 into review note #192 (#193)")
-  check(by_id[142] and by_id[142].status == "done" and norm_bugs:find("#142", 1, true) == nil,
-    "sync_from_markdown merges evidence-only open duplicate #142 into review note #192 (#193)")
+  check(by_id[140] and by_id[140].status == "open" and norm_bugs:find("#140", 1, true) ~= nil,
+    "sync preserves open bug with explicit link to a review note")
+  check(by_id[142] and by_id[142].status == "open" and norm_bugs:find("#142", 1, true) ~= nil,
+    "sync preserves open bug with evidence-only link to a review note")
   check(by_id[141] and by_id[141].status == "review",
     "sync_from_markdown keeps review insight #141 in review even when linked note #191 is done (#193)")
   check(by_id[143] and by_id[143].status == "open",
@@ -814,6 +828,13 @@ do
   check(by_id[144] and by_id[144].status == "open",
     "sync_from_markdown keeps open insight #144 when it has its own active followup (#193)")
 
+  tel.set_note_status(192, "done")
+  tel.sync_from_markdown({ force = true })
+  local still_open = {}
+  for _, it in ipairs(tel._state().insights) do
+    if it.status == "open" then still_open[it.id] = true end
+  end
+  check(still_open[140] and still_open[142], "confirming a note cannot archive linked bugs on reload")
   vim.g.inkstone_telemetry_auto_analyze = saved_auto_193
   tel._reset_for_test()
 end
@@ -1012,7 +1033,7 @@ do
   local row1 = find_row_in(pb_r, "待确认测试一")
   if row1 then
     vim.api.nvim_win_set_cursor(pw_r, { row1, 0 })
-    vim.api.nvim_feedkeys("x", "tx", false)
+    vim.api.nvim_feedkeys("x2", "tx", false)
   end
   vim.api.nvim_feedkeys("q", "tx", false)
   vim.wait(30, function() return false end)
@@ -1027,7 +1048,7 @@ do
   local row2 = find_row_in(pb_r, "待确认测试二")
   if row2 then
     vim.api.nvim_win_set_cursor(pw_r, { row2, 0 })
-    vim.api.nvim_feedkeys("x", "tx", false)
+    vim.api.nvim_feedkeys("x2", "tx", false)
   end
   vim.api.nvim_feedkeys("q", "tx", false)
   vim.wait(30, function() return false end)
@@ -1588,6 +1609,7 @@ end
 -- 8c. Non-destructive rolling archive (no silent deletion past 100 notes) & atomic JSON flush
 ;(function()
   vim.cmd("InkstoneFeedback! clear")
+  vim.api.nvim_feedkeys("2", "tx", false)
   pcall(vim.fn.delete, fb_path)
   tel._reset_for_test()
   local prev_limit = vim.g.inkstone_feedback_archive_roll_limit
@@ -1948,8 +1970,17 @@ do
   pcall(vim.api.nvim_win_close, pw_k, true)
 end
 
--- 9. Full clear (:InkstoneFeedback! clear)
+-- 9. Full clear (:InkstoneFeedback! clear requires danger ui.confirm)
+local ui_mod_fb = require("inkstone.plugins.ui")
 vim.cmd("InkstoneFeedback! clear")
+local fcf = ui_mod_fb._active_confirm()
+check(fcf ~= nil and vim.wo[fcf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil,
+  ":InkstoneFeedback! clear opens danger ui.confirm")
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "tx", false)
+check(#tel._state().notes > 0 or #tel._state().insights > 0,
+  ":InkstoneFeedback! clear default cancel preserves state")
+vim.cmd("InkstoneFeedback! clear")
+vim.api.nvim_feedkeys("2", "tx", false)
 check(#tel._state().insights == 0 and #tel._state().notes == 0 and #tel._events() == 0,
   ":InkstoneFeedback! clear reset all persisted telemetry state")
 

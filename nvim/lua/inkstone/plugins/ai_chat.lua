@@ -2782,8 +2782,24 @@ function M.open_files_viewer(opts)
   vim.keymap.set("n", "k", function() move(-1) end, o)
   vim.keymap.set("n", "<Up>", function() move(-1) end, o)
   vim.keymap.set("n", "<C-p>", function() move(-1) end, o)
-  vim.keymap.set("n", "d", remove_selected, o)
-  vim.keymap.set("n", "<Del>", remove_selected, o)
+  local function confirm_remove()
+    local session = ensure_current_session()
+    local target = (session.injected_files or {})[st.cursor]
+    if not target then return end
+    local label = target.rel or target.path or "(file)"
+    require("inkstone.plugins.ui").confirm(string.format("从当前会话移除已附加文件「%s」？", label), {
+      confirm_label = "确认移除",
+      cancel_label = "取消",
+      cancel_msg = "[AI] 已取消移除文件",
+      danger = true,
+    }, function(confirmed)
+      if confirmed and files_ui == st and session == ensure_current_session() and session.injected_files[st.cursor] == target then
+        remove_selected()
+      end
+    end)
+  end
+  vim.keymap.set("n", "d", confirm_remove, o)
+  vim.keymap.set("n", "<Del>", confirm_remove, o)
   vim.keymap.set("n", "<CR>", jump_selected, o)
 
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -3578,6 +3594,34 @@ local function attach_dir_inline(saved_text)
   end)
 end
 
+local function recallable_question(sess)
+  if not sess or #sess.history == 0 then
+    pcall(vim.api.nvim_echo, { { "[AI] 当前会话没有可撤回的提问", "Comment" } }, false, {})
+    return nil
+  end
+  local last_user_idx = nil
+  for i = #sess.history, 1, -1 do
+    if sess.history[i].role == "user" then
+      last_user_idx = i
+      break
+    end
+  end
+  if not last_user_idx then
+    return nil
+  end
+  local reply = sess.history[last_user_idx + 1]
+  if reply and reply.role == "assistant" then
+    local rtxt = vim.trim(reply.text or "")
+    if rtxt ~= "" and rtxt ~= "(已取消)" and not rtxt:match("^Error:")
+      and not rtxt:match("^%(AI 尝试执行") and not rtxt:match("^%(已拒绝工具操作") and not rtxt:match("^%(未收到模型回复")
+      and not rtxt:match("^%(当前会话处于 Ask") and not rtxt:match("^%(当前 ACP 模块") then
+      pcall(vim.api.nvim_echo, { { "[AI] 该请求已收到回复，无法撤回", "WarningMsg" } }, false, {})
+      return nil
+    end
+  end
+  return last_user_idx
+end
+
 function M.open(opts)
   opts = opts or {}
   if not acp.is_available() then
@@ -3953,18 +3997,27 @@ function M.open(opts)
     M.open_sessions_manager({ reopen_chat = true })
   end
 
+  local function cancel_or_hide()
+    local sess = ensure_current_session()
+    if not sess.streaming then return M.hide() end
+    local seq = sess.turn_seq
+    require("inkstone.plugins.ui").confirm("中止当前 AI 回复生成？", {
+      confirm_label = "确认中止",
+      cancel_label = "继续生成",
+      cancel_msg = "[AI] 继续生成回复",
+      danger = true,
+    }, function(confirmed)
+      if confirmed and sess.streaming and sess.turn_seq == seq then
+        M.cancel(sess)
+      end
+    end)
+  end
+
   local function bind_common_normal(buf)
     local o = { buf = buf, silent = true, nowait = true }
     vim.keymap.set("n", "q", M.hide, o)
     vim.keymap.set("n", "<Esc>", M.hide, o)
-    vim.keymap.set("n", "<C-c>", function()
-      local cur_s = ensure_current_session()
-      if cur_s and cur_s.streaming then
-        M.cancel(cur_s)
-      else
-        M.hide()
-      end
-    end, o)
+    vim.keymap.set("n", "<C-c>", cancel_or_hide, o)
     vim.keymap.set("n", "<Tab>", toggle_focus, o)
     vim.keymap.set("n", "/", focus_input_insert, o)
     vim.keymap.set("n", "N", function() M.new_session() end, o)
@@ -3973,7 +4026,22 @@ function M.open(opts)
     vim.keymap.set("n", "M", switch_model_action, o)
     vim.keymap.set("n", "<C-a>", function() M.toggle_mode() end, o)
     vim.keymap.set("n", "C", open_tray_action, o)
-    vim.keymap.set("n", "u", function() M.recall_last_message() end, o)
+    vim.keymap.set("n", "u", function()
+      local sess = ensure_current_session()
+      local idx = recallable_question(sess)
+      if not idx then return end
+      local question, seq = sess.history[idx], sess.turn_seq
+      require("inkstone.plugins.ui").confirm("撤回上一条提问到输入框？（将清除该轮记录）", {
+        confirm_label = "确认撤回",
+        cancel_label = "取消",
+        cancel_msg = "[AI] 已取消撤回",
+        danger = true,
+      }, function(confirmed)
+        if confirmed and sess == ensure_current_session() and sess.turn_seq == seq and sess.history[idx] == question then
+          M.recall_last_message()
+        end
+      end)
+    end, o)
   end
 
   bind_common_normal(input_buf)
@@ -4018,14 +4086,7 @@ function M.open(opts)
   vim.keymap.set({ "i", "n" }, "<C-p>", function() move_or_step_history(-1) end, io_opts)
   vim.keymap.set({ "i", "n" }, "<C-n>", function() move_or_step_history(1) end, io_opts)
   vim.keymap.set("i", "<Esc>", "<C-\\><C-n>", io_opts)
-  vim.keymap.set("i", "<C-c>", function()
-    local cur_s = ensure_current_session()
-    if cur_s and cur_s.streaming then
-      M.cancel(cur_s)
-    else
-      M.hide()
-    end
-  end, io_opts)
+  vim.keymap.set("i", "<C-c>", cancel_or_hide, io_opts)
   local function pan_transcript(delta)
     if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
       local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
@@ -4171,6 +4232,16 @@ function M.setup(bridge)
   end
 end
 
+function M.task_guard()
+  local sess = sessions[active_idx]
+  if not sess then return function() return not sessions[active_idx] end end
+  local seq, compact, streaming, compacting = sess.turn_seq, sess.compact_seq, sess.streaming, sess.compacting
+  return function()
+    return sess == sessions[active_idx] and seq == sess.turn_seq and compact == sess.compact_seq
+      and streaming == sess.streaming and compacting == sess.compacting
+  end
+end
+
 function M.is_busy()
   return any_session_streaming() or in_flight_turns > 0 or state.streaming == true
 end
@@ -4238,30 +4309,8 @@ end
 ---@return string|nil recalled_text
 function M.recall_last_message()
   local sess = ensure_current_session()
-  if not sess or #sess.history == 0 then
-    pcall(vim.api.nvim_echo, { { "[AI] 当前会话没有可撤回的提问", "Comment" } }, false, {})
-    return nil
-  end
-  local last_user_idx = nil
-  for i = #sess.history, 1, -1 do
-    if sess.history[i].role == "user" then
-      last_user_idx = i
-      break
-    end
-  end
-  if not last_user_idx then
-    return nil
-  end
-  local reply = sess.history[last_user_idx + 1]
-  if reply and reply.role == "assistant" then
-    local rtxt = vim.trim(reply.text or "")
-    if rtxt ~= "" and rtxt ~= "(已取消)" and not rtxt:match("^Error:")
-      and not rtxt:match("^%(AI 尝试执行") and not rtxt:match("^%(已拒绝工具操作") and not rtxt:match("^%(未收到模型回复")
-      and not rtxt:match("^%(当前会话处于 Ask") and not rtxt:match("^%(当前 ACP 模块") then
-      pcall(vim.api.nvim_echo, { { "[AI] 该请求已收到回复，无法撤回", "WarningMsg" } }, false, {})
-      return nil
-    end
-  end
+  local last_user_idx = recallable_question(sess)
+  if not last_user_idx then return nil end
   if sess.streaming then
     M.cancel(sess)
   end
