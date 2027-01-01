@@ -219,6 +219,7 @@ local UNMATCHED_LEADER_HINTS = {
   ["<Space>nU"] = "<leader>nU 仅在 Markdown/Org 文档内有效",
   ["<Space>nu"] = "<leader>nU 撤销最近归档（区分大小写，仅 Markdown/Org 内有效）",
   ["<Space>？"] = "检测到全角问号，请切换英文输入法后按 <leader>? 查看帮助",
+  ["<Space>;"] = "按 <leader>: 打开命令面板（英文冒号）",
   ["<Space>："] = "检测到全角冒号，请切换英文输入法后按 <leader>: 打开命令面板",
 }
 

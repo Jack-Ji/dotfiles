@@ -387,6 +387,8 @@ assert_ok(km_text:find("<leader>no", 1, true) ~= nil
   and km_text:find("za/zA/<Right> fold", 1, true) ~= nil
   and km_text:find("<M-z>", 1, true) == nil,
   "keymaps cheat sheet synced with Org global <leader>no and za/zA/<Right> folding (#30)")
+assert_ok((km_sel._leader_hint("<Space>;") or ""):find("<leader>:", 1, true)
+  and vim.fn.maparg("<Space>;", "n") == "", "#135: semicolon suggests the palette without binding a new shortcut")
 local ng_hint = km_sel._leader_hint("<Space>ng")
 assert_ok(type(ng_hint) == "string" and ng_hint:find("<leader>fn", 1, true) ~= nil,
   "keymaps._leader_hint returns contextual suggestions for <Space>ng (#31)")
