@@ -221,6 +221,32 @@ func copyDir(src, dst string) error {
 	})
 }
 
+// Only the staged editor is changed. Its embedded source must carry the
+// same flag so that subsequent MCP plugin rebuilds also skip VCS probing.
+func configurePluginBuild(root string) error {
+	path := filepath.Join(root, "editor", "editor_plugin_data.go")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	src := string(raw)
+	const command = `gobuild.Command("run", "./generators/embed_src",`
+	if strings.Count(src, command) != 1 {
+		return fmt.Errorf("unexpected plugin build command in %s", path)
+	}
+	start := strings.Index(src, command)
+	line, _, _ := strings.Cut(src[start:], "\n")
+	if strings.Contains(line, `"-buildvcs=false"`) {
+		return nil
+	}
+	const build = `"build",`
+	if strings.Count(line, build) != 1 {
+		return fmt.Errorf("unexpected embed_src arguments in %s", path)
+	}
+	updated := strings.Replace(line, build, build+` "-buildvcs=false",`, 1)
+	return os.WriteFile(path, []byte(src[:start]+updated+src[start+len(line):]), 0o644)
+}
+
 func buildEnv(extra ...string) []string {
 	env := os.Environ()
 	filtered := make([]string, 0, len(env)+len(extra)+1)
@@ -346,6 +372,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	if useEmbed {
+		if err := configurePluginBuild(buildDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Error configuring embedded plugin rebuild: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	regPath := filepath.Join(buildDir, "editor_plugin_registry.go")
 	if err := os.WriteFile(regPath, []byte(renderRegistry(enabled)), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "Error writing %s: %v\n", regPath, err)
@@ -379,9 +412,9 @@ func main() {
 		os.Exit(1)
 	}
 	if useEmbed {
-		err = runGo(buildDir, env, "run", "./generators/embed_src", "-tags="+*tagsFlag, "build", "-o", outTmp, ".")
+		err = runGo(buildDir, env, "run", "./generators/embed_src", "-tags="+*tagsFlag, "build", "-buildvcs=false", "-o", outTmp, ".")
 	} else {
-		err = runGo(buildDir, env, "build", "-tags="+*tagsFlag, "-o", outTmp, ".")
+		err = runGo(buildDir, env, "build", "-buildvcs=false", "-tags="+*tagsFlag, "-o", outTmp, ".")
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error building Kaiju Editor: %v\n", err)
