@@ -4460,6 +4460,18 @@ function M.list_suggestions(opts)
   local src_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local src_ft = vim.bo[bufnr].filetype
   local records = build_popup_records(entries, 1, multi_file)
+  local row = vim.api.nvim_win_get_cursor(origin_win)[1]
+  local initial
+  for i, rec in ipairs(records) do
+    local f = rec.finding
+    if rec.target.bufnr == bufnr and row >= f.line and row <= f.end_line then
+      initial = initial or i
+      if f.line == row then
+        initial = i
+        break
+      end
+    end
+  end
 
   local show_preview = vim.o.columns >= 80
   local total_w = math.min(math.floor(vim.o.columns * 0.96), 196)
@@ -4966,7 +4978,7 @@ function M.list_suggestions(opts)
     end,
   })
 
-  filter_popup(p, "")
+  filter_popup(p, "", initial)
   update_prompt_title(p)
 end
 

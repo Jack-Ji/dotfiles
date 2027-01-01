@@ -1025,8 +1025,12 @@ do
   vim.diagnostic.reset(ns, buf)
   vim.api.nvim_win_set_cursor(0, pos)
 end
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
 vim.api.nvim_feedkeys(vim.keycode("<Space>al"), "mx", false)
 local pop = ai._suggestions_popup()
+check(pop and pop.filtered[pop.cursor].target.bufnr == buf and pop.filtered[pop.cursor].finding.line == 3
+  and vim.api.nvim_win_get_cursor(pop.list_win)[1] == pop.cursor,
+  "al selects the finding at the source cursor and scrolls to it (#199)")
 check(pop and #pop.filtered == 2, "al keeps both AI suggestions after fd (#142)")
 check(pop ~= nil
   and pop.prompt_win and vim.api.nvim_win_is_valid(pop.prompt_win)
