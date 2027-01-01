@@ -1,0 +1,6 @@
+- id: llm-deepseek
+  config:
+    modelsTimeoutMs: 20000
+- id: llm-deepseek-account
+  config:
+    modelsTimeoutMs: 20000

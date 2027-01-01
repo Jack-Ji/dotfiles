@@ -229,7 +229,12 @@ end
   local cancel_probe = acp.probe_service("dsh", function() end)
   vim.defer_fn = defer
   cancel_probe()
-  check(vim.deep_equal(deadlines, { 30000, 30000 }), "switch and menu allow the full default ACP deadline")
+  check(vim.deep_equal(deadlines, { 45000, 45000 }), "#181: dsh menu and switch allow two 20s catalog waits")
+  local argv = backend.choose("acp", nil, "dsh")
+  local patch = table.concat(vim.fn.readfile(argv[5]), "\n")
+  check(argv[4] == "--patch" and patch:find("id: llm-deepseek\n  config:\n    modelsTimeoutMs: 20000", 1, true)
+    and patch:find("id: llm-deepseek-account\n  config:\n    modelsTimeoutMs: 20000", 1, true),
+    "#181: built-in ACP command overlays both catalog timeouts")
   check(acp.switch_target() == "dsh" and finished(), "switch returns while the candidate is still being checked")
   local live = acp.status().job_id
   check(ai.status_badge(0).text == "AI(dsh:flash)",

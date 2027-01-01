@@ -1,9 +1,10 @@
 -- ACP and the interactive drawer have different entry points and failure modes.
 local M = {}
+local dsh_patch = vim.fs.joinpath(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2)), "dsh-acp.yml")
 local providers = {
   { name = "agy", acp = { "agy", "acp", "--stdio" }, dev = { "agy" } },
   { name = "codex", acp = { "codex-acp" }, dev = { "codex" } },
-  { name = "dsh", acp = { "dsh", "--profile", "acp" }, dev = { "dsh-tui" } },
+  { name = "dsh", acp = { "dsh", "--profile", "acp", "--patch", dsh_patch }, dev = { "dsh-tui" } },
 }
 
 local state_dir = vim.fn.stdpath("state")

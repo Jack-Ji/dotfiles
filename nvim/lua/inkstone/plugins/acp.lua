@@ -508,7 +508,9 @@ local function default_timeout_ms(method)
   if method == "session/prompt" then
     return tonumber(vim.g.inkstone_acp_prompt_timeout_ms) or 180000
   end
-  return tonumber(vim.g.inkstone_acp_request_timeout_ms) or 30000
+  -- The two dsh catalog routes can each wait 20s on the first session.
+  local dsh = method == "session/new" and active_cmd and backend.acp_name(active_cmd[1]) == "dsh"
+  return tonumber(vim.g.inkstone_acp_request_timeout_ms) or (dsh and 45000 or 30000)
 end
 
 local function resolve_canonical_path(p)
@@ -1882,9 +1884,10 @@ function M.stop(opts)
 end
 
 -- Both the menu and the background switch use the same isolated handshake.
-local function check_timeout_ms()
-  local ms = default_timeout_ms("initialize")
-  return ms > 0 and math.min(30000, ms) or 30000
+local function check_timeout_ms(target)
+  local limit = (target == "dsh" or target == "auto") and 45000 or 30000
+  local ms = tonumber(vim.g.inkstone_acp_request_timeout_ms)
+  return ms and ms > 0 and math.min(limit, ms) or limit
 end
 
 local function quota_check_timeout_ms()
@@ -2085,7 +2088,7 @@ function M.probe_service(target, cb)
       return
     end
     cb("超时", nil, timeout_detail(probe))
-  end, check_timeout_ms())
+  end, check_timeout_ms(target))
   begin_check(id, probe, function(info, _, ms, session_res, cold_ms)
     cancel()
     local detail = probe.hint
@@ -2152,7 +2155,7 @@ function M.switch(target, cb, before_commit)
   checking = op
   op.timer = vim.defer_fn(function()
     if checking == op then fail("检查超时：" .. timeout_detail(op.probe)) end
-  end, check_timeout_ms())
+  end, check_timeout_ms(target))
   notify_busy()
 
   local function attempt(previous_error)

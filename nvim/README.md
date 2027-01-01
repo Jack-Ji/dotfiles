@@ -98,7 +98,7 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 | --- | --- | --- |
 | 1. Antigravity | `agy acp --stdio` | `agy` |
 | 2. Codex | `codex-acp` | `codex` |
-| 3. DeepSeek Harness | `dsh --profile acp` | `dsh-tui` |
+| 3. DeepSeek Harness | `dsh --profile acp --patch <dsh-acp.yml>` | `dsh-tui` |
 
 DeepSeek 的 Dev 只识别 `dsh-tui`，只安装 `dsh` 时仅可使用 ACP。
 两种入口独立查找 PATH，缺少 `codex-acp` 时仍可在抽屉使用 `codex`。全部不可用时回到 `agy`，缺少命令则提示不可用。
@@ -118,7 +118,7 @@ Dev 忙、有待发送内容或目标命令缺失时，会中止切换。不同�
 按回车将审核后的内容作为单行参考记录插入目标终端，切回已有会话时请留意原草稿。补充下一步要求后，在终端按回车发送。
 重复选择当前模式立即成功，保留原会话。自动模式和手动固定服务是不同选择，即使当前使用同一服务。
 切换期间状态栏用旋转动画和目标服务名（如 `AI:switch codex`）替代常规 AI 状态，可继续编辑、滚动，或用 `:AI cancel` 取消切换。
-菜单探测和后台切换检查 ACP 初始化，除 dsh 外还检查空会话创建。默认最多等待 30 秒，可用 `vim.g.inkstone_acp_request_timeout_ms` 设置更短的正数期限。
+内置 dsh ACP 的两条模型目录请求各限 20 秒。dsh 建会话、探测和 dsh/auto 切换默认等 45 秒，其他服务检查默认等 30 秒，可用 `vim.g.inkstone_acp_request_timeout_ms` 设置更短的正数期限。
 超时显示服务、等待阶段、各阶段耗时和可识别的错误类别。切换会并行检查可用配额，剩余 `0%` 时自动模式顺延下一服务、手动指定则拒绝切换并保留原服务。
 切换服务后，新请求可能携带当前工程上下文与本地对话摘要。需要限定数据接收方时请固定后端。
 
