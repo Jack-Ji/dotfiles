@@ -1980,6 +1980,9 @@ check(#restored_sugs == 2 and restored_acc ~= nil and restored_bs.last_hash ~= n
 
 check(restored_acc and restored_acc.applied_at and restored_acc.feedback_id == applied9f.meta.finding_id,
   "9f: finding identity and apply time survive restart (#122)")
+check(restored_acc and restored_acc.l1_session and restored_acc.l1_turn
+  and restored_acc.l1_session == applied9f.meta.session and restored_acc.l1_turn == applied9f.meta.turn,
+  "#134: finding retains its analysis session and turn across restart")
 -- Verify U rollback works AFTER cold restart!
 ai.list_suggestions()
 spop = ai._suggestions_popup()

@@ -134,6 +134,8 @@ local function serialize_finding(f)
     suggestion = (type(f.suggestion) == "string" and f.suggestion ~= "") and f.suggestion or nil,
     accepted = f.accepted == true,
     feedback_id = f.feedback_id,
+    l1_session = f.l1_session,
+    l1_turn = f.l1_turn,
     applied_at = f.applied_at,
     snippet_hash = (type(f.snippet_hash) == "string" and f.snippet_hash ~= "") and f.snippet_hash or nil,
   }
@@ -165,6 +167,8 @@ local function hydrate_finding(raw)
     accepted = accepted,
     feedback_id = type(raw.feedback_id) == "string" and raw.feedback_id or nil,
     applied_at = tonumber(raw.applied_at),
+    l1_session = type(raw.l1_session) == "string" and raw.l1_session or nil,
+    l1_turn = tonumber(raw.l1_turn),
     orig_lines = accepted and copy_string_list(raw.orig_lines) or nil,
     applied_lines = accepted and copy_string_list(raw.applied_lines) or nil,
     snippet_hash = (type(raw.snippet_hash) == "string" and raw.snippet_hash ~= "") and raw.snippet_hash or nil,

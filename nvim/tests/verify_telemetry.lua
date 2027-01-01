@@ -1526,7 +1526,7 @@ end
 
 do
   vim.g.inkstone_telemetry_auto_analyze = false
-  local finding = { title = "检查边界", category = "bug", file = home .. "/src/main.odin", line = 17 }
+  local finding = { l1_session = "analysis-a", l1_turn = 2, title = "检查边界", category = "bug", file = home .. "/src/main.odin", line = 17 }
   tel.record_ai_feedback("applied", finding, "odin", "panel")
   finding.applied_at = os.time() - 12
   tel.record_ai_feedback("reverted", finding, "odin", "undo")
@@ -1559,6 +1559,21 @@ do
     and by_kind.ai_reverted.meta.elapsed_sec >= 12 and by_kind.ai_reverted.meta.method == "undo"
     and by_kind.ai_reverted.meta.title == finding.title and by_kind.ai_applied.meta.path == finding.file,
     "Odin apply, rollback timing and dismissal share a finding ID (#122)")
+  tel.record_ai_feedback("reverted", { feedback_id = "unpaired" }, "odin", "undo")
+  for i = 1, 35 do tel.record_error("ui", "noise " .. i, { traceback = string.rep("x", 1500) }) end
+  local function diagnostic()
+    return vim.json.decode(tel._build_diagnostic_prompt():match("Telemetry Summary %(JSON%) %-%-%-\n(.*)$"))
+  end
+  local rows = diagnostic().ai_actions
+  local pair = rows[3]
+  check(rows[1].pair == "missing_application" and rows[2].action == "ai_dismissed"
+    and pair.pair == "matched" and pair.finding_id == finding.feedback_id and pair.session == "analysis-a"
+    and pair.turn == 2 and pair.method == "undo" and pair.apply_method == "panel" and pair.elapsed_sec >= 12,
+    "#134: retained action chains survive reload and noisy recent events")
+  for i = 1, 28 do tel.record_ai_feedback("applied", { feedback_id = tostring(i) }, "odin") end
+  rows = diagnostic().ai_actions
+  check(#rows == 24 and rows[1].finding_id == "28" and rows[1].pair == "no_revert_observed"
+    and #vim.json.encode(rows) <= 8192, "#134: bounded newest-first action window")
 end
 
 do
