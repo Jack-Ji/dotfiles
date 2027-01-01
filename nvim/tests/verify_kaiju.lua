@@ -17,6 +17,9 @@ local function check_discovery()
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build ", "cmdline"), { "debug", "release" }), "build mode completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju play r", "cmdline"), { "release" }), "play mode prefix completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build release ", "cmdline"), {}), "no 3rd-arg completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju sync ", "cmdline"), { "status" }), "sync status completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju sync s", "cmdline"), { "status" }), "sync status prefix completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju sync status ", "cmdline"), {}), "no 3rd-arg completion for sync status")
   local hints = status._cmdline_context_spec("Kaiju ")
   assert(hints.label == ":Kaiju" and hints.hints[1][1] == "info(默认)")
   assert(#status._cmdline_context_spec("Kaiju p").hints == 2)
@@ -24,6 +27,8 @@ local function check_discovery()
   assert(build_hints.label == ":Kaiju build" and build_hints.hints[1][1] == "debug(默认)" and build_hints.hints[2][1] == "release")
   local play_r = status._cmdline_context_spec("Kaiju play r")
   assert(play_r.label == ":Kaiju play" and #play_r.hints == 1 and play_r.hints[1][1] == "release")
+  local sync_hints = status._cmdline_context_spec("Kaiju sync ")
+  assert(sync_hints.label == ":Kaiju sync" and sync_hints.hints[1][1] == "(默认)" and sync_hints.hints[2][1] == "status")
   press("<Space>:")
   local st = assert(picker._active(), "missing command palette")
   local function query(s)
@@ -33,7 +38,7 @@ local function check_discovery()
   end
   assert(query("kaiju"):find("Kaiju", 1, true) and #st.filtered == 1 and st.filtered[1].exec == "Kaiju")
   local expanded = query("kaiju ")
-  assert(#st.filtered == #names + 4, "expected 7 subcommands + 4 build/play modes, got " .. tostring(#st.filtered))
+  assert(#st.filtered == #names + 5, "expected 8 subcommands + 4 build/play modes + sync status, got " .. tostring(#st.filtered))
   for _, sub in ipairs(names) do assert(expanded:find("Kaiju " .. sub, 1, true), sub) end
   assert(query("kj val"):find("Kaiju validate", 1, true))
   local build_modes = query("kaiju build ")
@@ -41,6 +46,8 @@ local function check_discovery()
   assert(query("kj b r"):find("Kaiju build release", 1, true))
   local play_modes = query("kaiju play ")
   assert(#st.filtered == 2 and play_modes:find("Kaiju play debug", 1, true) and play_modes:find("Kaiju play release", 1, true))
+  local sync_modes = query("kaiju sync ")
+  assert(#st.filtered == 1 and sync_modes:find("Kaiju sync status", 1, true))
   picker.close()
   press("<Space>?")
   local buf = api.nvim_get_current_buf()
@@ -974,6 +981,157 @@ local function test()
     assert(git_run(local_repo, { "rev-parse", "HEAD" }) == h_plug, "HEAD must stay at h_plug when tracked file is dirty")
     local fb6 = read_fb()
     assert(fb6:find(h_unrel:sub(1, 7) .. ".." .. h_dirty:sub(1, 7), 1, true), fb6)
+
+    -- 7. #195: invalid :Kaiju sync argument fails locally; idle :Kaiju sync status shows history & r refreshes.
+    notes = {}
+    vim.cmd("Kaiju sync bogus")
+    assert(#notes > 0 and notes[#notes].msg:find("Usage: :Kaiju sync %[status%]", 1, false) ~= nil, vim.inspect(notes))
+    vim.cmd("Kaiju sync status")
+    assert(vim.bo.filetype == "inkstone_kaiju_sync", "expected inkstone_kaiju_sync float for :Kaiju sync status")
+    local idle_txt = buf_text(vim.api.nvim_get_current_buf())
+    assert(idle_txt:find("fetched_dirty", 1, true) and idle_txt:find(h_plug:sub(1, 7), 1, true), idle_txt)
+    local idle_stl = status.render()
+    assert(idle_stl:find("立即同步", 1, true) and idle_stl:find("关闭", 1, true), idle_stl)
+    press("q")
+    assert(vim.bo.filetype ~= "inkstone_kaiju_sync", "q should close idle sync panel")
+
+    -- 8. #195: no strict timeout on fetch/merge, never calls git pull, live streaming progress,
+    --    q keeps background sync running, reopen avoids duplicate, and c cancels cleanly without fetch_error.
+    local orig_sys_sync = vim.system
+    local git_calls = {}
+    local held_fetch = nil
+    local held_merge = nil
+    local fetch_kills = 0
+    local merge_kills = 0
+    local h_old = h_plug
+    local h_new = h_dirty
+    vim.system = function(cmd, opts, cb)
+      if cmd[1] ~= "git" then
+        return orig_sys_sync(cmd, opts, cb)
+      end
+      local subcmd = table.concat(cmd, " ", 2)
+      git_calls[#git_calls + 1] = { cmd = subcmd, opts = opts }
+      assert(cmd[2] ~= "pull", "sync must use fetch + merge --ff-only instead of git pull (#195)")
+      if cmd[2] == "rev-parse" and cmd[3] == "HEAD" then
+        cb({ code = 0, stdout = h_old .. "\n", stderr = "" })
+      elseif cmd[2] == "rev-parse" and cmd[3] == "--abbrev-ref" then
+        cb({ code = 0, stdout = "origin/master\n", stderr = "" })
+      elseif cmd[2] == "fetch" then
+        assert(opts.timeout == nil, "git fetch must not enforce a strict timeout (#195): " .. tostring(opts.timeout))
+        assert(opts.env and opts.env.GIT_TERMINAL_PROMPT == "0", "git fetch must set GIT_TERMINAL_PROMPT=0 (#195)")
+        held_fetch = { opts = opts, cb = cb, closed = false }
+        return {
+          kill = function() fetch_kills = fetch_kills + 1 end,
+          is_closing = function() return held_fetch.closed end,
+        }
+      elseif cmd[2] == "rev-parse" and cmd[3] == "origin/master" then
+        cb({ code = 0, stdout = h_new .. "\n", stderr = "" })
+      elseif cmd[2] == "rev-list" then
+        cb({ code = 0, stdout = "0\t2\n", stderr = "" })
+      elseif cmd[2] == "status" then
+        cb({ code = 0, stdout = "", stderr = "" })
+      elseif cmd[2] == "merge" then
+        assert(opts.timeout == nil, "git merge --ff-only must not enforce a strict timeout (#195): " .. tostring(opts.timeout))
+        assert(opts.env and opts.env.GIT_TERMINAL_PROMPT == "0", "git merge must set GIT_TERMINAL_PROMPT=0 (#195)")
+        held_merge = { opts = opts, cb = cb, closed = false }
+        return {
+          kill = function() merge_kills = merge_kills + 1 end,
+          is_closing = function() return held_merge.closed end,
+        }
+      elseif cmd[2] == "diff" then
+        cb({ code = 0, stdout = "src/physics/bar.go\n", stderr = "" })
+      elseif cmd[2] == "log" then
+        cb({ code = 0, stdout = h_new:sub(1, 7) .. " big update\n", stderr = "" })
+      else
+        cb({ code = 0, stdout = "", stderr = "" })
+      end
+      return { kill = function() end, is_closing = function() return true end }
+    end
+
+    -- 8a. Live fetch progress, q keeps running, reopen focuses same run, merge --ff-only completes.
+    git_calls = {}
+    held_fetch = nil
+    held_merge = nil
+    vim.cmd("Kaiju sync")
+    assert(vim.wait(1000, function() return held_fetch ~= nil and vim.bo.filetype == "inkstone_kaiju_sync" end),
+      "expected :Kaiju sync to start fetch and open inkstone_kaiju_sync detail panel (#195)")
+    local busy_hints = status.render()
+    assert(busy_hints:find("取消拉取", 1, true) and busy_hints:find("后台运行", 1, true), busy_hints)
+    held_fetch.opts.stderr(nil, "Receiving objects: 42%\r")
+    assert(vim.wait(1000, function()
+      return buf_text(vim.api.nvim_get_current_buf()):find("Receiving objects: 42%%", 1, false) ~= nil
+    end), "expected live \\r progress line rendered in detail panel (#195)")
+    held_fetch.opts.stderr(nil, "Receiving objects: 100%, done.\n")
+    assert(vim.wait(1000, function()
+      return buf_text(vim.api.nvim_get_current_buf()):find("Receiving objects: 100%, done.", 1, true) ~= nil
+    end), "expected finalized \\n log line appended to detail panel (#195)")
+    -- Close detail panel with q -> sync must continue in background.
+    press("q")
+    assert(vim.bo.filetype ~= "inkstone_kaiju_sync" and mod.is_syncing() == true and fetch_kills == 0,
+      "closing sync panel with q must keep fetch running in background (#195)")
+    -- Reopening with :Kaiju sync must not start a duplicate fetch.
+    local fetch_count_before = 0
+    for _, gc in ipairs(git_calls) do
+      if gc.cmd:match("^fetch") then fetch_count_before = fetch_count_before + 1 end
+    end
+    vim.cmd("Kaiju sync")
+    assert(vim.bo.filetype == "inkstone_kaiju_sync", "reopening :Kaiju sync should focus panel (#195)")
+    local fetch_count_after = 0
+    for _, gc in ipairs(git_calls) do
+      if gc.cmd:match("^fetch") then fetch_count_after = fetch_count_after + 1 end
+    end
+    assert(fetch_count_after == fetch_count_before, "reopening :Kaiju sync while busy must not duplicate fetch (#195)")
+    -- Finish fetch -> proceeds to merge --ff-only (no timeout).
+    held_fetch.closed = true
+    held_fetch.cb({ code = 0, stdout = "", stderr = "" })
+    assert(vim.wait(1000, function() return held_merge ~= nil end), "expected merge --ff-only after fetch (#195)")
+    held_merge.closed = true
+    held_merge.cb({ code = 0, stdout = "Fast-forward\n", stderr = "" })
+    assert(vim.wait(1000, function() return not mod.is_syncing() end), "expected sync completion after merge (#195)")
+    assert(buf_text(vim.api.nvim_get_current_buf()):find("pulled", 1, true), "panel should show pulled status (#195)")
+    press("q")
+
+    -- 8b. Press c in detail panel to cancel active fetch without writing fetch_error.
+    held_fetch = nil
+    fetch_kills = 0
+    local pre_cancel_state = vim.json.decode(table.concat(vim.fn.readfile(sync_state), "\n"))
+    vim.cmd("Kaiju sync")
+    assert(vim.wait(1000, function() return held_fetch ~= nil and vim.bo.filetype == "inkstone_kaiju_sync" end))
+    local cancelled_fetch = held_fetch
+    press("c")
+    assert(vim.wait(1000, function() return not mod.is_syncing() and fetch_kills >= 1 end),
+      "pressing c must cancel active fetch subprocess (#195)")
+    local cancel_txt = buf_text(vim.api.nvim_get_current_buf())
+    assert(cancel_txt:find("cancelled", 1, true) and cancel_txt:find("已由用户手动取消", 1, true), cancel_txt)
+    local cancel_stl = status.render()
+    assert(cancel_stl:find("立即同步", 1, true) and not cancel_stl:find("KaijuSync", 1, true), cancel_stl)
+    local post_cancel_state = vim.json.decode(table.concat(vim.fn.readfile(sync_state), "\n"))
+    assert(post_cancel_state.last_status == "cancelled" and post_cancel_state.last_status ~= "fetch_error",
+      "cancel must not persist fetch_error (#195): " .. vim.inspect(post_cancel_state))
+    assert(post_cancel_state.last_check_ts == pre_cancel_state.last_check_ts,
+      "cancel must preserve last_check_ts (#195)")
+    -- Late callback from cancelled fetch must be ignored.
+    cancelled_fetch.closed = true
+    cancelled_fetch.cb({ code = 128, stdout = "", stderr = "late fatal error" })
+    vim.wait(30)
+    assert(buf_text(vim.api.nvim_get_current_buf()):find("late fatal error", 1, true) == nil,
+      "late fetch callback after cancel must be ignored (#195)")
+
+    -- 8c. Real git error (non-zero exit) surfaces actual git stderr instead of timeout.
+    notes = {}
+    held_fetch = nil
+    press("r")
+    assert(vim.wait(1000, function() return held_fetch ~= nil end), "r in idle sync panel should start new sync (#195)")
+    held_fetch.opts.stderr(nil, "fatal: unable to access upstream\n")
+    held_fetch.closed = true
+    held_fetch.cb({ code = 128, stdout = "", stderr = "" })
+    assert(vim.wait(1000, function() return not mod.is_syncing() end))
+    local err_txt = buf_text(vim.api.nvim_get_current_buf())
+    assert(err_txt:find("fetch_error", 1, true) and err_txt:find("fatal: unable to access upstream", 1, true), err_txt)
+    assert(not err_txt:find("timed out", 1, true), "real git error must not report timed out (#195)")
+    press("q")
+    assert(merge_kills == 0)
+    vim.system = orig_sys_sync
 
     vim.notify = orig_notify
     vim.g.inkstone_kaiju_source_dir = orig_src

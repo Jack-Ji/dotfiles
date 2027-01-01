@@ -77,7 +77,8 @@ function M.style_kv_buf(buf, ns, opts)
           local low = rest:lower()
           local vhl = nil
           if low == "true" or low == "ok" or low == "on" or low:match("^on%s")
-            or low == "online" or low == "ready" or low == "idle" or low == "synced"
+            or low == "online" or low == "ready" or low == "idle" or low:match("^synced")
+            or low:match("^up_to_date") or low:match("^pulled")
           then
             vhl = "DiagnosticOk"
           elseif low == "false" or low == "off" or low:match("^off%s")
@@ -85,11 +86,12 @@ function M.style_kv_buf(buf, ns, opts)
             or low:match("^%(not ") or low == "missing"
           then
             vhl = "InkstoneFeedbackMuted"
-          elseif low:match("^error") or low:match("^offline") or low:match("^conflict")
+          elseif low:match("^error") or low:match("^fetch_error") or low:match("^offline") or low:match("^conflict")
             or low:match("^failed") or low:match("^unavailable")
           then
             vhl = "DiagnosticError"
           elseif low:match("^paused") or low:match("^loading") or low:match("^syncing")
+            or low:match("^cancelled") or low:match("^fetched_")
             or low:match("^switching") or low:match("^ai:switch") or low:match("^analyse")
             or low:match("^chat") or low:match("^feedback") or low:match("^checking")
           then

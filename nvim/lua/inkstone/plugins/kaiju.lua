@@ -4,6 +4,7 @@ local M = {}
 
 local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "sync" }
 local BUILD_MODES = { "debug", "release" }
+local SYNC_SUBCOMMANDS = { "status" }
 local PLAYTEST_TIMEOUT_MIN = 1
 local PLAYTEST_TIMEOUT_MAX = 600
 local PROBE_TIMEOUT_MS = 4000
@@ -16,8 +17,9 @@ local REBUILD_MAX_POLL_ERRORS = 3
 local SYNC_INTERVAL_SEC = 86400
 local SYNC_ERROR_BACKOFF_SEC = 3600
 local SYNC_STARTUP_DELAY_MS = 5000
-local SYNC_GIT_TIMEOUT_MS = 30000
-local SYNC_LOCAL_TIMEOUT_MS = 5000
+local SYNC_LOCAL_TIMEOUT_MS = 15000
+local SYNC_PANEL_TICK_MS = 1000
+local SYNC_LOG_MAX = 40
 local SYNC_INSIGHT_PREFIX = "Kaiju 上游"
 
 local actions = {
@@ -34,6 +36,7 @@ local aux_fts = {
   inkstone_blame = true,
   inkstone_help = true,
   inkstone_kaiju = true,
+  inkstone_kaiju_sync = true,
 }
 
 function M.is_embedded()
@@ -327,6 +330,14 @@ end
 -- the last verified connection for the current working directory.
 local state, active_root, timer, probe_proc, result_win, sync_timer, rebuild_timer
 local sync_in_flight = false
+local sync_seq = 0
+local sync_active_proc = nil
+local sync_done_cb = nil
+local sync_win = nil
+local sync_buf = nil
+local sync_panel_timer = nil
+local sync_panel_dirty = false
+local sync_run = nil
 local rebuild_in_flight = false
 local rebuild_stage = nil
 local rebuild_job_id = nil
@@ -354,6 +365,26 @@ local function stop_sync_timer()
     end)
   end
   sync_timer = nil
+end
+
+local function stop_sync_panel_timer()
+  if sync_panel_timer and not sync_panel_timer:is_closing() then
+    pcall(function()
+      sync_panel_timer:stop()
+      sync_panel_timer:close()
+    end)
+  end
+  sync_panel_timer = nil
+end
+
+local function close_sync_win()
+  stop_sync_panel_timer()
+  if sync_win and vim.api.nvim_win_is_valid(sync_win) then
+    pcall(vim.api.nvim_win_close, sync_win, true)
+  end
+  sync_win = nil
+  sync_buf = nil
+  sync_panel_dirty = false
 end
 
 local function sync_state_path()
@@ -467,32 +498,131 @@ end
 
 M._classify_changed_files = classify_changed_files
 
-local function run_git(repo, git_args, timeout_ms, cb)
+local function run_git(repo, git_args, opts, cb)
+  if type(opts) == "number" then
+    opts = { timeout = opts }
+  else
+    opts = opts or {}
+  end
   local run_gen = teardown_gen
+  local expected_sync_seq = opts.sync_seq
   local cmd = vim.list_extend({ "git" }, git_args)
   local rec = { obj = nil, done = false }
+  local stderr_chunks = {}
+  local stderr_buf = ""
+  local last_was_cr = false
+  local last_cr_seg = nil
+  local function is_stale()
+    return run_gen ~= teardown_gen or (expected_sync_seq ~= nil and expected_sync_seq ~= sync_seq)
+  end
+  local function emit_progress(seg)
+    if seg == "" or not opts.on_progress then return end
+    vim.schedule(function()
+      if is_stale() or rec.done then return end
+      opts.on_progress(seg)
+    end)
+  end
+  local function emit_line(seg)
+    if seg == "" or not opts.on_line then return end
+    vim.schedule(function()
+      if is_stale() or rec.done then return end
+      opts.on_line(seg)
+    end)
+  end
+  local function consume_stderr(data)
+    if not data or data == "" then return end
+    stderr_chunks[#stderr_chunks + 1] = data
+    stderr_buf = stderr_buf .. data
+    while true do
+      if last_was_cr then
+        if stderr_buf:sub(1, 1) == "\n" then
+          local prev = last_cr_seg
+          last_was_cr = false
+          last_cr_seg = nil
+          stderr_buf = stderr_buf:sub(2)
+          if prev and prev ~= "" then emit_line(prev) end
+        elseif stderr_buf ~= "" then
+          last_was_cr = false
+          last_cr_seg = nil
+        else
+          break
+        end
+      end
+      local cr = stderr_buf:find("\r", 1, true)
+      local nl = stderr_buf:find("\n", 1, true)
+      if not cr and not nl then break end
+      if cr and (not nl or cr < nl) then
+        if cr < #stderr_buf and stderr_buf:sub(cr + 1, cr + 1) == "\n" then
+          local seg = vim.trim(stderr_buf:sub(1, cr - 1))
+          stderr_buf = stderr_buf:sub(cr + 2)
+          emit_line(seg)
+        elseif cr == #stderr_buf then
+          local seg = vim.trim(stderr_buf:sub(1, cr - 1))
+          stderr_buf = ""
+          last_was_cr = true
+          last_cr_seg = seg
+          emit_progress(seg)
+          break
+        else
+          local seg = vim.trim(stderr_buf:sub(1, cr - 1))
+          stderr_buf = stderr_buf:sub(cr + 1)
+          emit_progress(seg)
+        end
+      else
+        local seg = vim.trim(stderr_buf:sub(1, nl - 1))
+        stderr_buf = stderr_buf:sub(nl + 1)
+        emit_line(seg)
+      end
+    end
+  end
   local function finish(ok, stdout, err)
     if rec.done then return end
     rec.done = true
-    if rec.obj then active_procs[rec.obj] = nil end
-    if run_gen ~= teardown_gen then return end
+    if rec.obj then
+      active_procs[rec.obj] = nil
+      if sync_active_proc == rec.obj then sync_active_proc = nil end
+    end
+    if is_stale() then return end
     cb(ok, stdout or "", err)
   end
-  local ok, obj = pcall(vim.system, platform.resolve_cmd(cmd), {
+  local sys_opts = {
     cwd = repo,
     text = true,
-    timeout = timeout_ms or SYNC_LOCAL_TIMEOUT_MS,
-  }, vim.schedule_wrap(function(res)
+    env = { GIT_TERMINAL_PROMPT = "0" },
+  }
+  if type(opts.timeout) == "number" and opts.timeout > 0 then
+    sys_opts.timeout = opts.timeout
+  end
+  if opts.stream == true then
+    sys_opts.stderr = function(_, data)
+      if data and data ~= "" then
+        consume_stderr(data)
+      end
+    end
+  end
+  local ok, obj = pcall(vim.system, platform.resolve_cmd(cmd), sys_opts, vim.schedule_wrap(function(res)
     res = res or {}
+    if opts.stream == true then
+      local tail = vim.trim(stderr_buf)
+      stderr_buf = ""
+      if tail ~= "" and opts.on_line and not is_stale() and not rec.done then
+        opts.on_line(tail)
+      end
+    end
     if res.code == 0 then
       finish(true, res.stdout or "", nil)
       return
     end
-    if res.code == 124 or (res.signal and res.signal ~= 0) then
+    if res.code == 124 then
       finish(false, res.stdout or "", "git command timed out")
       return
     end
-    local detail = first_nonempty_line(res.stderr, 160) or first_nonempty_line(res.stdout, 160) or ("exit " .. tostring(res.code))
+    if res.signal and res.signal ~= 0 then
+      finish(false, res.stdout or "", "git command terminated (signal " .. tostring(res.signal) .. ")")
+      return
+    end
+    local stderr_all = opts.stream == true and table.concat(stderr_chunks) or (res.stderr or "")
+    local detail = first_nonempty_line(stderr_all, 160) or first_nonempty_line(res.stdout, 160) or ("exit " .. tostring(res.code))
     finish(false, res.stdout or "", detail)
   end))
   if not ok then
@@ -502,6 +632,9 @@ local function run_git(repo, git_args, timeout_ms, cb)
   if obj and not rec.done then
     rec.obj = obj
     active_procs[obj] = rec
+    if expected_sync_seq ~= nil then
+      sync_active_proc = obj
+    end
   end
 end
 
@@ -526,10 +659,10 @@ local function join_sample(list, max_n)
 end
 
 local function sync_mode_label(mode)
-  if mode == "pulled" then return "已自动 git pull --ff-only" end
+  if mode == "pulled" then return "已自动快进更新 (ff-only)" end
   if mode == "fetched_dirty" then return "工作区有已追踪改动，仅 fetch" end
   if mode == "fetched_diverged" then return "本地分支领先上游，仅 fetch" end
-  return "ff-only pull 受阻，仅 fetch"
+  return "ff-only 合并受阻，仅 fetch"
 end
 
 local function notify_activity()
@@ -540,8 +673,329 @@ local function notify_activity()
   pcall(vim.cmd, "redrawstatus")
 end
 
+local function format_sync_clock(ms)
+  local sec = math.max(0, math.floor((tonumber(ms) or 0) / 1000))
+  return string.format("%02d:%02d", math.floor(sec / 60), sec % 60)
+end
+
+local function sync_log(text)
+  if not sync_run then return end
+  local line = tostring(text or "")
+  if line == "" then return end
+  local elapsed_ms = math.max(0, vim.uv.now() - (sync_run.started_ms or vim.uv.now()))
+  sync_run.logs = sync_run.logs or {}
+  sync_run.logs[#sync_run.logs + 1] = string.format("[%s] %s", format_sync_clock(elapsed_ms), line)
+  if #sync_run.logs > SYNC_LOG_MAX then
+    table.remove(sync_run.logs, 1)
+  end
+end
+
 function M.is_syncing()
   return sync_in_flight == true
+end
+
+function M.sync_elapsed_sec()
+  if not sync_in_flight or not sync_run or not sync_run.started_ms then
+    return 0
+  end
+  return math.max(0, math.floor((vim.uv.now() - sync_run.started_ms) / 1000))
+end
+
+function M.sync_status()
+  return sync_run and vim.deepcopy(sync_run) or nil
+end
+
+local function sync_status_hints()
+  if sync_in_flight then
+    return {
+      label = "Kaiju Sync",
+      normal = {
+        { "c", "取消拉取" },
+        { "q/<Esc>", "后台运行" },
+        { "<C-f>/<C-b>", "翻页" },
+      },
+    }
+  end
+  return {
+    label = "Kaiju Sync",
+    normal = {
+      { "r", "立即同步" },
+      { "q/<Esc>", "关闭" },
+      { "<C-f>/<C-b>", "翻页" },
+    },
+  }
+end
+
+local function build_sync_lines()
+  local ui = require("inkstone.plugins.ui")
+  local div = ui.divider(60)
+  local st = load_sync_state()
+  local r = sync_run
+  local lines = {
+    "Kaiju Upstream Sync",
+    div,
+  }
+  local function push_kv(key, val)
+    if val ~= nil and tostring(val) ~= "" then
+      lines[#lines + 1] = string.format("%-12s %s", key .. ":", tostring(val))
+    end
+  end
+
+  if r then
+    local status_str = tostring(r.state or "idle")
+    if r.stage and r.stage ~= "" and r.state == "syncing" then
+      status_str = "syncing (" .. r.stage .. ")"
+    end
+    push_kv("Status", status_str)
+    push_kv("Repository", r.repo or st.repo or "(not found)")
+    push_kv("Upstream", r.upstream or "n/a")
+    if r.old_head and r.old_head ~= "" then
+      local head_str = r.old_head:sub(1, 7)
+      if r.new_head and r.new_head ~= "" and r.new_head ~= r.old_head then
+        head_str = head_str .. " -> " .. r.new_head:sub(1, 7)
+      end
+      push_kv("Local HEAD", head_str)
+    elseif st.last_seen_head and st.last_seen_head ~= "" then
+      push_kv("Local HEAD", st.last_seen_head:sub(1, 7))
+    end
+    if r.target_head and r.target_head ~= "" then
+      local rem = r.target_head:sub(1, 7)
+      if (tonumber(r.behind) or 0) > 0 or (tonumber(r.ahead) or 0) > 0 then
+        rem = string.format("%s (behind %d, ahead %d)", rem, tonumber(r.behind) or 0, tonumber(r.ahead) or 0)
+      end
+      push_kv("Remote", rem)
+    end
+    push_kv("Command", r.cmd)
+    if sync_in_flight then
+      push_kv("Elapsed", string.format("%ds (无强制超时，按 c 可随时取消)", M.sync_elapsed_sec()))
+    elseif r.finished_ms and r.started_ms then
+      push_kv("Elapsed", string.format("%.1fs", math.max(0, (r.finished_ms - r.started_ms) / 1000)))
+    end
+    if r.live_line and r.live_line ~= "" then
+      push_kv("Progress", r.live_line)
+    end
+    if r.error and r.error ~= "" then
+      push_kv("Error", r.error)
+    end
+    if type(r.mcp) == "table" and #r.mcp > 0 then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "MCP Changes:"
+      for _, p in ipairs(r.mcp) do
+        lines[#lines + 1] = "  " .. p
+      end
+    end
+    if type(r.plugin) == "table" and #r.plugin > 0 then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "Plugin API:"
+      for _, p in ipairs(r.plugin) do
+        lines[#lines + 1] = "  " .. p
+      end
+    end
+    if type(r.commits) == "table" and #r.commits > 0 then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = "Incoming Commits:"
+      for _, c in ipairs(r.commits) do
+        lines[#lines + 1] = "  " .. c
+      end
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Activity Log:"
+    if type(r.logs) == "table" and #r.logs > 0 then
+      for _, entry in ipairs(r.logs) do
+        lines[#lines + 1] = "  " .. entry
+      end
+    else
+      lines[#lines + 1] = "  (no recent output in this session)"
+    end
+  else
+    local repo = find_kaiju_repo() or st.repo
+    push_kv("Status", st.last_status or "idle")
+    push_kv("Repository", repo or "(not found)")
+    if st.last_seen_head and st.last_seen_head ~= "" then
+      push_kv("Local HEAD", st.last_seen_head:sub(1, 7))
+    end
+    if st.last_reported_ref and st.last_reported_ref ~= "" then
+      push_kv("Remote", st.last_reported_ref:sub(1, 7))
+    end
+    if st.pending_base_head and st.pending_base_head ~= "" then
+      push_kv("Pending Base", st.pending_base_head:sub(1, 7))
+    end
+    local last_ts = tonumber(st.last_check_ts) or tonumber(st.last_attempt_ts)
+    if last_ts and last_ts > 0 then
+      push_kv("Last Check", os.date("%Y-%m-%d %H:%M:%S", last_ts))
+    else
+      push_kv("Last Check", "never")
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "Activity Log:"
+    lines[#lines + 1] = "  (no recent output in this session)"
+  end
+  return lines
+end
+
+local function render_sync_panel()
+  sync_panel_dirty = false
+  if not sync_win or not vim.api.nvim_win_is_valid(sync_win) then
+    return
+  end
+  if not sync_buf or not vim.api.nvim_buf_is_valid(sync_buf) then
+    return
+  end
+  local ui = require("inkstone.plugins.ui")
+  local lines = build_sync_lines()
+  local view
+  pcall(vim.api.nvim_win_call, sync_win, function()
+    view = vim.fn.winsaveview()
+  end)
+  vim.bo[sync_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(sync_buf, 0, -1, false, lines)
+  vim.bo[sync_buf].modifiable = false
+  ui.style_kv_buf(sync_buf)
+  if view then
+    local max_lnum = math.max(1, #lines)
+    if view.lnum > max_lnum then view.lnum = max_lnum end
+    if view.topline > max_lnum then view.topline = max_lnum end
+    pcall(vim.api.nvim_win_call, sync_win, function()
+      vim.fn.winrestview(view)
+    end)
+  end
+  ui.update_scrollbar(sync_win)
+  pcall(vim.cmd, "redrawstatus")
+end
+
+local function schedule_sync_panel_refresh()
+  if not sync_win or not vim.api.nvim_win_is_valid(sync_win) then
+    return
+  end
+  if sync_panel_dirty then return end
+  sync_panel_dirty = true
+  vim.schedule(function()
+    if sync_panel_dirty then
+      render_sync_panel()
+    end
+  end)
+end
+
+local function ensure_sync_panel_timer()
+  if not sync_in_flight or not sync_win or not vim.api.nvim_win_is_valid(sync_win) then
+    stop_sync_panel_timer()
+    return
+  end
+  if sync_panel_timer and not sync_panel_timer:is_closing() then
+    return
+  end
+  sync_panel_timer = vim.uv.new_timer()
+  sync_panel_timer:start(SYNC_PANEL_TICK_MS, SYNC_PANEL_TICK_MS, vim.schedule_wrap(function()
+    if not sync_in_flight or not sync_win or not vim.api.nvim_win_is_valid(sync_win) then
+      stop_sync_panel_timer()
+      if sync_win and vim.api.nvim_win_is_valid(sync_win) then
+        render_sync_panel()
+      end
+      return
+    end
+    render_sync_panel()
+    notify_activity()
+  end))
+end
+
+function M.open_sync_panel()
+  if sync_win and vim.api.nvim_win_is_valid(sync_win) then
+    pcall(vim.api.nvim_set_current_win, sync_win)
+    render_sync_panel()
+    ensure_sync_panel_timer()
+    return sync_buf, sync_win
+  end
+  local ui = require("inkstone.plugins.ui")
+  local lines = build_sync_lines()
+  local width = math.min(math.max(68, vim.o.columns - 12), 96)
+  local height = math.min(math.max(16, #lines + 2), math.floor(vim.o.lines * 0.75))
+  local buf, win = ui.float_win(lines, {
+    title = "Kaiju Upstream Sync",
+    filetype = "inkstone_kaiju_sync",
+    wrap = true,
+    width = width,
+    height = height,
+    status_hints = sync_status_hints,
+  })
+  sync_buf = buf
+  sync_win = win
+  ui.style_kv_buf(buf)
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      if sync_win == win then
+        stop_sync_panel_timer()
+        sync_win = nil
+        sync_buf = nil
+        sync_panel_dirty = false
+      end
+    end,
+  })
+  vim.keymap.set("n", "c", function()
+    if sync_in_flight then
+      M.cancel_sync()
+    else
+      pcall(vim.api.nvim_echo, { { "[Kaiju] 当前无进行中的同步任务", "Comment" } }, false, {})
+    end
+  end, { buf = buf, silent = true, nowait = true, desc = "Cancel Kaiju upstream sync" })
+  vim.keymap.set("n", "r", function()
+    if sync_in_flight then
+      render_sync_panel()
+    else
+      M.sync_upstream({ force = true })
+    end
+  end, { buf = buf, silent = true, nowait = true, desc = "Run Kaiju upstream sync" })
+  ensure_sync_panel_timer()
+  return buf, win
+end
+
+function M.cancel_sync()
+  if not sync_in_flight then
+    return false
+  end
+  sync_seq = sync_seq + 1
+  sync_in_flight = false
+  local proc = sync_active_proc
+  sync_active_proc = nil
+  local cb = sync_done_cb
+  sync_done_cb = nil
+  if proc then
+    active_procs[proc] = nil
+    pcall(proc.kill, proc, 15)
+    if type(proc.is_closing) == "function" then
+      vim.defer_fn(function()
+        if not proc:is_closing() then
+          pcall(proc.kill, proc, 9)
+        end
+      end, 2000)
+    end
+  end
+  if sync_run then
+    sync_run.state = "cancelled"
+    sync_run.stage = "已取消"
+    sync_run.stage_key = nil
+    sync_run.finished_ms = vim.uv.now()
+    sync_run.finished_at = os.time()
+    sync_run.live_line = ""
+    sync_run.error = "已由用户手动取消"
+    sync_log("[cancel] 已由用户手动取消")
+  end
+  local st = load_sync_state()
+  st.last_attempt_ts = os.time()
+  st.last_status = "cancelled"
+  if sync_run and sync_run.repo then
+    st.repo = sync_run.repo
+  end
+  save_sync_state(st)
+  stop_sync_panel_timer()
+  notify_activity()
+  render_sync_panel()
+  vim.notify("[Kaiju] 已取消上游源码同步", vim.log.levels.INFO)
+  if type(cb) == "function" then
+    cb({ status = "cancelled" })
+  end
+  return true
 end
 
 function M.is_rebuilding()
@@ -586,9 +1040,14 @@ end
 function M.sync_upstream(opts)
   opts = opts or {}
   local force = opts.force == true
+  local show_panel = opts.show_panel == true
   local user_cb = type(opts.cb) == "function" and opts.cb or function() end
   if sync_in_flight then
-    if force then vim.notify("[Kaiju] 正在同步上游源码，请稍候", vim.log.levels.INFO) end
+    if show_panel then
+      M.open_sync_panel()
+    elseif force then
+      vim.notify("[Kaiju] 正在同步上游源码，可运行 :Kaiju sync status 查看详情", vim.log.levels.INFO)
+    end
     return false
   end
   local repo = find_kaiju_repo()
@@ -611,49 +1070,148 @@ function M.sync_upstream(opts)
       return false
     end
   end
+  sync_seq = sync_seq + 1
+  local my_seq = sync_seq
   sync_in_flight = true
+  sync_done_cb = user_cb
+  sync_run = {
+    state = "syncing",
+    stage = "读取 HEAD",
+    stage_key = "head",
+    cmd = "git rev-parse HEAD",
+    repo = repo,
+    upstream = nil,
+    old_head = nil,
+    target_head = nil,
+    new_head = nil,
+    behind = 0,
+    ahead = 0,
+    started_ms = vim.uv.now(),
+    finished_ms = nil,
+    started_at = now,
+    finished_at = nil,
+    live_line = "",
+    logs = {},
+    error = nil,
+    mcp = {},
+    plugin = {},
+    commits = {},
+    manual = force,
+  }
+  sync_log("开始同步上游源码: " .. repo)
   notify_activity()
+  if show_panel then
+    M.open_sync_panel()
+  else
+    ensure_sync_panel_timer()
+    schedule_sync_panel_refresh()
+  end
   local run_gen = teardown_gen
+  local function is_current()
+    return run_gen == teardown_gen and my_seq == sync_seq
+  end
+  local function set_stage(stage_key, stage_label, cmd_label)
+    if not is_current() or not sync_run then return end
+    sync_run.stage_key = stage_key
+    sync_run.stage = stage_label
+    if cmd_label then sync_run.cmd = cmd_label end
+    sync_run.live_line = ""
+    schedule_sync_panel_refresh()
+  end
   local function done(res)
-    if run_gen == teardown_gen then
-      sync_in_flight = false
-      notify_activity()
+    if not is_current() then return end
+    sync_in_flight = false
+    sync_active_proc = nil
+    sync_done_cb = nil
+    stop_sync_panel_timer()
+    if sync_run then
+      sync_run.state = res.status or sync_run.state
+      sync_run.stage = res.status or sync_run.stage
+      sync_run.stage_key = nil
+      sync_run.live_line = ""
+      sync_run.finished_ms = vim.uv.now()
+      sync_run.finished_at = os.time()
+      if res.error and res.error ~= "" then
+        sync_run.error = res.error
+      end
     end
+    notify_activity()
+    render_sync_panel()
     user_cb(res)
   end
-  run_git(repo, { "rev-parse", "HEAD" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_head, head_out, head_err)
+  local function on_stream_progress(seg)
+    if not is_current() or not sync_run then return end
+    sync_run.live_line = seg
+    schedule_sync_panel_refresh()
+  end
+  local function on_stream_line(seg)
+    if not is_current() or not sync_run then return end
+    sync_run.live_line = ""
+    sync_log(seg)
+    schedule_sync_panel_refresh()
+  end
+  run_git(repo, { "rev-parse", "HEAD" }, {
+    timeout = SYNC_LOCAL_TIMEOUT_MS,
+    sync_seq = my_seq,
+  }, function(ok_head, head_out, head_err)
     if not ok_head then
       st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
       save_sync_state(st)
+      sync_log("读取 HEAD 失败: " .. tostring(head_err))
       if force then vim.notify("[Kaiju] 读取 HEAD 失败: " .. tostring(head_err), vim.log.levels.WARN) end
       return done({ status = "fetch_error", error = head_err })
     end
     local old_head = vim.trim(head_out)
+    sync_run.old_head = old_head
+    sync_log("本地 HEAD: " .. old_head:sub(1, 7))
     local function proceed_with_upstream(upstream)
-      run_git(repo, { "fetch", "--quiet" }, SYNC_GIT_TIMEOUT_MS, function(ok_fetch, _, fetch_err)
+      sync_run.upstream = upstream
+      set_stage("fetch", "拉取上游 (fetch)", "git fetch --progress")
+      sync_log("执行 git fetch --progress（无强制超时，可按 c 取消）")
+      run_git(repo, { "fetch", "--progress" }, {
+        timeout = nil,
+        stream = true,
+        sync_seq = my_seq,
+        on_progress = on_stream_progress,
+        on_line = on_stream_line,
+      }, function(ok_fetch, _, fetch_err)
         if not ok_fetch then
           st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
           save_sync_state(st)
+          sync_log("拉取上游失败: " .. tostring(fetch_err))
           if force then vim.notify("[Kaiju] 拉取上游失败: " .. tostring(fetch_err), vim.log.levels.WARN) end
           return done({ status = "fetch_error", error = fetch_err })
         end
-        run_git(repo, { "rev-parse", upstream }, SYNC_LOCAL_TIMEOUT_MS, function(ok_tgt, tgt_out, tgt_err)
+        sync_log("fetch 完成")
+        set_stage("compare", "比对提交", "git rev-parse " .. upstream)
+        run_git(repo, { "rev-parse", upstream }, {
+          timeout = SYNC_LOCAL_TIMEOUT_MS,
+          sync_seq = my_seq,
+        }, function(ok_tgt, tgt_out, tgt_err)
           if not ok_tgt then
             st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
             save_sync_state(st)
+            sync_log("解析上游分支失败: " .. tostring(tgt_err))
             if force then vim.notify("[Kaiju] 解析上游分支失败: " .. tostring(tgt_err), vim.log.levels.WARN) end
             return done({ status = "fetch_error", error = tgt_err })
           end
           local target_head = vim.trim(tgt_out)
-          run_git(repo, { "rev-list", "--left-right", "--count", "HEAD..." .. upstream }, SYNC_LOCAL_TIMEOUT_MS, function(ok_cnt, cnt_out, cnt_err)
+          sync_run.target_head = target_head
+          run_git(repo, { "rev-list", "--left-right", "--count", "HEAD..." .. upstream }, {
+            timeout = SYNC_LOCAL_TIMEOUT_MS,
+            sync_seq = my_seq,
+          }, function(ok_cnt, cnt_out, cnt_err)
             if not ok_cnt then
               st.last_attempt_ts, st.last_status, st.repo = now, "fetch_error", repo
               save_sync_state(st)
+              sync_log("比对提交数失败: " .. tostring(cnt_err))
               if force then vim.notify("[Kaiju] 比对提交数失败: " .. tostring(cnt_err), vim.log.levels.WARN) end
               return done({ status = "fetch_error", error = cnt_err })
             end
             local a_str, b_str = vim.trim(cnt_out):match("^(%d+)%s+(%d+)$")
             local ahead, behind = tonumber(a_str) or 0, tonumber(b_str) or 0
+            sync_run.ahead = ahead
+            sync_run.behind = behind
             if behind == 0 then
               st.last_check_ts = now
               st.last_attempt_ts = now
@@ -661,6 +1219,7 @@ function M.sync_upstream(opts)
               st.last_seen_head = old_head
               st.last_status = "up_to_date"
               save_sync_state(st)
+              sync_log("源码已是最新 (" .. old_head:sub(1, 7) .. ")")
               if force then
                 vim.notify("[Kaiju] 源码已是最新 (" .. old_head:sub(1, 7) .. ")", vim.log.levels.INFO)
               end
@@ -672,12 +1231,30 @@ function M.sync_upstream(opts)
                 and telemetry.has_open_insight("kaiju", SYNC_INSIGHT_PREFIX)
               local diff_base = (has_open and type(st.pending_base_head) == "string" and st.pending_base_head ~= "")
                 and st.pending_base_head or old_head
-              run_git(repo, { "diff", "--name-only", diff_base .. ".." .. target_head }, SYNC_LOCAL_TIMEOUT_MS, function(_, diff_out)
-                run_git(repo, { "log", "--oneline", "-n", "12", diff_base .. ".." .. target_head }, SYNC_LOCAL_TIMEOUT_MS, function(_, log_out)
+              set_stage("inspect", "分析上游变更", "git diff --name-only")
+              run_git(repo, { "diff", "--name-only", diff_base .. ".." .. target_head }, {
+                timeout = SYNC_LOCAL_TIMEOUT_MS,
+                sync_seq = my_seq,
+              }, function(_, diff_out)
+                run_git(repo, { "log", "--oneline", "-n", "12", diff_base .. ".." .. target_head }, {
+                  timeout = SYNC_LOCAL_TIMEOUT_MS,
+                  sync_seq = my_seq,
+                }, function(_, log_out)
                   local files = split_nonempty_lines(diff_out)
                   local commits = split_nonempty_lines(log_out)
                   local classified = classify_changed_files(files)
                   local has_relevant = (#classified.mcp > 0 or #classified.plugin > 0)
+                  if sync_run then
+                    sync_run.new_head = new_head
+                    sync_run.mcp = classified.mcp
+                    sync_run.plugin = classified.plugin
+                    sync_run.commits = commits
+                    sync_run.error = pull_err
+                  end
+                  sync_log(string.format("%s (+%d commits)", sync_mode_label(sync_mode), behind))
+                  if pull_err and pull_err ~= "" then
+                    sync_log("merge 错误: " .. pull_err)
+                  end
                   st.last_check_ts = now
                   st.last_attempt_ts = now
                   st.repo = repo
@@ -690,7 +1267,7 @@ function M.sync_upstream(opts)
                       sync_mode_label(sync_mode) .. string.format("（+%d commits，%s..%s）", behind, diff_base:sub(1, 7), target_head:sub(1, 7)),
                     }
                     if pull_err and pull_err ~= "" then
-                      ev_parts[#ev_parts + 1] = "pull 错误: " .. pull_err
+                      ev_parts[#ev_parts + 1] = "merge 错误: " .. pull_err
                     end
                     if #classified.mcp > 0 then
                       ev_parts[#ev_parts + 1] = "MCP/Actions: " .. join_sample(classified.mcp, 6)
@@ -703,7 +1280,7 @@ function M.sync_upstream(opts)
                     end
                     local detail = (sync_mode == "pulled")
                       and "本地 Kaiju 源码已快进更新，上游改动涉及 MCP 或 Go 插件/输入接口，请复核 Inkstone 适配。"
-                      or "本地 Kaiju 仓库未自动拉取，请先清理/合并本地改动后核对上游 MCP 与 Go 插件/输入接口差异。"
+                      or "本地 Kaiju 仓库未自动合并，请先清理/合并本地改动后核对上游 MCP 与 Go 插件/输入接口差异。"
                     if ok_t and type(telemetry.upsert_insight) == "function" then
                       telemetry.upsert_insight({
                         kind = "improvement",
@@ -746,11 +1323,16 @@ function M.sync_upstream(opts)
                     relevant = has_relevant,
                     mcp = classified.mcp,
                     plugin = classified.plugin,
+                    error = pull_err,
                   })
                 end)
               end)
             end
-            run_git(repo, { "status", "--porcelain", "--untracked-files=no" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_st, st_out)
+            set_stage("status", "检查工作区", "git status --porcelain --untracked-files=no")
+            run_git(repo, { "status", "--porcelain", "--untracked-files=no" }, {
+              timeout = SYNC_LOCAL_TIMEOUT_MS,
+              sync_seq = my_seq,
+            }, function(ok_st, st_out)
               local tracked_dirty = (not ok_st) or (vim.trim(st_out) ~= "")
               if tracked_dirty then
                 return after_sync("fetched_dirty", old_head)
@@ -758,22 +1340,39 @@ function M.sync_upstream(opts)
               if ahead > 0 then
                 return after_sync("fetched_diverged", old_head)
               end
-              run_git(repo, { "pull", "--ff-only", "--quiet" }, SYNC_GIT_TIMEOUT_MS, function(ok_pull, _, pull_err)
-                if ok_pull then
+              local merge_cmd = "git merge --ff-only " .. target_head:sub(1, 7)
+              set_stage("merge", "快进合并 (ff-only)", merge_cmd)
+              sync_log("执行 " .. merge_cmd .. "（无强制超时，可按 c 取消）")
+              run_git(repo, { "merge", "--ff-only", target_head }, {
+                timeout = nil,
+                stream = true,
+                sync_seq = my_seq,
+                on_progress = on_stream_progress,
+                on_line = on_stream_line,
+              }, function(ok_merge, merge_out, merge_err)
+                if ok_merge then
+                  local summary = first_nonempty_line(merge_out, 120)
+                  if summary then sync_log(summary) end
                   return after_sync("pulled", target_head)
                 end
-                return after_sync("fetched_blocked", old_head, pull_err)
+                return after_sync("fetched_blocked", old_head, merge_err)
               end)
             end)
           end)
         end)
       end)
     end
-    run_git(repo, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" }, SYNC_LOCAL_TIMEOUT_MS, function(ok_up, up_out)
+    run_git(repo, { "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}" }, {
+      timeout = SYNC_LOCAL_TIMEOUT_MS,
+      sync_seq = my_seq,
+    }, function(ok_up, up_out)
       if ok_up and vim.trim(up_out) ~= "" then
         return proceed_with_upstream(vim.trim(up_out))
       end
-      run_git(repo, { "rev-parse", "--verify", "origin/master" }, SYNC_LOCAL_TIMEOUT_MS, function()
+      run_git(repo, { "rev-parse", "--verify", "origin/master" }, {
+        timeout = SYNC_LOCAL_TIMEOUT_MS,
+        sync_seq = my_seq,
+      }, function()
         proceed_with_upstream("origin/master")
       end)
     end)
@@ -929,17 +1528,21 @@ end
 function M.teardown()
   generation = generation + 1
   teardown_gen = teardown_gen + 1
+  sync_seq = sync_seq + 1
   rebuild_seq = rebuild_seq + 1
   stop_timer()
   stop_sync_timer()
   stop_rebuild_timer()
   sync_in_flight = false
+  sync_active_proc = nil
+  sync_done_cb = nil
   rebuild_in_flight = false
   rebuild_stage = nil
   rebuild_job_id = nil
   rebuild_started_ms = 0
   notify_activity()
   close_result_win()
+  close_sync_win()
   active_root = nil
   state = nil
   probe_proc = nil
@@ -1249,11 +1852,19 @@ dispatch = function(raw_args)
       end
       playtest_timeout = n
     end
+  elseif sub == "sync" then
+    if #parts > 2 or (parts[2] and parts[2] ~= "status") then
+      return notify_err("Usage: :Kaiju sync [status]")
+    end
+    if parts[2] == "status" then
+      return M.open_sync_panel()
+    end
+    if sync_in_flight then
+      return M.open_sync_panel()
+    end
+    return M.sync_upstream({ force = true, show_panel = true })
   elseif #parts > 1 then
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
-  end
-  if sub == "sync" then
-    return M.sync_upstream({ force = true })
   end
   if sub == "rebuild" and rebuild_in_flight then
     local suffix = rebuild_job_id and (" (" .. rebuild_job_id .. ")") or ""
@@ -1452,6 +2063,10 @@ function M.setup()
           return vim.tbl_filter(function(m)
             return m:sub(1, #lead) == lead
           end, BUILD_MODES)
+        elseif tokens[1] == "sync" then
+          return vim.tbl_filter(function(m)
+            return m:sub(1, #lead) == lead
+          end, SYNC_SUBCOMMANDS)
         end
         return {}
       end

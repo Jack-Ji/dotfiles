@@ -244,6 +244,7 @@ local function query_ai_activity()
   local fb_busy = type(tel) == "table" and type(tel.is_analyzing) == "function" and tel.is_analyzing() == true
   local org_sync_busy = type(osync) == "table" and type(osync.is_syncing) == "function" and osync.is_syncing() == true
   local kaiju_sync_busy = type(kaiju_mod) == "table" and type(kaiju_mod.is_syncing) == "function" and kaiju_mod.is_syncing() == true
+  local kaiju_sync_elapsed = kaiju_sync_busy and type(kaiju_mod.sync_elapsed_sec) == "function" and kaiju_mod.sync_elapsed_sec() or 0
   local kaiju_rebuild_busy = type(kaiju_mod) == "table" and type(kaiju_mod.is_rebuilding) == "function" and kaiju_mod.is_rebuilding() == true
   local kaiju_rebuild_stage = kaiju_rebuild_busy and type(kaiju_mod.rebuild_stage) == "function" and kaiju_mod.rebuild_stage() or nil
   local dev_unread = type(at) == "table" and type(at.has_unread_reply) == "function" and at.has_unread_reply() == true
@@ -269,6 +270,7 @@ local function query_ai_activity()
     fb_busy = fb_busy,
     org_sync_busy = org_sync_busy,
     kaiju_sync_busy = kaiju_sync_busy,
+    kaiju_sync_elapsed = kaiju_sync_elapsed,
     kaiju_rebuild_busy = kaiju_rebuild_busy,
     kaiju_rebuild_stage = kaiju_rebuild_stage,
     dev_unread = dev_unread,
@@ -442,7 +444,11 @@ local function ai_activity_pills()
     pills[#pills + 1] = { text = busy_prefix(4) .. " OrgSync", hl = "InkstoneOrgSyncBusy" }
   end
   if q.kaiju_sync_busy then
-    pills[#pills + 1] = { text = busy_prefix(6) .. " KaijuSync", hl = "InkstoneKaijuSyncBusy" }
+    local label = "KaijuSync"
+    if (q.kaiju_sync_elapsed or 0) >= 5 then
+      label = string.format("KaijuSync %ds", math.floor(q.kaiju_sync_elapsed))
+    end
+    pills[#pills + 1] = { text = busy_prefix(6) .. " " .. label, hl = "InkstoneKaijuSyncBusy" }
   end
   if q.kaiju_rebuild_busy then
     local label = "KaijuRebuild"
@@ -889,7 +895,15 @@ local cmd_hints = {
       },
       { "playtest", "运行默认 Playtest（可选超时秒数）", usage = "playtest [1..600]" },
       { "rebuild", "重编译 Go 插件并重启编辑器" },
-      { "sync", "同步 Kaiju 源码并检查接口" },
+      {
+        "sync",
+        "同步 Kaiju 源码并检查接口",
+        usage = "sync [status]",
+        sub = {
+          { "(空)", "立即同步并查看详情", default = true },
+          { "status", "查看同步详情与进度" },
+        },
+      },
     },
   },
   Session = {
