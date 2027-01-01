@@ -773,6 +773,51 @@ local function test()
     assert(mod._parse_quit_cmdline("q foo") == nil)
     assert(mod._parse_quit_cmdline("s/q/x/") == nil)
 
+    if helpers.is_win then
+      local path, link, app = vim.env.PATH, vim.env.NVM_SYMLINK, vim.env.APPDATA
+      local mock = helpers.tempdir()
+      local npm = vim.fs.joinpath(mock, "npm")
+      helpers.make_mock_cli(npm, "codex-acp", 'print("ok")')
+      helpers.make_mock_cli(npm, "dsh", 'print("ok")')
+      vim.env.PATH, vim.env.NVM_SYMLINK, vim.env.APPDATA = mock, nil, mock
+      mod.enable_embedded()
+      assert(vim.fn.executable("codex-acp") == 1 and vim.fn.executable("dsh") == 1)
+      vim.env.PATH, vim.env.NVM_SYMLINK, vim.env.APPDATA = path, link, app
+    else
+      local path, root, bin = vim.env.PATH, vim.env.NVM_DIR, vim.env.NVM_BIN
+      local mock = helpers.tempdir()
+      local target = vim.fs.joinpath(mock, "versions", "node", "v22.10.0", "bin")
+      helpers.ensure_dir(vim.fs.joinpath(mock, "alias"))
+      vim.fn.writefile({ "22" }, vim.fs.joinpath(mock, "alias", "default"))
+      for _, version in ipairs({ "v22.9.0", "v23.0.0" }) do
+        helpers.ensure_dir(vim.fs.joinpath(mock, "versions", "node", version, "bin"))
+      end
+      for _, cli in ipairs({ "codex", "codex-acp", "dsh", "dsh-tui" }) do
+        helpers.make_mock_cli(target, cli, 'print("ok")')
+      end
+      vim.env.NVM_DIR, vim.env.NVM_BIN, vim.env.PATH = mock, nil, mock
+      local backend = require("inkstone.plugins.ai_backend")
+      assert(not select(2, backend.choose("acp", nil, "codex")))
+      mod.enable_embedded()
+      local extended = vim.env.PATH
+      assert(vim.startswith(extended, mock .. ":"))
+      for _, provider in ipairs({ "codex", "dsh" }) do
+        for _, kind in ipairs({ "acp", "dev" }) do
+          local cmd, available = backend.choose(kind, nil, provider)
+          assert(available and vim.fn.exepath(cmd[1]) == vim.fs.joinpath(target, cmd[1]))
+        end
+      end
+      mod.enable_embedded()
+      assert(vim.env.PATH == extended)
+      helpers.ensure_dir(vim.fs.joinpath(mock, "alias", "lts"))
+      vim.fn.writefile({ "lts/*" }, vim.fs.joinpath(mock, "alias", "default"))
+      vim.fn.writefile({ "lts/test" }, vim.fs.joinpath(mock, "alias", "lts", "*"))
+      vim.fn.writefile({ "v22.10.0" }, vim.fs.joinpath(mock, "alias", "lts", "test"))
+      vim.env.PATH = mock
+      mod.enable_embedded()
+      assert(vim.env.PATH == extended, "nvm LTS alias resolves to installed Node bin")
+      vim.env.PATH, vim.env.NVM_DIR, vim.env.NVM_BIN = path, root, bin
+    end
     mod.enable_embedded()
     vim.cmd("only!")
     vim.cmd("edit " .. vim.fn.fnameescape(f1))

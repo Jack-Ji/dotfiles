@@ -405,6 +405,8 @@ Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-
 
 ### Kaiju 编辑器集成
 
+`kaiju.enable_embedded()` 仅在嵌入进程中补全桌面启动缺失的 Node CLI 路径，保留宿主 PATH 优先级，按 nvm 默认版本选择单一 bin，重复加载去重。只查绝对安装目录，不执行 shell 配置或搜索工程。ACP、配额查询与 Dev 子进程共享该环境。
+
 - `:Kaiju` 使用 `statusline.lua` 的 `cmd_order` 与 `cmd_hints`，共享命令面板、速查表、状态栏及 Tab 补全的子命令顺序。首项 `info` 为默认，且禁止对第二个参数继续补全子命令。
 - `kaiju.lua` 使用异步 CLI 检查当前工程和已附加编辑器的真实根路径，校验失败时 ACP 仍可工作，省略 Kaiju 服务；`prepare_session` 通过 `pcall` 和 `job_id`/`state` 快照隔离故障并防止 `acp.stop()` 后迟到回调创建会话。
 - 状态栏只读最近一次异步 inspect session 的结果（经 `escape_stl` 与 `strdisplaywidth` 处理）。仅对已配置工程定时检查（后台探测默认 4s 超时并自动替换旧探测进程，动作命令 15s 超时），按请求序号丢弃过期响应；`WinEnter` 仅在 `:lcd` 切换工程根时刷新，`teardown()` 终止所有在途进程、关闭结果浮窗并将挂起的 `servers()` 回调安全收敛为 `{}`。

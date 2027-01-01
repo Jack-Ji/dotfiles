@@ -6064,7 +6064,7 @@ local function service_menu(services, switch_service)
     if name ~= "auto" then
       local cmd, available = backend.choose("acp", nil, name)
       if not available then
-        probe_state[name] = { status = "未安装", latency = "--" }
+        probe_state[name] = { status = "未找到", latency = "--", detail = "PATH: " .. cmd[1] }
         quota_state[name] = { state = "none" }
       else
         local qsource = ai_quota.resolve(cmd[1])
@@ -6088,7 +6088,7 @@ local function service_menu(services, switch_service)
         local bs, be = row:find(bad, 1, true)
         if bs then spans[#spans + 1] = { "DiagnosticError", bs - 1, be } end
       end
-      for _, muted_lbl in ipairs({ "未安装", "自动选择" }) do
+      for _, muted_lbl in ipairs({ "未找到", "自动选择" }) do
         local ms, me = row:find(muted_lbl, 1, true)
         if ms then spans[#spans + 1] = { "InkstoneFeedbackMuted", ms - 1, me } end
       end
@@ -6145,7 +6145,7 @@ local function service_menu(services, switch_service)
   end
   local q_timeout = ai_quota.timeout_ms()
   for i, name in ipairs(services) do
-    if name ~= "auto" and not (probe_state[name] and probe_state[name].status == "未安装") then
+    if name ~= "auto" and not (probe_state[name] and probe_state[name].status == "未找到") then
       scan[#scan + 1] = acp.probe_service(name, function(status, ms, detail, model_id)
         if service_scan ~= scan then return end
         local latency = ms and (ms < 1 and "<1 ms" or string.format("%.0f ms", ms)) or "--"

@@ -196,7 +196,68 @@ end
 
 local schedule_embedded_sync
 
+-- Desktop launches often omit the Node manager's bin directory. Never source
+-- a shell profile or search the project for executables.
+local function nvm_bin(root)
+  if root:sub(1, 1) ~= "/" then return end
+  local versions = platform.join(root, "versions", "node")
+  if vim.fn.isdirectory(versions) == 0 then return end
+  local alias = "default"
+  -- nvm stores lts/* as a second alias pointing to the release name.
+  for _ = 1, 3 do
+    local file = platform.join(root, "alias", alias)
+    if vim.fn.filereadable(file) == 0 then break end
+    local ok, lines = pcall(vim.fn.readfile, file, "", 1)
+    if not ok then return end
+    alias = vim.trim(lines[1] or "")
+    if not alias:match("^lts/[%w*%-]+$") then break end
+  end
+  local prefix = alias:gsub("^v", "")
+  local best
+  for name in vim.fs.dir(versions) do
+    local v = name:match("^v(%d+%.%d+%.%d+)$")
+    if v and (alias == "default" or alias == "node" or vim.startswith(v .. ".", prefix .. "."))
+      and (not best or vim.version.gt(v, best)) and vim.fn.isdirectory(platform.join(versions, name, "bin")) == 1 then
+      best = v
+    end
+  end
+  if best then return platform.join(versions, "v" .. best, "bin") end
+end
+
+local function extend_embedded_path()
+  local sep = platform.is_win and ";" or ":"
+  local path = vim.env.PATH or ""
+  local seen = {}
+  for _, dir in ipairs(vim.split(path, sep, { plain = true, trimempty = true })) do
+    seen[platform.path_key(dir)] = true
+  end
+  local function add(dir)
+    if not dir or dir:find(sep, 1, true) then return end
+    if not (dir:sub(1, 1) == "/" or (platform.is_win and dir:match("^%a:[/\\]"))) or vim.fn.isdirectory(dir) == 0 then return end
+    local key = platform.path_key(dir)
+    if seen[key] then return end
+    seen[key] = true
+    path = path == "" and dir or path .. sep .. dir
+  end
+  if platform.is_win then
+    add(vim.env.NVM_SYMLINK)
+    if vim.env.APPDATA then add(platform.join(vim.env.APPDATA, "npm")) end
+  else
+    add(vim.env.NVM_BIN)
+    local home = vim.uv.os_homedir()
+    if home then
+      add(platform.join(home, ".local", "bin"))
+      local root = vim.env.NVM_DIR or platform.join(home, ".nvm")
+      add(nvm_bin(root))
+    end
+    if platform.is_mac then add("/opt/homebrew/bin") end
+    add("/usr/local/bin")
+  end
+  if path ~= vim.env.PATH then vim.env.PATH = path end
+end
+
 function M.enable_embedded()
+  extend_embedded_path()
   vim.g.inkstone_kaiju_embedded = true
   vim.env.KAIJU_EMBEDDED = nil
   vim.keymap.set("c", "<CR>", function()

@@ -73,7 +73,8 @@
 | Linux x64 | `~/.local/bin`、本地 Neovim 目录、`/usr/local/bin`、`/usr/bin` |
 | macOS (arm64 / x64) | `/opt/homebrew/bin`、`/usr/local/bin` |
 
-启动 Kaiju 编辑器前请确保 `gopls` 与 ACP 后端位于 `PATH` 中。
+嵌入模式保留原 `PATH` 优先级。Unix 补查 `NVM_BIN`、`~/.local/bin`、nvm 默认 Node 版本的 bin 和常见系统目录，Windows 补查 `NVM_SYMLINK` 与 `%APPDATA%\npm`。
+nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 `NVM_BIN`。在 `:AI switch` 中检查服务，Codex 需要 `codex-acp` 和 `codex`，DSh 需要 `dsh` 和 `dsh-tui`。
 
 ---
 

@@ -319,7 +319,8 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[1] == "dsh-tui")
   vim.env.PATH = empty
   vim.cmd("AI switch")
   menu = picker._active()
-  check(rows()[1]:find("未安装 +%-%-") and rows()[3]:find("未安装 +%-%-") and not ai.is_analyse_busy(),
+  check(rows()[1]:find("未找到 +%-%-") and rows()[2]:find("PATH: codex-acp", 1, true)
+    and rows()[3]:find("PATH: dsh", 1, true) and not ai.is_analyse_busy(),
     "switch menu immediately reports missing adapters without fabricated latency")
   picker.close()
   vim.env.PATH = other .. sep .. path
