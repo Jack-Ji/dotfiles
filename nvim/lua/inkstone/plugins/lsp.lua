@@ -348,9 +348,10 @@ end
 function M.show_info()
   local bufnr = vim.api.nvim_get_current_buf()
   local clients = vim.lsp.get_clients({ bufnr = bufnr })
+  local ui = require("inkstone.plugins.ui")
   local lines = {
     "LSP Status for current buffer (" .. (vim.bo[bufnr].filetype ~= "" and vim.bo[bufnr].filetype or "none") .. ")",
-    string.rep("-", 54),
+    ui.divider(56),
     "",
     "Attached clients: " .. #clients,
   }
@@ -366,10 +367,11 @@ function M.show_info()
     local avail = vim.fn.executable(cfg.cmd[1]) == 1 and "OK" or "missing"
     lines[#lines + 1] = string.format("  [%-7s] %-14s cmd=%-26s ft=%s", avail, name, cfg.cmd[1], table.concat(cfg.filetypes, ","))
   end
-  require("inkstone.plugins.ui").float_win(lines, {
+  local buf = ui.float_win(lines, {
     title = "LSP Info",
     filetype = "lspinfo",
   })
+  ui.style_kv_buf(buf)
 end
 
 -- Keep native grn/gra/grx/K and signature help. Only enhance location results.

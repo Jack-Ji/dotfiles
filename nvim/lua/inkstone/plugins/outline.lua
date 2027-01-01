@@ -125,6 +125,7 @@ local function render()
 
   if #state.rows == 0 then
     lines[#lines + 1] = "  (no symbols)"
+    highlights[#highlights + 1] = { 1, "InkstoneFeedbackMuted", 0, -1 }
   else
     for _, n in ipairs(state.rows) do
       local indent = string.rep("  ", n.depth)
@@ -339,6 +340,7 @@ function M.open(opts)
   vim.wo[state.win].wrap = false
   vim.wo[state.win].winfixwidth = true
   vim.wo[state.win].winbar = " Outline"
+  vim.wo[state.win].winhighlight = "Normal:InkstoneSidebar,NormalNC:InkstoneSidebar,WinBar:InkstoneSidebarWinBar,WinBarNC:InkstoneSidebarWinBarNC"
 
   M.refresh(state.src_buf)
   if not focus and vim.api.nvim_win_is_valid(prev_win) then

@@ -34,6 +34,105 @@ function M.add_hl(buf, ns, group, row, col_s, col_e, priority)
   pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, sc, ext_opts)
 end
 
+--- Build a horizontal divider matching target display width (min 16).
+---@param width integer|nil
+---@return string
+function M.divider(width)
+  return string.rep("─", math.max(16, math.floor(tonumber(width) or 60)))
+end
+
+local kv_default_ns = vim.api.nvim_create_namespace("InkstoneKvPanel")
+
+--- Apply unified semantic highlights to read-only key-value / status info buffers.
+---@param buf integer
+---@param ns integer|nil
+---@param opts table|nil { no_title = boolean|nil }
+function M.style_kv_buf(buf, ns, opts)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  opts = opts or {}
+  ns = ns or kv_default_ns
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  for idx, line in ipairs(lines) do
+    local r0 = idx - 1
+    local trimmed = vim.trim(line)
+    if trimmed == "" then
+      -- skip blank line
+    elseif r0 == 0 and not opts.no_title and not line:match("^%s*[%w%s%-/_]+:%s+%S") then
+      M.add_hl(buf, ns, "Title", r0, 0, -1)
+    elseif trimmed:gsub("─", "") == "" or trimmed:match("^%-+$") then
+      M.add_hl(buf, ns, "FloatBorder", r0, 0, -1)
+    elseif trimmed:match("^%(.*%)$") then
+      M.add_hl(buf, ns, "InkstoneFeedbackMuted", r0, 0, -1)
+    else
+      local ks, ke = line:find("^%s*[%w][%w%s%-/_()]*:")
+      if ks and ke then
+        local rest = vim.trim(line:sub(ke + 1))
+        if rest == "" then
+          M.add_hl(buf, ns, "Title", r0, 0, -1)
+        else
+          M.add_hl(buf, ns, "InkstoneFeedbackMenuDesc", r0, 0, ke)
+          local low = rest:lower()
+          local vhl = nil
+          if low == "true" or low == "ok" or low == "on" or low:match("^on%s")
+            or low == "online" or low == "ready" or low == "idle" or low == "synced"
+          then
+            vhl = "DiagnosticOk"
+          elseif low == "false" or low == "off" or low:match("^off%s")
+            or low == "none" or low == "(none)" or low == "n/a" or low == "never"
+            or low:match("^%(not ") or low == "missing"
+          then
+            vhl = "InkstoneFeedbackMuted"
+          elseif low:match("^error") or low:match("^offline") or low:match("^conflict")
+            or low:match("^failed") or low:match("^unavailable")
+          then
+            vhl = "DiagnosticError"
+          elseif low:match("^paused") or low:match("^loading") or low:match("^syncing")
+            or low:match("^switching") or low:match("^ai:switch") or low:match("^analyse")
+            or low:match("^chat") or low:match("^feedback") or low:match("^checking")
+          then
+            vhl = "WarningMsg"
+          elseif line:match("^%s*Commit:") or line:match("^%s*Branch:") or line:match("^%s*Date:")
+            or line:match("^%s*Today total:") or line:match("^%s*Last 7 days:")
+          then
+            vhl = "InkstoneOrgDate"
+          end
+          if vhl then
+            M.add_hl(buf, ns, vhl, r0, ke, -1)
+          end
+        end
+      end
+
+      -- Bracket status badges ([OK] / [missing]).
+      local ok_s, ok_e = line:find("%[OK%s*%]")
+      if ok_s then M.add_hl(buf, ns, "DiagnosticOk", r0, ok_s - 1, ok_e) end
+      local ms_s, ms_e = line:find("%[missing%]")
+      if ms_s then M.add_hl(buf, ns, "InkstoneFeedbackMuted", r0, ms_s - 1, ms_e) end
+
+      -- Quota bar coloring (█░) based on remaining percentage.
+      local bar_s, bar_e = line:find("[█░]+")
+      if bar_s then
+        local left_pct = tonumber(line:match("(%d+)%%%s*left"))
+        local bhl = "DiagnosticInfo"
+        if left_pct then
+          if left_pct >= 70 then bhl = "DiagnosticOk"
+          elseif left_pct >= 30 then bhl = "WarningMsg"
+          else bhl = "DiagnosticError" end
+        end
+        M.add_hl(buf, ns, bhl, r0, bar_s - 1, bar_e)
+      end
+
+      -- Short commit SHA at start of indented commit log line.
+      local sha_s, sha_e = line:find("^  %x%x%x%x%x%x%x+")
+      if sha_s then
+        M.add_hl(buf, ns, "InkstoneOrgDate", r0, 2, sha_e)
+      end
+    end
+  end
+end
+
 local sbar_ns = vim.api.nvim_create_namespace("InkstoneFloatScrollbar")
 local scrollbars = {} -- parent_win -> { win = sbar_win, buf = sbar_buf }
 local checked_sig = {} -- parent_win -> layout signature string
@@ -198,7 +297,7 @@ local function ensure_modal_backdrop()
     if ok and w then
       modal_backdrop.win = w
       pcall(function()
-        vim.wo[w].winhighlight = "Normal:Normal,NormalFloat:Normal"
+        vim.wo[w].winhighlight = "Normal:InkstoneModalBackdrop,NormalFloat:InkstoneModalBackdrop"
         vim.wo[w].winblend = 78
         vim.wo[w].cursorline = false
         vim.wo[w].number = false
@@ -1012,19 +1111,35 @@ end
 --- Build a `winhighlight` string matching a floating window's elevation layer (1, 2, 3+).
 ---@param layer integer|nil
 ---@param title_hl string|nil
----@param opts table|nil  { focused = boolean|nil, danger = boolean|nil, keep_comment = boolean|nil }
+---@param opts table|nil  { focused = boolean|nil, danger = boolean|nil, keep_comment = boolean|nil, theme = string|nil }
 ---@return string
 function M.float_winhighlight(layer, title_hl, opts)
   opts = opts or {}
+  if opts.theme == "feedback_preview" then
+    local title = title_hl or "InkstoneFeedbackPreviewTitle"
+    local spec = "NormalFloat:InkstoneFeedbackPreview,NormalNC:InkstoneFeedbackPreview,"
+      .. "FloatBorder:InkstoneFeedbackPreviewBorder,FloatTitle:" .. title
+      .. ",FloatFooter:InkstoneFeedbackPreviewFooter,CursorLine:InkstoneFeedbackPreviewCursorLine"
+    if not opts.keep_comment then
+      spec = spec .. ",Comment:InkstoneFeedbackPreviewMuted"
+    end
+    return spec
+  end
   local lv = math.max(1, tonumber(layer) or 1)
   if lv == 1 then
     local border = opts.danger and "InkstoneFloatBorderDanger1" or (opts.focused and "InkstoneFloatBorderFocus" or "FloatBorder")
     local title = title_hl or (opts.danger and "InkstoneFloatTitleDanger" or "FloatTitle")
-    return "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. title .. ",FloatFooter:FloatFooter"
+    local spec = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. title
+      .. ",FloatFooter:FloatFooter,CursorLine:InkstoneFloatCursorLine1"
+    if not opts.keep_comment then
+      spec = spec .. ",Comment:InkstoneFloatMuted1"
+    end
+    return spec
   elseif lv == 2 then
     local border = opts.danger and "InkstoneFloatBorderDanger2" or "InkstoneFloatBorder2"
     local title = title_hl or (opts.danger and "InkstoneFloatTitleDanger" or "InkstoneFloatTitle2")
-    local spec = "NormalFloat:InkstoneFloatLayer2,FloatBorder:" .. border .. ",FloatTitle:" .. title .. ",FloatFooter:InkstoneFloatFooter2"
+    local spec = "NormalFloat:InkstoneFloatLayer2,FloatBorder:" .. border .. ",FloatTitle:" .. title
+      .. ",FloatFooter:InkstoneFloatFooter2,CursorLine:InkstoneFloatCursorLine2"
     if not opts.keep_comment then
       spec = spec .. ",Comment:InkstoneFloatMuted2"
     end
@@ -1032,7 +1147,9 @@ function M.float_winhighlight(layer, title_hl, opts)
   end
   local border = opts.danger and "InkstoneFloatBorderDanger3" or "InkstoneFloatBorder3"
   local title = title_hl or (opts.danger and "InkstoneFloatTitleDanger" or "InkstoneFloatTitle3")
-  local spec = "NormalFloat:InkstoneFloatLayer3,FloatBorder:" .. border .. ",FloatTitle:" .. title .. ",FloatFooter:InkstoneFloatFooter3"
+  local spec = "NormalFloat:InkstoneFloatLayer3,FloatBorder:" .. border .. ",FloatTitle:" .. title
+    .. ",FloatFooter:InkstoneFloatFooter3,CursorLine:InkstoneFloatCursorLine3"
+    .. ",ErrorMsg:InkstoneFloatError3,Title:InkstoneFloatInfo3,DiagnosticInfo:InkstoneFloatInfo3,Special:InkstoneFloatSpecial3"
   if not opts.keep_comment then
     spec = spec .. ",Comment:InkstoneFloatMuted3"
   end
@@ -1085,10 +1202,15 @@ function M.float_win(lines, opts)
 
   local enter = opts.enter ~= false
   local win = vim.api.nvim_open_win(buf, enter, win_opts)
+  local focused = opts.focused
+  if focused == nil then
+    focused = enter
+  end
   vim.wo[win].winhighlight = M.float_winhighlight(layer, opts.title_hl, {
-    focused = opts.focused,
+    focused = focused,
     danger = opts.danger,
     keep_comment = opts.keep_comment,
+    theme = opts.theme,
   })
   if opts.wrap == true then
     M.apply_prose_wrap(win, buf)
@@ -2168,7 +2290,7 @@ local function install_ui_input()
       title = " > " .. (prompt ~= "" and prompt or "Input") .. " ",
       title_pos = "left",
     })
-    vim.wo[win].winhighlight = M.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil)
+    vim.wo[win].winhighlight = M.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil, { focused = true })
     if want_wrap then
       vim.wo[win].wrap = true
       vim.wo[win].linebreak = false
@@ -2756,7 +2878,8 @@ local function fit_help_width(str, max_w)
     return str
   end
   local total = vim.fn.strchars(str)
-  local target = max_w - 1
+  local ellipsis = max_w >= 4 and "..." or ""
+  local target = max_w - #ellipsis
   local lo, hi = 0, total
   while lo < hi do
     local mid = math.floor((lo + hi + 1) / 2)
@@ -2766,7 +2889,7 @@ local function fit_help_width(str, max_w)
       hi = mid - 1
     end
   end
-  return vim.fn.strcharpart(str, 0, lo) .. "…"
+  return vim.fn.strcharpart(str, 0, lo) .. ellipsis
 end
 
 local function pad_help_right(str, width)

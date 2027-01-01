@@ -1968,12 +1968,14 @@ local function render_tray(st)
   end
 
   local hdr_label = st.session_label and ("AI Context Tray (" .. st.session_label .. ")") or "AI Context Tray"
+  local ui_div = require("inkstone.plugins.ui")
+  local div_w = (st.win and vim.api.nvim_win_is_valid(st.win)) and (vim.api.nvim_win_get_width(st.win) - 2) or 76
   local lines = {
     string.format(
       "%s  (已勾选 %d/%d 项  ~%d / %d tokens)",
       hdr_label, checked_count, #kind_specs, M.estimate_tokens(total_chars), M.estimate_tokens(budget)
     ),
-    string.rep("─", 80),
+    ui_div.divider(div_w),
   }
   for _, r in ipairs(rows) do
     lines[#lines + 1] = r
@@ -1984,6 +1986,34 @@ local function render_tray(st)
   vim.bo[st.buf].modifiable = true
   vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
   vim.bo[st.buf].modifiable = false
+
+  local tray_ns = vim.api.nvim_create_namespace("InkstoneAiContextTray")
+  vim.api.nvim_buf_clear_namespace(st.buf, tray_ns, 0, -1)
+  ui_div.add_hl(st.buf, tray_ns, "Title", 0, 0, #hdr_label)
+  ui_div.add_hl(st.buf, tray_ns, "InkstoneFeedbackMuted", 0, #hdr_label, -1)
+  ui_div.add_hl(st.buf, tray_ns, "FloatBorder", 1, 0, -1)
+  for i, spec in ipairs(kind_specs) do
+    local r0 = 1 + i
+    local line = lines[r0 + 1] or ""
+    local is_on = active_kinds[spec.kind] == true
+    local mark_len = (i == st.cursor) and #"▸" or 1
+    if i == st.cursor then
+      ui_div.add_hl(st.buf, tray_ns, "Special", r0, 0, mark_len)
+    end
+    local bs, be = line:find(is_on and "[x]" or "[ ]", 1, true)
+    if bs then
+      ui_div.add_hl(st.buf, tray_ns, is_on and "DiagnosticOk" or "InkstoneFeedbackMuted", r0, bs - 1, be)
+      local ks, ke = line:find(spec.key, be + 1, true)
+      if ks then ui_div.add_hl(st.buf, tray_ns, "InkstoneFeedbackMenuKey", r0, ks - 1, ke) end
+    end
+    local ls, le = line:find(spec.label, 1, true)
+    if ls then ui_div.add_hl(st.buf, tray_ns, is_on and "Identifier" or "InkstoneFeedbackMuted", r0, ls - 1, le) end
+    local ts, te = line:find("~%s*%d+ tok")
+    if ts then ui_div.add_hl(st.buf, tray_ns, "InkstoneOrgDate", r0, ts - 1, te) end
+    local ds, _ = line:find(" - ", 1, true)
+    if ds then ui_div.add_hl(st.buf, tray_ns, "InkstoneFeedbackDetail", r0, ds - 1, -1) end
+  end
+  ui_div.add_hl(st.buf, tray_ns, "FloatFooter", #lines - 1, 0, -1)
 
   if st.win and vim.api.nvim_win_is_valid(st.win) then
     st.cursor = math.max(1, math.min(st.cursor, #kind_specs))
@@ -2027,7 +2057,7 @@ function M.open_tray(opts)
     title = title,
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = ui.float_winhighlight(layer)
+  vim.wo[win].winhighlight = ui.float_winhighlight(layer, nil, { focused = true })
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 
@@ -2067,12 +2097,17 @@ function M.open_tray(opts)
   end
 
   -- Moving the marker must not recompute Git or workspace token estimates.
+  local tray_ns = vim.api.nvim_create_namespace("InkstoneAiContextTray")
   local nav = ui.attach_item_navigation(buf, win, function(index) return index end, function(index)
     if index == st.cursor then return end
+    local old_row = st.cursor + 1
+    local new_row = index + 1
     vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_text(buf, st.cursor + 1, 0, st.cursor + 1, #"▸", { " " })
-    vim.api.nvim_buf_set_text(buf, index + 1, 0, index + 1, 1, { "▸" })
+    vim.api.nvim_buf_set_text(buf, old_row, 0, old_row, #"▸", { " " })
+    vim.api.nvim_buf_set_text(buf, new_row, 0, new_row, 1, { "▸" })
     vim.bo[buf].modifiable = false
+    ui.add_hl(buf, tray_ns, "InkstoneFloatLayer2", old_row, 0, 1)
+    ui.add_hl(buf, tray_ns, "Special", new_row, 0, #"▸")
     st.cursor = index
   end)
 

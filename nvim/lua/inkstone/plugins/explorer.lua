@@ -132,7 +132,7 @@ local function render_view(view)
     if e.is_parent then
       line = " ../  返回上级目录  [-]"
       highlights[#highlights + 1] = { lidx, "InkstoneExplorerDir", 1, 4 }
-      highlights[#highlights + 1] = { lidx, "Comment", 6, #line }
+      highlights[#highlights + 1] = { lidx, "InkstoneFeedbackMuted", 6, #line }
     else
       local indent = string.rep("  ", e.depth)
       local icon = e.is_dir and (view.expanded[e.path] and "▾ " or "▸ ") or "  "
@@ -335,7 +335,14 @@ end
 local function delete_item(view)
   local e = current_entry(view)
   if not e or e.is_parent then return end
-  require("inkstone.plugins.ui").confirm("Delete " .. e.name .. "?", {}, function(confirmed)
+  local kind = e.is_dir and "目录" or "文件"
+  require("inkstone.plugins.ui").confirm(string.format("永久删除%s '%s'？（不可撤销）", kind, e.name), {
+    cancel_label = "取消",
+    confirm_label = "确认删除",
+    confirm_msg = string.format("[Explorer] 已删除%s '%s'", kind, e.name),
+    cancel_msg = "[Explorer] 已取消删除",
+    danger = true,
+  }, function(confirmed)
     if not confirmed then return end
     if vim.fn.delete(e.path, "rf") ~= 0 then vim.notify("Delete failed: " .. e.path, vim.log.levels.ERROR) end
     refresh_view(view)
@@ -469,6 +476,7 @@ function M.open(root, opts)
   vim.wo[sidebar_state.win].wrap = false
   vim.wo[sidebar_state.win].winfixwidth = true
   vim.wo[sidebar_state.win].winbar = " Explorer"
+  vim.wo[sidebar_state.win].winhighlight = "Normal:InkstoneSidebar,NormalNC:InkstoneSidebar,WinBar:InkstoneSidebarWinBar,WinBarNC:InkstoneSidebarWinBarNC"
 
   M.refresh()
   if root_changed and sidebar_state.win and vim.api.nvim_win_is_valid(sidebar_state.win) then

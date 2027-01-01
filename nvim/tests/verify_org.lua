@@ -283,7 +283,7 @@ check(arch_txt:find("Alpha Task", 1, true) ~= nil and arch_txt:find("@archived("
 vim.api.nvim_win_set_cursor(0, { 3, 0 })
 org.clock_in()
 local cbadge = org.status_badge(mbuf)
-check(cbadge ~= nil and cbadge.hl == "InkstoneOrgClock" and cbadge.text:find("⏱", 1, true) ~= nil,
+check(cbadge ~= nil and cbadge.hl == "InkstoneOrgClock" and cbadge.text:find("[CLK ", 1, true) ~= nil,
   "clock_in updated statusline clock badge")
 check(helpers.check_dir_mode_0755(org._clock_store_dir()), "inkstone_org dir mode is 0755")
 vim.wait(50, function() return false end)
@@ -660,8 +660,8 @@ vim.fn.writefile({
 org.open_agenda({ mode = "active", scope = "all", filter = "" })
 local ab4 = table.concat(vim.api.nvim_buf_get_lines(org._agenda_buf(), 0, -1, false), "\n")
 local p_over = ab4:find("● Overdue", 1, true)
-local p_act = ab4:find("★ Active", 1, true)
-local p_tod = ab4:find("◆ Today", 1, true)
+local p_act = ab4:find("! Active", 1, true)
+local p_tod = ab4:find("▸ Today", 1, true)
 check(p_over and p_act and p_tod and p_over < p_act and p_act < p_tod,
   "Agenda orders Overdue -> Active -> Today (#43)")
 local tags_db = org.collect_all_tags(0)

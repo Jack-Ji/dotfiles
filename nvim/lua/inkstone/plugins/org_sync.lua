@@ -104,9 +104,9 @@ end
 
 function M.status_badge()
   if sync_state.state == "conflict" then
-    return { text = "ORG:conflict", hl = "InkstoneOrgOverdue" }
+    return { text = "ORG:conflict", hl = "InkstoneStatusDiagError" }
   elseif sync_state.state == "error" then
-    return { text = "ORG:err", hl = "InkstoneOrgOverdue" }
+    return { text = "ORG:err", hl = "InkstoneStatusDiagError" }
   end
   return nil
 end
@@ -515,11 +515,12 @@ function M.show_status(org_dir)
     if ok_ui then
       local buf = ui.float_win(lines, {
         status_hints = { label = "Org Sync", hints = { { "s", "同步" }, { "q", "关闭" } } },
-        title = "Org Sync Status (s: sync now, q: close)",
+        title = "Org Sync Status",
         filetype = "inkstone_help",
         width = math.min(math.max(64, vim.o.columns - 10), 96),
         height = math.min(math.max(12, #lines + 2), math.floor(vim.o.lines * 0.7)),
       })
+      ui.style_kv_buf(buf)
       vim.keymap.set("n", "s", function()
         M.sync(org_dir, { manual = true })
       end, { buf = buf, silent = true, nowait = true })

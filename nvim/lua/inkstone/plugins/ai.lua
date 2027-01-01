@@ -1350,7 +1350,8 @@ local function fit_display_width(str, max_w)
     return ""
   end
   local total = vim.fn.strchars(str)
-  local target = max_w - 1
+  local ellipsis = max_w >= 4 and "..." or ""
+  local target = max_w - #ellipsis
   local lo, hi = 0, total
   while lo < hi do
     local mid = math.floor((lo + hi + 1) / 2)
@@ -1360,7 +1361,7 @@ local function fit_display_width(str, max_w)
       hi = mid - 1
     end
   end
-  return vim.fn.strcharpart(str, 0, lo) .. "…"
+  return vim.fn.strcharpart(str, 0, lo) .. ellipsis
 end
 
 --- Compute a non-intrusive command-line hint if the cursor line has a long/truncated
@@ -2078,6 +2079,12 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   local whl = (type(ui.float_winhighlight) == "function")
     and ui.float_winhighlight(layer)
     or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  local whl_focus = (type(ui.float_winhighlight) == "function")
+    and ui.float_winhighlight(layer, nil, { focused = true })
+    or whl
+  local whl_diff = (type(ui.float_winhighlight) == "function")
+    and ui.float_winhighlight(layer, nil, { keep_comment = true })
+    or whl
 
   local status_hints = {
     label = "REFACTOR",
@@ -2138,7 +2145,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     title = string.format(" 重构块 (已批准 0/%d) ", #hunks),
     title_pos = "left",
   })
-  vim.wo[list_win].winhighlight = whl
+  vim.wo[list_win].winhighlight = whl_focus
   vim.wo[list_win].cursorline = true
   vim.wo[list_win].wrap = false
 
@@ -2155,7 +2162,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     title = { { " Diff 预览 ", "FloatTitle" }, { "<M-h/j/k/l> ", "FloatFooter" } },
     title_pos = "left",
   })
-  vim.wo[diff_win].winhighlight = whl
+  vim.wo[diff_win].winhighlight = whl_diff
   vim.wo[diff_win].wrap = false
   vim.wo[diff_win].linebreak = false
   vim.wo[diff_win].breakindent = false
@@ -2366,7 +2373,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
       lines[#lines + 1] = row_txt
       hunk_rows[i] = r0 + 1
       hunk_row_to_idx[r0 + 1] = i
-      hls[#hls + 1] = { r0, 0, -1, h.applied and "InkstoneAiAcceptedCursor" or (is_cur and "CursorLine" or "Identifier") }
+      hls[#hls + 1] = { r0, 0, -1, h.applied and "InkstoneAiAcceptedCursor" or (is_cur and "InkstonePickerCursor" or "Identifier") }
       local bs, be = row_txt:find(badge, 1, true)
       if bs then
         hls[#hls + 1] = { r0, bs - 1, be, h.applied and "DiagnosticOk" or "WarningMsg" }
@@ -3722,9 +3729,16 @@ local function render_popup_detail(p, rec)
   local title_avail = math.max(8, pane_w - vim.fn.strdisplaywidth(badge) - vim.fn.strdisplaywidth(range_text) - 3)
   local title_shown = truncate_display(f.title, title_avail)
   if p.detail_win and vim.api.nvim_win_is_valid(p.detail_win) then
+    local lv = math.max(1, math.min(3, tonumber(p.popup_layer) or 1))
+    local sev_bar_hl = (sev_hl == "DiagnosticError" and ("InkstoneFloatBarError" .. lv))
+      or (sev_hl == "DiagnosticWarn" and ("InkstoneFloatBarWarn" .. lv))
+      or (sev_hl == "DiagnosticInfo" and ("InkstoneFloatBarInfo" .. lv))
+      or ("InkstoneFloatBarHint" .. lv)
+    local title_bar_hl = "InkstoneFloatBarTitle" .. lv
+    local range_bar_hl = lv == 1 and "FloatFooter" or ("InkstoneFloatFooter" .. lv)
     vim.wo[p.detail_win].winbar = string.format(
-      "%%#%s#%s %%#Title#%s%%=%%#LineNr#%s%%*",
-      sev_hl, esc_winbar(badge), esc_winbar(title_shown), esc_winbar(range_text)
+      "%%#%s#%s %%#%s#%s%%=%%#%s#%s%%*",
+      sev_bar_hl, esc_winbar(badge), title_bar_hl, esc_winbar(title_shown), range_bar_hl, esc_winbar(range_text)
     )
   end
 
@@ -3748,11 +3762,11 @@ local function render_popup_detail(p, rec)
   if p.pending_confirm and p.pending_confirm.id == rec.id then
     confirm_row = #lines
     if p.pending_confirm.action == "apply" then
-      lines[#lines + 1] = "⚠ 再按 y 确认应用此修复，按其他键取消"
+      lines[#lines + 1] = "[!] 再按 y 确认应用此修复，按其他键取消"
     elseif p.pending_confirm.action == "revert" then
-      lines[#lines + 1] = "⚠ 再按 u 确认回退此修改，按其他键取消"
+      lines[#lines + 1] = "[!] 再按 u 确认回退此修改，按其他键取消"
     else
-      lines[#lines + 1] = "⚠ 再按 d 确认删除此建议，按其他键取消"
+      lines[#lines + 1] = "[!] 再按 d 确认删除此建议，按其他键取消"
     end
   end
 
@@ -4538,6 +4552,7 @@ function M.list_suggestions(opts)
     scope = scope,
     multi_file = multi_file,
     has_workspace_findings = has_ws,
+    popup_layer = popup_layer,
     origin_win = origin_win,
     src_lines = src_lines,
     src_ft = src_ft,
@@ -5696,7 +5711,7 @@ local function build_status_lines()
   end
   local lines = {
     "AI (ACP) Status",
-    string.rep("-", 60),
+    require("inkstone.plugins.ui").divider(60),
     "Available:      " .. tostring(st.available),
     "Process state:  " .. tostring(st.state),
     "Service health: " .. health_str,
@@ -5792,9 +5807,12 @@ refresh_status_popup = function()
   vim.bo[status_popup.buf].modifiable = true
   vim.api.nvim_buf_set_lines(status_popup.buf, 0, -1, false, lines)
   vim.bo[status_popup.buf].modifiable = false
-  if status_popup.win and vim.api.nvim_win_is_valid(status_popup.win) then
-    local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
-    if ui_ok then
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
+  if ui_ok then
+    if type(ui.style_kv_buf) == "function" then
+      ui.style_kv_buf(status_popup.buf)
+    end
+    if status_popup.win and vim.api.nvim_win_is_valid(status_popup.win) then
       ui.update_scrollbar(status_popup.win)
     end
   end
@@ -5883,12 +5901,14 @@ function M.show_status()
     pcall(vim.api.nvim_win_close, status_popup.win, true)
   end
   local lines = build_status_lines()
-  local buf, win = require("inkstone.plugins.ui").float_win(lines, {
-    title = "AI (ACP) Status (R: refresh quota, q: close)",
+  local ui = require("inkstone.plugins.ui")
+  local buf, win = ui.float_win(lines, {
+    title = "AI (ACP) Status",
     filetype = "inkstone_help",
     width = math.min(math.max(66, vim.o.columns - 10), 96),
     height = math.min(math.max(12, #lines + 6), math.floor(vim.o.lines * 0.75)),
   })
+  ui.style_kv_buf(buf)
   status_popup.buf = buf
   status_popup.win = win
   vim.b[buf].inkstone_status_hints = {
@@ -5987,7 +6007,7 @@ local function stop_service_scan()
 end
 
 local function format_service_quota(qinfo, spin)
-  local frame = spin or "…"
+  local frame = spin or "*"
   if not qinfo or qinfo.state == "loading" then
     return "额度 " .. frame .. " 查询"
   end
@@ -6061,6 +6081,22 @@ local function service_menu(services, switch_service)
       for _, pattern in ipairs({ "检查中 +%S+ 探测", "额度 %S+ 查询" }) do
         local first, last = row:find(pattern)
         if first then spans[#spans + 1] = { "Comment", first - 1, last } end
+      end
+      local ok_s, ok_e = row:find("可用", 1, true)
+      if ok_s then spans[#spans + 1] = { "DiagnosticOk", ok_s - 1, ok_e } end
+      for _, bad in ipairs({ "已耗尽", "不可用", "离线", "失败", "超时" }) do
+        local bs, be = row:find(bad, 1, true)
+        if bs then spans[#spans + 1] = { "DiagnosticError", bs - 1, be } end
+      end
+      for _, muted_lbl in ipairs({ "未安装", "自动选择" }) do
+        local ms, me = row:find(muted_lbl, 1, true)
+        if ms then spans[#spans + 1] = { "InkstoneFeedbackMuted", ms - 1, me } end
+      end
+      local qs, qe, pct_str = row:find("额度 (%d+)%%")
+      if qs and pct_str then
+        local pct_n = tonumber(pct_str) or 0
+        local qhl = pct_n >= 70 and "DiagnosticOk" or (pct_n >= 30 and "WarningMsg" or "DiagnosticError")
+        spans[#spans + 1] = { qhl, qs - 1, qe }
       end
       return spans
     end,

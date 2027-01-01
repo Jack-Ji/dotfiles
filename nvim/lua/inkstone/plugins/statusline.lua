@@ -10,7 +10,7 @@ local pending_dirs = {}
 
 local mode_map = {
   n = { "NORMAL", "InkstoneStatusNormal" },
-  no = { "O-PEND", "InkstoneStatusNormal" },
+  no = { "O-PEND", "InkstoneStatusCommand" },
   v = { "VISUAL", "InkstoneStatusVisual" },
   V = { "V-LINE", "InkstoneStatusVisual" },
   ["\22"] = { "V-BLOCK", "InkstoneStatusVisual" },
@@ -82,38 +82,46 @@ local function refresh_branch(bufnr)
   )
 end
 
-local function git_segment(bufnr)
+local function git_segment(bufnr, hide_diff)
   local dir = buf_dir(bufnr)
   local branch = branch_cache[dir]
   if not branch then
     return ""
   end
   local parts = { " git:" .. escape_stl(branch) }
-  local ok, git_mod = pcall(require, "inkstone.plugins.git")
-  if ok and type(git_mod.status_summary) == "function" then
-    local sum = git_mod.status_summary(bufnr)
-    if sum then
-      local diff = {}
-      if sum.added > 0 then diff[#diff + 1] = "+" .. sum.added end
-      if sum.changed > 0 then diff[#diff + 1] = "~" .. sum.changed end
-      if sum.removed > 0 then diff[#diff + 1] = "-" .. sum.removed end
-      if #diff > 0 then
-        parts[#parts + 1] = " " .. table.concat(diff, " ")
+  if not hide_diff then
+    local ok, git_mod = pcall(require, "inkstone.plugins.git")
+    if ok and type(git_mod.status_summary) == "function" then
+      local sum = git_mod.status_summary(bufnr)
+      if sum then
+        local diff = {}
+        if sum.added > 0 then diff[#diff + 1] = "+" .. sum.added end
+        if sum.changed > 0 then diff[#diff + 1] = "~" .. sum.changed end
+        if sum.removed > 0 then diff[#diff + 1] = "-" .. sum.removed end
+        if #diff > 0 then
+          parts[#parts + 1] = " " .. table.concat(diff, " ")
+        end
       end
     end
   end
   return "%#InkstoneStatusSection#" .. table.concat(parts) .. " %#StatusLine#"
 end
 
-local function file_segment(bufnr)
+local function file_segment(bufnr, path_mode)
   local name = vim.api.nvim_buf_get_name(bufnr)
   local display
   if name == "" then
     display = "[No Name]"
+  elseif path_mode == "tail" then
+    display = vim.fn.fnamemodify(name, ":t")
+    if display == "" then display = name end
   else
     display = vim.fn.fnamemodify(name, ":.")
     if display == "" then
       display = name
+    end
+    if path_mode == "short" then
+      display = vim.fn.pathshorten(display)
     end
   end
   -- Escape statusline '%' characters in paths.
@@ -125,7 +133,9 @@ local function file_segment(bufnr)
   if vim.bo[bufnr].readonly or not vim.bo[bufnr].modifiable then
     flags[#flags + 1] = "[RO]"
   end
-  local flag_str = #flags > 0 and (" " .. table.concat(flags, "")) or ""
+  local flag_str = #flags > 0
+    and (" %#InkstoneStatusFileFlag#" .. table.concat(flags, "") .. "%#StatusLine#")
+    or ""
   return "%#StatusLine# " .. display .. flag_str .. " "
 end
 
@@ -136,14 +146,14 @@ local function diagnostics_segment(bufnr)
   local w = counts[vim.diagnostic.severity.WARN] or 0
   local i = counts[vim.diagnostic.severity.INFO] or 0
   local h = counts[vim.diagnostic.severity.HINT] or 0
-  if e > 0 then items[#items + 1] = "%#DiagnosticError#E:" .. e end
-  if w > 0 then items[#items + 1] = "%#DiagnosticWarn#W:" .. w end
-  if i > 0 then items[#items + 1] = "%#DiagnosticInfo#I:" .. i end
-  if h > 0 then items[#items + 1] = "%#DiagnosticHint#H:" .. h end
+  if e > 0 then items[#items + 1] = "%#InkstoneStatusDiagError#E:" .. e end
+  if w > 0 then items[#items + 1] = "%#InkstoneStatusDiagWarn#W:" .. w end
+  if i > 0 then items[#items + 1] = "%#InkstoneStatusDiagInfo#I:" .. i end
+  if h > 0 then items[#items + 1] = "%#InkstoneStatusDiagHint#H:" .. h end
   if #items == 0 then
     return ""
   end
-  return " " .. table.concat(items, " ") .. "%#StatusLine# "
+  return " " .. table.concat(items, "%#StatusLine# ") .. "%#StatusLine# "
 end
 
 local function kaiju_segment()
@@ -812,7 +822,7 @@ local cmd_hints = {
     subcommands = {
       { "agenda", "仪表盘", usage = "agenda [filter]", default = true, key = "<leader>na" },
       { "capture", "快速捕获", usage = "capture [text]", key = "<leader>nc" },
-      { "journal", "工作日志", usage = "journal [±天]", key = "<leader>nj" },
+      { "journal", "工作日志", usage = "journal [+/-天]", key = "<leader>nj" },
       {
         "report",
         "AI周/日报",
@@ -1370,6 +1380,19 @@ function M._cmdline_context_spec(cmdline)
   return { label = ":" .. cmd_name, hints = cmd_entries_to_pairs(spec.subcommands) }
 end
 
+local function stl_display_width(str)
+  if not str or str == "" then
+    return 0
+  end
+  local plain = str
+    :gsub("%%#[^#]*#", "")
+    :gsub("%%=", "")
+    :gsub("%%l:%%c", "999:99")
+    :gsub("%%p%%%%", "100%%")
+    :gsub("%%%%", "%%")
+  return vim.fn.strdisplaywidth(plain)
+end
+
 function M.render()
   local bufnr = vim.api.nvim_get_current_buf()
   local m = vim.api.nvim_get_mode().mode
@@ -1387,30 +1410,59 @@ function M.render()
     return render_context_statusline(info, ctx_spec, m)
   end
 
-  local left = table.concat({
-    "%#" .. info[2] .. "# " .. info[1] .. " ",
-    git_segment(bufnr),
-    file_segment(bufnr),
-  })
-
   local ft = vim.bo[bufnr].filetype
   ft = ft ~= "" and ft or "text"
   local enc = (vim.bo[bufnr].fileencoding ~= "" and vim.bo[bufnr].fileencoding) or vim.o.encoding
   local ff = vim.bo[bufnr].fileformat
 
-  local right = table.concat({
-    diagnostics_segment(bufnr),
-    org_segment(bufnr),
-    (ai_activity_segment()),
-    ai_segment(bufnr),
-    kaiju_segment(),
-    lsp_segment(bufnr),
-    "%#InkstoneStatusMuted# " .. ft .. " | " .. enc .. "[" .. ff .. "] ",
-    "%#InkstoneStatusSection# %l:%c ",
-    "%#" .. info[2] .. "# %p%% ",
-  })
+  local mode_seg = "%#" .. info[2] .. "# " .. info[1] .. " "
+  local diag_seg = diagnostics_segment(bufnr)
+  local org_seg = org_segment(bufnr)
+  local act_seg = (ai_activity_segment())
+  local ai_seg = ai_segment(bufnr)
+  local kaiju_seg = kaiju_segment()
+  local lsp_seg = lsp_segment(bufnr)
+  local meta_full = "%#InkstoneStatusMuted# " .. escape_stl(ft) .. " | " .. escape_stl(enc) .. "[" .. escape_stl(ff) .. "] "
+  local meta_ft = "%#InkstoneStatusMuted# " .. escape_stl(ft) .. " "
+  local pos_seg = "%#InkstoneStatusSection# %l:%c %#" .. info[2] .. "# %p%% "
 
-  return left .. "%=" .. right
+  local cols = math.max(20, vim.o.columns or 120)
+  local function assemble(opts)
+    local gseg = opts.hide_git and "" or git_segment(bufnr, opts.hide_git_diff)
+    local fseg = file_segment(bufnr, opts.path_mode)
+    local left = mode_seg .. gseg .. fseg
+    local right = table.concat({
+      diag_seg,
+      org_seg,
+      act_seg,
+      ai_seg,
+      kaiju_seg,
+      opts.hide_lsp and "" or lsp_seg,
+      opts.meta_mode == "none" and "" or (opts.meta_mode == "ft" and meta_ft or meta_full),
+      pos_seg,
+    })
+    return left .. "%=" .. right, stl_display_width(left) + stl_display_width(right) + 1
+  end
+
+  local tiers = {
+    { meta_mode = "full", hide_lsp = false, path_mode = "full",  hide_git_diff = false, hide_git = false },
+    { meta_mode = "ft",   hide_lsp = false, path_mode = "full",  hide_git_diff = false, hide_git = false },
+    { meta_mode = "ft",   hide_lsp = true,  path_mode = "full",  hide_git_diff = false, hide_git = false },
+    { meta_mode = "ft",   hide_lsp = true,  path_mode = "short", hide_git_diff = false, hide_git = false },
+    { meta_mode = "none", hide_lsp = true,  path_mode = "short", hide_git_diff = false, hide_git = false },
+    { meta_mode = "none", hide_lsp = true,  path_mode = "short", hide_git_diff = true,  hide_git = false },
+    { meta_mode = "none", hide_lsp = true,  path_mode = "tail",  hide_git_diff = true,  hide_git = false },
+    { meta_mode = "none", hide_lsp = true,  path_mode = "tail",  hide_git_diff = true,  hide_git = true  },
+  }
+  local out = ""
+  for _, tier in ipairs(tiers) do
+    local candidate, w = assemble(tier)
+    out = candidate
+    if w <= cols then
+      break
+    end
+  end
+  return out
 end
 
 function M.setup()

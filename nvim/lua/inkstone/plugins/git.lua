@@ -313,7 +313,8 @@ function M.blame_line()
       local summary = out:match("\nsummary ([^\n]+)") or ""
       local atime = tonumber(out:match("\nauthor%-time (%d+)") or "0") or 0
       local date = atime > 0 and os.date("%Y-%m-%d %H:%M", atime) or ""
-      require("inkstone.plugins.ui").float_win({
+      local ui = require("inkstone.plugins.ui")
+      local bbuf = ui.float_win({
         string.format("Commit:  %s", (sha or ""):sub(1, 10)),
         string.format("Author:  %s", author),
         string.format("Date:    %s", date),
@@ -322,6 +323,7 @@ function M.blame_line()
         title = "Git Blame",
         filetype = "inkstone_blame",
       })
+      ui.style_kv_buf(bbuf, nil, { no_title = true })
     end)
   end)
 end
@@ -378,8 +380,13 @@ function M.status_panel()
       local win = vim.api.nvim_get_current_win()
       vim.api.nvim_win_set_buf(win, buf)
       vim.wo[win].number = false
+      vim.wo[win].relativenumber = false
+      vim.wo[win].signcolumn = "no"
       vim.wo[win].cursorline = true
+      vim.wo[win].winbar = " Git Status"
+      vim.wo[win].winhighlight = "Normal:InkstoneSidebar,NormalNC:InkstoneSidebar,WinBar:InkstoneSidebarWinBar,WinBarNC:InkstoneSidebarWinBarNC"
 
+      local git_panel_ns = vim.api.nvim_create_namespace("InkstoneGitPanel")
       local entries = {}
       local generation = 0
       local function reload()
@@ -389,19 +396,49 @@ function M.status_panel()
           vim.schedule(function()
             if request ~= generation or not vim.api.nvim_buf_is_valid(buf) then return end
             entries = {}
+            local ui_mod = require("inkstone.plugins.ui")
+            local div_w = vim.api.nvim_win_is_valid(win) and (vim.api.nvim_win_get_width(win) - 2) or 60
             local lines = {
-              "Git Status  (s:stage u:unstage d:diff c:commit R:refresh q:close)",
-              string.rep("-", 64),
+              "Git Status  (" .. vim.fn.fnamemodify(git_root, ":t") .. ")",
+              ui_mod.divider(div_w),
             }
+            local hls = {
+              { 0, 0, -1, "Title" },
+              { 1, 0, -1, "FloatBorder" },
+            }
+            local file_count = 0
             if res2.code == 0 and res2.stdout then
               for code, rel in platform.git_status_entries(res2.stdout) do
+                local r0 = #lines
                 lines[#lines + 1] = code .. " " .. rel:gsub("\n", "\\n")
-                if code ~= "##" then entries[#lines] = rel end
+                if code == "##" then
+                  hls[#hls + 1] = { r0, 0, 2, "InkstoneFeedbackMuted" }
+                  hls[#hls + 1] = { r0, 3, -1, "InkstoneOrgDate" }
+                else
+                  entries[#lines] = rel
+                  file_count = file_count + 1
+                  local ch = code:sub(1, 1)
+                  local c2 = code:sub(2, 2)
+                  local chl = (ch == "A" or c2 == "A") and "InkstoneGitAdd"
+                    or (ch == "D" or c2 == "D") and "InkstoneGitDelete"
+                    or (ch == "?" or c2 == "?") and "InkstoneExplorerGitUntracked"
+                    or "InkstoneGitChange"
+                  hls[#hls + 1] = { r0, 0, 2, chl }
+                end
               end
+            end
+            if file_count == 0 then
+              local er0 = #lines
+              lines[#lines + 1] = "  (working tree clean)"
+              hls[#hls + 1] = { er0, 0, -1, "InkstoneFeedbackMuted" }
             end
             vim.bo[buf].modifiable = true
             vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
             vim.bo[buf].modifiable = false
+            vim.api.nvim_buf_clear_namespace(buf, git_panel_ns, 0, -1)
+            for _, h in ipairs(hls) do
+              ui_mod.add_hl(buf, git_panel_ns, h[4], h[1], h[2], h[3])
+            end
           end)
         end)
       end

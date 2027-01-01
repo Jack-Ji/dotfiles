@@ -74,6 +74,9 @@ func (g *grid) drawBar() {
 	case "vertical":
 		r.Max.X = x + max(1, (g.width*p+50)/100)
 	case "horizontal":
+		if g.y < len(g.lines) && g.x+1 < len(g.lines[g.y]) && g.lines[g.y][g.x+1].text == "" {
+			r.Max.X = x + 2*g.width
+		}
 		r.Min.Y = r.Max.Y - max(1, (g.height*p+50)/100)
 	default:
 		return

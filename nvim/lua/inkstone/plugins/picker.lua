@@ -305,11 +305,13 @@ local function render_results(s)
     end
   else
     s.cursor = 1
+    local ui = require("inkstone.plugins.ui")
+    ui.add_hl(s.results_buf, ns, "InkstoneFeedbackMuted", 0, 0, -1)
   end
 
   local title
   if s.multi and #s.selected > 0 then
-    title = string.format(" %s (%d/%d · %d selected) ", s.title, #s.filtered, #s.items, #s.selected)
+    title = string.format(" %s (%d/%d | %d selected) ", s.title, #s.filtered, #s.items, #s.selected)
   else
     title = string.format(" %s (%d/%d) ", s.title, #s.filtered, #s.items)
   end
@@ -1436,7 +1438,7 @@ function M.directories(opts)
       end
       local lines = {
         string.format("目录: %s", item.display or item.path),
-        string.format("待附加文件: %d 个%s · 预估 ~%d tokens",
+        string.format("待附加文件: %d 个%s | 预估 ~%d tokens",
           #info.files, info.truncated and " (已达上限 50)" or "", info.total_tokens),
         string.rep("─", 48),
       }

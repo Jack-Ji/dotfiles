@@ -104,7 +104,7 @@ local function draw_guide(win)
   else
     cfg.noautocmd = true
     rs.guide_win = vim.api.nvim_open_win(rs.guide_buf, false, cfg)
-    vim.wo[rs.guide_win].winhighlight = "NormalFloat:WarningMsg"
+    vim.wo[rs.guide_win].winhighlight = "NormalFloat:InkstoneResizeGuide"
   end
 end
 
@@ -134,7 +134,7 @@ function M.resize_width(step)
   rs.delta = target - rs.base_w
   draw_guide(win)
   pcall(vim.api.nvim_echo, {
-    { string.format("[Resize] 宽度 %d -> %d (%+d)", rs.base_w, target, rs.delta), "WarningMsg" },
+    { string.format("[Resize] 宽度 %d -> %d (%+d)", rs.base_w, target, rs.delta), "Title" },
   }, false, {})
   if not rs.timer or rs.timer:is_closing() then
     rs.timer = vim.uv.new_timer()
@@ -340,7 +340,7 @@ local function on_leader_unmatched()
     local hint = M._leader_hint(chord)
     if hint then
       pcall(vim.api.nvim_echo, {
-        { "[Leader] 未匹配的快捷键: " .. chord .. "  → 试试: ", "WarningMsg" },
+        { "[Leader] 未匹配的快捷键: " .. chord .. "  -> 试试: ", "WarningMsg" },
         { hint, "Comment" },
       }, false, {})
     else

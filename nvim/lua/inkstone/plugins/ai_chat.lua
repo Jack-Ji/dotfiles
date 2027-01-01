@@ -1229,13 +1229,22 @@ local function apply_chat_mode_chrome(sess)
   local cur_win = vim.api.nvim_get_current_win()
   local transcript_focused = (transcript_win ~= nil and cur_win == transcript_win)
   local input_focused = (input_win ~= nil and cur_win == input_win) or (not transcript_focused)
+  local ui_ok, ui = pcall(require, "inkstone.plugins.ui")
   if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
-    local border = transcript_focused and "InkstoneFloatBorderFocus" or "FloatBorder"
-    vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. p .. "Title,FloatFooter:FloatFooter"
+    if ui_ok and type(ui.float_winhighlight) == "function" then
+      vim.wo[transcript_win].winhighlight = ui.float_winhighlight(1, p .. "Title", { focused = transcript_focused, keep_comment = true })
+    else
+      local border = transcript_focused and "InkstoneFloatBorderFocus" or "FloatBorder"
+      vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. p .. "Title,FloatFooter:FloatFooter"
+    end
   end
   if input_win and vim.api.nvim_win_is_valid(input_win) then
-    local border = input_focused and "InkstoneFloatBorderFocus" or "FloatBorder"
-    vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. p .. "Prompt,FloatFooter:FloatFooter"
+    if ui_ok and type(ui.float_winhighlight) == "function" then
+      vim.wo[input_win].winhighlight = ui.float_winhighlight(1, p .. "Prompt", { focused = input_focused })
+    else
+      local border = input_focused and "InkstoneFloatBorderFocus" or "FloatBorder"
+      vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. p .. "Prompt,FloatFooter:FloatFooter"
+    end
   end
 end
 
@@ -1299,13 +1308,13 @@ local function render_transcript(scroll_to_end)
       local is_user = turn.role == "user"
       local header
       if is_user then
-        header = "🧑 You"
+        header = "▸ You"
         if turn.tags and #turn.tags > 0 then
           header = header .. "  [" .. table.concat(turn.tags, ", ") .. "]"
         end
       else
         local label = turn.model and ("AI (" .. turn.model .. ")") or "AI"
-        header = "◆ " .. label
+        header = "● " .. label
       end
       local thinking_lbl = (sess.active_tool and sess.active_tool ~= "") and ("Thinking... [" .. sess.active_tool .. "]") or "Thinking..."
       local body = (turn.text and turn.text ~= "") and turn.text or (streaming and i == #history and thinking_lbl or "")
@@ -2076,14 +2085,14 @@ local function render_sessions_manager(st)
   if st.filter and st.filter ~= "" then
     hdr = hdr .. string.format("  [搜索: %s · X 清除]", st.filter)
   end
-  local legend = "token使用量: ■ <40% 低   ■ 40-69% 中   ■ 70-89% 高   ■ >=90% 接近上限"
+  local legend = "token使用量: [*] <40% 低   [*] 40-69% 中   [*] 70-89% 高   [*] >=90% 接近上限"
   local lines = { hdr, legend, "" }
   local hls = {}
   for _, spec in ipairs({
-    { "■ <40% 低", "InkstoneTokenLow" },
-    { "■ 40-69% 中", "InkstoneTokenMed" },
-    { "■ 70-89% 高", "InkstoneTokenHigh" },
-    { "■ >=90% 接近上限", "InkstoneTokenCritFg" },
+    { "[*] <40% 低", "InkstoneTokenLow" },
+    { "[*] 40-69% 中", "InkstoneTokenMed" },
+    { "[*] 70-89% 高", "InkstoneTokenHigh" },
+    { "[*] >=90% 接近上限", "InkstoneTokenCritFg" },
   }) do
     local s_p, e_p = legend:find(spec[1], 1, true)
     if s_p then
@@ -2193,7 +2202,9 @@ local function render_sessions_manager(st)
   end
   if st.pending_delete_id then
     lines[#lines + 1] = ""
-    lines[#lines + 1] = string.format("⚠ 再按 d 确认删除会话 #%d，按其他键取消", st.pending_delete_id)
+    local warn_row = #lines
+    lines[#lines + 1] = string.format("[!] 再按 d 确认删除会话 #%d，按其他键取消", st.pending_delete_id)
+    hls[#hls + 1] = { warn_row, 0, -1, "WarningMsg" }
   end
 
   local max_line_w = 0
@@ -2266,7 +2277,7 @@ function M.open_sessions_manager(opts)
     title = " AI Chat Sessions ",
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = ui.float_winhighlight(layer)
+  vim.wo[win].winhighlight = ui.float_winhighlight(layer, nil, { focused = true })
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 
@@ -2550,9 +2561,11 @@ local function render_files_viewer(st)
     total_chars = total_chars + (tonumber(it.chars) or 0)
   end
   local total_tok = ai_context.estimate_tokens(total_chars)
+  local ui_f = require("inkstone.plugins.ui")
+  local div_w = (st.win and vim.api.nvim_win_is_valid(st.win)) and (vim.api.nvim_win_get_width(st.win) - 2) or 76
   local lines = {
-    string.format("AI Chat #%d — 共 %d 个文件 · 合计 ~%s tokens", sess.id, #items, format_tok(total_tok)),
-    string.rep("─", 78),
+    string.format("AI Chat #%d - 共 %d 个文件 | 合计 ~%s tokens", sess.id, #items, format_tok(total_tok)),
+    ui_f.divider(div_w),
   }
   if #items == 0 then
     lines[#lines + 1] = "  （当前会话尚未注入任何文件；在输入框按 <C-x> 可插入 @file）"
@@ -2577,6 +2590,30 @@ local function render_files_viewer(st)
   vim.bo[st.buf].modifiable = true
   vim.api.nvim_buf_set_lines(st.buf, 0, -1, false, lines)
   vim.bo[st.buf].modifiable = false
+
+  local files_ns = vim.api.nvim_create_namespace("InkstoneAiFiles")
+  vim.api.nvim_buf_clear_namespace(st.buf, files_ns, 0, -1)
+  ui_f.add_hl(st.buf, files_ns, "Title", 0, 0, -1)
+  ui_f.add_hl(st.buf, files_ns, "FloatBorder", 1, 0, -1)
+  if #items == 0 then
+    ui_f.add_hl(st.buf, files_ns, "InkstoneFeedbackMuted", 2, 0, -1)
+  else
+    for i = 1, #items do
+      local r0 = 1 + i
+      local line = lines[r0 + 1] or ""
+      if i == st.cursor then
+        ui_f.add_hl(st.buf, files_ns, "Special", r0, 0, #"▸")
+      end
+      local ns_s, ns_e = line:find("%d+%.")
+      if ns_s then ui_f.add_hl(st.buf, files_ns, "InkstoneFeedbackMuted", r0, ns_s - 1, ns_e) end
+      local ss, se = line:find("%[[^%]]+%]")
+      if ss then ui_f.add_hl(st.buf, files_ns, "InkstoneOrgDate", r0, ss - 1, se) end
+      local ts, te = line:find("~%d+ tok")
+      if ts then ui_f.add_hl(st.buf, files_ns, "InkstoneFeedbackDetail", r0, ts - 1, te) end
+      local tr_s = line:find("turns:", 1, true)
+      if tr_s then ui_f.add_hl(st.buf, files_ns, "InkstoneFeedbackMuted", r0, tr_s - 1, -1) end
+    end
+  end
 
   if st.win and vim.api.nvim_win_is_valid(st.win) then
     pcall(vim.api.nvim_win_set_config, st.win, {
@@ -2623,7 +2660,7 @@ function M.open_files_viewer(opts)
     title = string.format(" AI Chat #%d — 已注入文件 (%d) ", sess.id, #items),
     title_pos = "center",
   })
-  vim.wo[win].winhighlight = ui.float_winhighlight(layer)
+  vim.wo[win].winhighlight = ui.float_winhighlight(layer, nil, { focused = true })
   vim.wo[win].wrap = false
   vim.wo[win].cursorline = true
 
@@ -3651,7 +3688,7 @@ function M.open(opts)
     height = transcript_h,
     style = "minimal",
     border = "rounded",
-    zindex = 50,
+    zindex = 60,
     title = build_header_title(),
     title_pos = "center",
   })
@@ -3668,7 +3705,7 @@ function M.open(opts)
     height = input_h,
     style = "minimal",
     border = "rounded",
-    zindex = 50,
+    zindex = 60,
     title = build_input_title(),
     title_pos = "left",
     footer = { { build_context_footer(sess, total_w), "FloatFooter" } },

@@ -1179,6 +1179,7 @@ local function show_float(sub, data, token)
   local buf, win = ui.float_win(lines, {
     title = "Kaiju: " .. sub,
     filetype = "inkstone_kaiju",
+    keep_comment = true,
     status_hints = {
       label = "Kaiju",
       normal = {
@@ -1188,6 +1189,7 @@ local function show_float(sub, data, token)
       },
     },
   })
+  vim.bo[buf].syntax = "lua"
   result_win = win
   vim.api.nvim_create_autocmd("WinClosed", {
     pattern = tostring(win),

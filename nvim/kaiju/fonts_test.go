@@ -45,7 +45,7 @@ func TestSymbolFallback(t *testing.T) {
 	t.Setenv("KAIJU_NVIM_FONT", "")
 	t.Setenv("KAIJU_NVIM_SYMBOL_FONT", "")
 	g := newGrid(scaled(1))
-	const symbols = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏▸▾▎┃│─●○■◆◈★⚠⚡✎✓✗→↳⏱⏳"
+	const symbols = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏▸▾▎┃│─╭╮╰╯╱▁█░●○■◆◈★⚠⚡✎✓✗→↳⏱⏳"
 	for _, scale := range []float32{1, 1.5} {
 		g.setMetrics(scaled(scale))
 		for _, r := range symbols {

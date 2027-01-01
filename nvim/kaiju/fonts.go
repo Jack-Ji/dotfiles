@@ -18,7 +18,7 @@ import (
 	"golang.org/x/image/math/fixed"
 )
 
-var symbolProbes = []rune{'⠋', '▸', '▾', '▎', '┃', '●', '✓', '✗', '⚠', '⚡', '✎', '↳', '◈', '⏱', '⏳'}
+var symbolProbes = []rune{'⠋', '▸', '▾', '▎', '┃', '│', '─', '╭', '╮', '╰', '╯', '╱', '▁', '█', '░', '●', '✓', '✗', '↳', '⚠', '⚡', '✎', '◈', '⏱', '⏳'}
 
 func symbolFonts() []string {
 	switch runtime.GOOS {
@@ -264,6 +264,10 @@ func (g *grid) resizeFonts(m metrics) {
 		face.Close()
 	}
 	g.faces = g.faces[:0]
+	if g.boldFace != nil {
+		g.boldFace.Close()
+		g.boldFace = nil
+	}
 	size := m.size
 	if size <= 0 {
 		size = float64(m.baseline)
@@ -272,12 +276,23 @@ func (g *grid) resizeFonts(m metrics) {
 		face, _ := opentype.NewFace(f, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
 		g.faces = append(g.faces, face)
 	}
+	if g.boldSource != nil {
+		g.boldFace, _ = opentype.NewFace(g.boldSource, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
+	}
 }
 
 // Neovim reserves the following empty cell for a double-width character.
-func (g *grid) drawCell(d *font.Drawer, text string, x, y int, wide bool) {
+func (g *grid) drawCell(d *font.Drawer, text string, x, y int, wide, bold bool) {
+	fauxBold := false
 	for _, r := range text {
 		d.Face = g.faceFor(r)
+		if bold {
+			if d.Face == g.faces[0] && g.boldFace != nil && g.boldSource != nil && covers(g.boldSource, r) {
+				d.Face = g.boldFace
+			} else {
+				fauxBold = true
+			}
+		}
 		if wide {
 			if adv, ok := d.Face.GlyphAdvance(r); ok {
 				x += max(0, (2*g.width-adv.Round())/2)
@@ -287,4 +302,8 @@ func (g *grid) drawCell(d *font.Drawer, text string, x, y int, wide bool) {
 	}
 	d.Dot = fixed.P(x, y)
 	d.DrawString(text)
+	if fauxBold {
+		d.Dot = fixed.P(x+1, y)
+		d.DrawString(text)
+	}
 }

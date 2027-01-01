@@ -3761,7 +3761,7 @@ local function build_panel_content()
   else
     panel.spinner_line_idx = nil
     if M.should_auto_analyze() then
-      local br = add_line("⚡ 已达到自动分析阈值 — 按 A 立即执行 AI 自我诊断")
+      local br = add_line("[!] 已达到自动分析阈值 - 按 A 立即执行 AI 自我诊断")
       push_hl(br, 0, -1, "WarningMsg")
     end
   end
@@ -3852,7 +3852,7 @@ local function build_panel_content()
             push_hl(ev_row, 0, -1, "InkstoneFeedbackMuted")
           else
             push_hl(ev_row, 0, #ev_label, "InkstoneFeedbackDetail")
-            push_hl(ev_row, #ev_label + 1, -1, "Comment")
+            push_hl(ev_row, #ev_label + 1, -1, "InkstoneFeedbackDetail")
           end
         end
         if it.suggestion ~= "" then
@@ -3873,7 +3873,7 @@ local function build_panel_content()
 
   if not panel.show_archived then
     if review_total > 0 then
-      local rvh = add_line(string.format("⏳ Pending Review (press x/<CR> to confirm & archive) (%d)", review_total))
+      local rvh = add_line(string.format("[?] Pending Review (press x/<CR> to confirm & archive) (%d)", review_total))
       push_hl(rvh, 0, -1, "WarningMsg")
       for _, it in ipairs(review_insights) do
         local prefix = "  "
@@ -3934,9 +3934,9 @@ local function build_panel_content()
     end
 
     render_group("● Open Bugs", "InkstoneFeedbackBugTitle", open_bugs, false)
-    render_group("◆ Open Improvements", "InkstoneFeedbackImpTitle", open_imps, false)
+    render_group("▸ Open Improvements", "InkstoneFeedbackImpTitle", open_imps, false)
 
-    local nrow_h = add_line(string.format("✎ Open Notes (%d)", #open_notes))
+    local nrow_h = add_line(string.format("+ Open Notes (%d)", #open_notes))
     push_hl(nrow_h, 0, -1, "InkstoneFeedbackNoteTitle")
     if #open_notes == 0 then
       local erow = add_line("  (none — press '<C-n>' or run :InkstoneNote <text>)")
@@ -4063,7 +4063,7 @@ local function build_panel_content()
 
   local st_avg, st_max = avg_max(state.stats.startup_ms_samples)
   local ai_s = state.stats.ai
-  local mrow_h = add_line("◈ Metrics Summary")
+  local mrow_h = add_line("# Metrics Summary")
   push_hl(mrow_h, 0, -1, "InkstoneFeedbackMetricsTitle")
 
   local ml1 = string.format(
@@ -4392,8 +4392,11 @@ local function show_preview_for_cursor(force, popts)
   else
     cfg.noautocmd = true
     panel.preview_win = vim.api.nvim_open_win(panel.preview_buf, false, cfg)
-    vim.wo[panel.preview_win].winhighlight = "NormalFloat:InkstoneFeedbackPreview,NormalNC:InkstoneFeedbackPreview,"
-      .. "FloatBorder:InkstoneFeedbackPreviewBorder,FloatTitle:InkstoneFloatTitle2"
+    vim.wo[panel.preview_win].winhighlight = (ok_ui and type(ui.float_winhighlight) == "function")
+      and ui.float_winhighlight(2, nil, { theme = "feedback_preview" })
+      or ("NormalFloat:InkstoneFeedbackPreview,NormalNC:InkstoneFeedbackPreview,"
+        .. "FloatBorder:InkstoneFeedbackPreviewBorder,FloatTitle:InkstoneFeedbackPreviewTitle,"
+        .. "FloatFooter:InkstoneFeedbackPreviewFooter")
     vim.wo[panel.preview_win].wrap = true
     vim.wo[panel.preview_win].linebreak = false
     vim.wo[panel.preview_win].breakindent = false

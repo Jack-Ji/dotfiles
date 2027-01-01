@@ -75,14 +75,23 @@ opt.shortmess:append("c")
 
 -- Mode-aware cursor shape & color, with native blinking in insert/replace/terminal
 -- modes (#121 #F1), or steady cursors when vim.g.inkstone_reduced_motion is enabled.
-local cursor_blink = require("inkstone.core.platform").reduced_motion()
-  and ""
-  or "-blinkwait300-blinkoff450-blinkon450"
-opt.guicursor = table.concat({
-  "n-sm:block-Cursor",
-  "v:block-InkstoneCursorVisual",
-  "c:block-InkstoneCursorCommand",
-  "i-ci-ve:ver25" .. cursor_blink .. "-InkstoneCursorInsert",
-  "r-cr-o:hor20" .. cursor_blink .. "-InkstoneCursorReplace",
-  "t:block" .. cursor_blink .. "-TermCursor",
-}, ",")
+local function apply_guicursor()
+  local cursor_blink = require("inkstone.core.platform").reduced_motion()
+    and ""
+    or "-blinkwait300-blinkoff450-blinkon450"
+  opt.guicursor = table.concat({
+    "n-sm:block-Cursor",
+    "v:block-InkstoneCursorVisual",
+    "c:block-InkstoneCursorCommand",
+    "o:hor20-InkstoneCursorCommand",
+    "i-ci-ve:ver25" .. cursor_blink .. "-InkstoneCursorInsert",
+    "r-cr:hor20" .. cursor_blink .. "-InkstoneCursorReplace",
+    "t:block" .. cursor_blink .. "-TermCursor",
+  }, ",")
+end
+
+apply_guicursor()
+
+return {
+  apply_guicursor = apply_guicursor,
+}

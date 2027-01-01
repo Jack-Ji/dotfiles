@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/gomonobold"
 	"golang.org/x/image/font/opentype"
 )
 
@@ -55,6 +56,7 @@ type grid struct {
 	sync.Mutex
 	metrics
 	sources          []*opentype.Font
+	boldSource       *opentype.Font
 	glyphs           map[rune]int
 	cols, rows, x, y int
 	lines            [][]cell
@@ -63,6 +65,7 @@ type grid struct {
 	fg, bg           color.RGBA
 	pixels           *image.NRGBA
 	faces            []font.Face
+	boldFace         font.Face
 	ready            bool
 	editing          bool
 	modes            []cursorStyle
@@ -73,7 +76,15 @@ type grid struct {
 }
 
 func newGrid(m metrics) *grid {
-	g := &grid{sources: gridFonts(), glyphs: make(map[rune]int), styles: make(map[int]map[string]any), fg: color.RGBA{220, 220, 220, 255}, bg: color.RGBA{24, 24, 24, 255}}
+	boldSrc, _ := opentype.Parse(gomonobold.TTF)
+	g := &grid{
+		sources:    gridFonts(),
+		boldSource: boldSrc,
+		glyphs:     make(map[rune]int),
+		styles:     make(map[int]map[string]any),
+		fg:         color.RGBA{0xd8, 0xde, 0xe9, 255},
+		bg:         color.RGBA{0x1c, 0x1e, 0x26, 255},
+	}
 	g.setMetrics(m)
 	return g
 }
@@ -136,8 +147,21 @@ func (g *grid) redraw(events ...[]any) {
 			case "hl_attr_define":
 				id := num(a[0])
 				g.styles[id], _ = a[1].(map[string]any)
-				if id > 0 && id == g.cursor.attrID && g.y < len(g.dirty) {
-					g.dirty[g.y] = true
+				if id > 0 {
+					if id == g.cursor.attrID && g.y < len(g.dirty) {
+						g.dirty[g.y] = true
+					}
+					for ry, line := range g.lines {
+						if g.dirty[ry] {
+							continue
+						}
+						for _, c := range line {
+							if c.hl == id {
+								g.dirty[ry] = true
+								break
+							}
+						}
+					}
 				}
 			case "grid_resize":
 				g.cols, g.rows = num(a[1]), num(a[2])
@@ -224,6 +248,8 @@ func (g *grid) paint() []image.Rectangle {
 		} else {
 			dirty = append(dirty, rect)
 		}
+		blockCursorRow := y == g.y && !g.hidden && (g.cursor.shape == "" || g.cursor.shape == "block")
+		cursorWide := blockCursorRow && g.x >= 0 && g.x+1 < len(line) && line[g.x+1].text == ""
 		for pass := range 2 {
 			for x, c := range line {
 				s := g.styles[c.hl]
@@ -231,7 +257,8 @@ func (g *grid) paint() []image.Rectangle {
 				if s["reverse"] == true {
 					fg, bg = bg, fg
 				}
-				if x == g.x && y == g.y && !g.hidden && (g.cursor.shape == "" || g.cursor.shape == "block") {
+				isCursorCell := blockCursorRow && x == g.x
+				if isCursorCell {
 					cfg, cbg, styled := g.cursorColors(fg, bg)
 					if styled {
 						fg, bg = cfg, cbg
@@ -239,16 +266,76 @@ func (g *grid) paint() []image.Rectangle {
 						fg, bg = bg, fg
 					}
 				}
+				wide := x+1 < len(line) && line[x+1].text == ""
 				if pass == 0 {
-					draw.Draw(g.pixels, image.Rect(x*cw, y*ch, (x+1)*cw, (y+1)*ch), image.NewUniform(bg), image.Point{}, draw.Src)
-				} else if c.text != "" && c.text != " " {
-					wide := x+1 < len(line) && line[x+1].text == ""
-					d.Src = image.NewUniform(fg)
-					g.drawCell(&d, c.text, x*cw, y*ch+g.baseline, wide)
+					if cursorWide && x == g.x+1 {
+						continue
+					}
+					span := 1
+					if isCursorCell && cursorWide {
+						span = 2
+					}
+					draw.Draw(g.pixels, image.Rect(x*cw, y*ch, (x+span)*cw, (y+1)*ch), image.NewUniform(bg), image.Point{}, draw.Src)
+				} else {
+					if c.text != "" && c.text != " " {
+						d.Src = image.NewUniform(fg)
+						g.drawCell(&d, c.text, x*cw, y*ch+g.baseline, wide, s["bold"] == true)
+					}
+					if s != nil {
+						g.drawDecorations(s, fg, x, y, wide)
+					}
 				}
 			}
 		}
 	}
 	g.drawBar()
 	return dirty
+}
+
+func (g *grid) drawDecorations(s map[string]any, fg color.RGBA, x, y int, wide bool) {
+	hasUndercurl := s["undercurl"] == true
+	hasUnderline := s["underline"] == true || s["underdouble"] == true || s["underdotted"] == true || s["underdashed"] == true
+	hasStrike := s["strikethrough"] == true
+	if !hasUndercurl && !hasUnderline && !hasStrike {
+		return
+	}
+	cw, ch := g.width, g.height
+	x0 := x * cw
+	span := 1
+	if wide {
+		span = 2
+	}
+	x1 := x0 + span*cw
+	dec := rgb(s["special"], fg)
+	thick := max(1, int(math.Round(g.size/13.0)))
+	if hasUndercurl {
+		baseY := min(y*ch+ch-1-thick, y*ch+g.baseline+max(1, (ch-g.baseline)/2))
+		wave := [6]int{0, 1, 1, 0, -1, -1}
+		for px := x0; px < x1; px++ {
+			wy := min(y*ch+ch-thick, max(y*ch, baseY+wave[px%len(wave)]))
+			draw.Draw(g.pixels, image.Rect(px, wy, px+1, wy+thick), image.NewUniform(dec), image.Point{}, draw.Src)
+		}
+	} else if hasUnderline {
+		ulY := min(y*ch+ch-thick, y*ch+g.baseline+max(1, (ch-g.baseline)/2))
+		if s["underdotted"] == true || s["underdashed"] == true {
+			period, on := 2, 1
+			if s["underdashed"] == true {
+				period, on = 4, 2
+			}
+			for px := x0; px < x1; px++ {
+				if px%period < on {
+					draw.Draw(g.pixels, image.Rect(px, ulY, px+1, ulY+thick), image.NewUniform(dec), image.Point{}, draw.Src)
+				}
+			}
+		} else {
+			draw.Draw(g.pixels, image.Rect(x0, ulY, x1, ulY+thick), image.NewUniform(dec), image.Point{}, draw.Src)
+			if s["underdouble"] == true && ulY-2*thick >= y*ch {
+				draw.Draw(g.pixels, image.Rect(x0, ulY-2*thick, x1, ulY-thick), image.NewUniform(dec), image.Point{}, draw.Src)
+			}
+		}
+	}
+	if hasStrike {
+		stY := max(y*ch, y*ch+g.baseline-max(1, int(math.Round(g.size*0.32))))
+		draw.Draw(g.pixels, image.Rect(x0, stY, x1, min(y*ch+ch, stY+thick)), image.NewUniform(dec), image.Point{}, draw.Src)
+	}
 }

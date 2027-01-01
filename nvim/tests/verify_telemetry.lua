@@ -153,7 +153,7 @@ check(panel_text:find("Progress: Open 3 (bug 1 · imp 1 · note 1) | Review 0 | 
   and panel_text:find("Wontfix", 1, true) == nil,
   "panel displays Progress repair-progress summary line without Wontfix (#164)")
 check(panel_text:find("Keys:", 1, true) == nil, "panel omits redundant header Keys: line (#52)")
-check(panel_text:find("✎ Open Notes (1)", 1, true) ~= nil and panel_text:find("[ ] #1 ", 1, true) ~= nil,
+check(panel_text:find("+ Open Notes (1)", 1, true) ~= nil and panel_text:find("[ ] #1 ", 1, true) ~= nil,
   "panel displays open note with [ ] checkbox")
 -- Clean title (#26) & removed g/e/y bindings (#21/#24/#25)
 local ptitle = vim.api.nvim_win_get_config(pwin).title

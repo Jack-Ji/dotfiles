@@ -581,9 +581,9 @@ assert_ok(narrow_sl:find("Explorer", 1, true) ~= nil and narrow_sl:find("Inkston
 vim.o.columns = saved_cols
 vim.api.nvim_buf_delete(ctx_buf, { force = true })
 
--- EAW=A guardrail: normal & contextual statusline must avoid colliding ambiguous glyphs
+-- EAW=A & Emoji guardrail: normal & contextual statusline must avoid colliding glyphs
 do
-  local bad_glyphs = { "×", "…", "≥", "★" }
+  local bad_glyphs = { "×", "…", "≥", "★", "±", "⏱", "⚡", "⏳", "🧑", "⚠" }
   local samples = { statusline.render() }
   local gbuf = vim.api.nvim_create_buf(false, true)
   local gwin = vim.api.nvim_get_current_win()
@@ -592,6 +592,12 @@ do
   for _, ft in ipairs({ "inkstone_explorer", "inkstone_outline", "inkstone_git", "inkstone_ai_sessions" }) do
     vim.bo[gbuf].filetype = ft
     samples[#samples + 1] = statusline.render()
+  end
+  local cmd_org = statusline._cmdline_context_spec("Org ")
+  if cmd_org and cmd_org.hints then
+    for _, h in ipairs(cmd_org.hints) do
+      samples[#samples + 1] = tostring(h[1] or "") .. " " .. tostring(h[2] or "")
+    end
   end
   vim.api.nvim_win_set_buf(gwin, saved_b)
   vim.api.nvim_buf_delete(gbuf, { force = true })
@@ -605,7 +611,45 @@ do
     end
     if hit then break end
   end
-  assert_ok(hit == nil, "statusline avoids colliding EAW=A glyphs (found=" .. tostring(hit) .. ")")
+  assert_ok(hit == nil, "statusline avoids colliding EAW=A/Emoji glyphs (found=" .. tostring(hit) .. ")")
+end
+
+-- Normal statusline 80-col responsive narrowing & explicit-bg guard across all rendered segments
+do
+  local saved_c = vim.o.columns
+  local sbuf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(sbuf, tmp_test_dir .. "/nested/deep/module/statusline_narrow_test.lua")
+  vim.bo[sbuf].filetype = "lua"
+  vim.bo[sbuf].modified = true
+  local swin = vim.api.nvim_get_current_win()
+  local orig_b = vim.api.nvim_win_get_buf(swin)
+  vim.api.nvim_win_set_buf(swin, sbuf)
+  local d_ns = vim.api.nvim_create_namespace("InkstoneVerifyStlDiag")
+  vim.diagnostic.set(d_ns, sbuf, {
+    { lnum = 0, col = 0, severity = vim.diagnostic.severity.ERROR, message = "err" },
+    { lnum = 0, col = 0, severity = vim.diagnostic.severity.WARN, message = "warn" },
+  })
+  vim.o.columns = 140
+  local stl_wide = statusline.render()
+  local missing_bg = {}
+  for grp in stl_wide:gmatch("%%#([^#]+)#") do
+    local info = vim.api.nvim_get_hl(0, { name = grp, link = false })
+    if not info or info.bg == nil or info.ctermbg == nil then
+      missing_bg[#missing_bg + 1] = grp
+    end
+  end
+  assert_ok(#missing_bg == 0,
+    "all rendered statusline highlight groups define explicit bg/ctermbg (missing=" .. table.concat(missing_bg, ",") .. ")")
+  vim.o.columns = 60
+  local stl_narrow = statusline.render()
+  assert_ok(stl_wide:find("utf%-8%[") ~= nil and stl_narrow:find("utf%-8%[") == nil
+    and stl_narrow:find("InkstoneStatusDiagError", 1, true) ~= nil
+    and stl_narrow:find("statusline_narrow_test%.lua") ~= nil,
+    "normal statusline drops low-priority metadata on narrow width while keeping file & diagnostics")
+  vim.o.columns = saved_c
+  vim.diagnostic.reset(d_ns, sbuf)
+  vim.api.nvim_win_set_buf(swin, orig_b)
+  vim.api.nvim_buf_delete(sbuf, { force = true })
 end
 
 picker.buffers()
@@ -1599,22 +1643,62 @@ do
   local l1 = hl("NormalFloat")
   local l2 = hl("InkstoneFloatLayer2")
   local l3 = hl("InkstoneFloatLayer3")
+  local cl = hl("CursorLine")
+  local fcl1 = hl("InkstoneFloatCursorLine1")
+  local fcl2 = hl("InkstoneFloatCursorLine2")
+  local fcl3 = hl("InkstoneFloatCursorLine3")
+  local fbp = hl("InkstoneFeedbackPreview")
+  local fbp_cl = hl("InkstoneFeedbackPreviewCursorLine")
   local active_item = hl("InkstonePanelActiveItem")
   local picker_cur = hl("InkstonePickerCursor")
+
+  -- Positive luminance progression for CursorLine across Base, L1, L2, L3, and Detail surfaces.
+  for _, pair in ipairs({
+    { "Base->CursorLine", normal.bg, cl.bg, 1.10 },
+    { "L1->FloatCursorLine1", l1.bg, fcl1.bg, 1.15 },
+    { "L2->FloatCursorLine2", l2.bg, fcl2.bg, 1.15 },
+    { "L3->FloatCursorLine3", l3.bg, fcl3.bg, 1.15 },
+    { "Detail->DetailCursorLine", fbp.bg, fbp_cl.bg, 1.15 },
+  }) do
+    local brighter = hex_lum(pair[3]) > hex_lum(pair[2])
+    local r = contrast(pair[2], pair[3])
+    assert_ok(brighter and r >= pair[4],
+      string.format("positive cursorline step %s = %.2f:1 (brighter=%s, min %.2f)", pair[1], r, tostring(brighter), pair[4]))
+  end
 
   local contrast_checks = {
     { "Normal", normal.fg, normal.bg, 7.0 },
     { "NormalFloat", l1.fg, l1.bg, 7.0 },
     { "InkstoneFloatLayer2", l2.fg, l2.bg, 7.0 },
     { "InkstoneFloatLayer3", l3.fg, l3.bg, 7.0 },
+    { "NormalFloat@FloatCL1", l1.fg, fcl1.bg, 7.0 },
+    { "Layer2@FloatCL2", l2.fg, fcl2.bg, 7.0 },
+    { "Layer3@FloatCL3", l3.fg, fcl3.bg, 7.0 },
+    { "Comment@CursorLine", hl("Comment").fg, cl.bg, 4.5 },
+    { "FloatMuted1@L1", hl("InkstoneFloatMuted1").fg, l1.bg, 4.5 },
+    { "FloatMuted1@FloatCL1", hl("InkstoneFloatMuted1").fg, fcl1.bg, 4.5 },
+    { "FloatMuted2@FloatCL2", hl("InkstoneFloatMuted2").fg, fcl2.bg, 4.5 },
+    { "FloatMuted3@FloatCL3", hl("InkstoneFloatMuted3").fg, fcl3.bg, 4.5 },
     { "LspInlayHint", hl("LspInlayHint").fg, hl("LspInlayHint").bg, 4.5 },
     { "LspCodeLens", hl("LspCodeLens").fg, normal.bg, 4.5 },
     { "FloatFooter", hl("FloatFooter").fg, hl("FloatFooter").bg, 4.5 },
     { "InkstoneFloatFooter2", hl("InkstoneFloatFooter2").fg, l2.bg, 4.5 },
     { "InkstoneFloatFooter3", hl("InkstoneFloatFooter3").fg, l3.bg, 4.5 },
     { "InkstoneFeedbackMuted@active", hl("InkstoneFeedbackMuted").fg, active_item.bg, 4.5 },
+    { "InkstoneFeedbackBracket@active", hl("InkstoneFeedbackBracket").fg, active_item.bg, 4.5 },
     { "InkstoneFeedbackDetail@active", hl("InkstoneFeedbackDetail").fg, active_item.bg, 4.5 },
-    { "InkstoneOrgCancel", hl("InkstoneOrgCancel").fg, normal.bg, 4.5 },
+    { "InkstoneFeedbackBugTitle@active", hl("InkstoneFeedbackBugTitle").fg, active_item.bg, 4.5 },
+    { "InkstoneOrgTodo@active", hl("InkstoneOrgTodo").fg, active_item.bg, 4.5 },
+    { "InkstoneOrgCancel@active", hl("InkstoneOrgCancel").fg, active_item.bg, 4.5 },
+    { "InkstoneFloatError3@L3", hl("InkstoneFloatError3").fg, l3.bg, 4.5 },
+    { "InkstoneFloatError3@FloatCL3", hl("InkstoneFloatError3").fg, fcl3.bg, 4.5 },
+    { "InkstoneFloatInfo3@L3", hl("InkstoneFloatInfo3").fg, l3.bg, 4.5 },
+    { "InkstoneFloatInfo3@FloatCL3", hl("InkstoneFloatInfo3").fg, fcl3.bg, 4.5 },
+    { "InkstoneTokenCritFg@PickerCur", hl("InkstoneTokenCritFg").fg, picker_cur.bg, 4.5 },
+    { "InkstoneFeedbackPreviewTitle", hl("InkstoneFeedbackPreviewTitle").fg, hl("InkstoneFeedbackPreviewTitle").bg, 4.5 },
+    { "InkstoneFeedbackPreviewFooter", hl("InkstoneFeedbackPreviewFooter").fg, hl("InkstoneFeedbackPreviewFooter").bg, 4.5 },
+    { "InkstoneStatusDiagError", hl("InkstoneStatusDiagError").fg, hl("InkstoneStatusDiagError").bg, 4.5 },
+    { "InkstoneStatusDiagInfo", hl("InkstoneStatusDiagInfo").fg, hl("InkstoneStatusDiagInfo").bg, 4.5 },
     { "InkstonePickerMatchSel", hl("InkstonePickerMatchSel").fg, picker_cur.bg, 4.5 },
     { "InkstoneChatBusy", hl("InkstoneChatBusy").fg, hl("InkstoneChatBusy").bg, 4.5 },
     { "FloatBorder", hl("FloatBorder").fg, hl("FloatBorder").bg, 3.0 },
@@ -1626,34 +1710,76 @@ do
       string.format("contrast %s = %.2f:1 (expected >= %.1f:1) (#141)", c[1], ratio, c[4]))
   end
 
-  assert_ok(normal.ctermbg == 234 and l1.ctermbg == 236 and l2.ctermbg == 237 and l3.ctermbg == 238,
-    string.format("monotonic 256-color float surfaces (got %s/%s/%s/%s) (#141)",
-      tostring(normal.ctermbg), tostring(l1.ctermbg), tostring(l2.ctermbg), tostring(l3.ctermbg)))
+  local sb = hl("InkstoneSidebar")
+  assert_ok(sb.ctermbg == 233 and normal.ctermbg == 234 and l1.ctermbg == 236 and l2.ctermbg == 237 and l3.ctermbg == 238,
+    string.format("monotonic 256-color surfaces (got sb=%s base=%s l1=%s l2=%s l3=%s) (#141)",
+      tostring(sb.ctermbg), tostring(normal.ctermbg), tostring(l1.ctermbg), tostring(l2.ctermbg), tostring(l3.ctermbg)))
 
-  -- 16-color and 8-color fallbacks must stay within range.
-  vim.g.inkstone_term_colors = 16
-  vim.cmd.colorscheme("inkstone")
-  local hl16 = hl("InkstoneFloatLayer2")
-  assert_ok(type(hl16.ctermfg) == "number" and hl16.ctermfg < 16 and type(hl16.ctermbg) == "number" and hl16.ctermbg < 16,
-    "term_colors=16 produces valid 0..15 cterm indices (#141)")
-  vim.g.inkstone_term_colors = 8
-  vim.cmd.colorscheme("inkstone")
-  local hl8 = hl("InkstoneFloatBorder3")
-  assert_ok(type(hl8.ctermfg) == "number" and hl8.ctermfg < 8 and type(hl8.ctermbg) == "number" and hl8.ctermbg < 8,
-    "term_colors=8 produces valid 0..7 cterm indices (#141)")
+  -- Full-table 16-color and 8-color collision & range guardrails.
+  for _, tc in ipairs({ 16, 8 }) do
+    vim.g.inkstone_term_colors = tc
+    vim.cmd.colorscheme("inkstone")
+    local collisions = {}
+    local oob = {}
+    for name, spec in pairs(vim.api.nvim_get_hl(0, {})) do
+      if name:match("^Inkstone") or name == "NormalFloat" or name == "FloatBorder" or name == "CursorLine" or name == "PmenuSel" then
+        local resolved = vim.api.nvim_get_hl(0, { name = name, link = false })
+        local fg_i, bg_i = resolved.ctermfg, resolved.ctermbg
+        if type(fg_i) == "number" and fg_i >= tc then oob[#oob + 1] = name .. ".fg=" .. fg_i end
+        if type(bg_i) == "number" and bg_i >= tc then oob[#oob + 1] = name .. ".bg=" .. bg_i end
+        if type(fg_i) == "number" and type(bg_i) == "number" and fg_i == bg_i then
+          collisions[#collisions + 1] = string.format("%s(%d/%d)", name, fg_i, bg_i)
+        end
+      end
+    end
+    assert_ok(#oob == 0 and #collisions == 0,
+      string.format("term_colors=%d zero OOB/fg==bg collisions (oob=%s col=%s)",
+        tc, table.concat(oob, ","), table.concat(collisions, ",")))
+    local active_low = hl("InkstonePanelActiveItem")
+    assert_ok(active_low.ctermbg ~= nil and active_low.ctermbg ~= hl("NormalFloat").ctermbg,
+      string.format("term_colors=%d InkstonePanelActiveItem bg differs from NormalFloat", tc))
+  end
+
+  -- Transparent mode: clears Normal/Sidebar/inline virtual text bg while keeping solid modal backdrop.
   vim.g.inkstone_term_colors = nil
+  vim.g.inkstone_transparent = true
+  vim.cmd.colorscheme("inkstone")
+  assert_ok(hl("Normal").bg == nil and hl("InkstoneSidebar").bg == nil
+    and hl("DiagnosticVirtualTextError").bg == nil and hl("LspInlayHint").bg == nil
+    and hl("InkstoneModalBackdrop").bg ~= nil,
+    "transparent mode clears editor/inline bg while preserving solid InkstoneModalBackdrop")
+  vim.g.inkstone_transparent = nil
   vim.cmd.colorscheme("inkstone")
 
-  -- ui.float_winhighlight options (focused / danger / keep_comment).
+  -- ui.float_winhighlight options (focused / danger / keep_comment / feedback_preview / CursorLine).
   local wh_f = ui.float_winhighlight(1, nil, { focused = true })
   local wh_d2 = ui.float_winhighlight(2, nil, { danger = true })
   local wh_p3 = ui.float_winhighlight(3, nil, { keep_comment = true })
+  local wh_fb = ui.float_winhighlight(2, nil, { theme = "feedback_preview" })
   assert_ok(wh_f:find("FloatBorder:InkstoneFloatBorderFocus", 1, true) ~= nil
+    and wh_f:find("CursorLine:InkstoneFloatCursorLine1", 1, true) ~= nil
+    and wh_f:find("Comment:InkstoneFloatMuted1", 1, true) ~= nil
     and wh_d2:find("FloatBorder:InkstoneFloatBorderDanger2", 1, true) ~= nil
     and wh_d2:find("FloatTitle:InkstoneFloatTitleDanger", 1, true) ~= nil
     and wh_p3:find("FloatBorder:InkstoneFloatBorder3", 1, true) ~= nil
-    and wh_p3:find("Comment:", 1, true) == nil,
-    "ui.float_winhighlight handles focused/danger/keep_comment options (#141)")
+    and wh_p3:find("CursorLine:InkstoneFloatCursorLine3", 1, true) ~= nil
+    and wh_p3:find("Comment:", 1, true) == nil
+    and wh_fb:find("FloatTitle:InkstoneFeedbackPreviewTitle", 1, true) ~= nil
+    and wh_fb:find("FloatFooter:InkstoneFeedbackPreviewFooter", 1, true) ~= nil,
+    "ui.float_winhighlight handles focused/danger/keep_comment/feedback_preview/CursorLine options (#141)")
+
+  -- ui.divider & ui.style_kv_buf produce semantic highlights on KV status buffers.
+  local kv_b, kv_w = ui.float_win({ "Info Header", ui.divider(40), "Status: ok", "Error: failed", "  (none)" }, { title = "KVTest" })
+  ui.style_kv_buf(kv_b)
+  local kv_marks = vim.api.nvim_buf_get_extmarks(kv_b, -1, 0, -1, { details = true })
+  local kv_hl_set = {}
+  for _, m in ipairs(kv_marks) do
+    if m[4] and m[4].hl_group then kv_hl_set[m[4].hl_group] = true end
+  end
+  assert_ok(vim.wo[kv_w].winhighlight:find("InkstoneFloatBorderFocus", 1, true) ~= nil
+    and kv_hl_set.Title and kv_hl_set.FloatBorder and kv_hl_set.DiagnosticOk and kv_hl_set.DiagnosticError and kv_hl_set.InkstoneFeedbackMuted,
+    "ui.float_win defaults focused=true and ui.style_kv_buf colors title/divider/status/empty lines")
+  pcall(vim.api.nvim_win_close, kv_w, true)
 
   -- Host-matched scrollbars for Layer 2 and Layer 3 floats.
   local tall_lines = {}
@@ -1739,7 +1865,7 @@ do
   package.loaded["inkstone.core.options"] = nil
   require("inkstone.core.options")
   local gc_groups_ok = true
-  for _, token in ipairs({ "Cursor", "InkstoneCursorVisual", "InkstoneCursorCommand", "InkstoneCursorInsert", "InkstoneCursorReplace", "TermCursor" }) do
+  for _, token in ipairs({ "Cursor", "InkstoneCursorVisual", "InkstoneCursorCommand", "InkstoneCursorInsert", "InkstoneCursorReplace", "TermCursor", "o:hor20-InkstoneCursorCommand" }) do
     if not reduced_gc:find(token, 1, true) or not vim.o.guicursor:find(token, 1, true) then
       gc_groups_ok = false
     end

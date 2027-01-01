@@ -395,7 +395,7 @@ local function apply_buf_highlights(bufnr, parsed, lines)
     hl_meta(row0, line, h)
     if is_clocked_task(bname, h.lnum, h.title) then
       pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, row0, 0, {
-        virt_text = { { string.format("  ⏱ 计时中 (%dm)", clock_min), "InkstoneOrgClock" } },
+        virt_text = { { string.format("  [CLK] 计时中 (%dm)", clock_min), "InkstoneOrgClock" } },
         virt_text_pos = "eol",
       })
     end
@@ -411,14 +411,14 @@ local function apply_buf_highlights(bufnr, parsed, lines)
       hl_meta(row0, line, t)
       local vts = {}
       if t.state == "DOING" then
-        vts[#vts + 1] = { "  · 进行中", "InkstoneOrgDoing" }
+        vts[#vts + 1] = { "  - 进行中", "InkstoneOrgDoing" }
       elseif t.state == "CANCEL" then
-        vts[#vts + 1] = { "  · 已取消", "InkstoneOrgCancel" }
+        vts[#vts + 1] = { "  - 已取消", "InkstoneOrgCancel" }
       elseif t.state == "DONE" and not t.done then
-        vts[#vts + 1] = { "  · 已完成", "InkstoneOrgDone" }
+        vts[#vts + 1] = { "  - 已完成", "InkstoneOrgDone" }
       end
       if is_clocked_task(bname, t.lnum, t.title) then
-        vts[#vts + 1] = { string.format("  ⏱ 计时中 (%dm)", clock_min), "InkstoneOrgClock" }
+        vts[#vts + 1] = { string.format("  [CLK] 计时中 (%dm)", clock_min), "InkstoneOrgClock" }
       end
       if #vts > 0 then
         pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, row0, 0, {
@@ -634,7 +634,8 @@ local function fit_display_width(str, max_w)
     return ""
   end
   local total = vim.fn.strchars(str)
-  local target = max_w - 1
+  local ellipsis = max_w >= 4 and "..." or ""
+  local target = max_w - #ellipsis
   local lo, hi = 0, total
   while lo < hi do
     local mid = math.floor((lo + hi + 1) / 2)
@@ -644,7 +645,7 @@ local function fit_display_width(str, max_w)
       hi = mid - 1
     end
   end
-  return vim.fn.strcharpart(str, 0, lo) .. "…"
+  return vim.fn.strcharpart(str, 0, lo) .. ellipsis
 end
 
 local function fit_chunks_width(chunks, max_w)
@@ -892,8 +893,8 @@ local function date_input_validated(prompt, default_val, on_done, opts)
     footer_pos = "left",
   })
   vim.wo[win].winhighlight = (ok_ui and ui.float_winhighlight)
-    and ui.float_winhighlight(layer)
-    or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+    and ui.float_winhighlight(layer, nil, { focused = true })
+    or "NormalFloat:NormalFloat,FloatBorder:InkstoneFloatBorderFocus,FloatTitle:InkstonePickerPrompt"
   if default_val and default_val ~= "" then
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, { default_val })
     pcall(vim.api.nvim_win_set_cursor, win, { 1, #default_val })
@@ -1437,6 +1438,8 @@ function M.capture(opts)
   local width = math.min(math.max(56, vim.o.columns - 16), 92)
   local row = math.max(1, math.floor((vim.o.lines - 5) / 2))
   local col = math.max(0, math.floor((vim.o.columns - width) / 2))
+  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
+  local layer = (ok_ui and ui.float_depth) and (ui.float_depth() + 1) or 1
   local win = vim.api.nvim_open_win(buf, true, {
     relative = "editor",
     row = row,
@@ -1445,16 +1448,15 @@ function M.capture(opts)
     height = 1,
     style = "minimal",
     border = "rounded",
+    zindex = 50 + layer * 10,
     title = " Capture ",
     title_pos = "center",
     footer = ref and (" ref: " .. ref .. " ") or nil,
     footer_pos = "right",
   })
-  local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
-  local layer = (ok_ui and ui.float_depth) and (ui.float_depth() + 1) or 1
   vim.wo[win].winhighlight = (ok_ui and ui.float_winhighlight)
-    and ui.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil)
-    or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+    and ui.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil, { focused = true })
+    or "NormalFloat:NormalFloat,FloatBorder:InkstoneFloatBorderFocus,FloatTitle:InkstonePickerPrompt"
   vim.b[buf].inkstone_status_hints = {
     label = "Capture", hints = { { "<CR>", "保存" }, { "<C-t>", "目标" }, { "<C-p>", "优先级" }, { "<Esc>", "取消" } },
   }
@@ -1830,7 +1832,7 @@ local function build_agenda_content()
         local date_str = due_str .. sched_str
         local tag_str = (#(t.tags or {}) > 0) and (" :" .. table.concat(t.tags, ":") .. ":") or ""
         local loc_str = string.format("%s:%d", it.rel, t.lnum)
-        local clocked_s = is_clocked_task(it.file, t.lnum, t.title) and "  ⏱ 计时中" or ""
+        local clocked_s = is_clocked_task(it.file, t.lnum, t.title) and "  [CLK] 计时中" or ""
         local line = string.format("  %s %-6s%s %s%s%s%s  %s",
           scope_badge, t.state, prio_str, t.title, date_str, tag_str, clocked_s, loc_str)
         local ir = add_line(line)
@@ -1867,7 +1869,7 @@ local function build_agenda_content()
           if ts then push_hl(ir, ts - 1, te, "InkstoneOrgTag") end
         end
         if clocked_s ~= "" then
-          local ks, ke = line:find("⏱ 计时中", 1, true)
+          local ks, ke = line:find("[CLK] 计时中", 1, true)
           if ks then push_hl(ir, ks - 1, ke, "InkstoneOrgClock") end
         end
         local ls, le = line:find(loc_str, #line - #loc_str, true)
@@ -1879,10 +1881,10 @@ local function build_agenda_content()
 
   -- `#43`: Place Active directly after Overdue.
   render_section("● Overdue", "InkstoneOrgOverdue", groups.overdue)
-  render_section("★ Active / High Priority", "InkstoneOrgDoing", groups.active)
-  render_section("◆ Today", "InkstoneOrgToday", groups.today)
+  render_section("! Active / High Priority", "InkstoneOrgDoing", groups.active)
+  render_section("▸ Today", "InkstoneOrgToday", groups.today)
   render_section(string.format("▸ Upcoming (%dd)", agenda_days()), "InkstoneOrgDate", groups.upcoming)
-  render_section("○ Backlog", "InkstoneOrgTodo", groups.backlog)
+  render_section("- Backlog", "InkstoneOrgTodo", groups.backlog)
 
   return lines, row_map, hls, empty_sections
 end
@@ -2136,7 +2138,7 @@ local function show_agenda_preview(force)
     scope_lbl,
     entry.rel or "",
     entry.is_archived and (entry.start_lnum or 1) or (t.lnum or 1),
-    clocked and "  ⏱ 计时中" or "")
+    clocked and "  [CLK] 计时中" or "")
   add_p(hdr, entry.is_archived and "InkstoneOrgDone" or state_hl_for(t.state))
   add_p(tostring(t.title or ""), "Title")
 
@@ -3423,7 +3425,8 @@ function M.clock_report()
   end
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
   if ok_ui then
-    ui.float_win(lines, { title = "Org Clock Report", filetype = "inkstone_help" })
+    local buf = ui.float_win(lines, { title = "Org Clock Report", filetype = "inkstone_help" })
+    ui.style_kv_buf(buf)
   end
 end
 
@@ -3728,18 +3731,26 @@ function M.show_help()
   local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
   if ok_ui then
     local buf = ui.float_win(lines, {
-      title = "Org Help (q: close)",
+      title = "Org Help",
       filetype = "inkstone_help",
       width = math.min(68, math.max(48, vim.o.columns - 8)),
       height = math.min(#lines + 1, math.max(12, vim.o.lines - 6)),
     })
     local ns = agenda_ns
-    local ui = require("inkstone.plugins.ui")
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     ui.add_hl(buf, ns, "Title", 0, 0, -1)
     ui.add_hl(buf, ns, "FloatBorder", 1, 0, -1)
     for _, row0 in ipairs({ 2, 8, 19 }) do
       ui.add_hl(buf, ns, "InkstoneOrgDoing", row0, 0, -1)
+    end
+    for idx, line in ipairs(lines) do
+      local r0 = idx - 1
+      if r0 > 8 and r0 ~= 19 and line:sub(1, 2) == "  " then
+        local ks, ke = line:find("^  %S.-%s%s+")
+        if ks and ke then
+          ui.add_hl(buf, ns, "Special", r0, 2, ke)
+        end
+      end
     end
   end
 end
@@ -3749,14 +3760,14 @@ end
 -- ---------------------------------------------------------------------------
 function M.status_badge(bufnr)
   bufnr = resolve_bufnr(bufnr)
-  if clock_state.dirty then return { text = "! 计时未保存", hl = "DiagnosticError" } end
+  if clock_state.dirty then return { text = "! 计时未保存", hl = "InkstoneStatusDiagError" } end
   if clock_state.active then
     local mins = math.floor((os.time() - (tonumber(clock_state.active.started_at) or os.time())) / 60)
     local short = clock_state.active.title or "task"
     if vim.fn.strchars(short) > 14 then
       short = vim.fn.strcharpart(short, 0, 14) .. "..."
     end
-    return { text = string.format("⏱ %dm %s", mins, short), hl = "InkstoneOrgClock" }
+    return { text = string.format("[CLK %dm] %s", mins, short), hl = "InkstoneOrgClock" }
   end
   local sync_badge = org_sync.status_badge()
   if sync_badge then
