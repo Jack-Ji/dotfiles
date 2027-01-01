@@ -121,6 +121,7 @@ nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 
 - **独立运行模式**：设置 `KAIJU_EDITOR`、`KAIJU_MCP_TOKEN` 和可选的 `KAIJU_MCP_PORT`（默认 `39393`）。
 - 启用编辑器 MCP 后，匹配工程的新建、恢复、加载与派生 ACP 会话会自动获得 Kaiju MCP 服务配置；请仅使用可信的 Neovim 配置与 ACP 后端。
 - 构建读取磁盘源码，执行前请先保存 Go 文件；若编辑器有待保存内容，按确认弹窗操作。组件 schema 变更需通过成功的桌面 debug 构建刷新。
+- 外部替换编辑器后，请保存工作、完全退出并重新启动 Kaiju，再执行 `:Kaiju rebuild`。`:InkstoneReload` 只重载 Neovim 配置，运行中的宿主仍使用旧编译逻辑。
 - 若旧编辑器重编译报 `error obtaining VCS status`，在 dotfiles 根目录执行 `go run .agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.go`，重启编辑器后再试。
 - `:Kaiju rebuild` 需开启 Kaiju **Settings -> MCP** 的 **Allow plugin rebuilds and editor restarts**、**Allow builds** 与 **Allow launching**。
   - 嵌入 Inkstone 标签页可直接触发：预检时自动短时让渡输入焦点，编译完成后通过 `PrepareForClose()` 配合重启与会话恢复。

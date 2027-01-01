@@ -1778,6 +1778,16 @@ local function extract_job_status(data)
   return obj
 end
 
+local restart_hint = "请保存工作并完全退出后重启 Kaiju，再执行 :Kaiju rebuild。:InkstoneReload 只重载 Neovim 配置，无法更新宿主。"
+
+-- The MCP client runs from disk, but compilePlugins runs in the live parent.
+local function replaced_host(exe)
+  if not M.is_embedded() or not platform.is_linux then return false end
+  local running = vim.uv.fs_readlink("/proc/" .. vim.uv.os_getppid() .. "/exe")
+  local disk = vim.uv.fs_realpath(exe)
+  return disk and running == disk .. " (deleted)"
+end
+
 local function is_retryable_rebuild_err(err)
   local s = tostring(err or ""):lower()
   return s:find("timed out", 1, true) ~= nil
@@ -1842,6 +1852,9 @@ schedule_rebuild_poll = function(cfg, job_id, seq, err_count)
         finish_rebuild(seq)
         M.refresh()
         local detail = (type(st.error) == "string" and st.error ~= "") and st.error or "unknown error"
+        if detail:find("error obtaining VCS status", 1, true) then
+          detail = restart_hint .. " 若仍失败，请按 KAIJU.md 从外部重编译编辑器。\n" .. detail
+        end
         if type(st.recovery) == "string" and st.recovery ~= "" then
           detail = detail .. " (recovery: " .. st.recovery .. ")"
         end
@@ -1966,6 +1979,9 @@ dispatch = function(raw_args)
   monitor(cfg, reason)
   if not cfg then
     return notify_err(config_error_message(reason))
+  end
+  if sub == "rebuild" and replaced_host(cfg.exe) then
+    return notify_err("磁盘上的编辑器已替换，当前仍运行旧版。" .. restart_hint, cfg.token)
   end
   local label = is_build and (sub .. " (" .. mode .. ")")
     or (playtest_timeout and string.format("playtest (%ds)", playtest_timeout))

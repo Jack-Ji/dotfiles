@@ -375,6 +375,23 @@ local function test()
   mod._rebuild_poll_ms = 20
   can_run_res = { ok = true, data = { willSave = false, pluginCount = 2 } }
   action_run_res = { ok = true, data = { jobId = "plugin-ABC2", willSave = false } }
+  if require("inkstone.core.platform").is_linux then
+    local readlink, embedded, editor = vim.uv.fs_readlink, vim.g.inkstone_kaiju_embedded, vim.env.KAIJU_EDITOR
+    vim.g.inkstone_kaiju_embedded = true
+    vim.env.KAIJU_EDITOR = vim.v.progpath
+    vim.uv.fs_readlink = function(path)
+      if path == "/proc/" .. vim.uv.os_getppid() .. "/exe" then
+        return vim.uv.fs_realpath(vim.v.progpath) .. " (deleted)"
+      end
+      return readlink(path)
+    end
+    clear_notifies()
+    vim.cmd("Kaiju rebuild")
+    vim.uv.fs_readlink, vim.g.inkstone_kaiju_embedded, vim.env.KAIJU_EDITOR = readlink, embedded, editor
+    assert(#notifies > 0 and last_notify().msg:find("重启 Kaiju", 1, true)
+      and last_notify().msg:find(":InkstoneReload", 1, true) and not mod.is_rebuilding()
+      and vim.api.nvim_win_get_config(0).relative == "", "replaced host must restart before rebuild")
+  end
   run_cmds = {}
   clear_notifies()
   vim.cmd("Kaiju rebuild")
@@ -473,6 +490,20 @@ local function test()
     and last_notify().msg:find("recovery: succeeded", 1, true)
     and last_notify().msg:find("%[REDACTED%]")
     and not last_notify().msg:find("test-key", 1, true), last_notify().msg)
+
+  assert(not last_notify().msg:find(":InkstoneReload", 1, true), "ordinary compile failure")
+  status_queue = {
+    { code = 0, stdout = vim.json.encode({ value = { state = "failed", id = "plugin-FAIL",
+      error = "compile plugins: error obtaining VCS status: exit status 128\nembed_src: exit status 1" } }) },
+  }
+  clear_notifies()
+  vim.cmd("Kaiju rebuild")
+  assert(vim.wait(1000, function() return vim.api.nvim_win_get_config(0).relative ~= "" end))
+  press("2")
+  assert(vim.wait(1000, function() return #notifies >= 2 and not mod.is_rebuilding() end))
+  assert(last_notify().msg:find("error obtaining VCS status", 1, true)
+    and last_notify().msg:find("重启 Kaiju", 1, true) and last_notify().msg:find(":InkstoneReload", 1, true),
+    "VCS failure needs restart guidance even without host detection")
 
   -- Rebuild actions.run returning ok = false clears spinner immediately.
   action_run_res = { ok = false, error = "Writer lease busy" }
