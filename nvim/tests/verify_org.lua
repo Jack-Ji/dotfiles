@@ -929,6 +929,17 @@ vim.fn.writefile({
   "        检查续行 @clock(12m)",
   "    检查说明",
   "  - [ ] 同级任务",
+  "### WAIT 等待反馈\\",
+  "         明天复查",
+  "1. [x] 已核对\\",
+  "       第二步\\",
+  "       第三步 @done(2026-12-01)",
+  "       普通说明",
+  "- [-] 已取消\\",
+  "      取消原因",
+  "```",
+  "- [ ] 示例",
+  "```",
   "## TODO Next Task",
 }, dt_file)
 org.open_agenda({ mode = "active", scope = "all", filter = "" })
@@ -985,14 +996,29 @@ do
         vim.api.nvim_feedkeys("K", "tx", false)
         local win = org._agenda_preview_win()
         if not win then break end
-        local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false)
+        local buf = vim.api.nvim_win_get_buf(win)
+        local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        local colors = {}
+        local ns = vim.api.nvim_get_namespaces().InkstoneOrgAgendaPreview
+        for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+          colors[vim.trim(lines[mark[2] + 1])] = mark[4].hl_group
+        end
         vim.api.nvim_feedkeys("K", "tx", false)
-        return table.concat(lines, "\n")
+        return table.concat(lines, "\n"), colors
       end
     end
     return ""
   end
-  local heading = detail("多行标题")
+  local heading, colors = detail("多行标题")
+  check(colors and colors["+ [/] 多行检查\\"] == "InkstoneOrgDoing"
+    and colors["检查续行 @clock(12m)"] == "InkstoneOrgDoing"
+    and colors["- [ ] 同级任务"] == "InkstoneOrgTodo" and not colors["检查说明"],
+    "Agenda K colors checkbox continuations without bleeding into notes or siblings")
+  check(colors and colors["### WAIT 等待反馈\\"] == "InkstoneOrgWait"
+    and colors["明天复查"] == "InkstoneOrgWait" and colors["1. [x] 已核对\\"] == "InkstoneOrgDone"
+    and colors["第二步\\"] == "InkstoneOrgDone" and colors["第三步 @done(2026-12-01)"] == "InkstoneOrgDone"
+    and colors["取消原因"] == "InkstoneOrgCancel" and not colors["普通说明"] and not colors["- [ ] 示例"],
+    "Agenda K colors nested multiline headings and numbered tasks while skipping prose and code")
   check(heading:find("\n多行标题\n标题续行\n标题末行\n@due(", 1, true)
     and heading:find("说明段落", 1, true) and vim.fn.count(heading, "标题续行") == 1,
     "Agenda K renders multiline headings before metadata exactly once (#198 #F2)")

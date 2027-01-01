@@ -2174,20 +2174,20 @@ local function show_agenda_preview(force)
   if #body > 0 then
     local max_body_lines = 120
     add_p(string.rep("─", 24), "FloatBorder")
-    local limit = math.min(#body, max_body_lines)
-    for i = 1, limit do
-      local bl = body[i]
-      local bhl = nil
-      if bl:match("^#+%s+") then
-        bhl = "InkstoneOrgDoing"
-      elseif bl:match("^%s*%- %[[xX]%]") then
-        bhl = "InkstoneOrgDone"
-      elseif bl:match("^%s*%- %[/%]") then
-        bhl = "InkstoneOrgDoing"
-      elseif bl:match("^%s*%- %[ %]") then
-        bhl = "InkstoneOrgTodo"
+    local visible = vim.list_slice(body, 1, max_body_lines)
+    local parsed = org_parser.parse_lines(visible, entry.file)
+    local groups = {}
+    for _, heading in ipairs(parsed.headings) do
+      if not heading.state then groups[heading.lnum] = "InkstoneOrgDoing" end
+    end
+    for _, task in ipairs(parsed.tasks) do
+      local group = state_hl_for(task.state)
+      for row = task.lnum, org_parser.task_title_end(visible, task.lnum) do
+        groups[row] = group
       end
-      add_p(bl, bhl)
+    end
+    for row, line in ipairs(visible) do
+      add_p(line, groups[row])
     end
     if #body > max_body_lines then
       add_p(string.format("... (共 %d 行，按 <CR> 跳转全文)", #body), "Comment")
