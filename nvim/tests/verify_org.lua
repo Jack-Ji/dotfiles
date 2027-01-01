@@ -524,6 +524,44 @@ check(parser.smart_newline_template("- [ ] hello") == "- [ ] "
 local tbl_out, _, tbl_col, tbl_ch = parser.table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
 check(tbl_ch and select(2, tbl_out[3]:gsub("|", "")) == 4 and tbl_col > 0,
   "org_parser.table_cell_step formatted and added column past last cell (#27)")
+do
+  local plain = vim.api.nvim_create_buf(false, false)
+  local function insert_binding(buf)
+    return vim.api.nvim_buf_call(buf, function() return vim.fn.maparg("<C-a>", "i", false, true) end)
+  end
+  local original = insert_binding(plain)
+  local nf = notes_dir .. "/line_start.md"
+  vim.fn.writefile({ "前行", "  中文任务", "数量 41" }, nf)
+  vim.cmd("edit! " .. vim.fn.fnameescape(nf))
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("Aprevious<Esc>jA<C-a>新<Esc>"), "tx", false)
+  local actual = vim.api.nvim_get_current_line()
+  check(actual == "新  中文任务" and vim.fn.line(".") == 2,
+    "#192 Insert Ctrl-A goes to column zero without replaying the previous insertion: " .. actual)
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  vim.api.nvim_feedkeys(vim.keycode("<C-a>"), "tx", false)
+  check(vim.api.nvim_get_current_line() == "数量 42", "#192 Markdown normal Ctrl-A still increments numbers")
+  for _, line in ipairs({ "  - [ ] 待办", "| 表头 | 内容 |" }) do
+    vim.api.nvim_set_current_line(line)
+    vim.api.nvim_feedkeys(vim.keycode("A<C-a>新<Esc>"), "tx", false)
+    check(vim.api.nvim_get_current_line() == "新" .. line, "#192 Ctrl-A preserves list or table contents: " .. line)
+  end
+  check(vim.deep_equal(original, insert_binding(plain)), "#192 leaves unrelated buffers alone")
+  vim.api.nvim_buf_delete(plain, { force = true })
+  org.find_notes()
+  local search = picker._active()
+  local ui = require("inkstone.plugins.ui")
+  local confirm, asked = ui.confirm, false
+  ui.confirm = function(msg, _, done)
+    asked = msg:find("归档笔记", 1, true) ~= nil
+    done(false)
+  end
+  local binding = search and insert_binding(search.prompt_buf)
+  if binding and binding.callback then binding.callback() end
+  ui.confirm = confirm
+  check(asked and picker._active() == search, "#192 note picker Ctrl-A still asks before archiving")
+  if search then picker.close() end
+end
 -- #101: Normal-mode table <Tab>/<S-Tab> wraps across non-separator rows without extending columns
 do
   local t3 = { "| a   | b   |", "| --- | --- |", "| 1   | 2   |", "| 3   | 4   |" }
@@ -1150,6 +1188,10 @@ do
   local db, dw = org._open_date_input_for_test("Schedule: ", "2026-12-25", function(val)
     submitted = val
   end, { kind = "sched", other_date = "2026-12-20" })
+  vim.api.nvim_win_set_cursor(dw, { 1, 6 })
+  vim.api.nvim_buf_call(db, function() vim.fn.maparg("<C-a>", "i", false, true).callback() end)
+  check(vim.api.nvim_win_get_cursor(dw)[2] == 0 and vim.api.nvim_buf_get_lines(db, 0, 1, false)[1] == "2026-12-25",
+    "#192 date prompt keeps its Readline Ctrl-A binding")
   local fcfg = vim.api.nvim_win_get_config(dw).footer
   local ftxt = (type(fcfg) == "table" and fcfg[1] and fcfg[1][1]) or ""
   local fhl = (type(fcfg) == "table" and fcfg[1] and fcfg[1][2]) or ""

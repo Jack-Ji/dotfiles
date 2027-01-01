@@ -235,6 +235,7 @@ Capture 读取或写入失败时可保留草稿重试。目标缓冲区已有未
 | `<leader>nA` | — | 归档当前子树到 `archive.md`（带 `@src(...)`） |
 | `<leader>nU` | — | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
 | `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
+| `<C-a>`（Insert） | — | 移到当前行首（缩进前）。Normal 模式保留数字递增，笔记搜索框内仍为归档 |
 | `<Tab>`（Normal） | — | 对齐表格并切换单元格，非表格行保留前进跳转 |
 | `<leader>nb` | — | 查看引用当前笔记的反向链接 |
 | `<leader>nB` | — | AI 拆解子任务（Diff 预览后插入） |

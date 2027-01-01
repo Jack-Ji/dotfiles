@@ -30,7 +30,7 @@
   - 达阈值后在空闲时段自动只读分析 Inkstone 源码，并自动更新 `nvim/FEEDBACK.md`。
 - **Org-flavored Markdown 工作流**（纯 `.md`，双范围聚合 `~/notes` 与仓库 `TODO.md`）：
   - 任务与进度：`TODO/DOING/WAIT/DONE/CANCEL`、优先级、标签、`@due/@sched` 与 `[x/y]` 自动计数。
-  - 写作增强：大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
+  - 写作增强：Markdown 插入模式 `<C-a>` 回行首、大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
   - 跟进与总结：多色 Agenda 仪表盘、带 `file:line` 溯源 Capture、每日日志、归档、计时与 AI 周报/拆解。
   - 远程同步：异步 Git 私有仓库双向同步（`:Org sync` / `:Org sync init` / `:Org sync status`）。
 - **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256 / 16 / 8 色终端。

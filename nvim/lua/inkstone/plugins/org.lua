@@ -3713,6 +3713,7 @@ function M.show_help()
     "  <leader>n?   打开本速查卡片 (兼容中文 <leader>n？)",
     "",
     "Markdown 文档内快捷键:",
+    "  <C-a> (Insert)       移到当前行首（缩进前）",
     "  za / zA / <Right> / <S-Tab> 折叠/展开当前节 (展开定位首行) / 循环全局层级",
     "  表格内 <Tab>/<S-Tab> 自动格式化并切换单元格 (末列自动新增列)",
     "  o / O / <CR>         按上下文自动续写子任务/列表/表格数据行/引用",
@@ -3803,6 +3804,7 @@ local function attach_markdown_buffer(bufnr)
   end
 
   local o = { buf = bufnr, silent = true, nowait = true }
+  vim.keymap.set("i", "<C-a>", "<Home>", { buf = bufnr, silent = true, desc = "Org: beginning of line" })
   -- `#53` & `#27`: NEVER hijack <C-i> on non-table lines!
   -- `#101`: Normal <Tab> moves across cells/rows without extending a new column.
   vim.keymap.set("n", "<Tab>", function()
