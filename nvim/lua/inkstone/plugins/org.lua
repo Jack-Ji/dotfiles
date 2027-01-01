@@ -393,8 +393,10 @@ local function apply_buf_highlights(bufnr, parsed, lines)
       if ks then hl(row0, ks - 1, ke, state_hl_for(h.state)) end
     end
     hl_meta(row0, line, h)
+    local last = org_parser.task_title_end(lines, h.lnum)
+    if last > h.lnum then hl_meta(last - 1, lines[last], h) end
     if is_clocked_task(bname, h.lnum, h.title) then
-      pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, row0, 0, {
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, last - 1, 0, {
         virt_text = { { string.format("  [CLK] 计时中 (%dm)", clock_min), "InkstoneOrgClock" } },
         virt_text_pos = "eol",
       })
@@ -409,6 +411,8 @@ local function apply_buf_highlights(bufnr, parsed, lines)
       local cs, ce = line:find(ctok, 1, true)
       if cs then hl(row0, cs - 1, ce, state_hl_for(t.state)) end
       hl_meta(row0, line, t)
+      local last = org_parser.task_title_end(lines, t.lnum)
+      if last > t.lnum then hl_meta(last - 1, lines[last], t) end
       local vts = {}
       if t.state == "DOING" then
         vts[#vts + 1] = { "  - 进行中", "InkstoneOrgDoing" }
@@ -421,7 +425,7 @@ local function apply_buf_highlights(bufnr, parsed, lines)
         vts[#vts + 1] = { string.format("  [CLK] 计时中 (%dm)", clock_min), "InkstoneOrgClock" }
       end
       if #vts > 0 then
-        pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, row0, 0, {
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, org_ns, last - 1, 0, {
           virt_text = vts,
           virt_text_pos = "eol",
         })
@@ -815,13 +819,13 @@ end
 function M.toggle_todo(bufnr)
   bufnr = resolve_bufnr(bufnr)
   local row = vim.api.nvim_win_get_cursor(0)[1]
-  local line = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
-  local new_line, changed = org_parser.cycle_todo_line(line)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local changed, last = org_parser.edit_task(lines, row, org_parser.cycle_todo_line)
   if not changed then
     vim.notify("No heading or checkbox on current line.", vim.log.levels.INFO)
     return false
   end
-  vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { new_line })
+  vim.api.nvim_buf_set_lines(bufnr, row - 1, last, false, vim.list_slice(lines, row, last))
   update_cookies_in_buf(bufnr)
   refresh_buf_decorations(bufnr)
   update_cursor_hint()
@@ -996,12 +1000,16 @@ local function apply_date(kind, raw_input)
     end
     local bufnr = vim.api.nvim_get_current_buf()
     local row = vim.api.nvim_win_get_cursor(0)[1]
-    local line = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
-    local updated = org_parser.set_date_on_line(line, kind, resolved)
+    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local changed, last = org_parser.edit_task(lines, row, function(line)
+      return org_parser.set_date_on_line(line, kind, resolved)
+    end)
+    if not changed then return end
+    local updated = org_parser.task_line(lines, row)
     local due_v = updated:match("@due%((%d%d%d%d%-%d%d%-%d%d)%)")
     local sched_v = updated:match("@sched%((%d%d%d%d%-%d%d%-%d%d)%)")
     local ok_order, order_msg = M._check_sched_vs_due(due_v, sched_v)
-    vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { updated })
+    vim.api.nvim_buf_set_lines(bufnr, row - 1, last, false, vim.list_slice(lines, row, last))
     refresh_buf_decorations(bufnr)
     if not ok_order then
       vim.schedule(function()
@@ -1017,7 +1025,7 @@ local function apply_date(kind, raw_input)
     or "Deadline (today/+3d/+1w/YYYY-MM-DD, empty clears): "
   local cur_buf = vim.api.nvim_get_current_buf()
   local cur_row = vim.api.nvim_win_get_cursor(0)[1]
-  local cur_line = vim.api.nvim_buf_get_lines(cur_buf, cur_row - 1, cur_row, false)[1] or ""
+  local cur_line = org_parser.task_line(vim.api.nvim_buf_get_lines(cur_buf, 0, -1, false), cur_row)
   local existing_date = cur_line:match("@" .. kind .. "%((%d%d%d%d%-%d%d%-%d%d)%)")
   local other_date = kind == "sched"
     and cur_line:match("@due%((%d%d%d%d%-%d%d%-%d%d)%)")
@@ -1118,8 +1126,8 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     orig_lines[#orig_lines + 1] = lines[i]
   end
 
-  local block = {}
-  local cleaned_first = lines[s]
+  local block = vim.list_slice(lines, s, e)
+  local cleaned_first = org_parser.task_line(block, 1)
     :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
     :gsub("%s*@src%b()", "")
     :gsub("%s*@src_line%b()", "")
@@ -1128,10 +1136,8 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     first_line = first_line .. " @src(" .. src_label .. ")"
   end
   first_line = first_line .. " @src_line(" .. tostring(s) .. ")"
-  block[#block + 1] = first_line
-  for i = s + 1, e do
-    block[#block + 1] = lines[i]
-  end
+  org_parser.edit_task(block, 1, function() return first_line end)
+  first_line = org_parser.task_line(block, 1)
   block[#block + 1] = ""
 
   if platform.path_key(src_path) == platform.path_key(arch_path) then return nil, "Already archived" end
@@ -1230,12 +1236,12 @@ function M.unarchive_last()
   local arch_lines = read_file_lines(rec.arch_path)
   local rem_s, rem_e = nil, nil
   if arch_lines then
-    if arch_lines[rec.arch_start] == rec.first_line then
+    if org_parser.task_line(arch_lines, rec.arch_start) == rec.first_line then
       rem_s = rec.arch_start
       rem_e = math.min(#arch_lines, rec.arch_start + rec.arch_len - 1)
     else
       for i = #arch_lines, 1, -1 do
-        if arch_lines[i] == rec.first_line then
+        if org_parser.task_line(arch_lines, i) == rec.first_line then
           local hs, he = org_parser.subtree_range(arch_lines, i)
           rem_s = hs or i
           rem_e = he or i
@@ -1687,7 +1693,7 @@ local function collect_archived_items(bufnr, scope, filter_q)
       local lines = read_file_lines(af.path) or {}
       local parsed = org_parser.parse_lines(lines, af.path)
       for _, h in ipairs(parsed.headings) do
-        local raw = lines[h.lnum] or ""
+        local raw = org_parser.task_line(lines, h.lnum)
         local arch_date = raw:match("@archived%((%d%d%d%d%-%d%d%-%d%d)%)")
         local src = raw:match("@src%(([^%)]+)%)")
         if arch_date or h.level >= 2 then
@@ -2041,13 +2047,12 @@ local function extract_task_detail_body(entry, titles)
   local body = {}
   local parent_heading = nil
   local start_l = entry.is_archived and (entry.start_lnum or 1) or (entry.task and entry.task.lnum or 1)
-  local raw_first = file_lines[start_l] or ""
-  local last = org_parser.task_title_end(file_lines, start_l)
+  local raw_first, last, tail = org_parser.task_line(file_lines, start_l)
   if last > start_l then
     titles[1] = titles[1]:gsub("%s*@clock%b()", ""):gsub("%s*@src%b()", ""):gsub("%s*@src_line%b()", "")
     for i = start_l + 1, last do
       titles[#titles] = titles[#titles]:gsub("%s*\\%s*$", "")
-      titles[#titles + 1] = vim.trim(file_lines[i])
+      titles[#titles + 1] = vim.trim(i == last and tail or file_lines[i])
     end
   end
 
@@ -2288,7 +2293,10 @@ local function mutate_agenda_item(fn, record_undo)
   if not lines or not lines[entry.task.lnum] then
     return nil
   end
-  local prev_line = lines[entry.task.lnum]
+  local first = entry.task.lnum
+  local last = org_parser.task_title_end(lines, first)
+  local previous = vim.list_slice(lines, first, last)
+  local prev_line = lines[first]
   local current = org_parser.parse_lines({ prev_line }, entry.file).tasks[1]
   if not current or current.title ~= entry.task.title or current.state ~= entry.task.state then
     refresh_agenda()
@@ -2302,8 +2310,8 @@ local function mutate_agenda_item(fn, record_undo)
       agenda_state.undo_stack[#agenda_state.undo_stack + 1] = {
         file = entry.file,
         lnum = entry.task.lnum,
-        prev_line = prev_line,
-        expected = updated[entry.task.lnum],
+        previous = previous,
+        expected = vim.list_slice(updated, first, last),
       }
       if #agenda_state.undo_stack > 30 then
         table.remove(agenda_state.undo_stack, 1)
@@ -2323,10 +2331,10 @@ local function agenda_undo_last()
     return false
   end
   local lines, loaded_b = read_file_lines(snap.file)
-  if not lines or lines[snap.lnum] ~= snap.expected then
+  if not lines or not vim.deep_equal(vim.list_slice(lines, snap.lnum, snap.lnum + #snap.expected - 1), snap.expected) then
     return false
   end
-  lines[snap.lnum] = snap.prev_line
+  for i, line in ipairs(snap.previous) do lines[snap.lnum + i - 1] = line end
   local updated = org_parser.update_cookies(lines)
   if not persist_lines(snap.file, updated) then return false end
   table.remove(agenda_state.undo_stack)
@@ -2396,9 +2404,7 @@ function M.open_agenda(opts)
   end, o)
   vim.keymap.set("n", "t", function()
     mutate_agenda_item(function(lines, lnum)
-      local nl, ch = org_parser.cycle_todo_line(lines[lnum])
-      if ch then lines[lnum] = nl end
-      return ch
+      return org_parser.edit_task(lines, lnum, org_parser.cycle_todo_line)
     end)
   end, o)
   vim.keymap.set("n", "p", function()
@@ -2417,9 +2423,11 @@ function M.open_agenda(opts)
       local resolved, err = org_parser.resolve_date_input(val)
       if err then vim.notify("[Org] " .. err, vim.log.levels.WARN); return end
       mutate_agenda_item(function(lines, lnum)
-        local nl = org_parser.set_date_on_line(lines[lnum], "due", resolved)
+        if not org_parser.edit_task(lines, lnum, function(line)
+          return org_parser.set_date_on_line(line, "due", resolved)
+        end) then return false end
+        local nl = org_parser.task_line(lines, lnum)
         local ok_order, order_msg = M._check_sched_vs_due(nl:match("@due%((%d%d%d%d%-%d%d%-%d%d)%)"), nl:match("@sched%((%d%d%d%d%-%d%d%-%d%d)%)"))
-        lines[lnum] = nl
         if not ok_order then
           vim.schedule(function()
             pcall(vim.api.nvim_echo, { { "[Org] " .. order_msg, "ErrorMsg" } }, true, {})
@@ -2444,9 +2452,11 @@ function M.open_agenda(opts)
       local resolved, err = org_parser.resolve_date_input(val)
       if err then vim.notify("[Org] " .. err, vim.log.levels.WARN); return end
       mutate_agenda_item(function(lines, lnum)
-        local nl = org_parser.set_date_on_line(lines[lnum], "sched", resolved)
+        if not org_parser.edit_task(lines, lnum, function(line)
+          return org_parser.set_date_on_line(line, "sched", resolved)
+        end) then return false end
+        local nl = org_parser.task_line(lines, lnum)
         local ok_order, order_msg = M._check_sched_vs_due(nl:match("@due%((%d%d%d%d%-%d%d%-%d%d)%)"), nl:match("@sched%((%d%d%d%d%-%d%d%-%d%d)%)"))
-        lines[lnum] = nl
         if not ok_order then
           vim.schedule(function()
             pcall(vim.api.nvim_echo, { { "[Org] " .. order_msg, "ErrorMsg" } }, true, {})
@@ -2561,7 +2571,7 @@ function M.open_agenda(opts)
     local arch_lines = read_file_lines(entry.file)
     if not arch_lines then return end
     local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
-    local raw_first = arch_lines[s] or ""
+    local raw_first = org_parser.task_line(arch_lines, s)
 
     -- `#36` / `#83`: Match session undo stack first for exact original position & lines.
     local matched_idx = nil
@@ -2583,15 +2593,12 @@ function M.open_agenda(opts)
       restored = vim.deepcopy(matched_rec.orig_lines)
     else
       -- Snapshot body lines BEFORE removing [s..rem_e] from arch_lines!
-      restored = {}
+      restored = vim.list_slice(arch_lines, s, e)
       local first = raw_first
         :gsub("%s*@archived%(%d%d%d%d%-%d%d%-%d%d%)", "")
         :gsub("%s*@src_line%b()", "")
         :gsub("%s*@src%b()", "")
-      restored[#restored + 1] = first
-      for i = s + 1, e do
-        restored[#restored + 1] = arch_lines[i]
-      end
+      org_parser.edit_task(restored, 1, function() return first end)
       -- Strip at most ONE trailing blank separator line appended during archiving (#83 / #131).
       if #restored > 1 and vim.trim(restored[#restored] or "") == "" then
         table.remove(restored)
@@ -3229,15 +3236,19 @@ local function update_task_line_in_file(file, lnum, transform)
   if not file or file == "" or not lnum then return false end
   local lines, loaded_b = read_file_lines(file)
   if not lines or not lines[lnum] then return nil end
-  local next_line, changed = transform(lines[lnum])
-  if changed and next_line then
-    lines[lnum] = next_line
+  if org_parser.edit_task(lines, lnum, transform) then
     local updated = org_parser.update_cookies(lines)
     if not persist_lines(file, updated) then return nil end
     if loaded_b then refresh_buf_decorations(loaded_b) end
     return true
   end
   return false
+end
+
+local function clock_task_snapshot(lines, row)
+  if not lines or not lines[row] then return end
+  local last = org_parser.task_title_end(lines, row)
+  return table.concat(lines, "\n", row, last)
 end
 
 function M.clock_out(silent)
@@ -3270,7 +3281,7 @@ function M.clock_out(silent)
     local reverted = false
     if act.file and act.lnum then
       local lines = read_file_lines(act.file)
-      if not lines or not act.expected or lines[act.lnum] ~= act.expected then
+      if not lines or not act.expected or clock_task_snapshot(lines, act.lnum) ~= act.expected then
         mark_done = false
         vim.notify("[Org] 任务已变更或不可读，仅记录计时，跳过任务回写", vim.log.levels.WARN)
       elseif dur < 60 and act.prev_state and act.prev_state ~= "DOING" and not mark_done then
@@ -3355,7 +3366,7 @@ function M.clock_in_entry(entry)
     if ok == nil then return end
   end
   clock_state.active = {
-    expected = (read_file_lines(entry.file) or {})[entry.task.lnum],
+    expected = clock_task_snapshot(read_file_lines(entry.file), entry.task.lnum),
     file = entry.file,
     lnum = entry.task.lnum,
     title = entry.task.title or "task",
@@ -3523,7 +3534,7 @@ function M.ai_report(period, opts)
     if lines then
       local parsed = org_parser.parse_lines(lines, f.path)
       for _, t in ipairs(parsed.tasks) do
-        local finished = t.done or (lines[t.lnum] or ""):match("@archived%((%d%d%d%d%-%d%d%-%d%d)%)")
+        local finished = t.done or org_parser.task_line(lines, t.lnum):match("@archived%((%d%d%d%d%-%d%d%-%d%d)%)")
         if t.state == "DONE" and finished and finished >= cutoff_date and finished <= org_parser.today_str(0) then
           done_tasks[#done_tasks + 1] = string.format("- %s (%s)", t.title, f.rel)
         elseif t.state == "DOING" or t.state == "WAIT" then

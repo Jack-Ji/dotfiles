@@ -428,6 +428,14 @@ vim.api.nvim_buf_set_lines(hbuf, 0, -1, false, {
   "| A | B |",
   "See [[OtherNote]]",
   "plain prose line",
+  "- [/] 正在处理\\",
+  "      第二行\\",
+  "      第三行",
+  "      附注",
+  "- [-] 已停止\\\\",
+  "      普通说明",
+  "- [x] 已完成\\",
+  "      最后一行",
 })
 vim.api.nvim_set_current_buf(hbuf)
 org._refresh_buf(hbuf)
@@ -439,6 +447,17 @@ for _, m in ipairs(vmarks) do
   if vt:find("已取消", 1, true) then saw_cancel_vt = true end
 end
 check(saw_doing_vt and saw_cancel_vt, "feedback #1: checkbox virt_text labels show 进行中 and 已取消")
+do
+  local labels = {}
+  for _, mark in ipairs(vmarks) do
+    local vt = mark[4].virt_text
+    if vt then labels[mark[2] + 1] = vt[1][1] end
+  end
+  check(not labels[7] and not labels[8] and (labels[9] or ""):find("进行中", 1, true)
+    and (labels[11] or ""):find("已取消", 1, true) and not labels[13]
+    and (labels[14] or ""):find("已完成", 1, true),
+    "Org status labels follow hard breaks to the final title line only (#198 #F3)")
+end
 local hd_txt, hd_chunks = org._line_hint(hbuf, 1, 0)
 local hd_todo_hl = nil
 for _, ch in ipairs(hd_chunks or {}) do
@@ -728,6 +747,38 @@ local ck_lines_after = vim.api.nvim_buf_get_lines(0, 0, -1, false)
 check(ck_lines_after[3] == "- [ ] Line 3 clock target",
   "clock_out() within 60s reverted row 3 back to TODO")
 
+do
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(buf, 2, -1, false, {
+    "- [/] 计时任务\\", "      中间行\\", "      末行 @clock(2m)", "      保留说明",
+  })
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  org.set_deadline("+3d")
+  org.set_schedule("today")
+  org.toggle_todo(buf)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local task = org._parser.parse_lines(lines, ck_path).tasks[2]
+  check(lines[3] == "- [x] 计时任务\\" and lines[4] == "      中间行\\"
+    and lines[5]:find("@done(", 1, true) and task.done == org._parser.today_str(0)
+    and task.due == org._parser.today_str(3) and task.sched == org._parser.today_str(0),
+    "Multiline state and dates round-trip on the last title line (#198 #F3)")
+  org.toggle_todo(buf)
+  org.set_schedule("")
+  local active = org.clock_in()
+  if active then active.started_at = os.time() - 60 end
+  org.clock_out(true)
+  vim.cmd("write")
+  lines = vim.fn.readfile(ck_path)
+  check(active and lines[3] == "- [/] 计时任务\\" and lines[5]:find("@clock(3m", 1, true)
+    and vim.fn.count(lines[5], "@clock") == 1 and not lines[5]:find("@done", 1, true)
+    and not lines[5]:find("@sched", 1, true) and lines[6] == "      保留说明",
+    "Clock accumulates on disk without stale done or schedule tags (#198 #F3)")
+  local heading = { "## TODO 标题\\", "        末行", "正文" }
+  org._parser.edit_task(heading, 1, org._parser.cycle_todo_line)
+  check(heading[1] == "## DOING 标题\\" and heading[2] == "         末行"
+    and org._parser.task_title_end(heading, 1) == 2, "Heading state width keeps continuation aligned (#198 #F3)")
+end
+
 -- #43: Normal 'O' on TODO heading / table header inserts plain empty line above
 local org_dir_t = org._org_dir()
 local o_test_file = org_dir_t .. "/o_above_test.md"
@@ -875,7 +926,7 @@ vim.fn.writefile({
   "        标题末行",
   "说明段落",
   "  + [/] 多行检查\\",
-  "        检查续行",
+  "        检查续行 @clock(12m)",
   "    检查说明",
   "  - [ ] 同级任务",
   "## TODO Next Task",
@@ -946,9 +997,16 @@ do
     and heading:find("说明段落", 1, true) and vim.fn.count(heading, "标题续行") == 1,
     "Agenda K renders multiline headings before metadata exactly once (#198 #F2)")
   local box = detail("多行检查")
-  check(box:find("\n多行检查\n检查续行\n所属:", 1, true) and vim.fn.count(box, "检查续行") == 1
+  check(box:find("\n多行检查\n检查续行\n@clock(12m)\n所属:", 1, true) and vim.fn.count(box, "检查续行") == 1
     and box:find("检查说明", 1, true) and not box:find("同级任务", 1, true),
     "Agenda K separates checkbox continuations from notes and siblings (#198 #F2)")
+  local original = vim.fn.readfile(dt_file)
+  vim.api.nvim_feedkeys("t2", "tx", false)
+  local changed = vim.fn.readfile(dt_file)
+  check(changed[10] == "  + [x] 多行检查\\" and changed[11]:find("@done(", 1, true),
+    "Agenda writes completion to the final line (#198 #F3)")
+  vim.api.nvim_feedkeys("u2", "tx", false)
+  check(vim.deep_equal(original, vim.fn.readfile(dt_file)), "Agenda undo restores all task lines (#198 #F3)")
 end
 if org._agenda_win() then vim.api.nvim_win_close(org._agenda_win(), true) end
 
@@ -1299,7 +1357,8 @@ do
   local af = notes_dir .. "/arch_blank_131.md"
   local today_s = parser.today_str(0)
   vim.fn.writefile({
-    "## TODO Parent Heading131 @due(" .. today_s .. ")",
+    "## TODO Parent Heading131\\",
+    "        归档末行 @due(" .. today_s .. ")",
     "- [ ] SingleCheckbox131 @due(" .. today_s .. ")",
     "",
     "## TODO SiblingHeading131 @due(" .. today_s .. ")",
@@ -1319,7 +1378,7 @@ do
     vim.api.nvim_win_set_cursor(aw, { cb_row, 0 })
     vim.api.nvim_feedkeys("a", "tx", false)
   end
-  check(#vim.api.nvim_buf_get_lines(sbuf, 0, -1, false) == 5,
+  check(#vim.api.nvim_buf_get_lines(sbuf, 0, -1, false) == 6,
     "Agenda 'a' refuses to archive a single checkbox task (#131)")
   -- Archive heading subtree and restore it via Agenda Archived 'u' (with session undo record)
   local hd_row = nil
@@ -1342,7 +1401,7 @@ do
     vim.api.nvim_feedkeys("u", "tx", false)
   end
   local rest1 = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
-  check(#rest1 == 5 and rest1[3] == "" and rest1[4]:find("SiblingHeading131", 1, true) ~= nil,
+  check(#rest1 == 6 and rest1[2] == "        归档末行 @due(" .. today_s .. ")" and rest1[4] == "" and rest1[5]:find("SiblingHeading131", 1, true) ~= nil,
     "Agenda archive 'u' preserves blank separator line before next heading (#131, got " .. vim.inspect(rest1) .. ")")
   -- Also test restore fallback without session undo record (archive.md direct parse)
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
@@ -1365,7 +1424,7 @@ do
     vim.api.nvim_feedkeys("u", "tx", false)
   end
   local rest2 = vim.api.nvim_buf_get_lines(sbuf, 0, -1, false)
-  check(#rest2 == 5 and rest2[3] == "" and rest2[4]:find("SiblingHeading131", 1, true) ~= nil,
+  check(#rest2 == 6 and rest2[2] == "        归档末行 @due(" .. today_s .. ")" and rest2[4] == "" and rest2[5]:find("SiblingHeading131", 1, true) ~= nil,
     "Agenda archive 'u' fallback restores blank separator line before next heading (#131, got " .. vim.inspect(rest2) .. ")")
   pcall(vim.api.nvim_win_close, aw, true)
 end

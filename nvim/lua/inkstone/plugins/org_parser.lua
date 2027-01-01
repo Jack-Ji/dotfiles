@@ -333,6 +333,14 @@ function M.parse_lines(lines, file_path)
           tasks[#tasks + 1] = cb
         end
       end
+      local task = h or tasks[#tasks]
+      if task and task.lnum == i and line:find("\\", 1, true) then
+        local last = M.task_title_end(lines, i)
+        if last > i then
+          local _, _, due, sched, done = extract_meta(lines[last])
+          task.due, task.sched, task.done = due or task.due, sched or task.sched, done or task.done
+        end
+      end
       collect_links(line, i, file_path, links)
     end
   end
@@ -1386,6 +1394,19 @@ function M.list_template(line)
   end
 end
 
+local task_tags = { done = true, clock = true, due = true, sched = true,
+  archived = true, src = true, src_line = true }
+
+local function split_task_tags(line)
+  local tags = {}
+  local clean = line:gsub("(%s+)@([%w_]+)(%b())", function(_, name, value)
+    if not task_tags[name] then return nil end
+    tags[#tags + 1] = " @" .. name .. value
+    return ""
+  end)
+  return clean, table.concat(tags)
+end
+
 --- Follow only aligned hard breaks, stopping before notes and nested lists.
 function M.task_title_end(lines, first)
   local row = first
@@ -1393,7 +1414,7 @@ function M.task_title_end(lines, first)
     local line = lines[row] or ""
     if row == first and line:find("\\", 1, true) then
       -- State changes and archival may append metadata after the hard break.
-      line = line:gsub("%s+@[%w_]+%b()", "")
+      line = split_task_tags(line)
     end
     local indent = M.continuation_indent(line)
     local next_line = lines[row + 1]
@@ -1401,6 +1422,34 @@ function M.task_title_end(lines, first)
     row = row + 1
   end
   return row
+end
+
+--- Present the first line and final metadata to the single-line transforms.
+function M.task_line(lines, first)
+  local last = M.task_title_end(lines, first)
+  local line = lines[first] or ""
+  if last == first then return line, last end
+  local tail, tags = split_task_tags(lines[last])
+  return line .. tags, last, tail
+end
+
+function M.edit_task(lines, first, transform)
+  local line, last, tail = M.task_line(lines, first)
+  local updated, changed = transform(line)
+  if not updated or changed == false or updated == line then return false, last end
+  if tail then
+    local head, tags = split_task_tags(updated)
+    lines[last] = tail .. tags
+    -- A heading keyword can change width (TODO -> DOING).
+    local indent = M.continuation_indent(head)
+    if indent and indent ~= lines[last]:match("^%s*") then
+      for i = first + 1, last do lines[i] = lines[i]:gsub("^%s*", indent) end
+    end
+    lines[first] = head
+  else
+    lines[first] = updated
+  end
+  return true, last
 end
 
 --- Return contextual auto-prefix template for a new line created after `line` (`#27`, `#16`).
