@@ -3675,15 +3675,13 @@ local function build_panel_content()
   end
 
   local function render_followup_rows(item, entry_kind)
-    for round, fu in ipairs(normalize_followups(item)) do
+    for _, fu in ipairs(normalize_followups(item)) do
       local fmark = fu.status == "done" and "✓" or (fu.status == "review" and "?" or " ")
-      local frow = add_line(string.format("      追问 [%s] #F%d: %s", fmark, fu.id, fu.text))
+      add_line(string.format("      追问 [%s] #F%d: %s", fmark, fu.id, fu.text))
       row_map[#lines] = { kind = entry_kind, item = item }
-      shade_round(hls, frow, round)
       if (fu.resolution or "") ~= "" then
-        local rrow = add_line(string.format("        处理 #F%d: %s", fu.id, fu.resolution))
+        add_line(string.format("        处理 #F%d: %s", fu.id, fu.resolution))
         row_map[#lines] = { kind = entry_kind, item = item }
-        shade_round(hls, rrow, round)
       end
     end
   end
@@ -3795,9 +3793,8 @@ local function build_panel_content()
         c = c + #tag_str + 1
         push_hl(rrow, c, c + #mod_str, "InkstoneFeedbackModule")
         if it.resolution and it.resolution ~= "" then
-          local fx_row = add_line("      处理说明: " .. it.resolution)
+          add_line("      处理说明: " .. it.resolution)
           row_map[#lines] = { kind = "insight", item = it }
-          shade_round(hls, fx_row, 0)
         end
         if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
           local rstr = format_note_ids(it.related_note_ids)
@@ -3828,9 +3825,8 @@ local function build_panel_content()
         c = c + #ts_str + 1
         push_hl(rrow, c, c + #ft_str, "DiagnosticInfo")
         if n.resolution and n.resolution ~= "" then
-          local fx_row = add_line("      处理说明: " .. n.resolution)
+          add_line("      处理说明: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          shade_round(hls, fx_row, 0)
         end
         render_followup_rows(n, "note")
       end
@@ -3865,9 +3861,8 @@ local function build_panel_content()
         c = c + #ts_str + 1
         push_hl(nrow, c, c + #ft_str, "DiagnosticInfo")
         if n.resolution and n.resolution ~= "" then
-          local rs_row = add_line("      上次处理: " .. n.resolution)
+          add_line("      上次处理: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          shade_round(hls, rs_row, 0)
         end
         render_followup_rows(n, "note")
       end
@@ -3937,9 +3932,8 @@ local function build_panel_content()
           push_hl(fx_row, 0, -1, "InkstoneFeedbackMuted")
         end
         if it.resolution and it.resolution ~= "" then
-          local rs_row = add_line("      处理说明: " .. it.resolution)
+          add_line("      处理说明: " .. it.resolution)
           row_map[#lines] = { kind = "insight", item = it }
-          shade_round(hls, rs_row, 0)
         end
         render_followup_rows(it, "insight")
       else
@@ -3958,9 +3952,8 @@ local function build_panel_content()
         push_hl(arow, c, c + #box, "InkstoneFeedbackArchiveTitle")
         push_hl(arow, c + #box, -1, "InkstoneFeedbackMuted")
         if n.resolution and n.resolution ~= "" then
-          local rs_row = add_line("      处理说明: " .. n.resolution)
+          add_line("      处理说明: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          shade_round(hls, rs_row, 0)
         end
         render_followup_rows(n, "note")
       end

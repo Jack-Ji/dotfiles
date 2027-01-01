@@ -785,23 +785,31 @@ check((map_n == nil or map_n.buffer == 0 or map_n.rhs == nil or map_n.callback =
 local nh_row = find_row_in(pb_n, "多轮历史测试笔记")
 if nh_row then
   vim.api.nvim_win_set_cursor(pw_n, { nh_row, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = pb_n })
+  local selected = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(pb_n, tel._panel_active_ns, 0, -1, { details = true })) do
+    selected[mark[2] + 1] = mark[4].line_hl_group
+  end
+  check(not next(round_colors(pb_n)) and selected[nh_row] == "InkstonePanelActiveItem"
+    and selected[find_row_in(pb_n, "意见一：补充列表")] == selected[nh_row]
+    and selected[find_row_in(pb_n, "修复二：已支持空格多选")] == selected[nh_row],
+    "#188 F2: only the active item shades the main panel, including every followup and reply")
   vim.api.nvim_feedkeys("f", "tx", false)
   local ref_w = tel._preview_win()
   pcall(require("inkstone.plugins.ui")._sweep_orphaned_scrollbars)
   local ref_alive = ref_w ~= nil and vim.api.nvim_win_is_valid(ref_w)
   check(ref_alive, "followup reference float survives sweep_orphaned_scrollbars (#42/#66)")
   if ref_alive then
-    for _, buf in ipairs({ pb_n, vim.api.nvim_win_get_buf(ref_w) }) do
-      local rows = round_colors(buf)
-      local a, b = rows[find_row_in(buf, "意见一：补充列表")], rows[find_row_in(buf, "意见二：支持空格多选")]
-      local function bg(name)
-        local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
-        return hl.bg or hl.ctermbg
-      end
-      check(a and b and a == rows[find_row_in(buf, "修复一：已加列表")]
-        and b == rows[find_row_in(buf, "修复二：已支持空格多选")] and bg(a) and bg(b) and bg(a) ~= bg(b),
-        "#188: each question and reply share a background and adjacent rounds alternate")
+    local buf = vim.api.nvim_win_get_buf(ref_w)
+    local rows = round_colors(buf)
+    local a, b = rows[find_row_in(buf, "意见一：补充列表")], rows[find_row_in(buf, "意见二：支持空格多选")]
+    local function bg(name)
+      local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
+      return hl.bg or hl.ctermbg
     end
+    check(a and b and a == rows[find_row_in(buf, "修复一：已加列表")]
+      and b == rows[find_row_in(buf, "修复二：已支持空格多选")] and bg(a) and bg(b) and bg(a) ~= bg(b),
+      "#188: each question and reply share a background and adjacent rounds alternate")
     local ref_lc = vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(ref_w))
     local ref_bot = 0
     vim.api.nvim_win_call(ref_w, function() ref_bot = vim.fn.line("w$") end)
