@@ -388,7 +388,7 @@ local QUOTA_ERROR_PATTERNS = {
   "insufficient[ _%-]?credit",
   "out of credits?",
   "credits? exhausted",
-  "usage limit",
+  "usage[ _%-]limit",
   "limit exceeded",
   "exceeded.*limit",
   "capacity[ _%-]?exhausted",
@@ -468,6 +468,48 @@ function M.active_quota_reset_at()
     return reset_at
   end
   return nil
+end
+
+-- An ACP handshake can succeed even while generation is blocked.
+local analysis_pauses = {}
+local function paused_until(bin)
+  local deadline = analysis_pauses[bin]
+  if deadline and deadline > os.time() then return deadline end
+  if deadline then analysis_pauses[bin] = nil end
+end
+
+local function quota_failure(err, text)
+  if type(err) == "table" and (err.code == -32800 or err.code == -32001) then return false end
+  local reason = filter_error_lines(extract_error_text(err)):lower()
+  -- Generic limits (context size, request frequency, etc.) are not usage exhaustion.
+  if is_quota_error(reason) and (reason:find("quota") or reason:find("usage[ _%-]limit")
+      or reason:find("credit") or reason:find("balance") or reason:find("额度") or reason:find("配额")) then
+    return true
+  end
+  -- Some adapters emit the provider refusal as the entire assistant response.
+  local prefix = vim.trim((text or ""):sub(1, 96)):lower():gsub("’", "'")
+  return prefix:find("^you've hit your usage limit") ~= nil or prefix:find("^usage limit reached") ~= nil
+end
+
+local function pause_analysis(bin, err)
+  local data = type(err) == "table" and type(err.data) == "table" and err.data or {}
+  local now = os.time()
+  local reset = tonumber(data.reset_at or data.resets_at or data.resetAt)
+  -- Reject stale dates and millisecond timestamps passed as epoch seconds.
+  if not reset or reset <= now or reset > now + 366 * 86400 then
+    local retry = tonumber(data.retry_after)
+    reset = retry and retry > 0 and retry <= 366 * 86400 and now + retry or nil
+  end
+  if not reset and quota_cache.key and quota_cache.key.backend == bin and M.active_quota_pct() == 0 then
+    reset = M.active_quota_reset_at()
+  end
+  local previous = paused_until(bin)
+  local deadline = math.ceil(reset and reset > now and reset or previous or now + 300)
+  analysis_pauses[bin] = deadline
+  if previous then return end
+  notify_or_defer(string.format("%s 额度耗尽，自动分析暂停至 %s。可用 :AI switch 切换服务或 <leader>aa 手动重试。",
+    vim.fn.fnamemodify(bin, ":t"), os.date("%m-%d %H:%M:%S", deadline)), vim.log.levels.WARN)
+  return true
 end
 
 local last_exhausted_refetch = 0
@@ -2819,7 +2861,8 @@ function M.analyze(bufnr, opts)
   if not opts.manual and (not is_interactive() or handoff or acp.switch_target() ~= nil) then
     return
   end
-  if not opts.manual and is_excluded_buf(bufnr) then
+  local bin = acp.current_bin()
+  if not opts.manual and (paused_until(bin) or is_excluded_buf(bufnr)) then
     return
   end
 
@@ -2909,6 +2952,13 @@ function M.analyze(bufnr, opts)
     if s.req_seq ~= my_seq then
       return
     end
+    if serr and quota_failure(serr) then
+      finish_request()
+      pause_analysis(bin, serr)
+      telemetry_call("record_ai_call", "analyze", (vim.uv.hrtime() - req_start_hr) / 1e6,
+        { quota_error = true, backend = vim.fn.fnamemodify(bin, ":t"), manual = opts.manual == true })
+      return
+    end
     if serr then
       local was_susp = s.seen_suspend or is_suspended or (#vim.api.nvim_list_uis() == 0 and has_seen_ui)
       finish_request()
@@ -2928,6 +2978,11 @@ function M.analyze(bufnr, opts)
       end
       return
     end
+    bin = acp.current_bin()
+    if not opts.manual and paused_until(bin) then
+      finish_request()
+      return
+    end
     if need_brief then
       rules_injected_sids[sid] = true
     end
@@ -2942,6 +2997,7 @@ function M.analyze(bufnr, opts)
     acp.prompt(sid, prompt, {
       replace_queued = true,
       background = req_opts.background,
+      skip_queued = function() return not opts.manual and paused_until(bin) ~= nil end,
       low_effort = focus ~= nil,
       label = req_opts.label,
       on_chunk = focus and function(chunk, kind)
@@ -2977,6 +3033,17 @@ function M.analyze(bufnr, opts)
           sample.session = session_hash
           sample.rotated = rotated_from_cap and this_turn == 1
           telemetry_call("record_ai_call", "analyze", elapsed_ms, vim.tbl_extend("force", sample, outcome or {}))
+        end
+        -- Block queued auto work before ACP drains this session's queue.
+        if this_turn and not limited and not (type(res) == "table" and res.stopReason == "cancelled")
+            and quota_failure(perr, full_text) then
+          local first = pause_analysis(bin, perr)
+          vim.schedule(function()
+            if s.req_seq == my_seq then finish_request() end
+            record({ quota_error = true, backend = vim.fn.fnamemodify(bin, ":t") })
+            if first then M.report_service_error(perr or full_text, { quota_bin = bin }) end
+          end)
+          return
         end
         vim.schedule(function()
           if s.req_seq ~= my_seq then
@@ -3058,6 +3125,7 @@ function M.analyze(bufnr, opts)
             end
             return
           end
+          if ok_parsed then analysis_pauses[bin] = nil end
           s.last_hash = hash
           s.restored_from_store = true
           s.stale_streak = 0
@@ -5482,6 +5550,8 @@ local function build_status_lines()
   local cur_root = find_root(resolve_bufnr(0))
   local oc = ai_context.org_context(cur_root, { max_chars = tonumber(vim.g.inkstone_ai_org_max_chars) or 3000 })
   local health = M.service_health()
+  local deadline = config.auto and paused_until(st.active_bin or st.cmd[1])
+  local auto = deadline and ("paused until " .. os.date("%m-%d %H:%M:%S", deadline)) or (config.auto and "ON" or "OFF")
   local health_str = health.state
   if health.reason and health.reason ~= "" then
     health_str = health_str .. " (" .. tostring(health.reason) .. ")"
@@ -5497,7 +5567,7 @@ local function build_status_lines()
     "Command:        " .. table.concat(st.cmd, " "),
     "Model:          " .. cur_model_label,
     "Preferred:      " .. tostring(preferred_model or "(backend default)"),
-    "Auto-analysis:  " .. (config.auto and "ON" or "OFF") .. string.format(" (debounce=%dms)", config.debounce_ms),
+    "Auto-analysis:  " .. auto .. string.format(" (debounce=%dms)", config.debounce_ms),
     "Agent:          " .. (st.agent_info and (tostring(st.agent_info.name) .. " " .. tostring(st.agent_info.version)) or "(not initialized)"),
     "Last error:     " .. tostring(st.last_error or "none"),
     "Analysis SID:   " .. tostring(analysis_session.sid or "none"),
@@ -5642,6 +5712,11 @@ fetch_quota = function(force)
     else
       quota_cache.state = "ready"
       quota_cache.groups = groups
+      local bin = source.key.backend
+      if paused_until(bin) and M.active_quota_pct() == 0 then
+        local reset = M.active_quota_reset_at()
+        if reset and reset > os.time() then analysis_pauses[bin] = reset end
+      end
       quota_cache.fetched_at = os.time()
       quota_cache.updated_str = os.date("%H:%M:%S")
       sync_quota_countdown_timer()

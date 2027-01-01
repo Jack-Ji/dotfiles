@@ -463,6 +463,7 @@ local function empty_state()
         cancels = 0,
         parse_failures = 0,
         acp_errors = 0,
+        quota_errors = 0,
         latency_ms = {},
         applied = 0,
         reverted = 0,
@@ -511,7 +512,7 @@ local function ensure_state_shape(s)
   s.stats.feature_usage = type(s.stats.feature_usage) == "table" and s.stats.feature_usage or {}
   s.stats.ai = type(s.stats.ai) == "table" and s.stats.ai or base.stats.ai
   for _, k in ipairs({
-    "analyses", "reviews", "chats", "cancels", "parse_failures", "acp_errors",
+    "analyses", "reviews", "chats", "cancels", "parse_failures", "acp_errors", "quota_errors",
     "applied", "reverted", "dismissed",
     "l1_rotations", "chat_ctx_max_pct", "chat_ctx_high_hits", "chat_ctx_crit_hits",
   }) do
@@ -948,7 +949,7 @@ function M.record_ai_call(kind, duration_ms, opts)
         session = opts.session,
         turn = tonumber(opts.session_turn),
         ms = math.floor(ms + 0.5),
-        outcome = opts.output_limited and "output_limit" or opts.cancelled and "cancelled" or opts.err and "error" or opts.stale and "stale"
+        outcome = opts.quota_error and "quota" or opts.output_limited and "output_limit" or opts.cancelled and "cancelled" or opts.err and "error" or opts.stale and "stale"
           or opts.parse_error and "parse_error" or "ok",
         stale_reason = opts.stale_reason,
         stale_streak = opts.stale_streak,
@@ -992,7 +993,11 @@ function M.record_ai_call(kind, duration_ms, opts)
       turns = tonumber(opts.chat_turns) or 0,
     }, 20)
   end
-  if opts.err then
+  if opts.quota_error then
+    ai_s.quota_errors = ai_s.quota_errors + 1
+    push_event("ai_quota", "ai", "warn", "AI analysis quota exhausted", nil,
+      { source = kind, backend = opts.backend, session = opts.session, turn = opts.session_turn, manual = opts.manual })
+  elseif opts.err then
     ai_s.acp_errors = ai_s.acp_errors + 1
     state.meta.new_errors_since = state.meta.new_errors_since + 1
     push_event("ai_error", "acp", "error", string.format("AI %s error: %s", tostring(kind), tostring(opts.err)), nil, { source = kind })
@@ -2115,8 +2120,8 @@ function M.export_markdown(path_override)
   lines[#lines + 1] = "## 关键使用指标摘要"
   lines[#lines + 1] = ""
   lines[#lines + 1] = string.format("- **启动耗时**：平均 `%dms` / 峰值 `%dms`（采样 %d 次）", st_avg, st_max, #state.stats.startup_ms_samples)
-  lines[#lines + 1] = string.format("- **AI 调用**：analyze=%d · review=%d · chat=%d · cancel=%d · parse_fail=%d · acp_err=%d（平均耗时 `%dms` / 峰值 `%dms`）",
-    ai_s.analyses, ai_s.reviews, ai_s.chats, ai_s.cancels, ai_s.parse_failures, ai_s.acp_errors, ai_avg, ai_max)
+  lines[#lines + 1] = string.format("- **AI 调用**：analyze=%d · review=%d · chat=%d · cancel=%d · parse_fail=%d · acp_err=%d · quota=%d（平均耗时 `%dms` / 峰值 `%dms`）",
+    ai_s.analyses, ai_s.reviews, ai_s.chats, ai_s.cancels, ai_s.parse_failures, ai_s.acp_errors, ai_s.quota_errors, ai_avg, ai_max)
   if fb_total > 0 then
     lines[#lines + 1] = string.format("- **AI 建议采纳**：采纳 %d (%.0f%%) · 回退 %d (%.0f%%) · 忽略 %d (%.0f%%)",
       ai_s.applied, ai_s.applied / fb_total * 100,
@@ -3979,8 +3984,8 @@ local function build_panel_content()
   end
 
   local ml2 = string.format(
-    "  AI: analyze=%d review=%d chat=%d cancel=%d parse_fail=%d err=%d | feedback: +%d ~%d -%d",
-    ai_s.analyses, ai_s.reviews, ai_s.chats, ai_s.cancels, ai_s.parse_failures, ai_s.acp_errors,
+    "  AI: analyze=%d review=%d chat=%d cancel=%d parse_fail=%d err=%d quota=%d | feedback: +%d ~%d -%d",
+    ai_s.analyses, ai_s.reviews, ai_s.chats, ai_s.cancels, ai_s.parse_failures, ai_s.acp_errors, ai_s.quota_errors,
     ai_s.applied, ai_s.reverted, ai_s.dismissed
   )
   local mr2 = add_line(ml2)

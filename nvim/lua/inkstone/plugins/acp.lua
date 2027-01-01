@@ -195,6 +195,10 @@ local function get_cmd()
   return (backend.choose("acp"))
 end
 
+function M.current_bin()
+  return active_cmd and active_cmd[1] or get_cmd()[1]
+end
+
 local function push_stderr(line)
   if not line or line == "" then
     return
@@ -1803,13 +1807,18 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
       if not ok then vim.notify(tostring(why), vim.log.levels.ERROR) end
     end
     local q = pending_prompts[session_id]
-    if not active_turns[session_id] and not cancelling_sessions[session_id] and q and #q > 0 then
+    while not active_turns[session_id] and not cancelling_sessions[session_id] and q and #q > 0 do
       local nxt = table.remove(q, 1)
       if #q == 0 then
         pending_prompts[session_id] = nil
       end
-      dispatch_prompt(session_id, nxt.text, nxt.opts, nxt.queued_at)
-      return
+      if not nxt.opts.skip_queued or not nxt.opts.skip_queued() then
+        dispatch_prompt(session_id, nxt.text, nxt.opts, nxt.queued_at)
+        return
+      end
+      if nxt.opts.on_done then
+        pcall(nxt.opts.on_done, nil, "", { stopReason = "cancelled" })
+      end
     end
     notify_busy()
   end

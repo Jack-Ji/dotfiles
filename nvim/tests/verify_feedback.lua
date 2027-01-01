@@ -551,6 +551,58 @@ local function verify()
     ai.toggle_auto()
     vim.wait(90)
     check(#calls == 7, "disabling auto cancels pending L1 (#120)")
+    do
+      local clock, current_bin, failover, notify = os.time, acp.current_bin, acp.failover, vim.notify
+      local now, bin, warnings = clock(), "mock-a", 0
+      os.time = function(t) return t and clock(t) or now end
+      acp.current_bin = function() return bin end
+      acp.failover = function() return false end
+      vim.notify = function(msg)
+        if msg:find(":AI switch", 1, true) and msg:find("<leader>aa", 1, true) then warnings = warnings + 1 end
+      end
+      local stats = tel._state().stats.ai
+      local errors, parse, quota = stats.acp_errors, stats.parse_failures, stats.quota_errors
+      local function run(manual)
+        ai.analyze(b, { force = true, manual = manual })
+      end
+      local function exhausted(err, text)
+        calls[#calls].finish(err, text or "", {})
+        assert(vim.wait(500, function() return not ai._get_buf_state(b).in_flight end))
+      end
+      ai._set_analysis_session_for_test("quota-a", cwd, 0, true)
+      run()
+      exhausted({ message = "You’ve hit your usage limit", data = { reset_at = now + 600 } })
+      local events = tel._events()
+      local ev, last = events[#events], samples[#samples]
+      check(last.outcome == "quota" and not last.timed_out and ev.kind == "ai_quota"
+        and ev.meta.backend == bin and ev.meta.turn == last.turn and ev.meta.session == last.session,
+        "#138 quota event identifies the L1 sample")
+      now = now + 301
+      run()
+      check(#calls == 8, "#138 reliable reset overrides fallback")
+      bin = "mock-b"
+      run()
+      finish(9)
+      bin = "mock-a"
+      run(true)
+      exhausted(nil, "You’ve hit your usage limit. Please try later.")
+      run()
+      check(#calls == 10 and warnings == 1 and stats.quota_errors == quota + 2
+        and stats.acp_errors == errors and stats.parse_failures == parse,
+        "#138 repeated refusals share one warning and stay out of parse and ACP errors")
+      run(true)
+      finish(11)
+      run()
+      check(#calls == 12, "#138 manual success resumes automatic analysis immediately")
+      exhausted({ message = "insufficient_quota" })
+      now = now + 299
+      run()
+      check(#calls == 12, "#138 missing reset time uses bounded backoff")
+      now = now + 1
+      run()
+      finish(13)
+      os.time, acp.current_bin, acp.failover, vim.notify = clock, current_bin, failover, notify
+    end
     acp.prompt, acp.is_available = prompt, available
   end
   -- #127: gopls InlayHint missing package metadata throttling with telemetry & recovery.

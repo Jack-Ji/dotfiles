@@ -851,10 +851,17 @@ do
     results[#results + 1] = { result.effort, metrics.reasoning_effort }
   end
   acp.prompt(sid, "read effort", { background = true, low_effort = true, on_done = record })
+  local skipped = false
+  acp.prompt(sid, "read effort", {
+    background = true,
+    skip_queued = function() return #results == 1 end,
+    on_done = function(_, _, res) skipped = res.stopReason == "cancelled" end,
+  })
   acp.prompt(sid, "read effort", { on_done = record })
   check(vim.wait(2000, function() return #results == 2 end)
     and vim.deep_equal(results, { { "low", "low" }, { "high" } }),
     "#133: advertised effort is lowered for automatic focus and restored before queued manual prompts")
+  check(skipped and not acp.is_busy(), "#138 queued auto work can be dropped without blocking a manual retry")
   local request = acp.request
   local reject = "low"
   acp.request = function(method, params, cb, opts)
