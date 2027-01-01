@@ -230,8 +230,7 @@ local prev_win = tel._preview_win()
 local prev_txt = prev_win and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(prev_win), 0, -1, false), "\n") or ""
 check(prev_win ~= nil and prev_txt:find("已优化跳转防抖并验证通过", 1, true) ~= nil,
   "detail preview float shows full resolution text")
-check(prev_win ~= nil and vim.wo[prev_win].winhighlight:find("InkstoneFloatLayer2", 1, true) ~= nil,
-  "detail preview float uses elevated Layer 2 colors (#54)")
+
 
 -- Follow-up comment (#55, #58, #59): restricted to [?] review items, edits followup on E
 check(tel.add_followup("note", 1, "还希望保留上次光标位置"), "add_followup reopened note #1 with comment")
@@ -1129,6 +1128,16 @@ do
     vim.api.nvim_feedkeys("K", "mx", false)
   end
   check(tel._preview_win() ~= nil, "opening K preview for multiline note/followup succeeds without buffer error (#48 #F1)")
+  local wh = vim.wo[tel._preview_win()].winhighlight
+  local function palette(group)
+    return vim.api.nvim_get_hl(0, { name = group, link = false })
+  end
+  local layer, border = palette("InkstoneFeedbackPreview"), palette("InkstoneFeedbackPreviewBorder")
+  check(wh:find("NormalFloat:InkstoneFeedbackPreview,", 1, true)
+    and wh:find("FloatBorder:InkstoneFeedbackPreviewBorder", 1, true)
+    and layer.bg and layer.bg ~= palette("NormalFloat").bg and layer.ctermbg ~= palette("NormalFloat").ctermbg
+    and border.bg == layer.bg and border.fg ~= palette("FloatBorder").fg,
+    "#139: K preview has its own contrasting surface and border")
   local preview = vim.api.nvim_win_get_buf(tel._preview_win())
   local rows = round_colors(preview)
   local first = find_row_in(preview, "追问第一行")

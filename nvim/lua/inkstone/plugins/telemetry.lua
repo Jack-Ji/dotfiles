@@ -4203,10 +4203,10 @@ local function show_preview_for_cursor(force, popts)
     or (it.status == "done" and "DiagnosticOk" or "DiagnosticInfo")
   if entry.kind == "note" then
     add_p(string.format("#%d · 体验笔记 · [%s] · %s (ft=%s)", it.id or 0, st_txt, format_time(it.ts), it.ft or "none"), st_hl)
-    add_p(tostring(it.text or ""), "NormalFloat")
+    add_p(tostring(it.text or ""))
   else
     add_p(string.format("#%d · [%s/%s] `%s` · [%s]", it.id or 0, tostring(it.priority), tostring(it.kind), tostring(it.module), st_txt), st_hl)
-    add_p(tostring(it.title or ""), "NormalFloat")
+    add_p(tostring(it.title or ""))
     if (it.evidence or "") ~= "" then
       add_p("依据: " .. it.evidence, "InkstoneFeedbackDetail", #"依据:")
     end
@@ -4292,9 +4292,8 @@ local function show_preview_for_cursor(force, popts)
   else
     cfg.noautocmd = true
     panel.preview_win = vim.api.nvim_open_win(panel.preview_buf, false, cfg)
-    vim.wo[panel.preview_win].winhighlight = (ok_ui and ui.float_winhighlight)
-      and ui.float_winhighlight(2)
-      or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:DiagnosticInfo"
+    vim.wo[panel.preview_win].winhighlight = "NormalFloat:InkstoneFeedbackPreview,NormalNC:InkstoneFeedbackPreview,"
+      .. "FloatBorder:InkstoneFeedbackPreviewBorder,FloatTitle:InkstoneFloatTitle2"
     vim.wo[panel.preview_win].wrap = true
     vim.wo[panel.preview_win].linebreak = false
     vim.wo[panel.preview_win].breakindent = false
