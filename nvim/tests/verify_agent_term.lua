@@ -458,11 +458,13 @@ if vim.fn.has("unix") == 1 then
   local old_so, old_siso = vim.wo[code].scrolloff, vim.wo[code].sidescrolloff
   vim.g.inkstone_dev_cmd = helpers.write_lua_cmd(tmp_echo_dir, "cjk_composer.lua", [=[
 local uv = vim.uv
-local out = uv.new_tty(1, false)
+-- Keep stdout blocking through the handshake. A libuv TTY can make
+-- stdio writes short on macOS when the PTY output queue fills.
+local out
 for i = 0, 99 do
-  io.write("history " .. i .. "\r\n")
+  assert(io.write("history " .. i .. "\r\n"))
 end
-io.flush()
+assert(io.flush())
 local function draw()
   local w, h = 0, 0
   if out then
@@ -486,9 +488,10 @@ local function draw()
 end
 -- An initial SIGWINCH can overwrite the ready marker with the footer.
 -- Read the parent's acknowledgement before enabling resize redraws.
-io.write("\r\27[2KCOMPOSER_READY")
-io.flush()
+assert(io.write("\r\27[2KCOMPOSER_READY"))
+assert(io.flush())
 assert(io.read("*l"))
+out = uv.new_tty(1, false)
 local sig = assert(uv.new_signal())
 sig:start("sigwinch", draw)
 draw()
