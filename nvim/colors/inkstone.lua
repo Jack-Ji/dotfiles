@@ -483,8 +483,15 @@ hi("InkstonePickerPrompt",       "#7aa2f7", "#252936", 111, 236,    12, 0,      
 hi("InkstonePickerTarget",       "NONE",    "#33467c", "NONE", 24, "NONE", 4, "NONE")
 hi("InkstonePickerTargetRange",  "#16161e", "#ffcb6b", 234, 221, 0, 11, "bold")
 hi("InkstonePickerCursor",       "#ffffff", "#33467c", 231, 24,     15, 4,      "bold")
-hi("Cursor",                     "#1c1e26", "#7e92b8", 234, 103,    0,  12,     "bold")
+hi("Cursor",                     "#1c1e26", "#8eb2ff", 234, 111,    0,  12,     "bold")
+hi("InkstoneCursorInsert",       "#1c1e26", "#9ece6a", 234, 114,    0,  10,     "bold")
+hi("InkstoneCursorVisual",       "#1c1e26", "#bb9af7", 234, 141,    0,  13,     "bold")
+hi("InkstoneCursorReplace",      "#1c1e26", "#f7768e", 234, 211,    0,  9,      "bold")
+hi("InkstoneCursorCommand",      "#1c1e26", "#e5c07b", 234, 222,    0,  11,     "bold")
 hi("TermCursor",                 "#1c1e26", "#4fd6be", 234, 79,     0,  14,     "bold")
+hi("TermCursorNC",               "#d8dee9", "#4c5673", 253, 240,    7,  8,      "NONE")
+link("lCursor",                  "Cursor")
+link("CursorIM",                 "InkstoneCursorInsert")
 
 -- Context-usage heatmap highlights for AI Chat session list (#36).
 hi("InkstoneTokenLow",           "#7dcfff", "NONE",    117, "NONE",  14, "NONE", "NONE")

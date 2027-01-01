@@ -109,7 +109,7 @@ return vim.rpcrequest(h.channel, "inkstone_yield_input", false)`, &yielded); err
 		w.grid.Lock()
 		c := w.grid.cursor
 		w.grid.Unlock()
-		if c != (cursorStyle{"vertical", 25, 300 * time.Millisecond, 450 * time.Millisecond, 450 * time.Millisecond}) {
+		if c.shape != "vertical" || c.percent != 25 || c.wait != 300*time.Millisecond || c.on != 450*time.Millisecond || c.off != 450*time.Millisecond || c.attrID <= 0 {
 			t.Fatalf("Inkstone insert cursor: %+v", c)
 		}
 		if _, err := w.client.Input("<Esc>"); err != nil {

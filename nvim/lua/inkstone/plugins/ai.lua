@@ -5838,9 +5838,7 @@ function M.status_badge(bufnr)
   return { text = prefix .. ")" .. (count_str or ""), hl = base_hl }
 end
 
-local SERVICE_SPINNER_FRAMES = (platform.is_win and not platform.supports_truecolor())
-  and { "|", "/", "-", "\\" }
-  or { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local SERVICE_SPINNER_FRAMES = platform.spinner_frames()
 local service_spin_timer = nil
 local service_spin_idx = 1
 
@@ -5857,11 +5855,7 @@ local function stop_service_spin_timer()
 end
 
 local function service_spin_frame(offset)
-  if platform.reduced_motion() then
-    return "*"
-  end
-  local n = #SERVICE_SPINNER_FRAMES
-  return SERVICE_SPINNER_FRAMES[((service_spin_idx - 1 + (offset or 0)) % n) + 1]
+  return platform.spinner_frame(service_spin_idx + (offset or 0))
 end
 
 local function stop_service_scan()

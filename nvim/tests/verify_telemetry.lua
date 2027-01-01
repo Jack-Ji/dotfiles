@@ -512,9 +512,16 @@ if pw2 and target_r then
   tel._update_spinner_line()
   local tick_after = vim.b[pb2].changedtick
   local cur_after = vim.api.nvim_win_get_cursor(pw2)[1]
+  local hints_during = vim.b[pb2].inkstone_status_hints
+  local spin_ns_id = vim.api.nvim_get_namespaces().InkstoneTelemetrySpinner
+  local spin_marks = spin_ns_id and vim.api.nvim_buf_get_extmarks(pb2, spin_ns_id, 0, -1, { details = true }) or {}
+  local spin_hl = spin_marks[1] and spin_marks[1][4] and spin_marks[1][4].virt_text and spin_marks[1][4].virt_text[1] and spin_marks[1][4].virt_text[1][2]
   tel._set_analyzing_for_test(false)
   check(spin_before ~= nil and cur_after == target_r and tick_after == tick_before,
     "extmark-only spinner tick preserved cursor row and changedtick during AI analysis (#15/#69)")
+  check(hints_during and hints_during.label == "Feedback 分析中" and spin_hl == "InkstoneFeedbackDetail",
+    string.format("Feedback analysis uses static context label and calm InkstoneFeedbackDetail extmark (label=%s hl=%s) (#141)",
+      tostring(hints_during and hints_during.label), tostring(spin_hl)))
 
   -- Test E is blocked on [?] review items (#13/#71)
   vim.api.nvim_feedkeys("R", "tx", false)

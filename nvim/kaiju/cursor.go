@@ -2,6 +2,7 @@ package inkstone
 
 import (
 	"image"
+	"image/color"
 	"image/draw"
 	"time"
 )
@@ -9,6 +10,7 @@ import (
 type cursorStyle struct {
 	shape         string
 	percent       int
+	attrID        int
 	wait, on, off time.Duration
 }
 
@@ -19,10 +21,23 @@ func (g *grid) setCursorModes(a []any) {
 			info, _ := raw.(map[string]any)
 			shape, _ := info["cursor_shape"].(string)
 			ms := func(key string) time.Duration { return time.Duration(num(info[key])) * time.Millisecond }
-			g.modes = append(g.modes, cursorStyle{shape, num(info["cell_percentage"]), ms("blinkwait"), ms("blinkon"), ms("blinkoff")})
+			g.modes = append(g.modes, cursorStyle{shape, num(info["cell_percentage"]), num(info["attr_id"]), ms("blinkwait"), ms("blinkon"), ms("blinkoff")})
 		}
 	}
 	g.resetCursor()
+}
+
+func (g *grid) cursorColors(cellFg, cellBg color.RGBA) (fg, bg color.RGBA, styled bool) {
+	if g.cursor.attrID > 0 {
+		if cs := g.styles[g.cursor.attrID]; cs != nil && (cs["background"] != nil || cs["foreground"] != nil) {
+			cfg, cbg := rgb(cs["foreground"], cellBg), rgb(cs["background"], cellFg)
+			if cs["reverse"] == true {
+				cfg, cbg = cbg, cfg
+			}
+			return cfg, cbg, true
+		}
+	}
+	return cellBg, cellFg, false
 }
 
 func (g *grid) resetCursor() {
@@ -63,5 +78,9 @@ func (g *grid) drawBar() {
 	default:
 		return
 	}
-	draw.Draw(g.pixels, r, image.NewUniform(g.fg), image.Point{}, draw.Src)
+	barColor := g.fg
+	if _, cbg, styled := g.cursorColors(g.fg, g.bg); styled {
+		barColor = cbg
+	}
+	draw.Draw(g.pixels, r, image.NewUniform(barColor), image.Point{}, draw.Src)
 }

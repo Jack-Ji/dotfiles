@@ -181,9 +181,7 @@ local function org_segment(bufnr)
 end
 
 local platform = require("inkstone.core.platform")
-local spinner_frames = (platform.is_win and not platform.supports_truecolor())
-  and { "|", "/", "-", "\\" }
-  or { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local spinner_frames = platform.spinner_frames()
 
 -- Clean up any prior statusline spinner timer on :InkstoneReload.
 if _G._inkstone_stl_spinner_timer and not _G._inkstone_stl_spinner_timer:is_closing() then
@@ -414,12 +412,8 @@ end
 local function ai_activity_pills()
   local q = query_ai_activity()
   local pills = {}
-  local reduced = platform.reduced_motion()
   local function busy_prefix(offset)
-    if reduced then
-      return "*"
-    end
-    return spinner_frames[((spinner_idx - 1 + (offset or 0)) % #spinner_frames) + 1]
+    return platform.spinner_frame(spinner_idx + (offset or 0))
   end
   if q.dev_busy then
     pills[#pills + 1] = { text = busy_prefix(0) .. " Dev", hl = "InkstoneDevBusy" }

@@ -134,7 +134,11 @@ func (g *grid) redraw(events ...[]any) {
 				g.bg = rgb(a[1], g.bg)
 				g.markAll()
 			case "hl_attr_define":
-				g.styles[num(a[0])], _ = a[1].(map[string]any)
+				id := num(a[0])
+				g.styles[id], _ = a[1].(map[string]any)
+				if id > 0 && id == g.cursor.attrID && g.y < len(g.dirty) {
+					g.dirty[g.y] = true
+				}
 			case "grid_resize":
 				g.cols, g.rows = num(a[1]), num(a[2])
 				g.lines = make([][]cell, g.rows)
@@ -224,8 +228,16 @@ func (g *grid) paint() []image.Rectangle {
 			for x, c := range line {
 				s := g.styles[c.hl]
 				fg, bg := rgb(s["foreground"], g.fg), rgb(s["background"], g.bg)
-				if (s["reverse"] == true) != (x == g.x && y == g.y && !g.hidden && (g.cursor.shape == "" || g.cursor.shape == "block")) {
+				if s["reverse"] == true {
 					fg, bg = bg, fg
+				}
+				if x == g.x && y == g.y && !g.hidden && (g.cursor.shape == "" || g.cursor.shape == "block") {
+					cfg, cbg, styled := g.cursorColors(fg, bg)
+					if styled {
+						fg, bg = cfg, cbg
+					} else {
+						fg, bg = bg, fg
+					}
 				}
 				if pass == 0 {
 					draw.Draw(g.pixels, image.Rect(x*cw, y*ch, (x+1)*cw, (y+1)*ch), image.NewUniform(bg), image.Point{}, draw.Src)

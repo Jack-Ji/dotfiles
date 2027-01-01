@@ -307,6 +307,30 @@ function M.reduced_motion()
   return vim.g.inkstone_reduced_motion == true or vim.g.inkstone_reduced_motion == 1
 end
 
+local BRAILLE_SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local ASCII_SPINNER_FRAMES = { "|", "/", "-", "\\" }
+
+--- Single-cell spinner frame sequence (ASCII fallback on non-TrueColor Windows).
+---@return string[]
+function M.spinner_frames()
+  if M.is_win and not M.supports_truecolor() then
+    return ASCII_SPINNER_FRAMES
+  end
+  return BRAILLE_SPINNER_FRAMES
+end
+
+--- Return one spinner frame, or static "*" when reduced-motion mode is enabled.
+---@param idx integer|nil
+---@return string
+function M.spinner_frame(idx)
+  if M.reduced_motion() then
+    return "*"
+  end
+  local frames = M.spinner_frames()
+  local n = #frames
+  return frames[((math.max(1, tonumber(idx) or 1) - 1) % n) + 1]
+end
+
 --- Italics support: safe on GUI, Unix, and modern Windows terminals.
 ---@return boolean
 function M.supports_italics()

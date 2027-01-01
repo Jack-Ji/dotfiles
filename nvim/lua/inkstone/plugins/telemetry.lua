@@ -104,7 +104,7 @@ local function set_analyzing(flag)
   _G._inkstone_telemetry_analyzing = flag == true
   notify_statusline_review()
 end
-local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local SPINNER_FRAMES = platform.spinner_frames()
 local analyze_spinner_timer = nil
 local analyze_spinner_idx = 1
 
@@ -119,10 +119,7 @@ local function stop_analyze_spinner()
 end
 
 local function analyze_spinner_frame()
-  if platform.reduced_motion() then
-    return "*"
-  end
-  return SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+  return platform.spinner_frame(analyze_spinner_idx)
 end
 
 local function start_analyze_spinner(refresh_cb)
@@ -4104,8 +4101,8 @@ end
 panel_status_hints = function()
   local label = panel.show_archived and "Feedback [Archive]" or "Feedback"
   if is_analyzing() then
-    local frame = analyze_spinner_frame()
-    label = "Feedback " .. frame .. " 分析中"
+    -- Keep context label static so statusline's InkstoneFeedbackBusy pill stays the single primary spinner.
+    label = "Feedback 分析中"
   end
   local preview_open = panel.preview_win ~= nil and vim.api.nvim_win_is_valid(panel.preview_win)
   local hints = panel.show_archived
@@ -4363,7 +4360,7 @@ update_analyze_spinner_line = function()
     -- Pure extmark update: does NOT touch buffer text or increment changedtick (#15 / #69).
     vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
     pcall(vim.api.nvim_buf_set_extmark, panel.buf, spinner_ns, idx, 0, {
-      virt_text = { { text, "WarningMsg" } },
+      virt_text = { { text, "InkstoneFeedbackDetail" } },
       virt_text_pos = "overlay",
     })
   end
@@ -4425,7 +4422,7 @@ refresh_panel = function(opts)
     local frame = analyze_spinner_frame()
     local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
     pcall(vim.api.nvim_buf_set_extmark, panel.buf, spinner_ns, panel.spinner_line_idx, 0, {
-      virt_text = { { text, "WarningMsg" } },
+      virt_text = { { text, "InkstoneFeedbackDetail" } },
       virt_text_pos = "overlay",
     })
   end

@@ -5,6 +5,9 @@ vim.api.nvim_create_autocmd({ "TextYankPost", "TextPutPost" }, {
   group = group,
   desc = "Briefly highlight yanked or pasted text",
   callback = function()
+    if require("inkstone.core.platform").reduced_motion() then
+      return
+    end
     vim.hl.hl_op({ timeout = 150 })
   end,
 })

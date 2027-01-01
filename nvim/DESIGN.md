@@ -255,7 +255,7 @@ nvim/
 
 #### 视觉设计基线
 
-对比度红线、三层浮窗与高危确认表面阶梯、宿主匹配滚动条、Markdown 标题字重层级、动效预算（120ms 主节奏 / 240ms 次节奏、未读有限脉冲与 `vim.g.inkstone_reduced_motion`）及跨终端（TrueColor / 256 / 16 / 8 / 透明背景）退化与验收清单统一维护在 **[VISUAL.md](VISUAL.md)**。
+对比度红线、三层浮窗与高危确认表面阶梯、宿主匹配滚动条、Markdown 标题字重层级、模式感知光标设计（含 Kaiju 宿主 `mode_info_set.attr_id` 渲染与重绘）、四层动画与注意力预算（共享 `platform.spinner_frames()`、单任务单主运动位、120ms 主节奏 / 240ms 次节奏、未读有限脉冲与 `vim.g.inkstone_reduced_motion`）及跨终端（TrueColor / 256 / 16 / 8 / 透明背景）退化与验收清单统一维护在 **[VISUAL.md](VISUAL.md)**。
 
 ### 6.2 异步原生 PUM 补全与 `textlock`（`completion.lua`）
 

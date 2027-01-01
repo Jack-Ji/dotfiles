@@ -1700,16 +1700,55 @@ do
   assert_ok(md_ok, "markdownH1..H3 are bold while markdownH4..H6 use regular weight (#141)")
 
   -- Reduced motion disables guicursor blink; clearing restores default blinkwait300-blinkoff450-blinkon450.
+  local cl_bg = hl("CursorLine").bg
+  local cursor_groups = {
+    "Cursor", "InkstoneCursorInsert", "InkstoneCursorVisual",
+    "InkstoneCursorReplace", "InkstoneCursorCommand", "TermCursor", "TermCursorNC",
+  }
+  for _, cg in ipairs(cursor_groups) do
+    local ch = hl(cg)
+    local fg_ratio = contrast(ch.fg, ch.bg)
+    assert_ok(fg_ratio >= 4.5,
+      string.format("cursor %s fg/bg contrast = %.2f:1 (expected >= 4.5:1) (#141)", cg, fg_ratio))
+    if cg ~= "TermCursorNC" then
+      local vs_cl = contrast(ch.bg, cl_bg)
+      assert_ok(vs_cl >= 3.0,
+        string.format("cursor %s vs CursorLine = %.2f:1 (expected >= 3.0:1) (#141)", cg, vs_cl))
+    end
+  end
+  local lcur = vim.api.nvim_get_hl(0, { name = "lCursor" })
+  local cim = vim.api.nvim_get_hl(0, { name = "CursorIM" })
+  assert_ok(lcur.link == "Cursor" and cim.link == "InkstoneCursorInsert",
+    "lCursor and CursorIM link to active cursor groups (#141)")
+
+  -- Shared spinner frames: single display cell and static "*" under reduced motion.
+  local plat_mod = require("inkstone.core.platform")
+  local frames_ok = true
+  for _, fr in ipairs(plat_mod.spinner_frames()) do
+    if vim.fn.strdisplaywidth(fr) ~= 1 then frames_ok = false end
+  end
+  assert_ok(frames_ok and #plat_mod.spinner_frames() > 0,
+    "platform.spinner_frames() entries all have display width 1 (#141)")
+
   vim.g.inkstone_reduced_motion = true
   package.loaded["inkstone.core.options"] = nil
   require("inkstone.core.options")
   local reduced_gc = vim.o.guicursor
+  local reduced_frame = plat_mod.spinner_frame(1)
   vim.g.inkstone_reduced_motion = nil
   package.loaded["inkstone.core.options"] = nil
   require("inkstone.core.options")
+  local gc_groups_ok = true
+  for _, token in ipairs({ "Cursor", "InkstoneCursorVisual", "InkstoneCursorCommand", "InkstoneCursorInsert", "InkstoneCursorReplace", "TermCursor" }) do
+    if not reduced_gc:find(token, 1, true) or not vim.o.guicursor:find(token, 1, true) then
+      gc_groups_ok = false
+    end
+  end
   assert_ok(reduced_gc:find("blinkon", 1, true) == nil
-    and vim.o.guicursor:find("blinkwait300%-blinkoff450%-blinkon450", 1, false) ~= nil,
-    "inkstone_reduced_motion disables guicursor blink and restoring reverts default (#141)")
+    and vim.o.guicursor:find("blinkwait300%-blinkoff450%-blinkon450", 1, false) ~= nil
+    and gc_groups_ok
+    and reduced_frame == "*",
+    "guicursor keeps mode highlight groups in both default/reduced_motion modes and spinner_frame returns '*' (#141)")
 end
 
 -- Check vim.v.errmsg
