@@ -2164,26 +2164,27 @@ function M.probe_service(target, cb)
     pcall(vim.fn.chanclose, id, "stdin")
     pcall(vim.fn.jobstop, id)
   end
+  local function report(info, _, ms, session_res, cold_ms)
+    cancel()
+    local label
+    if info and cold_ms and (target == "dsh" or cold_ms >= 1000 or probe.hint) then
+      label = cold_ms >= 1000 and string.format("冷启动 %.1fs", cold_ms / 1000)
+        or cold_ms < 1 and "冷启动 <1 ms" or string.format("冷启动 %.0f ms", cold_ms)
+    elseif info and target == "dsh" and ms then
+      label = "延时为冷启动"
+    end
+    local detail = label and probe.hint and (label .. " (" .. probe.hint .. ")") or label or probe.hint
+    cb(info and "可用" or "不可用", ms, detail, extract_session_model(session_res))
+  end
   timer = vim.defer_fn(function()
     if not timer then return end
-    cancel()
     if probe.first_info then
-      cb("可用", probe.first_ms, probe.hint, extract_session_model(probe.first_res))
-      return
+      return report(probe.first_info, nil, probe.first_ms, probe.first_res)
     end
+    cancel()
     cb("超时", nil, timeout_detail(probe))
   end, check_timeout_ms(target))
-  begin_check(id, probe, function(info, _, ms, session_res, cold_ms)
-    cancel()
-    local detail = probe.hint
-    if info and cold_ms and (cold_ms >= 1000 or probe.hint) then
-      local cold_label = cold_ms >= 1000
-        and string.format("冷启动 %.1fs", cold_ms / 1000)
-        or string.format("冷启动 %.0f ms", cold_ms)
-      detail = probe.hint and (cold_label .. " (" .. probe.hint .. ")") or cold_label
-    end
-    cb(info and "可用" or "不可用", ms, detail, extract_session_model(session_res))
-  end)
+  begin_check(id, probe, report)
   return cancel
 end
 

@@ -267,6 +267,8 @@ assert(backend.mode() == "dsh" and backend.choose("dev")[1] == "dsh-tui")
     and rows()[3]:find("^  ●  3%. dsh +可用 +<?%d+ ms +额度 无适配") and rows()[4]:find("自动选择")
     and rows()[2]:find("^▸    2%. codex") and vim.api.nvim_win_get_cursor(menu.results_win)[1] == 2 and acp.status().job_id == live,
     "switch menu renders ACP round trips and remaining quotas without changing selection or active job (#178)")
+  check(rows()[3]:find("延时为冷启动", 1, true),
+    "#190 dsh labels a cold-only RTT when session close is unavailable")
   local function display_col(line, needle)
     local b = line:find(needle, 1, true)
     if not b then return nil end
@@ -516,7 +518,7 @@ io.read("*a")
   vim.wait(1000, function() return not ai.is_analyse_busy() end)
   -- #181: warm session RTT & cold-start model-listing fallback detail, plus background preemption on switch
   local warm_dir = helpers.tempdir()
-  helpers.make_mock_cli(warm_dir, "dsh", [=[
+  local warm_probe = [=[
 local req = vim.json.decode(io.read("*l"))
 assert(req.method == "initialize")
 io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = {
@@ -531,7 +533,7 @@ while true do
   local msg = vim.json.decode(line)
   if msg.method == "session/new" then
     count = count + 1
-    if count == 1 then
+    if count == 1 and fallback then
       io.stderr:write("[llm-deepseek-account] model listing from https://api.deepseek.com/models failed (LlmError: DeepSeek model listing request timed out after 5000 ms); using the bundled catalog\n")
       io.stderr:flush()
       vim.uv.sleep(150)
@@ -545,7 +547,8 @@ while true do
     io.flush()
   end
 end
-]=])
+]=]
+  helpers.make_mock_cli(warm_dir, "dsh", "local fallback = true\n" .. warm_probe)
   vim.env.PATH = warm_dir .. sep .. other .. sep .. path
   local wp_status, wp_ms, wp_detail
   acp.probe_service("dsh", function(st, ms, detail)
@@ -557,6 +560,15 @@ end
     and wp_detail and wp_detail:find("冷启动", 1, true) and wp_detail:find("模型列表超时已回退", 1, true),
     string.format("probe_service reports warm session RTT and cold-start fallback detail (#181) (st=%s ms=%s detail=%s)",
       tostring(wp_status), tostring(wp_ms), tostring(wp_detail)))
+  local fast_dir = helpers.tempdir()
+  helpers.make_mock_cli(fast_dir, "dsh", "local fallback = false\n" .. warm_probe)
+  vim.env.PATH = fast_dir .. sep .. other .. sep .. path
+  vim.cmd("AI switch")
+  menu = picker._active()
+  check(vim.wait(4000, function() return not ai.is_analyse_busy() end)
+    and rows()[3]:find("dsh +可用 +<?%d+ ms +额度 无适配 +冷启动 <?%d+ ms")
+    and not rows()[3]:find("回退"), "#190 fast dsh shows both warm and cold RTT without a catalog warning")
+  picker.close()
   vim.env.PATH = other .. sep .. path
   -- Preempt background turn during manual :AI switch dsh
   local bg_done, bg_err, bg_res = false, nil, nil
