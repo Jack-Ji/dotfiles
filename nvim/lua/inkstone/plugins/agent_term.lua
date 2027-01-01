@@ -1,4 +1,4 @@
--- Embedded persistent AI CLI dev drawer (:InkstoneDev*) for editing & testing Inkstone
+-- Embedded persistent AI CLI dev drawer (:AI dev) for editing & testing Inkstone
 -- inside a single Neovim instance. Command-only (no global <leader> bindings).
 local platform = require("inkstone.core.platform")
 local backend = require("inkstone.plugins.ai_backend")
@@ -1654,7 +1654,7 @@ local function fallback(name, cwd, enter, background, mode, messages)
   backend.reject("dev", name)
   local _, _, next_name = backend.choose("dev")
   if not next_name then return end
-  vim.notify("[InkstoneDev] " .. name .. " 不可用，切换到 " .. next_name, vim.log.levels.WARN)
+  vim.notify("[AI dev] " .. name .. " 不可用，切换到 " .. next_name, vim.log.levels.WARN)
   local buf, win = M.open({ cwd = cwd, enter = enter, background = background, mode = mode })
   if buf or term_state.lookup then
     for _, msg in ipairs(messages or {}) do
@@ -2189,7 +2189,7 @@ launch = function(raw_base, cwd, want_conv, enter, mode, background, initial_pro
     term_state.auto_resumed_saved = false
     term_state.retry_launch = nil
     term_state.buf = old_buf
-    vim.notify("[InkstoneDev] Failed to start command: " .. raw_base[1], vim.log.levels.WARN)
+    vim.notify("[AI dev] Failed to start command: " .. raw_base[1], vim.log.levels.WARN)
     if win and vim.api.nvim_win_is_valid(win) then
       pcall(vim.api.nvim_win_close, win, true)
     end
@@ -2203,7 +2203,7 @@ launch = function(raw_base, cwd, want_conv, enter, mode, background, initial_pro
     vim.schedule(function()
       if term_state.buf ~= buf or not is_job_alive() then return end
       vim.notify(
-        "[InkstoneDev] 已恢复 dsh 会话；历史默认折叠为最近 120 行，按 Ctrl+E 展开全部",
+        "[AI dev] 已恢复 dsh 会话；历史默认折叠为最近 120 行，按 Ctrl+E 展开全部",
         vim.log.levels.INFO
       )
     end)
@@ -2236,7 +2236,7 @@ local function resume_thread(cmd, cwd, target, enter, background, provider)
         if buf or term_state.lookup then return end
       end
       local reason = err or (res.code == 124 and "timeout" or "exit " .. tostring(res.code))
-      vim.notify("[InkstoneDev] 查询会话失败 (" .. reason .. ")，可用 :InkstoneDev new 或指定会话 ID", vim.log.levels.WARN)
+      vim.notify("[AI dev] 查询会话失败 (" .. reason .. ")，可用 :AI dev new 或指定会话 ID", vim.log.levels.WARN)
       return
     end
     local focus = (not background) and enter and vim.api.nvim_get_current_win() == origin
@@ -2260,7 +2260,7 @@ function M.open(opts)
   local enter = (not background) and (opts.enter ~= false)
   local want_conv = (type(opts.conv_id) == "string" and vim.trim(opts.conv_id) ~= "") and vim.trim(opts.conv_id):lower() or nil
   if want_conv and not valid_id(want_conv) then
-    vim.notify("[InkstoneDev] 请输入有效的会话 UUID", vim.log.levels.WARN)
+    vim.notify("[AI dev] 请输入有效的会话 UUID", vim.log.levels.WARN)
     return
   end
   if opts.force_restart or want_conv or opts.mode == "new" then
@@ -2313,7 +2313,7 @@ function M.open(opts)
   local raw_base, available, provider = backend.choose("dev")
   if want_conv then provider = nil end
   if not available then
-    vim.notify("[InkstoneDev] Executable not found: " .. tostring(raw_base[1]), vim.log.levels.WARN)
+    vim.notify("[AI dev] Executable not found: " .. tostring(raw_base[1]), vim.log.levels.WARN)
     return nil, nil
   end
 
@@ -2539,7 +2539,7 @@ function M.send_feedback_all(items, opts)
 end
 
 function M.statusline_hints(mode)
-  local label = "InkstoneDev"
+  local label = "AI dev"
   if term_state.conv_id and term_state.conv_id ~= "" then
     label = label .. "(" .. term_state.conv_id:sub(1, 8) .. ")"
   end
@@ -2616,59 +2616,43 @@ function M.setup()
       M.stop({ force = true })
     end,
   })
+end
 
-  -- Command-only interface (no global <leader> bindings per user preference).
-  vim.api.nvim_create_user_command("InkstoneDev", function(args)
-    local raw = vim.trim(args.args or "")
-    if raw == "" then
-      if args.bang then
-        M.open({ force_restart = true })
-      else
-        M.toggle()
+function M.command(raw, args, force)
+  if raw == "" and not force then return M.toggle() end
+  local sub, rest = raw:match("^(%S+)%s*(.*)$")
+  if (sub and sub ~= "send" and rest ~= "") or (force and (sub == "new" or sub == "send")) then
+    return vim.notify("用法 :AI dev [new|send [text]|<UUID>] 或 :AI dev! [<UUID>]", vim.log.levels.WARN)
+  end
+  if sub and sub ~= "send" and sub ~= "new" and not valid_id(sub:lower()) then
+    return vim.notify("[AI dev] 请输入有效的会话 UUID", vim.log.levels.WARN)
+  end
+  local job, lookup = term_state.job_id, term_state.lookup
+  local buf = vim.api.nvim_get_current_buf()
+  local send = sub == "send"
+  local label = send and "发送至开发抽屉" or (sub == "new" and "新建开发会话" or "重启开发抽屉")
+  if sub and not send and sub ~= "new" then label = "恢复开发会话 " .. sub end
+  require("inkstone.plugins.ui").confirm(label .. "？", {
+    confirm_label = send and "确认发送" or "确认", danger = not send,
+  }, function(confirmed)
+    if not confirmed or term_state.job_id ~= job or term_state.lookup ~= lookup then return end
+    if send then
+      if vim.api.nvim_get_current_buf() ~= buf then return end
+      if rest == "" then return M.send_selection(args.range > 0 and args or nil) end
+      if args.range > 0 then
+        local name = vim.api.nvim_buf_get_name(buf)
+        local path = platform.relative_to(name, term_state.cwd or default_cwd()) or vim.fn.fnamemodify(name, ":t")
+        rest = string.format("@%s:L%d-L%d %s", path, args.line1, args.line2, rest)
       end
-      return
-    end
-    local sub, rest = raw:match("^(%S+)%s*(.*)$")
-    rest = vim.trim(rest or "")
-    if sub ~= "send" and rest ~= "" then
-      vim.notify("[InkstoneDev] 用法 :InkstoneDev [new|send [text]|<UUID>]", vim.log.levels.WARN)
+      M.send_text(rest)
     elseif sub == "new" then
       M.open({ mode = "new", force_restart = true })
-    elseif sub == "send" then
-      if rest ~= "" then
-        if args.range > 0 then
-          local ref = string.format(
-            "@%s:L%d-L%d ",
-            platform.relative_to(vim.api.nvim_buf_get_name(0), term_state.cwd or default_cwd())
-              or vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":t"),
-            args.line1,
-            args.line2
-          )
-          M.send_text(ref .. rest)
-        else
-          M.send_text(rest)
-        end
-      else
-        M.send_selection(args.range > 0 and args or nil)
-      end
+    elseif sub then
+      M.open({ conv_id = sub, mode = "resume", force_restart = force or sub ~= term_state.conv_id })
     else
-      M.open({ conv_id = sub, mode = "resume", force_restart = args.bang or (sub ~= term_state.conv_id) })
+      M.open({ force_restart = true })
     end
-  end, {
-    bang = true,
-    range = true,
-    nargs = "*",
-    complete = function(arg_lead, cmd_line)
-      local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
-      if #words <= 1 or (#words == 2 and arg_lead ~= "") then
-        return vim.tbl_filter(function(s)
-          return s:sub(1, #arg_lead) == arg_lead
-        end, { "new", "send" })
-      end
-      return {}
-    end,
-    desc = "Embedded AI dev drawer (:InkstoneDev [new|send|<conv-id>])",
-  })
+  end)
 end
 
 function M.is_busy()

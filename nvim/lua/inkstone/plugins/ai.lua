@@ -6586,7 +6586,7 @@ function M.setup()
       end, { isolated = true, label = "Dev 交接" })
     end)
   end
-  local ai_subcmds = { "status", "clear", "clear!", "cancel", "restart", "switch", "model", "chat", "review", "diff" }
+  local ai_subcmds = { "status", "clear", "clear!", "cancel", "restart", "switch", "dev", "dev!", "model", "chat", "review", "diff" }
   vim.api.nvim_create_user_command("AI", function(args)
     local raw = vim.trim(args.args or "")
     local sub, rest = raw:match("^(%S+)%s*(.*)$")
@@ -6614,6 +6614,8 @@ function M.setup()
       else
         switch_service(rest)
       end
+    elseif sub == "dev" or sub == "dev!" then
+      require("inkstone.plugins.agent_term").command(rest, args, sub == "dev!")
     elseif sub == "model" then
       M.select_model(rest)
     elseif sub == "chat" then
@@ -6631,15 +6633,16 @@ function M.setup()
     elseif sub == "diff" then
       M.review_diff({ focus = rest ~= "" and rest or nil })
     else
-      vim.notify("Usage: :AI [status|clear|clear!|cancel|restart|switch|model|chat|review|diff]", vim.log.levels.WARN)
+      vim.notify("Usage: :AI [status|clear|clear!|cancel|restart|switch|dev|dev!|model|chat|review|diff]", vim.log.levels.WARN)
     end
   end, {
     nargs = "*",
     range = true,
     complete = function(arg_lead, cmd_line)
       local words = vim.split(vim.trim(cmd_line), "%s+", { trimempty = true })
-      if words[2] == "switch" and #words == (arg_lead == "" and 2 or 3) then
-        return vim.tbl_filter(function(s) return vim.startswith(s, arg_lead) end, services)
+      local choices = words[2] == "dev" and { "new", "send" } or words[2] == "switch" and services
+      if choices and #words == (arg_lead == "" and 2 or 3) then
+        return vim.tbl_filter(function(s) return vim.startswith(s, arg_lead) end, choices)
       end
       if #words <= 1 or (#words == 2 and arg_lead ~= "") then
         return vim.tbl_filter(function(s)
@@ -6648,7 +6651,7 @@ function M.setup()
       end
       return {}
     end,
-    desc = "AI (ACP) meta-command (:AI [status|clear|clear!|cancel|restart|switch|model|chat|review|diff])",
+    desc = "AI (ACP) meta-command (:AI [status|clear|clear!|cancel|restart|switch|dev|dev!|model|chat|review|diff])",
   })
 
   -- Keymaps (<leader>a* namespace — verified conflict-free)

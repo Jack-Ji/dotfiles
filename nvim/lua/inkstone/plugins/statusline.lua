@@ -533,7 +533,7 @@ local context_providers = {
     if ok_at and type(agent_term.statusline_hints) == "function" then
       return agent_term.statusline_hints(mode)
     end
-    return { label = "InkstoneDev", hints = { { "<C-h>", "回代码" }, { "<M-q>", "隐藏" } } }
+    return { label = "AI dev", hints = { { "<C-h>", "回代码" }, { "<M-q>", "隐藏" } } }
   end,
   inkstone_explorer = {
     label = "Explorer",
@@ -749,7 +749,6 @@ local function render_context_statusline(info, spec, mode)
 end
 
 local cmd_order = {
-  "InkstoneDev",
   "InkstoneFeedback",
   "InkstoneNote",
   "InkstoneReload",
@@ -762,18 +761,6 @@ local cmd_order = {
 }
 
 local cmd_hints = {
-  InkstoneDev = {
-    category = "Inkstone 元命令",
-    sig = ":InkstoneDev[!] [sub|<id>]",
-    desc = "右侧保活 AI 开发抽屉（支持选区范围）",
-    subcommands = {
-      { "(空)", "开关/续聊", default = true },
-      { "new", "新建会话" },
-      { "send", "发文本或选区", usage = "send [text]" },
-      { "<id>", "接管指定会话" },
-      { "!", "强制重启" },
-    },
-  },
   InkstoneFeedback = {
     category = "Inkstone 元命令",
     sig = ":InkstoneFeedback[!] [sub]",
@@ -815,6 +802,12 @@ local cmd_hints = {
       { "switch", "检查并切换 AI 服务", sub = {
         { "agy", "Antigravity" }, { "codex", "Codex" }, { "dsh", "DeepSeek Harness" }, { "auto", "恢复自动选择" },
       } },
+      { "dev", "开发抽屉，指定 UUID 恢复会话", sub = {
+        { "(空)", "开关/续聊", default = true },
+        { "new", "新建会话" },
+        { "send", "发送文本或选区", usage = "send [text]" },
+      } },
+      { "dev!", "强制重启开发抽屉", usage = "dev! [UUID]" },
       { "model", "切换模型", usage = "model [query]", key = "<leader>am" },
       { "chat", "多轮对话", usage = "chat [question]", key = "<leader>ac" },
       { "review", "深度审查", usage = "review [focus]", key = "<leader>aA" },

@@ -289,7 +289,7 @@ assert_ok(type(vim.b[help_buf].inkstone_status_hints) == "table" and vim.b[help_
 vim.api.nvim_feedkeys("c", "tx", false)
 local cmd_text = table.concat(vim.api.nvim_buf_get_lines(help_buf, 0, -1, false), "\n")
 assert_ok(vim.b[help_buf].inkstone_status_hints.label == "Commands"
-  and cmd_text:find(":InkstoneDev", 1, true) ~= nil and cmd_text:find("(默认)", 1, true) ~= nil,
+  and cmd_text:find("开发抽屉", 1, true) ~= nil and cmd_text:find("(默认)", 1, true) ~= nil,
   "pressing c switches cheat sheet to Commands tab")
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "tx", false)
 assert_ok(vim.b[help_buf].inkstone_status_hints.label == "Keymaps"
@@ -299,7 +299,7 @@ vim.api.nvim_win_close(help_win, true)
 
 local cmds_help = ui._build_commands_help(120)
 local cmds_joined = table.concat(cmds_help.lines, "\n")
-for _, c in ipairs({ ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload", ":AI", ":Org", ":Lsp", ":Kaiju", ":Session", ":Git" }) do
+for _, c in ipairs({ ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload", ":AI", ":Org", ":Lsp", ":Kaiju", ":Session", ":Git" }) do
   assert_ok(cmds_joined:find(c, 1, true) ~= nil, "commands cheat sheet lists " .. c)
 end
 assert_ok(cmds_joined:find("weekly(默认)", 1, true) ~= nil and cmds_joined:find("status (默认)", 1, true) ~= nil,
@@ -680,7 +680,7 @@ for _, case in ipairs({
   { "AI ", "status(默认)" },
   { "Lsp ", "info(默认)" },
   { "Session ", "load(默认)" },
-  { "InkstoneDev ", "(默认)" },
+  { "AI dev ", "(默认)" },
   { "InkstoneFeedback ", "(默认)" },
   { "InkstoneNote ", "(默认)" },
   { "InkstoneReload ", "(默认)" },
@@ -690,9 +690,9 @@ for _, case in ipairs({
   assert_ok(sp ~= nil and sp.hints[1][1] == case[2],
     "cmdline hint marks default first for ':" .. case[1] .. "' (got " .. tostring(sp and sp.hints[1][1]) .. ")")
 end
-local dev_r = statusline._cmdline_context_spec("'<,'>InkstoneDev send")
-assert_ok(dev_r ~= nil and dev_r.label == ":InkstoneDev" and dev_r.hints[1][1] == "send",
-  "cmdline hint strips Ex range for :'<,'>InkstoneDev send")
+local dev_r = statusline._cmdline_context_spec("'<,'>AI dev send")
+assert_ok(dev_r ~= nil and dev_r.label == ":AI dev" and dev_r.hints[1][1] == "send",
+  "cmdline hint strips Ex range for :'<,'>AI dev send")
 do
   local choices = picker._filter_command_palette(picker._build_command_palette_items(), "ai clear!")
   local hints = statusline._cmdline_context_spec("AI clear!").hints
@@ -1159,7 +1159,7 @@ do
   assert_ok(audit.ok == true, "command surfaces audit failed:\n  " .. table.concat(audit.errors or {}, "\n  "))
   local keymaps_txt = table.concat(require("inkstone.plugins.ui")._build_keymaps_help(140).lines or {}, "\n")
   assert_ok(keymaps_txt:find(":Kaiju", 1, true) == nil, "Keymaps Cheat Sheet omits :Kaiju Ex command (#171)")
-  assert_ok(keymaps_txt:find(":InkstoneDev", 1, true) == nil and keymaps_txt:find(":AI", 1, true) == nil,
+  assert_ok(keymaps_txt:find(":AI", 1, true) == nil,
     "Keymaps Cheat Sheet omits Ex command notes (#171)")
 end
 

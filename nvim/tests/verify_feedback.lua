@@ -770,7 +770,7 @@ local function verify()
     end
     api.nvim_set_current_win(fb_win)
     api.nvim_feedkeys(vim.keycode("<C-d>"), "mx", false)
-    check(confirm_seen ~= nil and confirm_seen.title:find("InkstoneDev", 1, true) ~= nil and sent_items == nil,
+    check(confirm_seen ~= nil and confirm_seen.title:find("AI dev", 1, true) ~= nil and sent_items == nil,
       "Feedback <C-d> asks confirmation and respects cancel (#148)")
     -- Then confirm
     ui_mod.confirm = function(_, _, cb) cb(true) end

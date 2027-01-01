@@ -4798,7 +4798,7 @@ function M.open_panel()
       return
     end
     local title = string.format(
-      "后台启动 InkstoneDev 解决 %d 项遗留问题（Bug %d · 改进 %d · 笔记 %d）？",
+      "后台启动 :AI dev 解决 %d 项遗留问题（Bug %d · 改进 %d · 笔记 %d）？",
       #open_items, n_bugs, n_imps, n_notes
     )
     require("inkstone.plugins.ui").confirm(title, {
@@ -4810,11 +4810,11 @@ function M.open_panel()
       local ok_at, at = pcall(require, "inkstone.plugins.agent_term")
       if ok_at and type(at.send_feedback_all) == "function" and at.send_feedback_all(open_items) then
         safe_notify(
-          string.format("已在后台启动 InkstoneDev 处理 %d 项遗留问题（状态栏查看进度，:InkstoneDev 可随时查看）。", #open_items),
+          string.format("已在后台启动 :AI dev 处理 %d 项遗留问题（状态栏查看进度，:AI dev 可随时查看）。", #open_items),
           vim.log.levels.INFO
         )
       else
-        safe_notify("后台启动 InkstoneDev 失败，请检查 CLI 配置。", vim.log.levels.WARN)
+        safe_notify("后台启动 :AI dev 失败，请检查 CLI 配置。", vim.log.levels.WARN)
       end
     end)
   end, o)

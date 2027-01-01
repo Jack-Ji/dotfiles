@@ -22,7 +22,7 @@ map("n", "<C-l>", "<C-w>l", { desc = "Focus right window" })
 
 map("n", "<A-Up>", "<cmd>resize +2<CR>", { desc = "Increase window height" })
 map("n", "<A-Down>", "<cmd>resize -2<CR>", { desc = "Decrease window height" })
--- Width resize: when a terminal split (e.g. :InkstoneDev agy TUI) is visible, every
+-- Width resize: when a terminal split (e.g. :AI dev agy TUI) is visible, every
 -- `vertical resize` sends SIGWINCH and forces a full TUI re-render. Coalesce rapid
 -- <A-Left>/<A-Right> presses behind a floating guide and apply ONE resize on idle.
 local prev_rs = _G._inkstone_resize_state
@@ -188,7 +188,7 @@ map("n", "n", "nzzzv", { desc = "Next search result centered" })
 map("n", "N", "Nzzzv", { desc = "Previous search result centered" })
 -- Jump navigation: pure Lua callback avoids compound <Cmd> E1255 errors (#64),
 -- prefixing count1 prevents Ex from stripping <C-i> ASCII 9 whitespace (#125),
--- and skipping `zz` in terminal buffers keeps full-screen :InkstoneDev bottom-anchored (#54).
+-- and skipping `zz` in terminal buffers keeps full-screen :AI dev bottom-anchored (#54).
 local function jump_and_center(key)
   local term = vim.api.nvim_replace_termcodes(key, true, false, true)
   pcall(vim.cmd.normal, { args = { tostring(vim.v.count1) .. term }, bang = true })
@@ -213,7 +213,7 @@ local UNMATCHED_LEADER_HINTS = {
   ["<Space>nr"] = "<leader>nw 生成 AI 周报 (:Org report)",
   ["<Space>ad"] = "<leader>aD 审查 Git Diff / <leader>d 查看行诊断",
   ["<Space>n|"] = "表格内直接按 <Tab> 格式化并跳格",
-  ["<Space>ag"] = ":InkstoneDev 打开开发抽屉 / <leader>ac AI对话 / <leader>gg Git状态",
+  ["<Space>ag"] = ":AI dev 打开开发抽屉 / <leader>ac AI对话 / <leader>gg Git状态",
   ["<Space>ao"] = "<leader>al AI建议列表 / <leader>o 符号大纲",
   ["<Space>ni"] = "<leader>ni 仅在 Markdown/Org 文档内有效（退出计时用全局 <leader>no）",
   ["<Space>nU"] = "<leader>nU 仅在 Markdown/Org 文档内有效",

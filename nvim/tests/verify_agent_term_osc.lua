@@ -181,7 +181,7 @@ end
     return agent_term_after._state().conv_id == u1
       and agent_term_after._load_saved_conv(test_cwd) == u1
   end, 15), "OSC 2 title updates conv_id and persists to state store")
-  check(agent_term_after.statusline_hints("n").label == "InkstoneDev(" .. u1:sub(1, 8) .. ")",
+  check(agent_term_after.statusline_hints("n").label == "AI dev(" .. u1:sub(1, 8) .. ")",
     "statusline_hints shows captured conv_id prefix")
 
   -- 2. Simulated restart resumes exact saved u1 via -r.
@@ -205,10 +205,11 @@ end
   check(ok_fb_r and saw("AGY_PERSIST_ARGS:-r " .. u2 .. " -i ") and saw("#199"),
     "cold send_feedback_all resumes saved UUID via -r with -i prompt")
 
-  -- 5. :InkstoneDev new clears saved UUID and launches fresh without -r/-c; emitting u3 persists u3.
-  vim.cmd("InkstoneDev new")
+  -- 5. :AI dev new clears saved UUID and launches fresh without -r/-c; emitting u3 persists u3.
+  vim.cmd("AI dev new")
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(saw("AGY_PERSIST_ARGS:new") and agent_term_after._load_saved_conv(test_cwd) == nil,
-    ":InkstoneDev new clears saved UUID and launches fresh")
+    ":AI dev new clears saved UUID and launches fresh")
   safe_chansend(agent_term_after, "TITLE:" .. u3 .. "\n")
   check(vim.wait(2000, function()
     return agent_term_after._load_saved_conv(test_cwd) == u3

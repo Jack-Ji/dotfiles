@@ -1586,7 +1586,7 @@ function M._build_command_palette_items()
                 local l2_empty = (l2name == "(空)")
                 if not l2_empty then
                   local l2_exec = name .. " " .. sname .. " " .. l2name
-                  local l2_arg = (l2name == "init")
+                  local l2_arg = l2name == "init" or l2name == "send"
                   local l2_parts = { name:lower(), sname:lower(), l2name:lower() }
                   items[#items + 1] = make_item(l2_exec, l2[2] or "", l2.key, l2_arg, l2_parts, {
                     default = l2.default == true,

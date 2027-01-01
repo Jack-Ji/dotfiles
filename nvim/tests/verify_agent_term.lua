@@ -24,7 +24,7 @@ check(vim.fn.maparg("<Space>aG", "n") == "", "no global <leader>aG binding regis
 
 -- 2. Consolidated commands & autoread registered
 for _, cmd in ipairs({
-  ":InkstoneDev",
+  ":AI",
   ":InkstoneReload",
 }) do
   check(vim.fn.exists(cmd) == 2, "command registered: " .. cmd)
@@ -219,11 +219,11 @@ end
     "#179: failed auto-resume clears stale dsh session ID")
   vim.env.INKSTONE_MOCK_DSH_FAIL = nil
   agent_term.stop()
-  -- :InkstoneDev new clears saved dsh session ID
+  -- :AI dev new clears saved dsh session ID
   agent_term._save_conv(dsh_cwd, tui_id, "dsh")
   agent_term.open({ cwd = dsh_cwd, mode = "new", enter = false })
   check(agent_term._load_saved_conv(dsh_cwd, "dsh") == nil and saw_dsh("DSH_LAUNCH"),
-    "#179: :InkstoneDev new clears saved dsh session ID")
+    "#179: :AI dev new clears saved dsh session ID")
   agent_term.stop()
   agent_term._save_conv(dsh_cwd, tui_id, "dsh")
   vim.env.INKSTONE_MOCK_DSH_START_DELAY = "1"
@@ -283,10 +283,12 @@ end
   vim.o.columns = 180
   agent_term.open({ enter = false })
   check(saw_agy("AGY_LAUNCH -c"), "cold agy drawer passes -c")
-  vim.cmd("InkstoneDev new")
-  check(saw_agy("AGY_LAUNCH new") and agent_term._state().conv_id == nil, ":InkstoneDev new launches agy without -c")
-  vim.cmd("InkstoneDev " .. sid)
-  check(saw_agy("AGY_LAUNCH -r " .. sid) and agent_term._state().conv_id == sid, ":InkstoneDev <UUID> launches agy -r <UUID>")
+  vim.cmd("AI dev new")
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(saw_agy("AGY_LAUNCH new") and agent_term._state().conv_id == nil, ":AI dev new launches agy without -c")
+  vim.cmd("AI dev " .. sid)
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(saw_agy("AGY_LAUNCH -r " .. sid) and agent_term._state().conv_id == sid, ":AI dev <UUID> launches agy -r <UUID>")
   local saved_cwd = agent_term._state().cwd
   agent_term.stop()
   if saved_cwd then agent_term._clear_saved_conv(saved_cwd) end
@@ -386,14 +388,16 @@ end
     "resumed drawer delivers both queued lines")
   local live = agent_term._state().job_id
   for _, arg in ipairs({ "sned", "--all", "new extra", sid .. " extra" }) do
-    vim.cmd("InkstoneDev " .. arg)
+    vim.cmd("AI dev " .. arg)
   end
   check(live and agent_term._state().job_id == live, "invalid resume arguments keep the live drawer (#70)")
-  vim.cmd("InkstoneDev 22222222-2222-4222-8222-222222222222")
+  vim.cmd("AI dev 22222222-2222-4222-8222-222222222222")
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(vim.wait(3000, function() return not _G._inkstone_agent_term_state.lookup end)
     and agent_term._state().job_id == live, "unavailable UUID keeps the live drawer (#70)")
   vim.env.INKSTONE_MOCK_LIST = "error"
-  vim.cmd("InkstoneDev!")
+  vim.cmd("AI dev!")
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(vim.wait(3000, function() return not _G._inkstone_agent_term_state.lookup end)
     and agent_term._state().job_id == live, "failed lookup leaves the live PTY untouched")
   vim.env.INKSTONE_MOCK_LIST = "empty"
@@ -401,12 +405,14 @@ end
   check(saw("LAUNCH new") and agent_term._state().conv_id == nil
     and vim.api.nvim_get_current_win() == code_win and vim.api.nvim_get_current_buf() == code_buf
     and vim.bo[code_buf].buftype ~= "terminal", "empty history starts fresh in drawer and preserves code focus (#70)")
-  vim.cmd("InkstoneDev " .. sid)
+  vim.cmd("AI dev " .. sid)
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(saw("LAUNCH resume " .. sid) and agent_term._state().conv_id == sid, "validated UUID replaces a live drawer")
   agent_term.stop()
   vim.env.INKSTONE_MOCK_LIST = nil
-  vim.cmd("InkstoneDev")
-  vim.cmd("InkstoneDev new")
+  vim.cmd("AI dev")
+  vim.cmd("AI dev new")
+  vim.api.nvim_feedkeys("2", "mx", false)
   check(saw("LAUNCH new") and not _G._inkstone_agent_term_state.lookup, "new supersedes pending resume")
   agent_term.stop()
   vim.g.inkstone_dev_cwd = old_cwd
@@ -518,17 +524,17 @@ local st1 = agent_term._state()
 check(b1 ~= nil and w1 ~= nil and st1.job_id ~= nil and st1.job_id > 0,
   "dev drawer opened with live PTY job (job_id=" .. tostring(st1.job_id) .. ")")
 
--- 5b. Statusline displays dedicated InkstoneDev badge & mode-aware shortcuts when inside drawer
+-- 5b. Statusline displays dedicated AI dev badge & mode-aware shortcuts when inside drawer
 local key_hl = vim.api.nvim_get_hl(0, { name = "InkstoneStatusKey", link = false })
 check(type(key_hl) == "table" and (key_hl.fg ~= nil or key_hl.ctermfg ~= nil),
   "highlight group defined: InkstoneStatusKey")
 local statusline = require("inkstone.plugins.statusline")
 local sl_dev = statusline.render()
-check(sl_dev:find("InkstoneDev", 1, true) ~= nil
+check(sl_dev:find("AI dev", 1, true) ~= nil
   and sl_dev:find("<C-h>", 1, true) ~= nil
   and sl_dev:find("<M-q>", 1, true) ~= nil
   and sl_dev:find("InkstoneStatusKey", 1, true) ~= nil,
-  "statusline shows InkstoneDev badge and shortcut hints inside drawer")
+  "statusline shows AI dev badge and shortcut hints inside drawer")
 local t_hints = agent_term.statusline_hints("t")
 local n_hints = agent_term.statusline_hints("n")
 local t_joined, n_joined = {}, {}
@@ -542,15 +548,15 @@ agent_term.hide()
 local st_hidden = agent_term._state()
 check(st_hidden.win == nil and st_hidden.buf == b1 and st_hidden.job_id == st1.job_id,
   "hide() closed window while keeping PTY buffer and job alive")
-check(statusline.render():find("InkstoneDev", 1, true) == nil,
-  "statusline omits InkstoneDev hints outside drawer")
+check(statusline.render():find("AI dev", 1, true) == nil,
+  "statusline omits AI dev hints outside drawer")
 
 local b2, w2 = agent_term.open({ enter = false })
 local st2 = agent_term._state()
 check(b2 == b1 and w2 ~= nil and st2.job_id == st1.job_id,
   "reopen reused exact same buffer and live PTY job")
 
--- 6. send_text, :InkstoneDev send, & send_feedback_item deliver text to live PTY
+-- 6. send_text, :AI dev send, & send_feedback_item deliver text to live PTY
 local sent1 = agent_term.send_text("INKSTONE_PTY_ECHO_TOKEN")
 check(sent1, "send_text returned true")
 local saw_echo = vim.wait(2000, function()
@@ -560,18 +566,23 @@ local saw_echo = vim.wait(2000, function()
 end, 30)
 check(saw_echo, "PTY buffer received send_text payload")
 
-vim.cmd("InkstoneDev send SUBCMD_SEND_TOKEN")
+vim.cmd("AI dev send SUBCMD_SEND_TOKEN")
+vim.api.nvim_feedkeys("2", "mx", false)
 local saw_subcmd = vim.wait(2000, function()
   if not (b2 and vim.api.nvim_buf_is_valid(b2)) then return false end
   local lines = vim.api.nvim_buf_get_lines(b2, 0, -1, false)
   return table.concat(lines, "\n"):find("ACK:SUBCMD_SEND_TOKEN", 1, true) ~= nil
 end, 30)
-check(saw_subcmd, ":InkstoneDev send delivered payload to live PTY")
+check(saw_subcmd, ":AI dev send delivered payload to live PTY")
 
 do
   local original, sent = agent_term.send_text
   agent_term.send_text = function(msg) sent = msg; return true end
-  vim.cmd("1,2InkstoneDev send")
+  vim.cmd("1,2AI dev send")
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+  check(sent == nil, "AI dev send defaults to cancel without exposing the selection")
+  vim.cmd("1,2AI dev send")
+  vim.api.nvim_feedkeys("2", "mx", false)
   agent_term.send_text = original
   check(sent and sent:find(":L1-L2 ", 1, true), "explicit range overrides stale visual marks")
 end
@@ -720,7 +731,7 @@ if code_win then
   check(vim.api.nvim_win_get_cursor(w2)[1] == up_row,
     "Normal mode kept cursor still after moving upward (cur=" .. tostring(vim.api.nvim_win_get_cursor(w2)[1]) .. " want=" .. tostring(up_row) .. ")")
 
-  -- #89: Normal-mode <C-f> paging inside :InkstoneDev clamps topline so no trailing blank lines appear
+  -- #89: Normal-mode <C-f> paging inside :AI dev clamps topline so no trailing blank lines appear
   local ui_mod = require("inkstone.plugins.ui")
   local tot_d = vim.api.nvim_buf_line_count(b2)
   local win_hd = vim.api.nvim_win_get_height(w2)
@@ -732,7 +743,7 @@ if code_win then
   vim.api.nvim_win_call(w2, function() d_top = vim.fn.line("w0"); d_bot = vim.fn.line("w$") end)
   local max_d_top = math.max(1, tot_d - win_hd + 1)
   check(d_bot == tot_d and d_top <= max_d_top + 1,
-    string.format(":InkstoneDev <C-f> clamps topline without blank tail (top=%d max=%d bot=%d tot=%d) (#89)",
+    string.format(":AI dev <C-f> clamps topline without blank tail (top=%d max=%d bot=%d tot=%d) (#89)",
       d_top, max_d_top, d_bot, tot_d))
 
   -- #100: Terminal-mode <C-\><C-n>, <C-\><C-o>, <C-h>, <M-q>, and <C-p>/<C-n> noremap specs + helper behavior
@@ -747,24 +758,24 @@ if code_win then
   end)
   check(cn_esc_t ~= nil and cn_esc_t.rhs == "<C-\\><C-n>" and cn_esc_t.noremap == 1 and cn_esc_t.buffer == 1
     and co_esc_t ~= nil and co_esc_t.rhs == "<C-\\><C-o>" and co_esc_t.noremap == 1 and co_esc_t.buffer == 1,
-    ":InkstoneDev preserves <C-\\><C-n> and <C-\\><C-o> as buffer-local noremap t-mode escapes")
+    ":AI dev preserves <C-\\><C-n> and <C-\\><C-o> as buffer-local noremap t-mode escapes")
   check(cp_t ~= nil and cp_t.rhs == "<Up>" and cp_t.noremap == 1 and cp_t.buffer == 1
     and cn_t ~= nil and cn_t.rhs == "<Down>" and cn_t.noremap == 1 and cn_t.buffer == 1,
-    ":InkstoneDev maps <C-p>/<C-n> to native <Up>/<Down> noremap in t-mode (#100)")
+    ":AI dev maps <C-p>/<C-n> to native <Up>/<Down> noremap in t-mode (#100)")
   check(ch_t ~= nil and type(ch_t.callback) == "function" and ch_t.noremap == 1 and ch_t.buffer == 1
     and mq_t ~= nil and type(mq_t.callback) == "function" and mq_t.noremap == 1 and mq_t.buffer == 1,
-    ":InkstoneDev maps <C-h> and <M-q> as buffer-local pure Lua noremap callbacks (#64)")
+    ":AI dev maps <C-h> and <M-q> as buffer-local pure Lua noremap callbacks (#64)")
 
   vim.api.nvim_set_current_win(w2)
   agent_term._leave_to_left()
   check(vim.api.nvim_get_current_win() ~= w2 and agent_term._state().follow == true,
-    ":InkstoneDev _leave_to_left() focuses left window and keeps follow=true")
+    ":AI dev _leave_to_left() focuses left window and keeps follow=true")
 
   -- Verify resolve_term_win() + hide() recovers even if term_state.win was cleared
   _G._inkstone_agent_term_state.win = nil
   agent_term.hide()
   check(not vim.api.nvim_win_is_valid(w2) and agent_term._state().win == nil,
-    ":InkstoneDev hide() closes drawer window via bufwinid fallback when term_state.win is nil")
+    ":AI dev hide() closes drawer window via bufwinid fallback when term_state.win is nil")
   _, w2 = agent_term.open({ enter = false })
 
   local th = agent_term.statusline_hints("t")
@@ -772,7 +783,7 @@ if code_win then
   for _, h in ipairs(th.hints or {}) do
     if h[1] == "<C-p>/<C-n>" then has_hist_hint = true end
   end
-  check(has_hist_hint, ":InkstoneDev terminal statusline hints advertise <C-p>/<C-n> (#100)")
+  check(has_hist_hint, ":AI dev terminal statusline hints advertise <C-p>/<C-n> (#100)")
 end
 
 -- 7b. Coalesced <A-Left>/<A-Right> width resize while terminal drawer is visible
@@ -827,13 +838,13 @@ check(st_after_reload.buf == b1 and st_after_reload.job_id == st1.job_id and st_
 check(vim.fn.exists(":OrgStaleLegacyCmd") == 0 and vim.fn.exists(":CustomTrackedOldCmd") == 0,
   ":InkstoneReload deleted stale and previously tracked commands")
 for _, active_cmd in ipairs({
-  ":InkstoneDev", ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload",
+  ":InkstoneFeedback", ":InkstoneNote", ":InkstoneReload",
   ":AI", ":Org", ":Lsp", ":Kaiju", ":Session", ":Git",
 }) do
   check(vim.fn.exists(active_cmd) == 2, "active command preserved after reload: " .. active_cmd)
 end
 
--- 8b. #102 & #102 #F1: Statusline running spinner + unread notification when hidden :InkstoneDev produces output
+-- 8b. #102 & #102 #F1: Statusline running spinner + unread notification when hidden :AI dev produces output
 do
   local sl_after = require("inkstone.plugins.statusline")
   local db_hl = vim.api.nvim_get_hl(0, { name = "InkstoneDevBusy", link = false })
@@ -845,7 +856,7 @@ do
   agent_term_after.hide()
   vim.wait(220, function() return false end)
   check(not agent_term_after.has_unread_reply() and not agent_term_after.is_busy(),
-    "hidden :InkstoneDev produces no false-positive busy/notification while idle (#102)")
+    "hidden :AI dev produces no false-positive busy/notification while idle (#102)")
   vim.fn.chansend(st_after_reload.job_id, "HIDDEN_DEV_REPLY_TOKEN\r")
   local saw_dev_busy = vim.wait(800, function()
     return agent_term_after.is_busy()
@@ -868,7 +879,7 @@ do
     and busy_stl:find("InkstoneAiNotify", 1, true) ~= nil
     and busy_stl:find("Chat新回复", 1, true) ~= nil
     and busy_ctx_stl:find("InkstoneDevBusy", 1, true) ~= nil,
-    "hidden :InkstoneDev shows InkstoneDevBusy spinner alongside Chat unread pill in normal & contextual statusline (#102 #F1)")
+    "hidden :AI dev shows InkstoneDevBusy spinner alongside Chat unread pill in normal & contextual statusline (#102 #F1)")
 
   local got_dev_notify = vim.wait(1500, function()
     return agent_term_after.has_unread_reply() and not agent_term_after.is_busy()
@@ -886,7 +897,7 @@ do
     and stl_normal:find("★", 1, true) == nil
     and stl_ctx:find("InkstoneAiNotify", 1, true) ~= nil
     and stl_ctx:find("! Dev新回复", 1, true) ~= nil,
-    "hidden :InkstoneDev reply stops spinner, blinks, and triggers '! Dev新回复' after idle (#102/#102 #F1/#102 #F2)")
+    "hidden :AI dev reply stops spinner, blinks, and triggers '! Dev新回复' after idle (#102/#102 #F1/#102 #F2)")
 
   -- Combined Dev + Chat unread uses clean ASCII '! Dev / Chat新回复' with zero ambiguous glyphs (#102 #F2)
   local prev_cu = chat_st and chat_st.unread_reply
@@ -902,14 +913,14 @@ do
   check(not agent_term_after.has_unread_reply()
     and not sl_after._blink_running()
     and sl_after.render():find("Dev新回复", 1, true) == nil,
-    "reopening :InkstoneDev clears unread notification pill and stops blink timer (#102/#102 #F2)")
+    "reopening :AI dev clears unread notification pill and stops blink timer (#102/#102 #F2)")
 
   -- #120: focused Dev window suppresses '! Dev新回复' even if unread flag was set
   agent_term_after.open({ enter = true })
   _G._inkstone_agent_term_state.unread_reply = true
   check(not agent_term_after.has_unread_reply()
     and sl_after.render():find("Dev新回复", 1, true) == nil,
-    "focused :InkstoneDev window suppresses redundant '! Dev新回复' badge (#120)")
+    "focused :AI dev window suppresses redundant '! Dev新回复' badge (#120)")
 
   -- #54: <C-o> returning to a terminal buffer must NOT run zz
   local code_tmp = vim.fn.tempname() .. ".lua"
@@ -1025,7 +1036,7 @@ do
     "#180 #F1: Normal q closes and cancels review popup")
 end
 
--- Sidebar width preservation when toggling Outline / Explorer while :InkstoneDev is open
+-- Sidebar width preservation when toggling Outline / Explorer while :AI dev is open
 do
   local outline = require("inkstone.plugins.outline")
   local explorer = require("inkstone.plugins.explorer")

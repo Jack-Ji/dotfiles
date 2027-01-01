@@ -79,7 +79,7 @@
 | `<leader>as` / `:AI` | 查看 ACP 状态、Token、配额与忽略指纹计数（子命令补全） |
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-d>` 后台 Dev 解决全部 · `<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见 · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
-| `:InkstoneDev[!] [sub\|UUID]` | 开关 AI 开发抽屉，`!` 强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
+| `:AI dev[!] [sub\|UUID]` | 开关 AI 开发抽屉，`dev!` 确认后强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
 | `:InkstoneReload [mod]` | 热重载模块与主题，保留 Dev 抽屉。全量或指定 acp 时取消候选切换，若有在途请求则等 ACP 空闲后自动重载 |
 
 工作区建议仅可作用于当前项目内的文件。预览后原文有变动时，请核对刷新后的内容再确认。
@@ -97,7 +97,7 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 
 ### AI 服务选择
 
-| 优先级 | Chat、分析、Org 和反馈诊断 | `:InkstoneDev` 开发抽屉 |
+| 优先级 | Chat、分析、Org 和反馈诊断 | `:AI dev` 开发抽屉 |
 | --- | --- | --- |
 | 1. Antigravity | `agy acp --stdio` | `agy` |
 | 2. Codex | `codex-acp` | `codex` |
@@ -129,12 +129,13 @@ Dev 忙、有待发送内容或目标命令缺失时，会中止切换。不同�
 超时显示服务、等待阶段、各阶段耗时和可识别的错误类别。切换会并行检查可用配额，剩余 `0%` 时自动模式顺延下一服务、手动指定则拒绝切换并保留原服务。
 切换服务后，新请求可能携带当前工程上下文与本地对话摘要。需要限定数据接收方时请固定后端。
 
-使用 `agy` 或 `dsh` 时按工程自动分别记录并恢复各自会话（无记录时 `agy` 回退 `-c`）；`:InkstoneDev new` 新建，`:InkstoneDev <UUID>` 指定会话恢复。
+使用 `agy` 或 `dsh` 时按工程自动分别记录并恢复各自会话（无记录时 `agy` 回退 `-c`）；`:AI dev new` 新建，`:AI dev <UUID>` 指定会话恢复。
 全屏 dsh 在终端模式用 PgUp/PgDn 翻页。普通模式只有一屏时，Ctrl+U/Ctrl+D 也转发给 dsh；有回滚记录时仍由 Neovim 滚动。
 `dsh` 恢复后默认只展示最近 120 行历史，按 `Ctrl+E` 展开全部；启动期间状态栏显示 `Dev` 动画。
 在 Dev 中按 `<C-\><C-n>` 进入普通模式，用 `<C-u>/<C-d>` 翻半页，`<C-b>/<C-f>` 翻整页。上翻暂停跟随，`G` 回到最新输出，`i` 继续输入。
 隐藏再打开时，屏幕列数不变就沿用上次的分屏宽度。使用 `codex` 时，自动附带 `--no-alt-screen` 并按工作目录查询主会话。
-自动故障切换后，可在任务结束后用 `:InkstoneDev!` 重启切换到当前默认后端。
+`:AI dev send [文本]` 支持行范围。发送、新建、恢复和重启均需确认，默认取消。
+自动故障切换后，可在任务结束后用 `:AI dev!` 重启切换到当前默认后端。
 
 ### Org 与写作（`:Org`，完整教程见 [ORG.md](ORG.md)）
 
