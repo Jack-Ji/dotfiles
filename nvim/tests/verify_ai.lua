@@ -221,12 +221,23 @@ end
   end
   -- Observe the actual deadlines without spending 30 seconds in the suite.
   local defer, deadlines = vim.defer_fn, {}
+  local inherited, jobstart = vim.env.NODE_OPTIONS, vim.fn.jobstart
+  local child_options = {}
+  vim.env.NODE_OPTIONS = "--no-warnings"
+  vim.fn.jobstart = function(cmd, opts)
+    child_options[#child_options + 1] = opts.env and opts.env.NODE_OPTIONS or vim.env.NODE_OPTIONS
+    return jobstart(cmd, opts)
+  end
   vim.defer_fn = function(fn, ms)
     if ms >= 10000 then deadlines[#deadlines + 1] = ms end
     return defer(fn, ms)
   end
   vim.cmd("AI switch dsh")
   local cancel_probe = acp.probe_service("dsh", function() end)
+  local expected = require("inkstone.core.platform").is_linux and "--no-warnings --report-exclude-network" or "--no-warnings"
+  check(vim.env.NODE_OPTIONS == "--no-warnings" and vim.deep_equal(child_options, { expected, expected }),
+    "#190 F2: dsh switch and probe skip Linux report networking only in their own environment")
+  vim.fn.jobstart, vim.env.NODE_OPTIONS = jobstart, inherited
   vim.defer_fn = defer
   cancel_probe()
   check(vim.deep_equal(deadlines, { 45000, 45000 }), "#181: dsh menu and switch allow two 20s catalog waits")

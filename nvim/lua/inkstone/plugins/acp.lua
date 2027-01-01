@@ -1134,7 +1134,17 @@ local function spawn(raw_cmd, probe)
     probe.bin = vim.fn.fnamemodify(raw_cmd[1], ":t")
     probe.started = vim.uv.hrtime()
   end
+  local env
+  if platform.is_linux and backend.acp_name(raw_cmd[1]) == "dsh" then
+    -- dsh's Linux flock binding calls process.report.getReport() to identify libc.
+    -- Network diagnostics can block the first session on reverse DNS.
+    local options = vim.env.NODE_OPTIONS or ""
+    if not (" " .. options .. " "):find("%s%-%-report%-exclude%-network%s") then
+      env = { NODE_OPTIONS = (options == "" and "" or options .. " ") .. "--report-exclude-network" }
+    end
+  end
   return pcall(vim.fn.jobstart, platform.resolve_cmd(raw_cmd), {
+    env = env,
     rpc = false,
     detach = not (probe and probe.temporary),
     on_stdout = function(id, data)
