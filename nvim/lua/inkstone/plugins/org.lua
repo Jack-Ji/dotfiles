@@ -3965,12 +3965,26 @@ local function attach_markdown_buffer(bufnr)
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true), "n", false)
   end, o)
+  local function template_below(row, line)
+    local tpl = org_parser.smart_newline_template(line)
+    if tpl then return tpl end
+    -- A final continuation has no marker of its own. Walk only its hard breaks.
+    local indent = line:match("^(%s+)%S")
+    if not indent then return end
+    for i = row - 1, 1, -1 do
+      local prev = vim.fn.getline(i)
+      if org_parser.continuation_indent(prev) ~= indent then return end
+      local sibling = org_parser.list_template(prev)
+      if sibling then return sibling end
+    end
+  end
+
   -- `#27` / `#16`: Contextual smart templates for o / O / Insert <CR> (table header inserts into body!).
   vim.keymap.set("n", "o", function()
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local cur = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
     local nxt = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
-    local tpl = org_parser.smart_newline_template(cur)
+    local tpl = template_below(row, cur)
     local insert_at = row
     if org_parser.is_table_line(cur) and org_parser.is_table_sep_line(nxt) then
       insert_at = row + 1
@@ -4026,7 +4040,7 @@ local function attach_markdown_buffer(bufnr)
     local cur = vim.api.nvim_buf_get_lines(bufnr, pos[1] - 1, pos[1], false)[1] or ""
     local nxt = vim.api.nvim_buf_get_lines(bufnr, pos[1], pos[1] + 1, false)[1] or ""
     local is_tbl = org_parser.is_table_line(cur)
-    local tpl = org_parser.smart_newline_template(cur)
+    local tpl = template_below(pos[1], cur)
     -- `#97`: Inside a table row, Insert <CR> from ANY column atomically appends a new aligned row below.
     if tpl and tpl ~= "" and (is_tbl or pos[2] >= #cur) then
       local insert_at = pos[1]

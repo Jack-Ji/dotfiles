@@ -537,6 +537,25 @@ do
   local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
   check(vim.deep_equal(lines, { first, "        第二行" .. slash, "        第三行", "- [ ] 独立任务" }),
     "#198: Insert CR preserves the marker and continues one task without nesting: " .. vim.inspect(lines))
+  for _, keys in ipairs({ "o", "A<CR>" }) do
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    vim.api.nvim_feedkeys(vim.keycode(keys .. "下一项<Esc>"), "tx", false)
+    check(vim.fn.getline(4) == "  - [ ] 下一项" and vim.fn.getline(5) == "- [ ] 独立任务",
+      "#198: " .. keys .. " starts a sibling after the final continuation line")
+  end
+  for _, case in ipairs({
+    { "  + [x] 开始", "        结束", "  + [ ] " },
+    { "12. [/] 开始", "        结束", "13. [ ] " },
+    { "* 开始", "  结束", "* " },
+    { "## TODO 开始", "        结束", "- [ ] " },
+  }) do
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { case[1] .. slash, case[2] })
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    vim.api.nvim_feedkeys(vim.keycode("A<CR>下一项<Esc>"), "tx", false)
+    check(vim.fn.getline(3) == case[3] .. "下一项", "#198: restore marker from " .. case[1])
+  end
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   vim.api.nvim_feedkeys(vim.keycode("o补充<Esc>"), "tx", false)
   check(vim.fn.getline(2) == "        补充", "#198: Normal o uses the same continuation indent")

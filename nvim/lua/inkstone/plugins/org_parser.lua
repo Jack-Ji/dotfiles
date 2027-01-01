@@ -1343,19 +1343,7 @@ function M.is_table_sep_line(line)
   return is_sep_row(split_table_cells(line))
 end
 
---- Return contextual auto-prefix template for a new line created after `line` (`#27`, `#16`).
----@param line string
----@return string|nil prefix
-function M.smart_newline_template(line)
-  if type(line) ~= "string" then
-    return nil
-  end
-  if M.is_table_line(line) then
-    local cols = #split_table_cells(line)
-    local cells = {}
-    for _ = 1, cols do cells[#cells + 1] = "  " end
-    return "|" .. table.concat(cells, "|") .. "|"
-  end
+function M.continuation_indent(line)
   -- An unescaped Markdown hard break continues the body, not the list marker.
   local slashes = line:match("(\\+)%s*$")
   if slashes and #slashes % 2 == 1 then
@@ -1369,6 +1357,9 @@ function M.smart_newline_template(line)
     local indent = line:match("^(%s+)")
     if indent and not line:match("^%s*>") then return indent end
   end
+end
+
+function M.list_template(line)
   local indent, bullet, rest = line:match("^(%s*)([%-%*%+])%s+%[[ /xX%-]%]%s*(.*)$")
   if indent then
     if vim.trim(rest) == "" then return "" end
@@ -1390,8 +1381,26 @@ function M.smart_newline_template(line)
   local oi, on, or_ = line:match("^(%s*)(%d+)%.%s+(.*)$")
   if oi then
     if vim.trim(or_) == "" then return "" end
-    return string.format("%s%d. ", oi, (tonumber(on) or 1) + 1)
+    local box = or_:match("^%[[ /xX%-]%]") and "[ ] " or ""
+    return string.format("%s%d. %s", oi, tonumber(on) + 1, box)
   end
+end
+
+--- Return contextual auto-prefix template for a new line created after `line` (`#27`, `#16`).
+---@param line string
+---@return string|nil prefix
+function M.smart_newline_template(line)
+  if type(line) ~= "string" then
+    return nil
+  end
+  if M.is_table_line(line) then
+    local cols = #split_table_cells(line)
+    local cells = {}
+    for _ = 1, cols do cells[#cells + 1] = "  " end
+    return "|" .. table.concat(cells, "|") .. "|"
+  end
+  local prefix = M.continuation_indent(line) or M.list_template(line)
+  if prefix then return prefix end
   local qi, qr = line:match("^(%s*>%s*)(.*)$")
   if qi then
     if vim.trim(qr) == "" then return "" end
