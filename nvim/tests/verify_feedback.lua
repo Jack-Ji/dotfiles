@@ -454,7 +454,7 @@ local function verify()
     local prompt, available = acp.prompt, acp.is_available
     acp.is_available = function() return true end
     acp.prompt = function(_, text, opts)
-      calls[#calls + 1] = { text = text, finish = opts.on_done, chunk = opts.on_chunk }
+      calls[#calls + 1] = { text = text, finish = opts.on_done, chunk = opts.on_chunk, low = opts.low_effort }
       opts.on_dispatch()
     end
     local function edit(text, event)
@@ -506,7 +506,7 @@ local function verify()
     api.nvim_win_set_cursor(0, { 1, 0 })
     assert(vim.wait(800, function() return #calls == 5 end))
     local focused = calls[5]
-    check(focused.text:find("380 | row_380_change", 1, true) and not focused.text:find("row_200", 1, true)
+    check(focused.low and not calls[2].low and focused.text:find("380 | row_380_change", 1, true) and not focused.text:find("row_200", 1, true)
       and focused.text:find("at most 3", 1, true), "automatic first turn follows last change after cursor movement")
     local payload = vim.json.encode({
       { line = 100, title = "outside window" },
@@ -544,7 +544,7 @@ local function verify()
       and samples[#samples].outcome == "output_limit", "excess output cancels once without replacing diagnostics")
     ai._set_analysis_session_for_test("manual-l1", cwd, 0, true)
     ai.analyze(b, { force = true, manual = true })
-    check(calls[7].text:find("row_200", 1, true) and not calls[7].text:find("at most 3", 1, true),
+    check(not calls[7].low and calls[7].text:find("row_200", 1, true) and not calls[7].text:find("at most 3", 1, true),
       "manual first turn keeps the full analysis scope")
     finish(7)
     edit("disabled")

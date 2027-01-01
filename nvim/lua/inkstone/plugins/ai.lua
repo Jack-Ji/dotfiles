@@ -2942,6 +2942,7 @@ function M.analyze(bufnr, opts)
     acp.prompt(sid, prompt, {
       replace_queued = true,
       background = req_opts.background,
+      low_effort = focus ~= nil,
       label = req_opts.label,
       on_chunk = focus and function(chunk, kind)
         if limited or kind ~= "agent_message_chunk" then return end
@@ -2957,6 +2958,9 @@ function M.analyze(bufnr, opts)
       end,
       on_done = function(perr, full_text, res, metrics)
         local elapsed_ms = (vim.uv.hrtime() - req_start_hr) / 1e6
+        if metrics and metrics.effort_reset_failed and slot.sid == sid then
+          slot.sid, slot.turns = nil, 0
+        end
         local visible_chars = vim.fn.strchars(full_text or "")
         local function record(outcome)
           if not this_turn then return end

@@ -820,6 +820,40 @@ check(#acp.models().available == 5,
 check(#acp.cached_models() == 5,
   "model list persisted to disk cache (got " .. #acp.cached_models() .. ")")
 
+do
+  local sid, results = nil, {}
+  acp.new_session(vim.fn.getcwd(), function(_, id) sid = id end, { skip_mcp = true })
+  assert(vim.wait(2000, function() return sid ~= nil end))
+  local function record(_, _, result, metrics)
+    results[#results + 1] = { result.effort, metrics.reasoning_effort }
+  end
+  acp.prompt(sid, "read effort", { background = true, low_effort = true, on_done = record })
+  acp.prompt(sid, "read effort", { on_done = record })
+  check(vim.wait(2000, function() return #results == 2 end)
+    and vim.deep_equal(results, { { "low", "low" }, { "high" } }),
+    "#133: advertised effort is lowered for automatic focus and restored before queued manual prompts")
+  local request = acp.request
+  local reject = "low"
+  acp.request = function(method, params, cb, opts)
+    if method == "session/set_config_option" and params.value == reject then
+      return cb({ code = -32602, message = "unavailable" })
+    end
+    return request(method, params, cb, opts)
+  end
+  acp.prompt(sid, "read effort", { background = true, low_effort = true, on_done = record })
+  check(vim.wait(2000, function() return #results == 3 end) and vim.deep_equal(results[3], { "high", "fallback" }),
+    "#133: rejected effort setting keeps the backend default")
+  reject = "high"
+  local failed, blocked
+  acp.prompt(sid, "read effort", { background = true, low_effort = true,
+    on_done = function(_, _, _, metrics) failed = metrics.effort_reset_failed end })
+  acp.prompt(sid, "read effort", { on_done = function(err) blocked = err ~= nil end })
+  check(vim.wait(2000, function() return failed and blocked end),
+    "#133: failed restoration never runs queued manual work at low effort")
+  acp.request = request
+  acp.close_session(sid)
+end
+
 -- Regression: after cold stop, AiModel picker opens INSTANTLY from disk cache
 acp.stop({ force = true })
 check(acp.status().state == "stopped" and #acp.models().available == 0, "ACP stopped cleanly before cache test")

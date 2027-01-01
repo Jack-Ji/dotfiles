@@ -33,6 +33,7 @@ local stopping_intentionally = false
 local available_models = {}
 local models_source = nil -- "available_models" | "config_options" | nil
 local current_model_id = nil
+local effort_options = {} -- advertised, session-specific ACP thought levels
 local session_models = {} -- session_id -> model_id
 local owned_session_ids = {} -- lower(session_id) -> true (survives stop/reconnect to exclude ACP sessions from Dev DSh scan)
 local session_ctx_usage = {} -- session_id -> { used = int|nil, size = int|nil }
@@ -320,10 +321,29 @@ function M.clear_model_cache()
   end)
 end
 
+local function remember_effort(sid, options)
+  if not sid or type(options) ~= "table" then return end
+  effort_options[sid] = nil
+  for _, opt in ipairs(options) do
+    if type(opt) == "table" and (opt.category == "thought_level" or opt.id == "reasoning_effort")
+      and type(opt.id) == "string" and type(opt.currentValue) == "string" and type(opt.options) == "table" then
+      local values = {}
+      for _, choice in ipairs(opt.options) do
+        if type(choice) == "table" and type(choice.value) == "string" then values[choice.value] = true end
+      end
+      if values.low and values[opt.currentValue] then
+        effort_options[sid] = { id = opt.id, original = opt.currentValue }
+        return
+      end
+    end
+  end
+end
+
 local function update_models_from_session(res, sid)
   if type(res) ~= "table" then
     return
   end
+  remember_effort(sid, res.configOptions)
   if type(res.models) == "table" and type(res.models.availableModels) == "table" and #res.models.availableModels > 0 then
     local list = {}
     for _, m in ipairs(res.models.availableModels) do
@@ -1184,6 +1204,7 @@ local function spawn(raw_cmd, probe)
       models_source = nil
       current_model_id = nil
       agent_capabilities = nil
+      effort_options = {}
       session_models = {}
       session_commands = {}
       session_policies = {}
@@ -1578,6 +1599,7 @@ function M.close_session(session_id, cb)
     if cb then cb(nil) end
     return
   end
+  effort_options[session_id] = nil
   session_models[session_id] = nil
   session_ctx_usage[session_id] = nil
   session_commands[session_id] = nil
@@ -1692,8 +1714,9 @@ function M.set_model(session_id, model_id, cb, opts)
         sessionId = session_id,
         configId = "model",
         value = model_id,
-      }, function(cerr)
+      }, function(cerr, result)
         if not cerr then
+          remember_effort(session_id, type(result) == "table" and result.configOptions or {})
           session_models[session_id] = model_id
           if not session_only then
             current_model_id = model_id
@@ -1706,6 +1729,7 @@ function M.set_model(session_id, model_id, cb, opts)
       return
     end
     if not err then
+      effort_options[session_id] = nil
       session_models[session_id] = model_id
       if not session_only then
         current_model_id = model_id
@@ -1742,26 +1766,22 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
   active_turns[session_id] = turn
   cancelling_sessions[session_id] = nil
   notify_busy()
-  local req_id = M.request("session/prompt", {
-    sessionId = session_id,
-    prompt = {
-      { type = "text", text = text },
-    },
-  }, function(err, res)
+  local rpc_opts = { background = turn.background, label = turn.label }
+  local effort = effort_options[session_id]
+  local function finish(err, res, finished)
     if active_turns[session_id] == turn then
       active_turns[session_id] = nil
     end
     if active_turns[session_id] == nil then
       cancelling_sessions[session_id] = nil
     end
-    local finished = vim.uv.hrtime()
     metrics.request_ms = (finished - started) / 1e6
     if turn.first then
       metrics.first_response_ms = (turn.first - started) / 1e6
       metrics.generation_ms = (finished - turn.first) / 1e6
     end
     merge_usage(metrics, res)
-    if not err then
+    if not err and turn.sent then
       session_usage.turns = session_usage.turns + 1
       for key in pairs(usage_keys) do session_usage[key] = session_usage[key] + (metrics[key] or 0) end
     end
@@ -1788,10 +1808,60 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
       return
     end
     notify_busy()
-  end, { background = turn.background, label = turn.label })
-  turn.req_id = req_id
-  if pending[req_id] then metrics.timeout_ms = math.max(0, pending[req_id].timeout_ms) end
-  return req_id
+  end
+
+  -- Keep this turn active through restoration so queued manual work cannot inherit low effort.
+  local function set_effort(value, cb)
+    return M.request("session/set_config_option", {
+      sessionId = session_id, configId = effort.id, value = value,
+    }, cb, rpc_opts)
+  end
+  local function send_prompt(restore)
+    local function complete(err, res)
+      local finished = vim.uv.hrtime()
+      if restore and active_turns[session_id] == turn then
+        return set_effort(effort.original, function(reset_err)
+          if reset_err then
+            effort.invalid = true
+            metrics.effort_reset_failed = true
+          end
+          if active_turns[session_id] == turn then effort_options[session_id] = effort end
+          finish(err, res, finished)
+        end)
+      end
+      finish(err, res, finished)
+    end
+    if turn.cancelled then return complete(nil, {}) end
+    started = vim.uv.hrtime()
+    turn.sent = true
+    local req_id = M.request("session/prompt", {
+      sessionId = session_id, prompt = { { type = "text", text = text } },
+    }, complete, rpc_opts)
+    turn.req_id = req_id
+    if pending[req_id] then metrics.timeout_ms = math.max(0, pending[req_id].timeout_ms) end
+    return req_id
+  end
+  if effort and effort.invalid then
+    metrics.effort_reset_failed = true
+    return finish({ message = "无法恢复推理强度，请重新分析" }, nil, started)
+  end
+  if opts.low_effort and turn.background and effort then
+    metrics.reasoning_effort = effort.original
+    if effort.original == "medium" or effort.original == "high" or effort.original == "xhigh"
+      or effort.original == "max" or effort.original == "" or effort.original == "default" then
+      return set_effort("low", function(err)
+        if active_turns[session_id] ~= turn or (err and err.code == -32800) then
+          turn.cancelled = true
+          metrics.effort_reset_failed = true
+          effort.invalid = true
+          return finish(err, nil, vim.uv.hrtime())
+        end
+        metrics.reasoning_effort = err and "fallback" or "low"
+        send_prompt(not err or err.code == -32001)
+      end)
+    end
+  end
+  return send_prompt(false)
 end
 
 function M.prompt(session_id, text, opts)
@@ -1858,6 +1928,7 @@ local function stop_process(opts)
   models_source = nil
   current_model_id = nil
   agent_capabilities = nil
+  effort_options = {}
   session_models = {}
   session_ctx_usage = {}
   session_commands = {}

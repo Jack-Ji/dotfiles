@@ -148,6 +148,8 @@ local function main()
           id = mid,
           result = {
             sessionId = sid,
+            configOptions = { { id = "effort", category = "thought_level", currentValue = "high",
+              options = { { value = "low" }, { value = "high" } } } },
             models = {
               currentModelId = current_model,
               availableModels = available_models,
@@ -292,6 +294,10 @@ local function main()
           persist()
         end
         send({ jsonrpc = "2.0", id = mid, result = vim.empty_dict() })
+      elseif method == "session/set_config_option" then
+        assert(params.configId == "effort")
+        sessions_db[params.sessionId].effort = params.value
+        send({ jsonrpc = "2.0", id = mid, result = vim.empty_dict() })
       elseif method == "session/set_model" then
         local model_id = params.modelId
         local target_sid = params.sessionId
@@ -348,7 +354,9 @@ local function main()
         end
         local text = table.concat(parts, "")
 
-        if vim.trim(text) == "/compact" then
+        if text == "read effort" then
+          send({ jsonrpc = "2.0", id = mid, result = { effort = sessions_db[sid].effort or "high" } })
+        elseif vim.trim(text) == "/compact" then
           send({
             jsonrpc = "2.0",
             method = "session/update",
