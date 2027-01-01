@@ -1045,6 +1045,51 @@ do
   vim.g.inkstone_notify_blink_ms = saved_blink_ms
 end
 
+-- 8a2. #141: finite unread blink cycles settle steady ON, and reduced motion suppresses blinking.
+do
+  local statusline = require("inkstone.plugins.statusline")
+  local saved_auto_az = vim.g.inkstone_telemetry_auto_analyze
+  local saved_blink_ms = vim.g.inkstone_notify_blink_ms
+  local saved_cycles = vim.g.inkstone_notify_blink_cycles
+  local saved_rm = vim.g.inkstone_reduced_motion
+  vim.g.inkstone_telemetry_auto_analyze = false
+  vim.g.inkstone_notify_blink_ms = 40
+  vim.g.inkstone_notify_blink_cycles = 2
+  vim.g.inkstone_reduced_motion = nil
+
+  tel._reset_for_test()
+  vim.fn.writefile({ "# Inkstone 体验反馈与改进清单", "" }, tel._feedback_path())
+  local fn1 = tel.add_note("有限闪烁测试")
+  tel.mark_review("note", fn1.id, "fixed")
+  local saw_dim = vim.wait(400, function()
+    return statusline.render():find("InkstoneFeedbackReviewNotifyDim", 1, true) ~= nil
+  end, 15)
+  local settled = vim.wait(600, function()
+    return not statusline._blink_running()
+      and statusline.render():find("InkstoneFeedbackReviewNotify", 1, true) ~= nil
+      and statusline.render():find("InkstoneFeedbackReviewNotifyDim", 1, true) == nil
+  end, 20)
+  check(saw_dim and settled, "finite unread blink cycles transition through dim and settle steady ON (#141)")
+
+  -- Reduced motion keeps unread pill steady ON without starting a blink timer.
+  vim.g.inkstone_reduced_motion = true
+  tel._reset_for_test()
+  vim.fn.writefile({ "# Inkstone 体验反馈与改进清单", "" }, tel._feedback_path())
+  local rm1 = tel.add_note("减少动态效果测试")
+  tel.mark_review("note", rm1.id, "fixed")
+  local stl_rm = statusline.render()
+  check(not statusline._blink_running()
+    and stl_rm:find("InkstoneFeedbackReviewNotify", 1, true) ~= nil
+    and stl_rm:find("InkstoneFeedbackReviewNotifyDim", 1, true) == nil,
+    "inkstone_reduced_motion keeps review pill steady ON with no blink timer (#141)")
+
+  vim.g.inkstone_telemetry_auto_analyze = saved_auto_az
+  vim.g.inkstone_notify_blink_ms = saved_blink_ms
+  vim.g.inkstone_notify_blink_cycles = saved_cycles
+  vim.g.inkstone_reduced_motion = saved_rm
+  tel._reset_for_test()
+end
+
 -- 8b. #58 (per-view cursor on <Tab>) & #120 (suppress statusline badges while Feedback panel is open)
 do
   local sl_mod = require("inkstone.plugins.statusline")

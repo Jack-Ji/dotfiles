@@ -118,11 +118,21 @@ local function stop_analyze_spinner()
   end
 end
 
+local function analyze_spinner_frame()
+  if platform.reduced_motion() then
+    return "*"
+  end
+  return SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+end
+
 local function start_analyze_spinner(refresh_cb)
   stop_analyze_spinner()
   analyze_spinner_idx = 1
+  if platform.reduced_motion() then
+    return
+  end
   analyze_spinner_timer = vim.uv.new_timer()
-  analyze_spinner_timer:start(200, 200, vim.schedule_wrap(function()
+  analyze_spinner_timer:start(240, 240, vim.schedule_wrap(function()
     if is_stale_gen() or not is_analyzing() then
       stop_analyze_spinner()
       return
@@ -4094,7 +4104,7 @@ end
 panel_status_hints = function()
   local label = panel.show_archived and "Feedback [Archive]" or "Feedback"
   if is_analyzing() then
-    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    local frame = analyze_spinner_frame()
     label = "Feedback " .. frame .. " 分析中"
   end
   local preview_open = panel.preview_win ~= nil and vim.api.nvim_win_is_valid(panel.preview_win)
@@ -4348,7 +4358,7 @@ update_analyze_spinner_line = function()
   vim.b[panel.buf].inkstone_status_hints = panel_status_hints()
   local idx = panel.spinner_line_idx
   if idx ~= nil and idx < vim.api.nvim_buf_line_count(panel.buf) then
-    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    local frame = analyze_spinner_frame()
     local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
     -- Pure extmark update: does NOT touch buffer text or increment changedtick (#15 / #69).
     vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
@@ -4412,7 +4422,7 @@ refresh_panel = function(opts)
   apply_panel_highlights(panel.buf, hls)
   vim.api.nvim_buf_clear_namespace(panel.buf, spinner_ns, 0, -1)
   if is_analyzing() and panel.spinner_line_idx ~= nil then
-    local frame = SPINNER_FRAMES[analyze_spinner_idx] or SPINNER_FRAMES[1]
+    local frame = analyze_spinner_frame()
     local text = string.format("%s 正在运行 AI 自我诊断分析，请稍候...", frame)
     pcall(vim.api.nvim_buf_set_extmark, panel.buf, spinner_ns, panel.spinner_line_idx, 0, {
       virt_text = { { text, "WarningMsg" } },

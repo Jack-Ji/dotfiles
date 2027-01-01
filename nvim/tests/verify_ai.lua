@@ -2920,6 +2920,68 @@ end)()
 end)()
 
 
+-- #141: AI Suggestions 4-pane popup inherits Layer 2 over an existing float,
+-- uses InkstonePickerMatchSel on cursor row, and ui.confirm distinguishes danger vs neutral.
+;(function()
+  local ui_mod = require("inkstone.plugins.ui")
+  local ai_cur = require("inkstone.plugins.ai")
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_set_current_buf(buf)
+  end
+  local bst = ai_cur._get_buf_state(buf)
+  local prev_suggestions = bst.suggestions
+  bst.suggestions = {
+    { file = vim.api.nvim_buf_get_name(buf), line = 1, end_line = 1, severity = "warn", category = "style", title = "alpha visual token", message = "alpha detail", suggestion = "fix 1" },
+    { file = vim.api.nvim_buf_get_name(buf), line = 2, end_line = 2, severity = "warn", category = "style", title = "alpine visual token", message = "alpine detail", suggestion = "fix 2" },
+  }
+  local _, bg_win = ui_mod.float_win({ "background float" }, { width = 30, height = 3, enter = false, modal = false })
+  vim.api.nvim_feedkeys(vim.keycode("<Space>al"), "mx", false)
+  local pop = ai_cur._suggestions_popup()
+  local l2_ok = pop ~= nil
+    and vim.wo[pop.list_win].winhighlight:find("InkstoneFloatLayer2", 1, true) ~= nil
+    and vim.wo[pop.detail_win].winhighlight:find("InkstoneFloatLayer2", 1, true) ~= nil
+    and vim.wo[pop.prompt_win].winhighlight:find("InkstoneFloatLayer2", 1, true) ~= nil
+  local p_ok = true
+  if pop and pop.preview_win and vim.api.nvim_win_is_valid(pop.preview_win) then
+    p_ok = vim.wo[pop.preview_win].winhighlight:find("InkstoneFloatLayer2", 1, true) ~= nil
+      and vim.wo[pop.preview_win].winhighlight:find("Comment:", 1, true) == nil
+  end
+  local saw_sel, saw_unsel = false, false
+  if pop and pop.prompt_buf and vim.api.nvim_buf_is_valid(pop.prompt_buf) then
+    vim.api.nvim_buf_set_lines(pop.prompt_buf, 0, -1, false, { "alp" })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = pop.prompt_buf })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = pop.prompt_buf })
+    vim.wait(100, function() return #pop.filtered == 2 and #(pop.tokens or {}) > 0 end, 10)
+    local pns = vim.api.nvim_get_namespaces().InkstoneAiPopup
+    local exts = vim.api.nvim_buf_get_extmarks(pop.list_buf, pns, 0, -1, { details = true })
+    for _, e in ipairs(exts) do
+      local row, g = e[2], e[4] and e[4].hl_group
+      if row == 0 and g == "InkstonePickerMatchSel" then saw_sel = true end
+      if row == 1 and g == "InkstonePickerMatch" then saw_unsel = true end
+    end
+  end
+  check(l2_ok and p_ok and saw_sel and saw_unsel,
+    string.format("#141: AI Suggestions popup shares Layer 2 across panes and uses InkstonePickerMatchSel (l2=%s p=%s sel=%s unsel=%s)",
+      tostring(l2_ok), tostring(p_ok), tostring(saw_sel), tostring(saw_unsel)))
+  ai_cur._close_suggestions_popup()
+  pcall(vim.api.nvim_win_close, bg_win, true)
+  bst.suggestions = prev_suggestions
+
+  -- Confirm danger vs neutral styling.
+  ui_mod.confirm("Delete item?", { danger = true, silent_cancel = true }, function() end)
+  local dw = vim.api.nvim_get_current_win()
+  local dwh = vim.wo[dw].winhighlight
+  vim.api.nvim_feedkeys("q", "tx", false)
+  ui_mod.confirm("Save changes?", { silent_cancel = true }, function() end)
+  local nw = vim.api.nvim_get_current_win()
+  local nwh = vim.wo[nw].winhighlight
+  vim.api.nvim_feedkeys("q", "tx", false)
+  check(dwh:find("InkstoneFloatBorderDanger", 1, true) ~= nil
+    and dwh:find("InkstoneFloatTitleDanger", 1, true) ~= nil
+    and nwh:find("Danger", 1, true) == nil,
+    "#141: ui.confirm distinguishes danger border/title from neutral confirm")
+end)()
+
 for _, c in ipairs(vim.lsp.get_clients()) do
   c:stop()
 end

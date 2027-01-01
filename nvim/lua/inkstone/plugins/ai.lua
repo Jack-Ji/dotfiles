@@ -2580,6 +2580,7 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
       cancel_label = "取消（继续审阅）",
       confirm_msg = "[AI] 已退出重构预览",
       cancel_msg = "[AI] 已取消退出，继续审阅重构计划",
+      danger = true,
     }, function(confirmed)
       if confirmed then
         close_all()
@@ -3889,9 +3890,10 @@ local function update_popup_selection_views(p)
   end))
 end
 
-local function highlight_literal_tokens(buf, row, text, tokens)
+local function highlight_literal_tokens(buf, row, text, tokens, hl_group)
   local lower = text:lower()
   local ui_hl = require("inkstone.plugins.ui")
+  local group = hl_group or "InkstonePickerMatch"
   for _, tok in ipairs(tokens) do
     local pos = 1
     while true do
@@ -3899,7 +3901,7 @@ local function highlight_literal_tokens(buf, row, text, tokens)
       if not s then
         break
       end
-      ui_hl.add_hl(buf, popup_ns, "InkstonePickerMatch", row, s - 1, e)
+      ui_hl.add_hl(buf, popup_ns, group, row, s - 1, e, 150)
       pos = e + 1
     end
   end
@@ -3930,15 +3932,16 @@ local function render_popup_list(p)
         local hl = (i == p.cursor) and "InkstoneAiAcceptedCursor" or "InkstoneAiAccepted"
         ui_hl.add_hl(p.list_buf, popup_ns, hl, i - 1, 0, -1)
       else
+        if i == p.cursor then
+          ui_hl.add_hl(p.list_buf, popup_ns, "InkstonePickerCursor", i - 1, 0, -1, 100)
+        end
+        local match_hl = (i == p.cursor) and "InkstonePickerMatchSel" or "InkstonePickerMatch"
         if #p.tokens > 0 and not p.fuzzy_mode then
-          highlight_literal_tokens(p.list_buf, i - 1, rec.list_line, p.tokens)
+          highlight_literal_tokens(p.list_buf, i - 1, rec.list_line, p.tokens, match_hl)
         elseif p.match_pos[i] then
           for _, col in ipairs(p.match_pos[i]) do
-            ui_hl.add_hl(p.list_buf, popup_ns, "InkstonePickerMatch", i - 1, col, col + 1)
+            ui_hl.add_hl(p.list_buf, popup_ns, match_hl, i - 1, col, col + 1, 150)
           end
-        end
-        if i == p.cursor then
-          ui_hl.add_hl(p.list_buf, popup_ns, "InkstonePickerCursor", i - 1, 0, -1)
         end
       end
     end
@@ -4442,6 +4445,12 @@ function M.list_suggestions(opts)
   vim.bo[detail_buf].bufhidden = "wipe"
   vim.bo[detail_buf].modifiable = false
 
+  local ui_popup = require("inkstone.plugins.ui")
+  local popup_layer = (type(ui_popup.float_depth) == "function") and (ui_popup.float_depth() + 1) or 1
+  local popup_zindex = 50 + popup_layer * 10
+  local popup_bg = popup_layer == 1 and "NormalFloat"
+    or (popup_layer == 2 and "InkstoneFloatLayer2" or "InkstoneFloatLayer3")
+
   local list_win = vim.api.nvim_open_win(list_buf, false, {
     focusable = false, mouse = false,
     relative = "editor",
@@ -4451,10 +4460,11 @@ function M.list_suggestions(opts)
     height = list_h,
     style = "minimal",
     border = "rounded",
+    zindex = popup_zindex,
     title = " AI Suggestions ",
     title_pos = "center",
   })
-  vim.wo[list_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  vim.wo[list_win].winhighlight = ui_popup.float_winhighlight(popup_layer)
   vim.wo[list_win].wrap = false
   vim.w[list_win].inkstone_scroll_hint = "<C-n>/<C-p>"
 
@@ -4467,11 +4477,13 @@ function M.list_suggestions(opts)
     height = detail_h,
     style = "minimal",
     border = "rounded",
+    zindex = popup_zindex,
     title = " Suggestion Detail ",
     title_pos = "center",
   })
-  vim.wo[detail_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle,WinBar:NormalFloat,WinBarNC:NormalFloat"
-  require("inkstone.plugins.ui").apply_prose_wrap(detail_win, nil, { breakindent = true })
+  vim.wo[detail_win].winhighlight = ui_popup.float_winhighlight(popup_layer)
+    .. ",WinBar:" .. popup_bg .. ",WinBarNC:" .. popup_bg
+  ui_popup.apply_prose_wrap(detail_win, nil, { breakindent = true })
   vim.wo[detail_win].scrolloff = 0
   vim.wo[detail_win].smoothscroll = true
   vim.w[detail_win].inkstone_scroll_hint = "Up/Down"
@@ -4484,17 +4496,18 @@ function M.list_suggestions(opts)
     vim.bo[preview_buf].filetype = src_ft
     preview_win = vim.api.nvim_open_win(preview_buf, false, {
       focusable = false, mouse = false,
-    relative = "editor",
+      relative = "editor",
       row = start_row,
       col = start_col + left_w + 2,
       width = right_w,
       height = list_h + detail_h + 5,
       style = "minimal",
       border = "rounded",
+      zindex = popup_zindex,
       title = { { " Code Preview ", "FloatTitle" }, { "<M-h/j/k/l> ", "FloatFooter" } },
       title_pos = "center",
     })
-    vim.wo[preview_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+    vim.wo[preview_win].winhighlight = ui_popup.float_winhighlight(popup_layer, nil, { keep_comment = true })
     vim.wo[preview_win].number = false
     vim.wo[preview_win].signcolumn = "no"
     vim.wo[preview_win].wrap = false
@@ -4510,10 +4523,15 @@ function M.list_suggestions(opts)
     height = 1,
     style = "minimal",
     border = "rounded",
+    zindex = popup_zindex,
     title = " > AI Filter ",
     title_pos = "left",
   })
-  vim.wo[prompt_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+  vim.wo[prompt_win].winhighlight = ui_popup.float_winhighlight(
+    popup_layer,
+    popup_layer <= 1 and "InkstonePickerPrompt" or nil,
+    { focused = true }
+  )
 
   local p = {
     bufnr = bufnr,
@@ -5839,6 +5857,9 @@ local function stop_service_spin_timer()
 end
 
 local function service_spin_frame(offset)
+  if platform.reduced_motion() then
+    return "*"
+  end
   local n = #SERVICE_SPINNER_FRAMES
   return SERVICE_SPINNER_FRAMES[((service_spin_idx - 1 + (offset or 0)) % n) + 1]
 end
@@ -5942,27 +5963,29 @@ local function service_menu(services, switch_service)
   sync_spinner()
   stop_service_spin_timer()
   service_spin_idx = 1
-  local timer = vim.uv.new_timer()
-  service_spin_timer = timer
-  if timer then
-    timer:start(120, 120, vim.schedule_wrap(function()
-      if service_scan ~= scan then
-        stop_service_spin_timer()
-        return
-      end
-      service_spin_idx = (service_spin_idx % #SERVICE_SPINNER_FRAMES) + 1
-      if type(menu.refresh_item) == "function" then
-        for i, name in ipairs(services) do
-          if name ~= "auto" then
-            local ps = probe_state[name]
-            local qs = quota_state[name]
-            if ps == nil or (qs and qs.state == "loading") then
-              pcall(menu.refresh_item, i)
+  if not platform.reduced_motion() then
+    local timer = vim.uv.new_timer()
+    service_spin_timer = timer
+    if timer then
+      timer:start(120, 120, vim.schedule_wrap(function()
+        if service_scan ~= scan then
+          stop_service_spin_timer()
+          return
+        end
+        service_spin_idx = (service_spin_idx % #SERVICE_SPINNER_FRAMES) + 1
+        if type(menu.refresh_item) == "function" then
+          for i, name in ipairs(services) do
+            if name ~= "auto" then
+              local ps = probe_state[name]
+              local qs = quota_state[name]
+              if ps == nil or (qs and qs.state == "loading") then
+                pcall(menu.refresh_item, i)
+              end
             end
           end
         end
-      end
-    end))
+      end))
+    end
   end
   local function tick_done()
     remaining = remaining - 1

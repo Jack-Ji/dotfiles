@@ -1226,11 +1226,16 @@ end
 
 local function apply_chat_mode_chrome(sess)
   local p = "InkstoneChat" .. mode_display_label(sess and sess.mode or "ask")
+  local cur_win = vim.api.nvim_get_current_win()
+  local transcript_focused = (transcript_win ~= nil and cur_win == transcript_win)
+  local input_focused = (input_win ~= nil and cur_win == input_win) or (not transcript_focused)
   if transcript_win and vim.api.nvim_win_is_valid(transcript_win) then
-    vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:" .. p .. "Title,FloatFooter:FloatFooter"
+    local border = transcript_focused and "InkstoneFloatBorderFocus" or "FloatBorder"
+    vim.wo[transcript_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. p .. "Title,FloatFooter:FloatFooter"
   end
   if input_win and vim.api.nvim_win_is_valid(input_win) then
-    vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:" .. p .. "Prompt,FloatFooter:FloatFooter"
+    local border = input_focused and "InkstoneFloatBorderFocus" or "FloatBorder"
+    vim.wo[input_win].winhighlight = "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. p .. "Prompt,FloatFooter:FloatFooter"
   end
 end
 
@@ -2153,22 +2158,37 @@ local function render_sessions_manager(st)
     end
 
     if has_unread_in_list then
-      if not st.blink_timer or st.blink_timer:is_closing() then
-        local blink_ms = math.max(40, tonumber(vim.g.inkstone_notify_blink_ms) or 600)
+      local raw_cycles = vim.g.inkstone_notify_blink_cycles
+      local cycles = (raw_cycles == nil) and 3 or (tonumber(raw_cycles) or 3)
+      local max_toggles = platform.reduced_motion() and 0 or (math.max(0, math.floor(cycles)) * 2)
+      if max_toggles > 0 and (st.blink_toggles or 0) < max_toggles then
+        if not st.blink_timer or st.blink_timer:is_closing() then
+          local blink_ms = math.max(40, tonumber(vim.g.inkstone_notify_blink_ms) or 600)
+          st.blink_on = true
+          st.blink_timer = vim.uv.new_timer()
+          st.blink_timer:start(blink_ms, blink_ms, vim.schedule_wrap(function()
+            if sessions_ui ~= st or not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
+              stop_sessions_blink(st)
+              return
+            end
+            st.blink_toggles = (st.blink_toggles or 0) + 1
+            if st.blink_toggles >= max_toggles then
+              st.blink_on = true
+              stop_sessions_blink(st)
+            else
+              st.blink_on = not st.blink_on
+            end
+            render_sessions_manager(st)
+          end))
+        end
+      else
+        stop_sessions_blink(st)
         st.blink_on = true
-        st.blink_timer = vim.uv.new_timer()
-        st.blink_timer:start(blink_ms, blink_ms, vim.schedule_wrap(function()
-          if sessions_ui ~= st or not st.buf or not vim.api.nvim_buf_is_valid(st.buf) then
-            stop_sessions_blink(st)
-            return
-          end
-          st.blink_on = not st.blink_on
-          render_sessions_manager(st)
-        end))
       end
     else
       stop_sessions_blink(st)
       st.blink_on = true
+      st.blink_toggles = 0
     end
   end
   if st.pending_delete_id then
@@ -2259,6 +2279,7 @@ function M.open_sessions_manager(opts)
     filter = "",
     pending_delete_id = nil,
     blink_on = true,
+    blink_toggles = 0,
     blink_timer = nil,
     on_close = opts.on_close,
     reopen_chat = opts.reopen_chat,
@@ -2448,6 +2469,7 @@ function M.open_sessions_manager(opts)
       cancel_label = "取消",
       confirm_msg = string.format("[AI] 已删除会话 #%d (%s)", target.id, target.title),
       cancel_msg = "[AI] 已取消删除会话",
+      danger = true,
     }, function(confirmed)
       if confirmed then
         M.delete_session(ridx)
@@ -2465,6 +2487,7 @@ function M.open_sessions_manager(opts)
       cancel_label = "取消",
       confirm_msg = string.format("[AI] 已删除会话 #%d (%s)", target.id, target.title),
       cancel_msg = "[AI] 已取消删除会话",
+      danger = true,
     }, function(confirmed)
       if confirmed then
         M.delete_session(ridx)
@@ -3655,6 +3678,19 @@ function M.open(opts)
 
   if not focus_input and vim.api.nvim_win_is_valid(transcript_win) then
     vim.api.nvim_set_current_win(transcript_win)
+  end
+
+  local focus_aug = vim.api.nvim_create_augroup("InkstoneAiChatFocusBorder", { clear = true })
+  for _, b in ipairs({ transcript_buf, input_buf }) do
+    if b and vim.api.nvim_buf_is_valid(b) then
+      vim.api.nvim_create_autocmd("WinEnter", {
+        group = focus_aug,
+        buf = b,
+        callback = function()
+          apply_chat_mode_chrome(ensure_current_session())
+        end,
+      })
+    end
   end
 
   if type(ui.push_modal) == "function" then

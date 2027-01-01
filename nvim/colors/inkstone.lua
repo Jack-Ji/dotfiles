@@ -16,9 +16,9 @@ vim.g.colors_name = "inkstone"
 local ok_plat, platform = pcall(require, "inkstone.core.platform")
 local gui_running = vim.fn.has("gui_running") == 1
 local termguicolors = vim.o.termguicolors or gui_running
--- Always populate 256-color cterm fallbacks when not in GUI so terminals
--- like macOS Apple_Terminal render accurately even without TrueColor.
-local t_co = gui_running and -1 or 256
+-- Select adaptive 256/16/8-color cterm fallbacks when not in GUI so both
+-- modern terminals (e.g. Apple_Terminal) and low-color terminals degrade cleanly.
+local t_co = gui_running and -1 or ((ok_plat and type(platform.term_colors) == "function") and platform.term_colors() or 256)
 local transparent = vim.g.inkstone_transparent == true or vim.g.inkstone_transparent == 1
 
 -- Italics support: GUI, Unix, and modern TrueColor Windows terminals.
@@ -143,24 +143,24 @@ link("NormalNC",     "Normal")
 link("Terminal",     "Normal")
 
 hi("NormalFloat",    "#d8dee9", "#252936",  253, 236, 7,  0, "NONE")
-hi("FloatBorder",    "#4c566a", "#252936",  240, 236, 8,  0, "NONE")
+hi("FloatBorder",    "#677394", "#252936",  243, 236, 8,  0, "NONE")
 hi("FloatTitle",     "#7aa2f7", "#252936",  111, 236, 12, 0, "bold")
-hi("FloatFooter",    "#7c86a6", "#252936",  103, 236, 8,  0, "NONE")
+hi("FloatFooter",    "#9aa5ce", "#252936",  146, 236, 7,  0, "NONE")
 
 hi("CursorLine",     "NONE",    "#242734",  "NONE", 235, "NONE", "NONE", "NONE")
 hi("CursorColumn",   "NONE",    "#242734",  "NONE", 235, "NONE", "NONE", "NONE")
 hi("ColorColumn",    "NONE",    "#242734",  "NONE", 235, "NONE", 0,      "NONE")
-hi("LineNr",         "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
-hi("LineNrAbove",    "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
-hi("LineNrBelow",    "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("LineNr",         "#6c7693", "NONE",     243,    "NONE", 8,  "NONE", "NONE")
+hi("LineNrAbove",    "#6c7693", "NONE",     243,    "NONE", 8,  "NONE", "NONE")
+hi("LineNrBelow",    "#6c7693", "NONE",     243,    "NONE", 8,  "NONE", "NONE")
 hi("CursorLineNr",   "#e5c07b", "#242734",  222,    235,    11, "NONE", "bold")
-hi("CursorLineSign", "#525a70", "#242734",  240,    235,    8,  "NONE", "NONE")
-hi("CursorLineFold", "#525a70", "#242734",  240,    235,    8,  "NONE", "NONE")
-hi("SignColumn",     "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
-hi("FoldColumn",     "#525a70", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("CursorLineSign", "#8792b0", "#242734",  103,    235,    7,  "NONE", "NONE")
+hi("CursorLineFold", "#8792b0", "#242734",  103,    235,    7,  "NONE", "NONE")
+hi("SignColumn",     "#7c86a6", "NONE",     103,    "NONE", 8,  "NONE", "NONE")
+hi("FoldColumn",     "#7c86a6", "NONE",     103,    "NONE", 8,  "NONE", "NONE")
 hi("Folded",         "#828bb8", "#232635",  103,    235,    8,  0,      "NONE")
-hi("VertSplit",      "#3b4259", "NONE",     238,    "NONE", 8,  "NONE", "NONE")
-hi("WinSeparator",   "#3b4259", "NONE",     238,    "NONE", 8,  "NONE", "NONE")
+hi("VertSplit",      "#4c5673", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
+hi("WinSeparator",   "#4c5673", "NONE",     240,    "NONE", 8,  "NONE", "NONE")
 hi("NonText",        "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
 hi("Whitespace",     "#3b4259", "NONE",     238,    "NONE", 8,  "NONE", "NONE")
 hi("EndOfBuffer",    "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
@@ -168,14 +168,14 @@ hi("SpecialKey",     "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
 hi("Conceal",        "#434a61", "NONE",     239,    "NONE", 8,  "NONE", "NONE")
 
 hi("StatusLine",     "#d8dee9", "#2b3040",  253, 237, 15, 0, "bold")
-hi("StatusLineNC",   "#7c86a6", "#212430",  103, 235, 8,  0, "NONE")
+hi("StatusLineNC",   "#9aa5ce", "#212430",  146, 235, 7,  0, "NONE")
 link("StatusLineTerm",   "StatusLine")
 link("StatusLineTermNC", "StatusLineNC")
 
 hi("WinBar",         "#9aa5ce", normal_gbg, 146, normal_c256bg, 7, "NONE", "bold")
-hi("WinBarNC",       "#7c86a6", normal_gbg, 103, normal_c256bg, 8, "NONE", "NONE")
+hi("WinBarNC",       "#8792b0", normal_gbg, 103, normal_c256bg, 8, "NONE", "NONE")
 
-hi("TabLine",        "#7c86a6", "#212430",  103, 235, 8,  0, "NONE")
+hi("TabLine",        "#9aa5ce", "#212430",  146, 235, 7,  0, "NONE")
 hi("TabLineFill",    "#525a70", "#181a21",  240, 233, 8,  0, "NONE")
 hi("TabLineSel",     "#ffffff", "#33467c",  231, 24,  15, 4, "bold")
 
@@ -223,10 +223,10 @@ hi("SpellRare",      "NONE", "NONE", "NONE", "NONE", "NONE", "NONE", "undercurl"
 -- Native Popup Menu & Completion
 -- ---------------------------------------------------------------------------
 hi("Pmenu",          "#d8dee9", "#252936",  253, 236, 7,  0, "NONE")
-hi("PmenuBorder",    "#4c566a", "#252936",  240, 236, 8,  0, "NONE")
+hi("PmenuBorder",    "#677394", "#252936",  243, 236, 8,  0, "NONE")
 hi("PmenuSel",       "#ffffff", "#33467c",  231, 24,  15, 4, "bold")
 hi("PmenuSbar",      "NONE",    "#1f222e",  "NONE", 235, "NONE", 0, "NONE")
-hi("PmenuThumb",     "NONE",    "#565f89",  "NONE", 60,  "NONE", 8, "NONE")
+hi("PmenuThumb",     "NONE",    "#7aa2f7",  "NONE", 111, "NONE", 12, "NONE")
 hi("PmenuKind",      "#4fd6be", "#252936",  79,  236, 14, 0, "NONE")
 hi("PmenuKindSel",   "#6ee8d2", "#33467c",  79,  24,  14, 4, "bold")
 hi("PmenuExtra",     "#9aa5ce", "#252936",  146, 236, 8,  0, "NONE")
@@ -281,8 +281,16 @@ hi("Todo",           "#1c1e26", "#e5c07b", 234, 222, 0,  11, "bold")
 -- ---------------------------------------------------------------------------
 -- Markdown (hover docs & notes)
 -- ---------------------------------------------------------------------------
-for i = 1, 6 do
-  hi("markdownH" .. i, "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+local md_headings = {
+  { "#7aa2f7", 111, 12, "bold" },
+  { "#4fd6be", 79,  14, "bold" },
+  { "#bb9af7", 141, 13, "bold" },
+  { "#e5c07b", 222, 11, "NONE" },
+  { "#a9d1e8", 153, 6,  "NONE" },
+  { "#9aa5ce", 146, 7,  "NONE" },
+}
+for i, spec in ipairs(md_headings) do
+  hi("markdownH" .. i, spec[1], "NONE", spec[2], "NONE", spec[3], "NONE", spec[4])
 end
 hi("markdownHeadingDelimiter", "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
 hi("markdownCode",             "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
@@ -341,8 +349,8 @@ hi("Dimmed",                     "#525a70", "NONE",    240, "NONE", 8, "NONE", "
 hi("OkMsg",                      "#9ece6a", "NONE",    114, "NONE", 10, "NONE", "NONE")
 hi("StderrMsg",                  "#f7768e", "NONE",    211, "NONE", 9, "NONE", "NONE")
 hi("StdoutMsg",                  "#d8dee9", "NONE",    253, "NONE", 7, "NONE", "NONE")
-hi("LspInlayHint",               "#6c7693", "#20232e", 243, 235, 8, "NONE", "italic")
-hi("LspCodeLens",                "#6c7693", "NONE", 243, "NONE", 8, "NONE", "italic")
+hi("LspInlayHint",               "#8792b0", "#20232e", 103, 235, 7, "NONE", "italic")
+hi("LspCodeLens",                "#8792b0", "NONE", 103, "NONE", 7, "NONE", "italic")
 hi("LspCodeLensSeparator",       "#434a61", "NONE", 239, "NONE", 8, "NONE", "NONE")
 hi("LspSignatureActiveParameter","#ff9e64", "#2c3247", 215, 237, 3, 8, "bold")
 
@@ -436,6 +444,9 @@ link("@comment.todo",           "Todo")
 link("@comment.note",           "MoreMsg")
 
 hi("@markup.heading",           "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
+for i, spec in ipairs(md_headings) do
+  hi("@markup.heading." .. i, spec[1], "NONE", spec[2], "NONE", spec[3], "NONE", spec[4])
+end
 hi("@markup.strong",            "#d8dee9", "NONE", 253, "NONE", 15, "NONE", "bold")
 hi("@markup.italic",            "#d8dee9", "NONE", 253, "NONE", 7,  "NONE", "italic")
 hi("@markup.raw",               "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "NONE")
@@ -467,6 +478,7 @@ hi("InkstoneGitChange",          "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bo
 hi("InkstoneGitDelete",          "#f7768e", "NONE", 211, "NONE", 9,  "NONE", "bold")
 
 hi("InkstonePickerMatch",        "#ff9e64", "NONE",    215, "NONE", 3,  "NONE", "bold")
+hi("InkstonePickerMatchSel",     "#ffd787", "#33467c", 222, 24,     11, 4,      "bold")
 hi("InkstonePickerPrompt",       "#7aa2f7", "#252936", 111, 236,    12, 0,      "bold")
 hi("InkstonePickerTarget",       "NONE",    "#33467c", "NONE", 24, "NONE", 4, "NONE")
 hi("InkstonePickerTargetRange",  "#16161e", "#ffcb6b", 234, 221, 0, 11, "bold")
@@ -482,12 +494,22 @@ hi("InkstoneTokenCrit",          "#f7768e", "#3a1f2b", 211, 52,      9,  1,     
 hi("InkstoneTokenCritFg",        "#f7768e", "NONE",    211, "NONE",  9,  "NONE", "bold")
 
 -- Elevated floating window layers (visual separation for stacked dialogs).
-hi("InkstoneFloatLayer2",        "#d8dee9", "#2d3348", 253, 236,    15, 0,      "NONE")
-hi("InkstoneFloatBorder2",       "#7aa2f7", "#2d3348", 111, 236,    12, 0,      "NONE")
+-- Monotonic 256-color surface progression: Normal(234) -> L1(236) -> L2(237) -> L3(238).
+hi("InkstoneFloatBorderFocus",   "#7aa2f7", "#252936", 111, 236,    12, 0,      "NONE")
+hi("InkstoneFloatLayer2",        "#d8dee9", "#2d3348", 253, 237,    15, 0,      "NONE")
+hi("InkstoneFloatBorder2",       "#7aa2f7", "#2d3348", 111, 237,    12, 0,      "NONE")
 hi("InkstoneFloatTitle2",        "#1c1e26", "#7aa2f7", 234, 111,    0,  12,     "bold")
-hi("InkstoneFloatLayer3",        "#e5eaf5", "#363d54", 255, 237,    15, 8,      "NONE")
-hi("InkstoneFloatBorder3",       "#ff9e64", "#363d54", 215, 237,    3,  8,      "NONE")
-hi("InkstoneFloatTitle3",        "#1c1e26", "#ff9e64", 234, 215,    0,  3,      "bold")
+hi("InkstoneFloatFooter2",       "#a6b2d6", "#2d3348", 146, 237,    7,  0,      "NONE")
+hi("InkstoneFloatMuted2",        "#a6b2d6", "NONE",    146, "NONE", 7,  "NONE", "NONE")
+hi("InkstoneFloatLayer3",        "#e5eaf5", "#363d54", 255, 238,    15, 8,      "NONE")
+hi("InkstoneFloatBorder3",       "#a9c4ff", "#363d54", 153, 238,    12, 8,      "NONE")
+hi("InkstoneFloatTitle3",        "#1c1e26", "#a9c4ff", 234, 153,    0,  12,     "bold")
+hi("InkstoneFloatFooter3",       "#acb8d8", "#363d54", 146, 238,    7,  8,      "NONE")
+hi("InkstoneFloatMuted3",        "#acb8d8", "NONE",    146, "NONE", 7,  "NONE", "NONE")
+hi("InkstoneFloatBorderDanger1", "#f7768e", "#252936", 211, 236,    9,  0,      "NONE")
+hi("InkstoneFloatBorderDanger2", "#f7768e", "#2d3348", 211, 237,    9,  0,      "NONE")
+hi("InkstoneFloatBorderDanger3", "#f7768e", "#363d54", 211, 238,    9,  8,      "NONE")
+hi("InkstoneFloatTitleDanger",   "#1c1e26", "#f7768e", 234, 211,    0,  9,      "bold")
 
 hi("InkstoneExplorerDir",          "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "bold")
 hi("InkstoneExplorerGitModified",  "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "NONE")
@@ -497,8 +519,14 @@ hi("InkstoneExplorerGitUntracked", "#4fd6be", "NONE", 79,  "NONE", 14, "NONE", "
 hi("InkstoneOutlineKind",        "#4fd6be", "NONE",    79,  "NONE", 14, "NONE", "NONE")
 hi("InkstoneOutlineCurrent",     "#e5c07b", "#2b3552", 222, 237,    11, 4,      "bold")
 
-hi("InkstoneFloatSbar",          "#3b4259", "#252936", 238, 236, 8,  0, "NONE")
+hi("InkstoneFloatSbar",          "#4c566a", "#252936", 240, 236, 8,  0, "NONE")
 hi("InkstoneFloatThumb",         "#7aa2f7", "#252936", 111, 236, 12, 0, "bold")
+hi("InkstoneFloatSbar2",         "#5c6784", "#2d3348", 242, 237, 8,  0, "NONE")
+hi("InkstoneFloatThumb2",        "#8eb2ff", "#2d3348", 111, 237, 12, 0, "bold")
+hi("InkstoneFloatSbar3",         "#6e7a99", "#363d54", 244, 238, 8,  8, "NONE")
+hi("InkstoneFloatThumb3",        "#a9c4ff", "#363d54", 153, 238, 12, 8, "bold")
+hi("InkstoneFeedbackPreviewSbar","#426369", "#14252b", 240, 234, 8,  0, "NONE")
+hi("InkstoneFeedbackPreviewThumb","#86c3bd","#14252b", 109, 234, 6,  0, "bold")
 
 hi("InkstoneAiBadge",            "#4fd6be", "#343b50", 79,  238, 14, 0, "bold")
 hi("InkstoneAiOffline",          "#f7768e", "#38242c", 211, 236, 9,  0, "bold")
@@ -514,7 +542,7 @@ hi("InkstoneFeedbackReviewNotifyDim", "#9ece6a", "#26332c", 114, 236, 2,  0, "bo
 hi("InkstoneFeedbackOpenNotify",      "#1c1e26", "#f7768e", 234, 211, 0,  9, "bold")
 hi("InkstoneFeedbackOpenNotifyDim",   "#f7768e", "#38242c", 211, 236, 9,  0, "bold")
 hi("InkstoneDevBusy",                 "#4fd6be", "#343b50", 79,  238, 14, 0, "bold")
-hi("InkstoneChatBusy",                "#7aa2f7", "#343b50", 111, 238, 12, 0, "bold")
+hi("InkstoneChatBusy",                "#94b8ff", "#343b50", 117, 238, 12, 0, "bold")
 hi("InkstoneAnalyseBusy",             "#e5c07b", "#343b50", 222, 238, 11, 0, "bold")
 hi("InkstoneFeedbackBusy",            "#bb9af7", "#343b50", 141, 238, 13, 0, "bold")
 hi("InkstoneOrgSyncBusy",             "#9ece6a", "#343b50", 114, 238, 10, 0, "bold")
@@ -552,21 +580,21 @@ hi("InkstoneFeedbackNoteTitle",    "#bb9af7", "NONE", 141, "NONE", 13, "NONE", "
 hi("InkstoneFeedbackArchiveTitle", "#9ece6a", "NONE", 114, "NONE", 10, "NONE", "bold")
 hi("InkstoneFeedbackMetricsTitle", "#e5c07b", "NONE", 222, "NONE", 11, "NONE", "bold")
 hi("InkstoneFeedbackModule",       "#7aa2f7", "NONE", 111, "NONE", 12, "NONE", "NONE")
-hi("InkstoneFeedbackDetail",       "#828bb8", "NONE", 103, "NONE", 8,  "NONE", "NONE")
+hi("InkstoneFeedbackDetail",       "#a0abc9", "NONE", 146, "NONE", 7,  "NONE", "NONE")
 -- Separate rounds by hue at similar luminance so long histories stay visually quiet.
 hi("InkstoneFeedbackPreview",       "#d8dee9", "#14252b", 253, 234, 7, 0, "NONE")
 hi("InkstoneFeedbackPreviewBorder", "#86c3bd", "#14252b", 109, 234, 6, 0, "NONE")
 hi("InkstoneFeedbackRoundA",        "NONE", "#172c32", "NONE", 235, "NONE", 0, "NONE")
 hi("InkstoneFeedbackRoundB",        "NONE", "#20263a", "NONE", 234, "NONE", 0, "NONE")
-hi("InkstoneFeedbackMuted",        "#6c7693", "NONE", 243, "NONE", 8,  "NONE", "NONE")
-hi("InkstoneFeedbackBracket",      "#4c566a", "NONE", 240, "NONE", 8,  "NONE", "NONE")
+hi("InkstoneFeedbackMuted",        "#9aa5ce", "NONE", 146, "NONE", 7,  "NONE", "NONE")
+hi("InkstoneFeedbackBracket",      "#7c86a6", "NONE", 103, "NONE", 8,  "NONE", "NONE")
 hi("InkstonePanelActiveItem",      "NONE",    "#2f374f", "NONE", 238, "NONE", 8, "NONE")
 
 hi("InkstoneOrgTodo",              "#f7768e", "NONE",    211, "NONE", 9,  "NONE", "bold")
 hi("InkstoneOrgDoing",             "#e5c07b", "NONE",    222, "NONE", 11, "NONE", "bold")
 hi("InkstoneOrgWait",              "#bb9af7", "NONE",    141, "NONE", 13, "NONE", "bold")
 hi("InkstoneOrgDone",              "#9ece6a", "NONE",    114, "NONE", 10, "NONE", "bold")
-hi("InkstoneOrgCancel",            "#6c7693", "NONE",    243, "NONE", 8,  "NONE", "NONE")
+hi("InkstoneOrgCancel",            "#8792b0", "NONE",    103, "NONE", 7,  "NONE", "NONE")
 hi("InkstoneOrgPrioA",             "#f7768e", "NONE",    211, "NONE", 9,  "NONE", "bold")
 hi("InkstoneOrgPrioB",             "#ff9e64", "NONE",    215, "NONE", 3,  "NONE", "bold")
 hi("InkstoneOrgPrioC",             "#7aa2f7", "NONE",    111, "NONE", 12, "NONE", "NONE")

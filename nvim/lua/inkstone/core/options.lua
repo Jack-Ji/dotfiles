@@ -73,10 +73,15 @@ opt.pumborder = "rounded"
 opt.mouse = "a"
 opt.shortmess:append("c")
 
--- Native blinking cursor in insert/replace/terminal modes (#121 #F1).
-opt.guicursor = table.concat({
-  "n-v-c-sm:block",
-  "i-ci-ve:ver25-blinkwait300-blinkoff450-blinkon450",
-  "r-cr-o:hor20-blinkwait300-blinkoff450-blinkon450",
-  "t:block-blinkwait300-blinkoff450-blinkon450",
-}, ",")
+-- Native blinking cursor in insert/replace/terminal modes (#121 #F1),
+-- or steady cursors when vim.g.inkstone_reduced_motion is enabled.
+if require("inkstone.core.platform").reduced_motion() then
+  opt.guicursor = "n-v-c-sm:block,i-ci-ve:ver25,r-cr-o:hor20,t:block"
+else
+  opt.guicursor = table.concat({
+    "n-v-c-sm:block",
+    "i-ci-ve:ver25-blinkwait300-blinkoff450-blinkon450",
+    "r-cr-o:hor20-blinkwait300-blinkoff450-blinkon450",
+    "t:block-blinkwait300-blinkoff450-blinkon450",
+  }, ",")
+end

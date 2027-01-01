@@ -199,6 +199,9 @@ local activity_timer = nil
 local timer_mode = nil -- "spinner" | "blink" | nil
 local notify_blink_on = true
 local blink_ticks = 0
+local blink_toggles = 0
+local last_notify_sig = ""
+local blink_settled = false
 
 local function stop_activity_timer()
   if activity_timer and not activity_timer:is_closing() then
@@ -280,10 +283,62 @@ local function activity_has_blink(q)
     or (q.review_count > 0)
 end
 
+local function notify_signature(q)
+  local dev_u = (q.dev_unread and not q.dev_busy) and "1" or "0"
+  local chat_u = (q.chat_unread and not q.chat_busy) and "1" or "0"
+  local bugs = tonumber(q.open_bugs) or 0
+  local imps = tonumber(q.open_imps) or 0
+  local rev = tonumber(q.review_count) or 0
+  if dev_u == "0" and chat_u == "0" and bugs == 0 and imps == 0 and rev == 0 then
+    return ""
+  end
+  return string.format("%s:%s:%d:%d:%d", dev_u, chat_u, bugs, imps, rev)
+end
+
+local function max_blink_toggles()
+  if platform.reduced_motion() then
+    return 0
+  end
+  local raw = vim.g.inkstone_notify_blink_cycles
+  if raw == nil then
+    return 6 -- default: 3 full pulse cycles (6 toggles), then settle steady ON
+  end
+  local cycles = tonumber(raw)
+  if not cycles then
+    return 6
+  end
+  return math.max(0, math.floor(cycles)) * 2
+end
+
 function M.notify_activity_change()
   local q = query_ai_activity()
+  local sig = notify_signature(q)
+  if sig == "" then
+    last_notify_sig = ""
+    blink_toggles = 0
+    blink_settled = false
+    notify_blink_on = true
+  elseif sig ~= last_notify_sig then
+    last_notify_sig = sig
+    blink_toggles = 0
+    blink_settled = false
+    notify_blink_on = true
+  end
+
+  local reduced = platform.reduced_motion()
+  if reduced then
+    stop_activity_timer()
+    notify_blink_on = true
+    vim.schedule(function()
+      pcall(vim.cmd, "redrawstatus")
+    end)
+    return
+  end
+
+  local max_toggles = max_blink_toggles()
   local want_spinner = activity_has_spinner(q)
-  local want_blink = (not want_spinner) and activity_has_blink(q)
+  local need_blink = activity_has_blink(q) and max_toggles > 0 and not blink_settled
+  local want_blink = (not want_spinner) and need_blink
   local blink_ms = math.max(40, tonumber(vim.g.inkstone_notify_blink_ms) or 600)
 
   if want_spinner then
@@ -302,11 +357,18 @@ function M.notify_activity_change()
           return
         end
         spinner_idx = (spinner_idx % #spinner_frames) + 1
-        if activity_has_blink(cur) then
+        local cur_max = max_blink_toggles()
+        if activity_has_blink(cur) and cur_max > 0 and not blink_settled then
           blink_ticks = blink_ticks + 1
           if blink_ticks >= ticks_per_blink then
             blink_ticks = 0
-            notify_blink_on = not notify_blink_on
+            blink_toggles = blink_toggles + 1
+            if blink_toggles >= cur_max then
+              notify_blink_on = true
+              blink_settled = true
+            else
+              notify_blink_on = not notify_blink_on
+            end
           end
         else
           blink_ticks = 0
@@ -324,16 +386,25 @@ function M.notify_activity_change()
       _G._inkstone_stl_spinner_timer = activity_timer
       activity_timer:start(blink_ms, blink_ms, vim.schedule_wrap(function()
         local cur = query_ai_activity()
-        if activity_has_spinner(cur) or not activity_has_blink(cur) then
+        local cur_max = max_blink_toggles()
+        if activity_has_spinner(cur) or not activity_has_blink(cur) or cur_max <= 0 or blink_settled then
           M.notify_activity_change()
           return
         end
-        notify_blink_on = not notify_blink_on
+        blink_toggles = blink_toggles + 1
+        if blink_toggles >= cur_max then
+          notify_blink_on = true
+          blink_settled = true
+          stop_activity_timer()
+        else
+          notify_blink_on = not notify_blink_on
+        end
         pcall(vim.cmd, "redrawstatus")
       end))
     end
   else
     stop_activity_timer()
+    notify_blink_on = true
   end
   vim.schedule(function()
     pcall(vim.cmd, "redrawstatus")
@@ -343,39 +414,40 @@ end
 local function ai_activity_pills()
   local q = query_ai_activity()
   local pills = {}
+  local reduced = platform.reduced_motion()
+  local function busy_prefix(offset)
+    if reduced then
+      return "*"
+    end
+    return spinner_frames[((spinner_idx - 1 + (offset or 0)) % #spinner_frames) + 1]
+  end
   if q.dev_busy then
-    pills[#pills + 1] = { text = spinner_frames[spinner_idx] .. " Dev", hl = "InkstoneDevBusy" }
+    pills[#pills + 1] = { text = busy_prefix(0) .. " Dev", hl = "InkstoneDevBusy" }
   end
   if q.chat_busy then
-    local idx = ((spinner_idx + 2) % #spinner_frames) + 1
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " Chat", hl = "InkstoneChatBusy" }
+    pills[#pills + 1] = { text = busy_prefix(2) .. " Chat", hl = "InkstoneChatBusy" }
   end
   if q.analyse_busy then
-    local idx = ((spinner_idx + 5) % #spinner_frames) + 1
     local label = q.handoff and "Dev 交接" or q.switch_target and ("AI:switch " .. q.switch_target) or "Analyse"
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " " .. label, hl = "InkstoneAnalyseBusy" }
+    pills[#pills + 1] = { text = busy_prefix(5) .. " " .. label, hl = "InkstoneAnalyseBusy" }
   end
   if q.fb_busy then
-    local idx = ((spinner_idx + 7) % #spinner_frames) + 1
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " Feedback", hl = "InkstoneFeedbackBusy" }
+    pills[#pills + 1] = { text = busy_prefix(7) .. " Feedback", hl = "InkstoneFeedbackBusy" }
   end
   if q.org_sync_busy then
-    local idx = ((spinner_idx + 4) % #spinner_frames) + 1
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " OrgSync", hl = "InkstoneOrgSyncBusy" }
+    pills[#pills + 1] = { text = busy_prefix(4) .. " OrgSync", hl = "InkstoneOrgSyncBusy" }
   end
   if q.kaiju_sync_busy then
-    local idx = ((spinner_idx + 6) % #spinner_frames) + 1
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " KaijuSync", hl = "InkstoneKaijuSyncBusy" }
+    pills[#pills + 1] = { text = busy_prefix(6) .. " KaijuSync", hl = "InkstoneKaijuSyncBusy" }
   end
   if q.kaiju_rebuild_busy then
-    local idx = ((spinner_idx + 8) % #spinner_frames) + 1
     local label = "KaijuRebuild"
     if q.kaiju_rebuild_stage == "restarting" then
       label = "KaijuRebuild:restart"
     elseif q.kaiju_rebuild_stage == "recovering" then
       label = "KaijuRebuild:recover"
     end
-    pills[#pills + 1] = { text = spinner_frames[idx] .. " " .. label, hl = "InkstoneKaijuRebuildBusy" }
+    pills[#pills + 1] = { text = busy_prefix(8) .. " " .. label, hl = "InkstoneKaijuRebuildBusy" }
   end
   local show_dev_u = q.dev_unread and not q.dev_busy
   local show_chat_u = q.chat_unread and not q.chat_busy

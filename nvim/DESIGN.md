@@ -41,9 +41,12 @@
 
 - `vim.g.inkstone_root`（`string`）：自定义 Inkstone 根目录覆盖（供遥测定位 `FEEDBACK.md` 与 `DESIGN.md`）。
 - `vim.g.inkstone_transparent`（`boolean`）：透明背景开关（需在加载主题前设置）。
+- `vim.g.inkstone_term_colors`（`number`）：显式覆盖非 GUI 终端色数档位（`256` / `16` / `8`），未设置时由 `platform.term_colors()` 自动探测。
 - `vim.g.inkstone_ui2`（`boolean`）：是否启用 Neovim 0.12+/0.13 实验性 `vim._core.ui2` 消息与命令行浮层，默认 `false`。
 - `vim.g.inkstone_resize_debounce_ms`（`number`）：终端分屏宽度调整的预览合并延迟（毫秒），默认 `160`。
 - `vim.g.inkstone_notify_blink_ms`（`number`）：状态栏未读/待处理提醒闪烁间隔（毫秒），默认 `600`。
+- `vim.g.inkstone_notify_blink_cycles`（`number`）：未读提醒闪烁完整周期数，默认 `3`（结束后停表常亮；设 `0` 直接常亮）。
+- `vim.g.inkstone_reduced_motion`（`boolean`）：全局减少动态效果开关（关闭光标闪烁、未读闪烁及转帧动画，改为静态 `*` 标识），默认 `false`。
 
 #### ACP 与 AI
 
@@ -114,7 +117,8 @@
 nvim/
 ├── init.lua                        # 极简入口：require("inkstone").setup()
 ├── install.sh / install.ps1        # 跨平台幂等安装/卸载与环境检测脚本
-├── colors/inkstone.lua             # 原生 nvim_set_hl 主题（TrueColor + 256 色索引）
+├── VISUAL.md                       # 视觉设计参考基准（对比度、层级、字形、动效与退化清单）
+├── colors/inkstone.lua             # 原生 nvim_set_hl 主题（TrueColor + 256/16/8 色自适应）
 ├── ftplugin/{c,cpp,dart,go,php}.lua# 语言专属行为（缩进、保存格式化、Go 运行）
 ├── kaiju/                          # Kaiju 原生 Go 编辑器工作区插件（嵌入 Neovim 0.13 + IBus/CJK/DPI/MCP 同步）
 ├── syntax/ indent/                 # 仅内嵌 Neovim 未自带的 templ / kage / glsl / hlsl
@@ -206,7 +210,7 @@ nvim/
   - `resolve_cmd(cmd)`：通过 `vim.fn.exepath` 定位后，若为 `.cmd`/`.bat`（如 `dart.bat`、`pyright-langserver.cmd`、`typescript-language-server.cmd`），自动包装为 `{ "cmd.exe", "/c", exe, ... }`，防止 `libuv` 报 `ENOENT`。
 - **终端 TrueColor 与斜体**：
   - 识别 `gui_running`、`COLORTERM=truecolor|24bit`、`WT_SESSION`（Windows Terminal）、iTerm2、WezTerm、Ghostty、Alacritty、VS Code 等。
-  - macOS `Apple_Terminal` 默认返回 `false`（除非显式设置 `COLORTERM`），并确保 `inkstone.lua` 在非 GUI 下始终填充 256 色 `ctermfg`/`ctermbg`。
+  - macOS `Apple_Terminal` 默认返回 `false`（除非显式设置 `COLORTERM`）；`platform.term_colors()` 区分 `256`/`16`/`8` 色档位（支持 `vim.g.inkstone_term_colors` 覆盖），供 `inkstone.lua` 在非 GUI 下填充对应 `ctermfg`/`ctermbg`。
 - **CRLF 兼容**：
   - `git.lua` 对 `git show :<rel>` 与 `vim.diff` 输入统一规范化 `\r\n -> \n`，防止 Windows 仓库整文件误报 diff。
 - **搜索与文件遍历零依赖回退**：
@@ -241,7 +245,7 @@ nvim/
 - **CJK 折行约束（`ui.apply_prose_wrap`）**：Neovim `linebreak = true` 仅按 ASCII `breakat` 断行，在中英混排（如中文句前含 `` `func_name` `` 或空格）时会造成大段提前换行。所有正文折行浮窗统一走 `ui.apply_prose_wrap(win, buf, opts)`（中文优先面板传 `buf = nil` 强制 `linebreak = false`，通用浮窗/诊断按内容自动检测宽字符，仅纯 ASCII 英文保留 `linebreak = true`）；`ai_chat.lua` 的 `wrap_display_line()` 仅在避免拆断 ASCII 单词时回退至空格（且前缀显示宽度 `>= 65%`）。`verify_feedback.lua` 静态断言插件源码中不再残留硬编码 `.linebreak = true`。
 - **统一浮窗按键防护（`ui.lock_float_keys`）**：交互式浮窗在 Normal 模式下启用按键屏障，防止误触透传到编辑区或触发全局 `<Space>`/LSP/编辑命令：`strict` 模式（`Picker`、AI 建议弹窗）拦截全部可打印字符、`<Space>` 及窗口切换键；文本输入框（AI Chat、`vim.ui.input`、Org 日期输入与 Org Quick Capture）在 `strict` 基础上通过共享 `ui.input_edit_allow()` 放行常用 Normal 模式 Vim 移动/编辑键（`h/j/l/w/b/e/i/I/a/A/o/O/d/D/c/s/x/p/y/v` 等），继续屏蔽 `<Space>`/`:`/`<C-w>`/`<C-h/j/k/l>` 等逃逸键；`readonly` 模式（`ui.float_win` 系列）保留浏览/搜索/复制键并拦截切窗、Leader 与修改键。
 - **统一 Bash/Readline 输入编辑（`ui.attach_readline`）**：所有单行与多行输入弹窗（`vim.ui.input`、`Picker`、AI 建议检索框、AI Chat 输入框、Org 日期与 Capture）统一接入 `ui.attach_readline(buf, { on_change = ... })`，提供 UTF-8/中文安全的完整 Bash 行编辑（`<C-a>/<C-e>/<C-b>/<C-f>/<M-b>/<M-f>/<C-h>/<BS>/<C-d>/<Del>/<C-w>/<M-BS>/<M-d>/<C-u>/<C-k>/<C-y>/<C-t>/<C-l>`，含多行空行 `<C-u>` 删除当前空行与多行 `<C-y>` kill ring），`vim.ui.input` 将 Readline 编辑转发至 `opts.on_change`。无冲突导航统一为 `<C-n>/<C-p>` 切列表、`<M-j>/<M-k>` 滚预览，同时禁用自动括号配对并以 buffer-local `jk` `nowait` 消除 400ms 输入停顿。
-- **浮窗分层配色与命令面板**：`colors/inkstone.lua` 定义 `InkstoneFloatLayer2/3`（含边框/标题）供多层叠加浮窗按 `ui.float_depth()` 自动区分层级，并定义 `InkstoneTokenLow/Med/High/Crit` 及无背景 `InkstoneTokenCritFg`；`<leader>:`（支持 `<C-S-p>`，需 CSI-u / tmux `extended-keys`）打开仅收录 Inkstone 自有命令的 Command Palette；`picker.open()` 按 `50 + layer * 10` 设置 `zindex`，`picker.select()` 在 `<= 12` 项时改用无输入区的单窗 Normal 菜单；`keymaps.lua` 为 `<Space>ng`、`<Space>nu`、`<Space>？` 等未匹配组合与全角标点提供引导提示。
+- **浮窗分层配色与命令面板**：`colors/inkstone.lua` 采用单调 256 色表面阶梯（`234 -> 236 -> 237 -> 238`），定义 `InkstoneFloatLayer2/3`（L3 使用中性冰蓝而非警告橙，含配套 `FloatFooter`/`Comment` 映射）、`InkstoneFloatBorderFocus`（多窗界面仅强调焦点窗）、`InkstoneFloatBorderDanger1/2/3`（`ui.confirm(..., { danger = true })` 高危确认）、宿主匹配滚动条（`InkstoneFloatSbar2/3` / `InkstoneFeedbackPreviewSbar`）、选中行匹配高亮 `InkstonePickerMatchSel` 及 `InkstoneTokenLow/Med/High/Crit`（含无背景 `InkstoneTokenCritFg`）。`<leader>:`（支持 `<C-S-p>`，需 CSI-u / tmux `extended-keys`）打开仅收录 Inkstone 自有命令的 Command Palette；`picker.open()` 与 AI 建议四窗格均按 `50 + layer * 10` 设置 `zindex` 并共用同一层级；`picker.select()` 在 `<= 12` 项时改用无输入区的单窗 Normal 菜单；`keymaps.lua` 为 `<Space>ng`、`<Space>nu`、`<Space>？` 等未匹配组合与全角标点提供引导提示。
 - **统一 Modal 焦点锁与避让预览（`ui.push_modal` / `ui.place_preview_avoiding_cursor` / `ui.confirm` / `ui.page_scroll`）**：所有交互弹窗入栈 `modal_stack` 并自动开启全屏半透明遮罩（`zindex=40`，`winblend=78`，`mouse=true`，使用独立 `inkstone_no_scrollbar` 避免被滚动条清扫误杀）拦截浮窗外鼠标点击与滚轮；`sweep_orphaned_scrollbars()` 带重入保护与快照收集，避免 `WinClosed` 触发 `Invalid window id`。`ui.confirm()` 提供统一的紧凑单窗确认对话框（第 1 行默认取消、不关闭上层 fuzzy picker、确认与取消均在底部反馈）。`ui.attach_panel_scroll()` / `ui.page_scroll()` 为所有面板与浮窗（含 `:InkstoneDev` / Feedback / Agenda / 速查表 / Explorer / Outline / Git / AI Chat 记录区）提供钳制底部 `max_top` 的翻页，避免 `<C-f>` 越过 EOF 留下大片空白；`ui.scroll_to_bottom()` 与 `ui.page_scroll()` 支持 `wrap + smoothscroll` 按 `skipcol` 视觉行锚底与平滑翻页（Feedback/Agenda `K` 详情浮窗默认启用），防止单行超长折行段落退化为仅显示最后一行。预览浮窗统一按光标屏幕行自动选择上方或下方弹出，严禁覆盖光标行。
 - **Leader 超时与守卫（`options.lua` / `keymaps.lua`）**：`timeoutlen` 设为 `650`；`on_leader_unmatched()` 通过 `M._classify_leader_chord()` 区分已映射组合键（直接派发执行）、合法单键前缀（轻提示不记遥测）与真实未匹配键。半角分号误按时提示用 `<leader>:` 打开命令面板。
 - **侧边栏宽度保护与热重载持久化（`ui.lua` / `outline.lua` / `explorer.lua` / `agent_term.lua`）**：`ui.lua` 提供 `snapshot_fixed_widths` / `restore_fixed_widths` / `register_sidebar_win` / `close_sidebar_win` 及 `WinClosed` 兜底，在开关侧边栏前后记录 `winfixwidth` 窗口宽度并按锚点顺序（左/右）恢复，跳过无变化 resize 以避免多余 PTY `SIGWINCH`，同时保留用户手动调整的宽度；`outline.lua` 与 `explorer.lua` 通过全局状态在 `:InkstoneReload` 间保活窗口/缓冲区句柄并重绑 buffer-local `q` 闭包，`agent_term.lua` 在打开与重载时重新断言 `winfixwidth`。
@@ -249,28 +253,9 @@ nvim/
 - **Picker 入口**：命令统一使用 `<leader>:`，快捷键速查使用 `<leader>?`。Picker 关闭即释放查询和回调，不保留可重放的选择器快照。`<leader>fd` 聚合所有缓冲区的诊断，按命名空间排除 `InkstoneAi`，不修改诊断存储。`<leader>al` 管理 AI 建议，`<leader>d` 显示当前行全部来源。
 - **条目导航与 `gg`/`G` 纪律**：任何支持光标自由移动的交互面板禁止占用裸 `g` / `G`，确保 `gg` / `G` 正常可用。`ui.attach_item_navigation` 在渲染后按稳定标识建立条目首行及明细行索引；Agenda、Feedback 和 Context Tray 的 `j/k` 与方向键共用索引，空节占位行有独立索引且不进入可操作表，刷新优先保留同一条目。`ui.attach_item_edges` 用于上述面板和 AI 建议列表，在原生 `G` 后、下一键前执行缓冲区局部尾项定位，监听在 `BufWipeout` 时移除。
 
-#### 视觉复盘与建议
+#### 视觉设计基线
 
-**优先改善选中行和浮窗里的小字。** 编辑区、聊天和长文详情的正文已足够清晰。最容易看漏的是时间、文件位置、原因和操作提示。这些信息沿用编辑区的灰色，选中一条记录后，底色变亮，文字反而更难读。建议保留墨蓝基底，把提亮额度留给当前焦点和需要阅读的文字。下面是设计评估，建议色尚未应用。
-
-**测量边界**。在默认不透明 TrueColor 配置下，用独立 Neovim 加载 `colors/inkstone.lua`，逐组读取 `nvim_get_hl`，核对链接、显式背景、继承色和字形。该版本共 363 个组（含 78 个链接），130 个显式背景定义共享 52 种底色，显式前景有 33 种。用线性化 sRGB 的相对亮度计算 `(亮端 + 0.05) / (暗端 + 0.05)`。下表按实际或注明的候选底色配对，未把透明、反显及终端二次调色当作实测。建议沿用 Feedback 的阅读目标，长正文至少 7:1，必要小字至少 4.5:1。装饰线、空白符和整块背景之间无需达到文字对比度。
-
-| 使用场景 | 当前表现 | 建议与取舍 |
-|---|---|---|
-| 编辑、折叠、语法与批注 | `Normal` 浅灰配墨蓝为 12.31:1。注释在正文上为 4.61:1，`LspInlayHint` 仅 3.47:1，CodeLens 在正文底上为 3.68:1。 | 保留正文与语法配色。参数、引用数和必要行号用较亮的冷灰，先试 `#8792b0`，在 Inlay 底上为 5.05:1。折叠箭头应可辨，空白标记继续弱化。 |
-| 字形与中英文排版 | 字体、字号、行距由终端或 GUI 决定。主题直接声明 122 组粗体、5 组斜体、5 组下划线及 8 组波浪线，组数不等于屏幕占比。Markdown 六级标题同色同粗，长大纲靠符号辨级。 | 用粗体突出活动标题和当前动作。低层标题试常规字重并保留层级前缀。中文回退字体避免依赖合成斜体，用 `0O 1Il 中文 │ ▸ ⠋` 检查字宽、基线和截断。链接保留直线，拼写和诊断用波浪线及文字兜底。 |
-| Explorer、Outline、Dev 与分屏 | 树和大纲均有光标行，当前符号另有底色。分隔线对编辑底为 1.67:1。Dev 是右分屏，嵌入 TUI 还可输出自己的 ANSI 颜色。 | 文件位置、当前符号、键盘焦点分别用路径、标记和光标表达。只强调活动分隔线或标题，避免整列染色。保留终端应用自身的颜色语义。 |
-| Picker、补全、命令面板、会话列表 | 选中蓝 `#33467c` 上白字为 9.10:1，但普通匹配橙若叠在选中蓝上仅 4.47:1。原生补全已用独立选中匹配色。 | 统一复用选中匹配金 `#ffd787`（6.64:1）。多选勾、当前行、服务生效标记保持独立，验证搜索命中、滚动和异步刷新共存。 |
-| 输入、确认、帮助、LSP 文档及叠窗 | 三层浮窗正文分别为 10.73、9.26、8.92:1。同一个 `Comment` 叠在三层时降至 4.01、3.47、2.98:1。层级越深的橙色标题越容易与警告混淆。 | 统一用 `ui.float_winhighlight` 选择表面和标题。深层提示试 `#acb8d8`（第三层 5.43:1）。普通确认用中性边框，风险动作同时给出动词、对象和默认取消。 |
-| 边框、滚动条与引导线 | 主浮窗圆角边框为 1.96:1，底栏小字为 4.01:1。自绘滑块对轨道为 3.95:1，原生补全滑块为 2.56:1。横向滚动条还靠 `-` 和 `=` 区分。 | 正文窗沿用圆角，遮罩和滚动条辅助窗保持无框。优先提高底栏文字和补全滑块的辨识度。二、三层自绘滚动条应继承宿主背景，避免一条异色接缝。 |
-| Git、Diff、搜索、诊断和 AI 定位 | 增删改有独立低亮底，字符差异与列表选择共用蓝色。搜索、替换、匹配括号与诊断可能同时出现。 | 优先级建议为输入光标、当前命中、选区、诊断、范围底色。保留增删符号与 Git 标记，避免靠红绿区分。模态窗继续隔离背景搜索，关闭后恢复。 |
-| AI 建议、Chat、上下文及状态栏 | 建议列表多窗固定一级色，审查和上下文浮窗已有分层。两类聊天气泡正文为 9.90 和 10.86:1。状态栏键与提示为 6.46 和 5.41:1，Chat 忙碌文字为 4.42:1。 | 同一组列表、预览、输入共用层级，只强调焦点窗。保留聊天模式文字和小面积标题色。忙碌蓝可试 `#94b8ff`（5.59:1）。额度保留数字，断线、错误和未读均保留文字。 |
-| Org、Agenda、Feedback 主面板与参考窗 | 取消任务在编辑底上为 3.68:1。Feedback 时间等弱文字在一级浮窗为 3.21:1，选中底上仅 2.61:1。深青详情按问答交替低亮底，正文最低约 10.8:1。 | 先用现有 `#9aa5ce` 显示需阅读的元信息（选中底上 4.86:1）。保留状态字、日期和优先级。主面板整项选中，只有详情按问答分段，避免局部底色遮住选择范围。 |
-| 动效与注意力 | 状态栏各任务和服务菜单每 120 ms 换帧，Feedback 面板为 200 ms。状态栏和 Chat 未读默认每 600 ms 明暗切换。插入、替换和终端光标等待 300 ms 后以 450 ms 亮灭。 | 一个任务只设一个主要运动位置，其他位置用稳定文字和低对比转帧。保留全局忙碌提示，建议未读闪几次后常亮并提供减少动态效果的选择。光标节奏交给终端，静止时仍应看懂状态。 |
-
-**实施顺序与验证**。先改小字及选中态，再统一嵌套面板、边框和滚动条，最后调整动效。每轮只改变一类因素。用同一份中文长文在 80 列和 140 列分别检查正文、检索、二级详情、三级确认和退出恢复。将窗口转为灰度后，仍需认出当前行、实际生效项、删除动作与未读标记。再用多任务并行、后台结束和关闭窗口验证无跳列、残影或空转。
-
-**叠窗与终端边界**。模态遮罩以 `Normal` 为底、`winblend=78`。检查底窗文字是否干扰前景，以及关闭后焦点能否回到原输入行。建议同层标题与首行统一左边距，窄屏先收预览再收操作文字。关键边界可先以 3:1 为目标，避免将每条装饰线都画成高亮框。一级和二级浮窗的终端底色同为 236，低色环境应通过标题、边框及焦点标记区分。原生主题在非 GUI 中固定写入 256 色索引，虽有 16/8 色参数，当前 `t_co` 分支不会选中它们。透明模式只清除部分基础背景。应在 TrueColor、256 色、低色终端及透明背景分别验证，尤其留意同一灰阶合并、斜体替换和中文双宽。以上读数不代表所有终端的实际像素效果。
+对比度红线、三层浮窗与高危确认表面阶梯、宿主匹配滚动条、Markdown 标题字重层级、动效预算（120ms 主节奏 / 240ms 次节奏、未读有限脉冲与 `vim.g.inkstone_reduced_motion`）及跨终端（TrueColor / 256 / 16 / 8 / 透明背景）退化与验收清单统一维护在 **[VISUAL.md](VISUAL.md)**。
 
 ### 6.2 异步原生 PUM 补全与 `textlock`（`completion.lua`）
 

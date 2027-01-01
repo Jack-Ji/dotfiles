@@ -1574,6 +1574,144 @@ end)()
   end
 end)()
 
+-- #141 / #191: visual contrast, monotonic 256/16/8-color layers, host-matched scrollbars,
+-- picker selected match highlight, markdown heading weight, and reduced-motion guicursor.
+do
+  local function hex_lum(n)
+    local r = math.floor(n / 65536) % 256 / 255
+    local g = math.floor(n / 256) % 256 / 255
+    local b = n % 256 / 255
+    local function ch(v)
+      return v <= 0.03928 and (v / 12.92) or (((v + 0.055) / 1.055) ^ 2.4)
+    end
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+  end
+  local function contrast(fg_n, bg_n)
+    local l1, l2 = hex_lum(fg_n), hex_lum(bg_n)
+    if l1 < l2 then l1, l2 = l2, l1 end
+    return (l1 + 0.05) / (l2 + 0.05)
+  end
+  local function hl(name)
+    return vim.api.nvim_get_hl(0, { name = name, link = false })
+  end
+
+  local normal = hl("Normal")
+  local l1 = hl("NormalFloat")
+  local l2 = hl("InkstoneFloatLayer2")
+  local l3 = hl("InkstoneFloatLayer3")
+  local active_item = hl("InkstonePanelActiveItem")
+  local picker_cur = hl("InkstonePickerCursor")
+
+  local contrast_checks = {
+    { "Normal", normal.fg, normal.bg, 7.0 },
+    { "NormalFloat", l1.fg, l1.bg, 7.0 },
+    { "InkstoneFloatLayer2", l2.fg, l2.bg, 7.0 },
+    { "InkstoneFloatLayer3", l3.fg, l3.bg, 7.0 },
+    { "LspInlayHint", hl("LspInlayHint").fg, hl("LspInlayHint").bg, 4.5 },
+    { "LspCodeLens", hl("LspCodeLens").fg, normal.bg, 4.5 },
+    { "FloatFooter", hl("FloatFooter").fg, hl("FloatFooter").bg, 4.5 },
+    { "InkstoneFloatFooter2", hl("InkstoneFloatFooter2").fg, l2.bg, 4.5 },
+    { "InkstoneFloatFooter3", hl("InkstoneFloatFooter3").fg, l3.bg, 4.5 },
+    { "InkstoneFeedbackMuted@active", hl("InkstoneFeedbackMuted").fg, active_item.bg, 4.5 },
+    { "InkstoneFeedbackDetail@active", hl("InkstoneFeedbackDetail").fg, active_item.bg, 4.5 },
+    { "InkstoneOrgCancel", hl("InkstoneOrgCancel").fg, normal.bg, 4.5 },
+    { "InkstonePickerMatchSel", hl("InkstonePickerMatchSel").fg, picker_cur.bg, 4.5 },
+    { "InkstoneChatBusy", hl("InkstoneChatBusy").fg, hl("InkstoneChatBusy").bg, 4.5 },
+    { "FloatBorder", hl("FloatBorder").fg, hl("FloatBorder").bg, 3.0 },
+    { "PmenuThumb", hl("PmenuThumb").bg, hl("PmenuSbar").bg, 3.0 },
+  }
+  for _, c in ipairs(contrast_checks) do
+    local ratio = contrast(c[2], c[3])
+    assert_ok(ratio >= c[4],
+      string.format("contrast %s = %.2f:1 (expected >= %.1f:1) (#141)", c[1], ratio, c[4]))
+  end
+
+  assert_ok(normal.ctermbg == 234 and l1.ctermbg == 236 and l2.ctermbg == 237 and l3.ctermbg == 238,
+    string.format("monotonic 256-color float surfaces (got %s/%s/%s/%s) (#141)",
+      tostring(normal.ctermbg), tostring(l1.ctermbg), tostring(l2.ctermbg), tostring(l3.ctermbg)))
+
+  -- 16-color and 8-color fallbacks must stay within range.
+  vim.g.inkstone_term_colors = 16
+  vim.cmd.colorscheme("inkstone")
+  local hl16 = hl("InkstoneFloatLayer2")
+  assert_ok(type(hl16.ctermfg) == "number" and hl16.ctermfg < 16 and type(hl16.ctermbg) == "number" and hl16.ctermbg < 16,
+    "term_colors=16 produces valid 0..15 cterm indices (#141)")
+  vim.g.inkstone_term_colors = 8
+  vim.cmd.colorscheme("inkstone")
+  local hl8 = hl("InkstoneFloatBorder3")
+  assert_ok(type(hl8.ctermfg) == "number" and hl8.ctermfg < 8 and type(hl8.ctermbg) == "number" and hl8.ctermbg < 8,
+    "term_colors=8 produces valid 0..7 cterm indices (#141)")
+  vim.g.inkstone_term_colors = nil
+  vim.cmd.colorscheme("inkstone")
+
+  -- ui.float_winhighlight options (focused / danger / keep_comment).
+  local wh_f = ui.float_winhighlight(1, nil, { focused = true })
+  local wh_d2 = ui.float_winhighlight(2, nil, { danger = true })
+  local wh_p3 = ui.float_winhighlight(3, nil, { keep_comment = true })
+  assert_ok(wh_f:find("FloatBorder:InkstoneFloatBorderFocus", 1, true) ~= nil
+    and wh_d2:find("FloatBorder:InkstoneFloatBorderDanger2", 1, true) ~= nil
+    and wh_d2:find("FloatTitle:InkstoneFloatTitleDanger", 1, true) ~= nil
+    and wh_p3:find("FloatBorder:InkstoneFloatBorder3", 1, true) ~= nil
+    and wh_p3:find("Comment:", 1, true) == nil,
+    "ui.float_winhighlight handles focused/danger/keep_comment options (#141)")
+
+  -- Host-matched scrollbars for Layer 2 and Layer 3 floats.
+  local tall_lines = {}
+  for i = 1, 30 do tall_lines[i] = "line " .. i end
+  local _, w_l2 = ui.float_win(tall_lines, { layer = 2, height = 5, width = 30, enter = false, modal = false })
+  local _, w_l3 = ui.float_win(tall_lines, { layer = 3, height = 5, width = 30, enter = false, modal = false })
+  local sb2 = ui._scrollbar_for(w_l2)
+  local sb3 = ui._scrollbar_for(w_l3)
+  assert_ok(sb2 ~= nil and vim.wo[sb2].winhighlight:find("InkstoneFloatSbar2", 1, true) ~= nil
+    and sb3 ~= nil and vim.wo[sb3].winhighlight:find("InkstoneFloatSbar3", 1, true) ~= nil,
+    "layer 2/3 scrollbars inherit host surface highlights (#141)")
+  pcall(vim.api.nvim_win_close, w_l3, true)
+  pcall(vim.api.nvim_win_close, w_l2, true)
+
+  -- Picker cursor row uses InkstonePickerMatchSel, non-cursor row uses InkstonePickerMatch.
+  local ps = picker.open({
+    title = "MatchSelTest",
+    items = { "alpha.lua", "alpine.lua" },
+    preview = false,
+  })
+  vim.api.nvim_buf_set_lines(ps.prompt_buf, 0, -1, false, { "alp" })
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = ps.prompt_buf })
+  vim.wait(100, function() return #ps.filtered == 2 and #(ps.match_pos or {}) == 2 end, 10)
+  local p_ns = vim.api.nvim_get_namespaces().InkstonePicker
+  local exts = vim.api.nvim_buf_get_extmarks(ps.results_buf, p_ns, 0, -1, { details = true })
+  local saw_sel_match, saw_unsel_match = false, false
+  for _, e in ipairs(exts) do
+    local row, g = e[2], e[4] and e[4].hl_group
+    if row == 0 and g == "InkstonePickerMatchSel" then saw_sel_match = true end
+    if row == 1 and g == "InkstonePickerMatch" then saw_unsel_match = true end
+  end
+  assert_ok(saw_sel_match and saw_unsel_match,
+    "picker highlights cursor match with InkstonePickerMatchSel and others with InkstonePickerMatch (#141)")
+  picker.close()
+
+  -- Markdown heading hierarchy: H1..H3 bold, H4..H6 regular weight.
+  local md_ok = true
+  for i = 1, 3 do
+    if hl("markdownH" .. i).bold ~= true then md_ok = false end
+  end
+  for i = 4, 6 do
+    if hl("markdownH" .. i).bold == true then md_ok = false end
+  end
+  assert_ok(md_ok, "markdownH1..H3 are bold while markdownH4..H6 use regular weight (#141)")
+
+  -- Reduced motion disables guicursor blink; clearing restores default blinkwait300-blinkoff450-blinkon450.
+  vim.g.inkstone_reduced_motion = true
+  package.loaded["inkstone.core.options"] = nil
+  require("inkstone.core.options")
+  local reduced_gc = vim.o.guicursor
+  vim.g.inkstone_reduced_motion = nil
+  package.loaded["inkstone.core.options"] = nil
+  require("inkstone.core.options")
+  assert_ok(reduced_gc:find("blinkon", 1, true) == nil
+    and vim.o.guicursor:find("blinkwait300%-blinkoff450%-blinkon450", 1, false) ~= nil,
+    "inkstone_reduced_motion disables guicursor blink and restoring reverts default (#141)")
+end
+
 -- Check vim.v.errmsg
 assert_ok(vim.v.errmsg == "", "no unhandled Vim errmsg (got '" .. vim.v.errmsg .. "')")
 

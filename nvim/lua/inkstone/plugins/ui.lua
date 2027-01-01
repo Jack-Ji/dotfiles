@@ -9,7 +9,8 @@ local M = {}
 ---@param row integer 0-indexed line number
 ---@param col_s integer|nil 0-indexed start byte column
 ---@param col_e integer|nil 0-indexed exclusive end byte column (-1 or nil highlights to EOL)
-function M.add_hl(buf, ns, group, row, col_s, col_e)
+---@param priority integer|nil optional extmark priority
+function M.add_hl(buf, ns, group, row, col_s, col_e, priority)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
@@ -20,13 +21,17 @@ function M.add_hl(buf, ns, group, row, col_s, col_e)
   local sc = math.max(0, math.min(col_s or 0, #line))
   local to_eol = (col_e == nil or col_e < 0)
   local ec = to_eol and #line or math.max(sc, math.min(col_e, #line))
-  pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, sc, {
+  local ext_opts = {
     end_row = row,
     end_col = ec,
     hl_group = group,
     hl_eol = to_eol,
     strict = false,
-  })
+  }
+  if priority ~= nil then
+    ext_opts.priority = priority
+  end
+  pcall(vim.api.nvim_buf_set_extmark, buf, ns, row, sc, ext_opts)
 end
 
 local sbar_ns = vim.api.nvim_create_namespace("InkstoneFloatScrollbar")
@@ -742,6 +747,19 @@ local function visual_line_metrics(win, buf)
   return line_count, math.max(0, top_line - 1)
 end
 
+local function resolve_scrollbar_hls(win)
+  local ok_wh, wh = pcall(function() return vim.wo[win].winhighlight or "" end)
+  wh = ok_wh and wh or ""
+  if wh:find("NormalFloat:InkstoneFloatLayer3", 1, true) then
+    return "InkstoneFloatSbar3", "InkstoneFloatThumb3"
+  elseif wh:find("NormalFloat:InkstoneFloatLayer2", 1, true) then
+    return "InkstoneFloatSbar2", "InkstoneFloatThumb2"
+  elseif wh:find("NormalFloat:InkstoneFeedbackPreview", 1, true) then
+    return "InkstoneFeedbackPreviewSbar", "InkstoneFeedbackPreviewThumb"
+  end
+  return "InkstoneFloatSbar", "InkstoneFloatThumb"
+end
+
 --- Render or hide a 1-column scrollbar overlay along a floating window's right border.
 ---@param win integer|nil
 ---@return integer|nil scrollbar_win
@@ -825,10 +843,11 @@ function M.update_scrollbar(win)
   vim.api.nvim_buf_set_lines(sbuf, 0, -1, false, lines)
   vim.bo[sbuf].modifiable = false
 
+  local sbar_hl, thumb_hl = resolve_scrollbar_hls(win)
   vim.api.nvim_buf_clear_namespace(sbuf, sbar_ns, 0, -1)
   for i = 1, sbar_height do
     local is_thumb = (i - 1) >= thumb_start and (i - 1) < (thumb_start + thumb_h)
-    local hl = is_thumb and "InkstoneFloatThumb" or "InkstoneFloatSbar"
+    local hl = is_thumb and thumb_hl or sbar_hl
     M.add_hl(sbuf, sbar_ns, hl, i - 1, 0, -1)
   end
 
@@ -847,6 +866,9 @@ function M.update_scrollbar(win)
   if entry and entry.win and vim.api.nvim_win_is_valid(entry.win) then
     swin = entry.win
     pcall(vim.api.nvim_win_set_config, swin, win_opts)
+    pcall(function()
+      vim.wo[swin].winhighlight = "NormalFloat:" .. sbar_hl
+    end)
   else
     win_opts.noautocmd = true
     local ok, opened = pcall(vim.api.nvim_open_win, sbuf, false, win_opts)
@@ -855,7 +877,7 @@ function M.update_scrollbar(win)
     end
     swin = opened
     pcall(function()
-      vim.wo[swin].winhighlight = "NormalFloat:InkstoneFloatSbar"
+      vim.wo[swin].winhighlight = "NormalFloat:" .. sbar_hl
       vim.wo[swin].wrap = false
       vim.wo[swin].number = false
       vim.wo[swin].relativenumber = false
@@ -990,15 +1012,31 @@ end
 --- Build a `winhighlight` string matching a floating window's elevation layer (1, 2, 3+).
 ---@param layer integer|nil
 ---@param title_hl string|nil
+---@param opts table|nil  { focused = boolean|nil, danger = boolean|nil, keep_comment = boolean|nil }
 ---@return string
-function M.float_winhighlight(layer, title_hl)
+function M.float_winhighlight(layer, title_hl, opts)
+  opts = opts or {}
   local lv = math.max(1, tonumber(layer) or 1)
   if lv == 1 then
-    return "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:" .. (title_hl or "FloatTitle")
+    local border = opts.danger and "InkstoneFloatBorderDanger1" or (opts.focused and "InkstoneFloatBorderFocus" or "FloatBorder")
+    local title = title_hl or (opts.danger and "InkstoneFloatTitleDanger" or "FloatTitle")
+    return "NormalFloat:NormalFloat,FloatBorder:" .. border .. ",FloatTitle:" .. title .. ",FloatFooter:FloatFooter"
   elseif lv == 2 then
-    return "NormalFloat:InkstoneFloatLayer2,FloatBorder:InkstoneFloatBorder2,FloatTitle:" .. (title_hl or "InkstoneFloatTitle2")
+    local border = opts.danger and "InkstoneFloatBorderDanger2" or "InkstoneFloatBorder2"
+    local title = title_hl or (opts.danger and "InkstoneFloatTitleDanger" or "InkstoneFloatTitle2")
+    local spec = "NormalFloat:InkstoneFloatLayer2,FloatBorder:" .. border .. ",FloatTitle:" .. title .. ",FloatFooter:InkstoneFloatFooter2"
+    if not opts.keep_comment then
+      spec = spec .. ",Comment:InkstoneFloatMuted2"
+    end
+    return spec
   end
-  return "NormalFloat:InkstoneFloatLayer3,FloatBorder:InkstoneFloatBorder3,FloatTitle:" .. (title_hl or "InkstoneFloatTitle3")
+  local border = opts.danger and "InkstoneFloatBorderDanger3" or "InkstoneFloatBorder3"
+  local title = title_hl or (opts.danger and "InkstoneFloatTitleDanger" or "InkstoneFloatTitle3")
+  local spec = "NormalFloat:InkstoneFloatLayer3,FloatBorder:" .. border .. ",FloatTitle:" .. title .. ",FloatFooter:InkstoneFloatFooter3"
+  if not opts.keep_comment then
+    spec = spec .. ",Comment:InkstoneFloatMuted3"
+  end
+  return spec
 end
 
 ---@param lines string[]
@@ -1047,7 +1085,11 @@ function M.float_win(lines, opts)
 
   local enter = opts.enter ~= false
   local win = vim.api.nvim_open_win(buf, enter, win_opts)
-  vim.wo[win].winhighlight = M.float_winhighlight(layer, opts.title_hl)
+  vim.wo[win].winhighlight = M.float_winhighlight(layer, opts.title_hl, {
+    focused = opts.focused,
+    danger = opts.danger,
+    keep_comment = opts.keep_comment,
+  })
   if opts.wrap == true then
     M.apply_prose_wrap(win, buf)
   else
@@ -1318,13 +1360,14 @@ function M.pan_float(win, delta)
     if vim.w[win].inkstone_pan_bar == sig then
       return
     end
+    local sbar_hl, thumb_hl = resolve_scrollbar_hls(win)
     local footer = {}
     local function segment(char, count, hl)
       if count > 0 then footer[#footer + 1] = { char:rep(count), hl } end
     end
-    segment("-", start, "InkstoneFloatSbar")
-    segment("=", thumb, "InkstoneFloatThumb")
-    segment("-", track - start - thumb, "InkstoneFloatSbar")
+    segment("-", start, sbar_hl)
+    segment("=", thumb, thumb_hl)
+    segment("-", track - start - thumb, sbar_hl)
     pcall(vim.api.nvim_win_set_config, win, { footer = footer, footer_pos = "center" })
     vim.w[win].inkstone_pan_bar = sig
   end)
@@ -2385,6 +2428,7 @@ function M.confirm(prompt, opts, on_decision)
     height = 2,
     cursorline = true,
     no_q_close = true,
+    danger = opts.danger == true,
     zindex = opts.zindex,
     status_hints = {
       label = "Confirm",
@@ -2398,7 +2442,7 @@ function M.confirm(prompt, opts, on_decision)
   })
   local c_ns = vim.api.nvim_create_namespace("InkstoneConfirm")
   M.add_hl(buf, c_ns, "Comment", 0, 0, 4)
-  M.add_hl(buf, c_ns, "WarningMsg", 1, 0, 4)
+  M.add_hl(buf, c_ns, opts.danger and "ErrorMsg" or "Title", 1, 0, 4)
   pcall(vim.cmd.stopinsert)
   pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
 

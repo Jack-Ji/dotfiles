@@ -1328,6 +1328,7 @@ dispatch = function(raw_args)
           cancel_label = "Cancel",
           confirm_label = "Rebuild and restart",
           cancel_msg = "[Kaiju] Cancelled",
+          danger = true,
         }, function(confirmed)
           if not confirmed or dispatch_gen ~= teardown_gen then return end
           if rebuild_in_flight then

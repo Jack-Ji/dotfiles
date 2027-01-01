@@ -5,6 +5,7 @@
 
 - 所有自研模块统一收拢于 `inkstone` 命名空间（`nvim/lua/inkstone/`）。
 - 完整架构决策、技术要点与踩坑记录请参阅 **[DESIGN.md](DESIGN.md)**。
+- 视觉设计基准、对比度标准与跨终端清单请参阅 **[VISUAL.md](VISUAL.md)**。
 - Org 工作流与写作实验教程请参阅 **[ORG.md](ORG.md)**。
 - Kaiju 编辑器插件与集成指南请参阅 **[KAIJU.md](KAIJU.md)**。
 
@@ -33,7 +34,7 @@
   - 写作增强：Markdown 插入模式 `<C-a>` 回行首、大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
   - 跟进与总结：多色 Agenda 仪表盘、带 `file:line` 溯源 Capture、每日日志、归档、计时与 AI 周报/拆解。
   - 远程同步：异步 Git 私有仓库双向同步（`:Org sync` / `:Org sync init` / `:Org sync status`）。
-- **Inkstone 主题**：原生 Lua 高亮，提供 TrueColor 和 256 色索引。低色终端的实际显示取决于终端调色板。
+- **Inkstone 主题**：原生 Lua 高亮，支持 TrueColor 及 `256`/`16`/`8` 色自适应回退与 `vim.g.inkstone_reduced_motion` 减少动态效果开关（详见 [VISUAL.md](VISUAL.md)）。
 
 ## 快速安装
 

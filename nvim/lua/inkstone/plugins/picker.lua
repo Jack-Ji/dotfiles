@@ -281,24 +281,25 @@ local function render_results(s)
   if #s.filtered > 0 then
     local ui = require("inkstone.plugins.ui")
     s.cursor = math.max(1, math.min(s.cursor, max_render))
+    ui.add_hl(s.results_buf, ns, "InkstonePickerCursor", s.cursor - 1, 0, -1, 100)
     local col_off = s.multi and 2 or 0
     for i = 1, max_render do
       if s.multi and selected_rows[i] then
-        ui.add_hl(s.results_buf, ns, "InkstoneGitAdd", i - 1, 0, #"●")
+        ui.add_hl(s.results_buf, ns, "InkstoneGitAdd", i - 1, 0, #"●", 150)
         col_off = #"● "
       elseif s.multi then
         col_off = 2
       end
       local pos = s.match_pos[i]
       if pos then
+        local match_hl = (i == s.cursor) and "InkstonePickerMatchSel" or "InkstonePickerMatch"
         for _, col in ipairs(pos) do
           local start = col + col_off
           local char = vim.fn.strcharpart(lines[i]:sub(start + 1), 0, 1)
-          ui.add_hl(s.results_buf, ns, "InkstonePickerMatch", i - 1, start, start + #char)
+          ui.add_hl(s.results_buf, ns, match_hl, i - 1, start, start + #char, 150)
         end
       end
     end
-    ui.add_hl(s.results_buf, ns, "InkstonePickerCursor", s.cursor - 1, 0, -1)
     if s.results_win and vim.api.nvim_win_is_valid(s.results_win) then
       pcall(vim.api.nvim_win_set_cursor, s.results_win, { s.cursor, 0 })
     end
@@ -513,9 +514,12 @@ function M.open(spec)
   local wh_normal = (ui_ok_l and ui_l.float_winhighlight)
     and ui_l.float_winhighlight(layer)
     or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:FloatTitle"
+  local wh_preview = (ui_ok_l and ui_l.float_winhighlight)
+    and ui_l.float_winhighlight(layer, nil, { keep_comment = true })
+    or wh_normal
   local wh_prompt = (ui_ok_l and ui_l.float_winhighlight)
-    and ui_l.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil)
-    or "NormalFloat:NormalFloat,FloatBorder:FloatBorder,FloatTitle:InkstonePickerPrompt"
+    and ui_l.float_winhighlight(layer, layer <= 1 and "InkstonePickerPrompt" or nil, { focused = true })
+    or "NormalFloat:NormalFloat,FloatBorder:InkstoneFloatBorderFocus,FloatTitle:InkstonePickerPrompt"
   local show_preview = spec.preview ~= false and vim.o.columns >= 80
   local total_w, total_h
   if spec.compact then
@@ -603,7 +607,7 @@ function M.open(spec)
       title = { { " Preview ", "FloatTitle" }, { preview_keys .. " ", "FloatFooter" } },
       title_pos = "center",
     })
-    vim.wo[preview_win].winhighlight = wh_normal
+    vim.wo[preview_win].winhighlight = wh_preview
     vim.wo[preview_win].number = true
     vim.wo[preview_win].wrap = false
     vim.wo[preview_win].sidescrolloff = 0

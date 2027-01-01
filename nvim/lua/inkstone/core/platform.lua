@@ -250,6 +250,63 @@ function M.supports_truecolor()
   return false
 end
 
+--- Terminal color capability bucket (256 / 16 / 8) with explicit override.
+---@return integer
+function M.term_colors()
+  local override = tonumber(vim.g.inkstone_term_colors)
+  if override then
+    if override >= 256 then
+      return 256
+    elseif override >= 16 then
+      return 16
+    end
+    return 8
+  end
+  if M.supports_truecolor() then
+    return 256
+  end
+  local term_program = vim.env.TERM_PROGRAM or ""
+  if term_program == "Apple_Terminal" then
+    return 256
+  end
+  local term = (vim.env.TERM or ""):lower()
+  if term == ""
+    or term:match("256color")
+    or term:match("direct")
+    or term:match("kitty")
+    or term:match("wezterm")
+    or term:match("alacritty")
+    or term:match("ghostty")
+    or term:match("foot")
+    or term:match("rio")
+  then
+    return 256
+  end
+  if term:match("16color") or term == "linux" or term:match("^rxvt") then
+    return 16
+  end
+  local no_meta = (vim.env.COLORTERM or "") == ""
+    and (vim.env.WT_SESSION or "") == ""
+    and term_program == ""
+  if no_meta and (
+    term == "dumb"
+    or term:match("^vt%d+$")
+    or term == "ansi"
+    or term == "xterm"
+    or term == "screen"
+    or term == "tmux"
+  ) then
+    return 8
+  end
+  return 256
+end
+
+--- Whether reduced-motion mode is enabled (disables blinking and rotating spinners).
+---@return boolean
+function M.reduced_motion()
+  return vim.g.inkstone_reduced_motion == true or vim.g.inkstone_reduced_motion == 1
+end
+
 --- Italics support: safe on GUI, Unix, and modern Windows terminals.
 ---@return boolean
 function M.supports_italics()
