@@ -1992,7 +1992,7 @@ function M.prepare_handoff(target, provider, proceed)
   local source = term_state.raw_bin
   if not available or not term_state.tui_mode or not is_job_alive() or not is_buf_valid()
     or M.is_busy() or term_state.lookup or not is_tui_cli(raw[1])
-    or (is_dsh(source) and "dsh" or cli_name(source)) ~= provider
+    or not is_tui_cli(source)
     or vim.deep_equal(term_state.raw_base, raw) then return proceed() end
   local gen, jid, cwd = term_state.attach_gen, term_state.job_id, term_state.cwd
   local excerpt = local_excerpt(term_state.buf)
@@ -2000,11 +2000,17 @@ function M.prepare_handoff(target, provider, proceed)
   local function current()
     return term_state.attach_gen == gen and term_state.job_id == jid and is_job_alive() and not M.is_busy()
   end
-  vim.ui.select({ "本地整理", "交给 " .. provider .. " 总结" }, {
+  local choices = { "本地整理" }
+  if provider == (is_dsh(source) and "dsh" or cli_name(source)) then
+    choices[#choices + 1] = "交给 " .. provider .. " 总结"
+  end
+  choices[#choices + 1] = "不交接工作"
+  vim.ui.select(choices, {
     prompt = "Dev 交接到 " .. cli_name(raw[1]),
   }, function(choice, index)
     if not choice or not current() then return end
-    if index ~= 2 then return proceed() end
+    if index == 1 then return proceed() end
+    if index == #choices then return proceed({ skip = true, current = current, target = raw }) end
     proceed({ text = excerpt, cwd = cwd, current = current, target = raw })
   end)
 end
@@ -2098,7 +2104,7 @@ function M.switch_service(target, prepared)
     term_state.sent_prompt = resumed.sent_prompt
     term_state.unread_reply = not win and resumed.unread or false
   end
-  if is_tui_cli(current[1]) and term_state.tui_mode then
+  if is_tui_cli(current[1]) and term_state.tui_mode and not (prepared and prepared.skip) then
     review_handoff(previous, raw[1], jid, prepared)
   end
 end

@@ -156,6 +156,10 @@ local function busy_detail()
   return "未完成的 ACP 请求"
 end
 
+function M.can_switch()
+  return checking == nil and not has_foreground_requests()
+end
+
 function M.is_busy()
   return checking ~= nil or has_requests()
 end
@@ -2212,7 +2216,7 @@ end
 function M.switch(target, cb, before_commit)
   -- Compare the selected policy: auto and a pinned provider may run the same binary.
   if not checking and target == backend.mode() then return cb(target, nil, true) end
-  if checking ~= nil or has_foreground_requests() then
+  if not M.can_switch() then
     return cb(nil, "ACP 正忙（" .. busy_detail() .. "），请稍后重试或执行 :AI cancel")
   end
   cancel_background_requests()

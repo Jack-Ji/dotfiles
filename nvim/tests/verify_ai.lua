@@ -475,9 +475,32 @@ io.read("*a")
   acp.new_session = new_session
   check(finished() and vim.wait(1500, function() return review.default:find("CODEX_READY") end),
     "#180: failed summary previews the local excerpt without submitting")
+  review, accept = nil, nil
+  vim.ui.select = function(_, _, cb) cb(nil, nil) end
+  vim.cmd("AI switch codex")
+  check(not acp.switch_target() and dev._state().job_id == dsh_job and acp.status().mode == "dsh",
+    "#189: cancelling the handoff menu keeps the source service")
+  local summary, sent = false, false
+  local send_text = dev.send_text
+  dev.send_text = function() sent = true end
+  acp.new_session = function(...) summary = true; return new_session(...) end
+  vim.ui.select = function(items, _, cb)
+    local index = vim.fn.index(items, "不交接工作") + 1
+    check(index > 0 and items[1] == "本地整理", "#189: skip is distinct from the default local handoff")
+    cb(items[index], index)
+  end
+  vim.cmd("AI switch codex")
+  check(finished() and acp.status().mode == "codex" and dev._state().job_id == initial.job_id,
+    "#189: skip switches both ACP and Dev")
+  local drained = false
+  vim.schedule(function() drained = true end)
+  vim.wait(500, function() return drained end)
+  check(drained and not review and not summary and not sent and not ai.is_handoff_busy(),
+    "#189: no summary, draft preview or terminal input after skip")
+  acp.new_session, dev.send_text = new_session, send_text
   vim.ui.select, vim.ui.input = select_ui, input
   dev.stop()
-  check(vim.fn.jobwait({ initial.job_id }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")
+  check(vim.fn.jobwait({ dsh_job }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")
   vim.cmd("AI switch auto")
   check(finished() and restored_mode() == "auto" and acp.status().mode == "auto" and acp.status().active_bin == "codex-acp" and backend.choose("dev")[1] == "codex",
     "auto validates candidates in order and skips quota-blocked agy for Dev selection (#178)")

@@ -6287,17 +6287,18 @@ function M.setup()
     if not target then return end
     if handoff then return vim.notify("Dev 正在总结交接内容，可用 :AI cancel 取消") end
     if not dev or not vim.tbl_contains(services, target)
-      or old.mode == target or old.state ~= "ready" or acp.is_busy() then
+      or old.mode == target or not acp.can_switch() then
       return commit_switch(target)
     end
-    local provider = require("inkstone.plugins.ai_backend").acp_name(old.active_bin)
+    local provider = old.state == "ready" and old.active_bin and not acp.is_busy()
+      and require("inkstone.plugins.ai_backend").acp_name(old.active_bin)
     dev.prepare_handoff(target, provider, function(op)
       local function current()
         return _G._inkstone_ai_gen == ai_module_gen and acp.status().job_id == old.job_id
           and (not op or op.current())
       end
       if not current() or handoff then return end
-      if not op then return commit_switch(target) end
+      if not op or op.skip then return commit_switch(target, op) end
       if acp.is_busy() then return vim.notify("原服务正忙，请重试", vim.log.levels.WARN) end
       handoff = op
       sync_spinner()
