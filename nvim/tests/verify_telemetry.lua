@@ -1138,6 +1138,25 @@ do
     and layer.bg and layer.bg ~= palette("NormalFloat").bg and layer.ctermbg ~= palette("NormalFloat").ctermbg
     and border.bg == layer.bg and border.fg ~= palette("FloatBorder").fg,
     "#139: K preview has its own contrasting surface and border")
+  -- Measure linear sRGB lightness, including the muted evidence and cause labels.
+  local function luminance(rgb)
+    local function channel(shift)
+      local c = bit.band(bit.rshift(rgb, shift), 255) / 255
+      return c <= 0.04045 and c / 12.92 or ((c + 0.055) / 1.055) ^ 2.4
+    end
+    return 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+  end
+  local function contrast(fg, bg)
+    return (luminance(fg) + 0.05) / (luminance(bg) + 0.05)
+  end
+  local a, b = palette("InkstoneFeedbackRoundA"), palette("InkstoneFeedbackRoundB")
+  local panel_lum = luminance(palette("NormalFloat").bg)
+  check(luminance(layer.bg) <= panel_lum and math.max(luminance(a.bg), luminance(b.bg)) <= panel_lum
+    and a.bg ~= b.bg and a.ctermbg ~= b.ctermbg and math.abs(luminance(a.bg) - luminance(b.bg)) < 0.005,
+    "#188 F3: history bands stay distinct without brightening the detail float")
+  check(contrast(layer.fg, layer.bg) >= 7 and contrast(layer.fg, a.bg) >= 7 and contrast(layer.fg, b.bg) >= 7
+    and contrast(palette("InkstoneFeedbackDetail").fg, layer.bg) >= 4.5 and contrast(border.fg, layer.bg) >= 4.5,
+    "#188 F3: readable body, muted labels and border on dark backgrounds")
   local preview = vim.api.nvim_win_get_buf(tel._preview_win())
   local rows = round_colors(preview)
   local first = find_row_in(preview, "追问第一行")
