@@ -3262,6 +3262,10 @@ function M._trigger_idle_now()
   end
 end
 
+local function shade_round(hls, row, round)
+  hls[#hls + 1] = { row, line_group = round % 2 == 0 and "InkstoneFeedbackRoundA" or "InkstoneFeedbackRoundB" }
+end
+
 local function apply_panel_highlights(buf, hls)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     return
@@ -3269,7 +3273,11 @@ local function apply_panel_highlights(buf, hls)
   local ui = require("inkstone.plugins.ui")
   vim.api.nvim_buf_clear_namespace(buf, panel_ns, 0, -1)
   for _, h in ipairs(hls or {}) do
-    ui.add_hl(buf, panel_ns, h[4], h[1], h[2], h[3])
+    if h.line_group then
+      vim.api.nvim_buf_set_extmark(buf, panel_ns, h[1], 0, { line_hl_group = h.line_group, priority = 10 })
+    else
+      ui.add_hl(buf, panel_ns, h[4], h[1], h[2], h[3])
+    end
   end
 end
 
@@ -3666,30 +3674,16 @@ local function build_panel_content()
     return "DiagnosticInfo"
   end
 
-  local function render_followup_rows(item, entry_kind, is_archived)
-    local fus = normalize_followups(item)
-    for _, fu in ipairs(fus) do
+  local function render_followup_rows(item, entry_kind)
+    for round, fu in ipairs(normalize_followups(item)) do
       local fmark = fu.status == "done" and "✓" or (fu.status == "review" and "?" or " ")
-      local fprefix = string.format("      追问 [%s] #F%d:", fmark, fu.id)
-      local frow = add_line(fprefix .. " " .. fu.text)
+      local frow = add_line(string.format("      追问 [%s] #F%d: %s", fmark, fu.id, fu.text))
       row_map[#lines] = { kind = entry_kind, item = item }
-      if is_archived or fu.status == "done" then
-        push_hl(frow, 0, -1, "InkstoneFeedbackQuestion")
-      else
-        local fhl = fu.status == "review" and "DiagnosticInfo" or "WarningMsg"
-        push_hl(frow, 0, #fprefix, fhl)
-        push_hl(frow, #fprefix + 1, -1, "InkstoneFeedbackQuestion")
-      end
+      shade_round(hls, frow, round)
       if (fu.resolution or "") ~= "" then
-        local rprefix = string.format("        处理 #F%d:", fu.id)
-        local rrow = add_line(rprefix .. " " .. fu.resolution)
+        local rrow = add_line(string.format("        处理 #F%d: %s", fu.id, fu.resolution))
         row_map[#lines] = { kind = entry_kind, item = item }
-        if is_archived or fu.status == "done" then
-          push_hl(rrow, 0, -1, "InkstoneFeedbackReply")
-        else
-          push_hl(rrow, 0, #rprefix, "DiagnosticOk")
-          push_hl(rrow, #rprefix + 1, -1, "InkstoneFeedbackReply")
-        end
+        shade_round(hls, rrow, round)
       end
     end
   end
@@ -3773,7 +3767,7 @@ local function build_panel_content()
             push_hl(fx_row, 0, #fx_label, "DiagnosticOk")
           end
         end
-        render_followup_rows(it, "insight", is_archived)
+        render_followup_rows(it, "insight")
       end
     end
     add_line("")
@@ -3803,8 +3797,7 @@ local function build_panel_content()
         if it.resolution and it.resolution ~= "" then
           local fx_row = add_line("      处理说明: " .. it.resolution)
           row_map[#lines] = { kind = "insight", item = it }
-          push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
-          push_hl(fx_row, #"      处理说明: ", -1, "InkstoneFeedbackReply")
+          shade_round(hls, fx_row, 0)
         end
         if type(it.related_note_ids) == "table" and #it.related_note_ids > 0 then
           local rstr = format_note_ids(it.related_note_ids)
@@ -3815,7 +3808,7 @@ local function build_panel_content()
             push_hl(rn_row, #"      关联笔记:" + 1, -1, "InkstoneFeedbackNoteTitle")
           end
         end
-        render_followup_rows(it, "insight", false)
+        render_followup_rows(it, "insight")
       end
       for _, n in ipairs(review_notes) do
         local prefix = "  "
@@ -3837,10 +3830,9 @@ local function build_panel_content()
         if n.resolution and n.resolution ~= "" then
           local fx_row = add_line("      处理说明: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          push_hl(fx_row, 0, #"      处理说明:", "DiagnosticOk")
-          push_hl(fx_row, #"      处理说明: ", -1, "InkstoneFeedbackReply")
+          shade_round(hls, fx_row, 0)
         end
-        render_followup_rows(n, "note", false)
+        render_followup_rows(n, "note")
       end
       add_line("")
     end
@@ -3875,10 +3867,9 @@ local function build_panel_content()
         if n.resolution and n.resolution ~= "" then
           local rs_row = add_line("      上次处理: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          push_hl(rs_row, 0, #"      上次处理:", "InkstoneFeedbackMuted")
-          push_hl(rs_row, #"      上次处理:" + 1, -1, "InkstoneFeedbackReply")
+          shade_round(hls, rs_row, 0)
         end
-        render_followup_rows(n, "note", false)
+        render_followup_rows(n, "note")
       end
     end
     add_line("")
@@ -3948,9 +3939,9 @@ local function build_panel_content()
         if it.resolution and it.resolution ~= "" then
           local rs_row = add_line("      处理说明: " .. it.resolution)
           row_map[#lines] = { kind = "insight", item = it }
-          push_hl(rs_row, 0, -1, "InkstoneFeedbackReply")
+          shade_round(hls, rs_row, 0)
         end
-        render_followup_rows(it, "insight", true)
+        render_followup_rows(it, "insight")
       else
         local n = entry.item
         local mark = "✓"
@@ -3969,9 +3960,9 @@ local function build_panel_content()
         if n.resolution and n.resolution ~= "" then
           local rs_row = add_line("      处理说明: " .. n.resolution)
           row_map[#lines] = { kind = "note", item = n }
-          push_hl(rs_row, 0, -1, "InkstoneFeedbackReply")
+          shade_round(hls, rs_row, 0)
         end
-        render_followup_rows(n, "note", true)
+        render_followup_rows(n, "note")
       end
     end
     add_line("")
@@ -4204,14 +4195,13 @@ local function show_preview_for_cursor(force, popts)
     end
   end
 
-  local function add_history(prefix, text, label_hl, body_hl, indent)
+  local function add_history(prefix, text, round, indent)
     local raw_lines = vim.split(tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n"), "\n", { plain = true })
     for idx, ln in ipairs(raw_lines) do
       local r = #p_lines
       local lead = idx == 1 and (prefix .. " ") or indent
       p_lines[r + 1] = lead .. ln
-      if idx == 1 then p_hls[#p_hls + 1] = { r, 0, #prefix, label_hl } end
-      if ln ~= "" then p_hls[#p_hls + 1] = { r, #lead, -1, body_hl } end
+      shade_round(p_hls, r, round)
     end
   end
 
@@ -4237,28 +4227,28 @@ local function show_preview_for_cursor(force, popts)
   if #fus > 0 then
     add_p("── 完整处理记录 ──", "InkstoneFeedbackHeader")
     if has_res then
-      add_history("初始处理:", it.resolution, "DiagnosticOk", "InkstoneFeedbackReply", "  ")
+      add_history("初始处理:", it.resolution, 0, "  ")
     end
-    for _, fu in ipairs(fus) do
-      local fhl = fu.status == "done" and "InkstoneFeedbackMuted" or (fu.status == "review" and "DiagnosticInfo" or "WarningMsg")
+    for round, fu in ipairs(fus) do
       local fprefix = string.format("[%s] 追问 #F%d (%s):", format_time(fu.ts), fu.id, followup_status_cn(fu.status))
-      add_history(fprefix, fu.text, fhl, "InkstoneFeedbackQuestion", "  ")
+      add_history(fprefix, fu.text, round, "  ")
       if (fu.resolution or "") ~= "" then
         local rprefix = string.format("  ↳ 处理 #F%d [%s]:", fu.id, format_time(fu.resolved_at or fu.ts))
-        add_history(rprefix, fu.resolution, "DiagnosticOk", "InkstoneFeedbackReply", "    ")
+        add_history(rprefix, fu.resolution, round, "    ")
       end
     end
   elseif type(it.history) == "table" and #it.history > 0 then
     add_p("── 完整处理记录 ──", "InkstoneFeedbackHeader")
+    local round = 0
     for _, h in ipairs(it.history) do
+      if h.role == "followup" then round = round + 1 end
       local lbl = HISTORY_ROLE_LABELS[h.role] or "提出"
-      local hhl = h.role == "fix" and "DiagnosticOk" or (h.role == "followup" and "WarningMsg" or "DiagnosticInfo")
       local prefix_txt = string.format("[%s] %s:", format_time(h.ts), lbl)
-      add_history(prefix_txt, h.text, hhl, h.role == "fix" and "InkstoneFeedbackReply" or "InkstoneFeedbackQuestion", "  ")
+      add_history(prefix_txt, h.text, round, "  ")
     end
   else
     if has_res then
-      add_history("处理说明:", it.resolution, "DiagnosticOk", "InkstoneFeedbackReply", "  ")
+      add_history("处理说明:", it.resolution, 0, "  ")
     end
   end
 
@@ -4289,11 +4279,7 @@ local function show_preview_for_cursor(force, popts)
   vim.bo[panel.preview_buf].modifiable = true
   vim.api.nvim_buf_set_lines(panel.preview_buf, 0, -1, false, p_lines)
   vim.bo[panel.preview_buf].modifiable = false
-  vim.api.nvim_buf_clear_namespace(panel.preview_buf, panel_ns, 0, -1)
-  local ui_hl = require("inkstone.plugins.ui")
-  for _, h in ipairs(p_hls) do
-    ui_hl.add_hl(panel.preview_buf, panel_ns, h[4], h[1], h[2], h[3])
-  end
+  apply_panel_highlights(panel.preview_buf, p_hls)
 
   local cfg = {
     relative = "editor",

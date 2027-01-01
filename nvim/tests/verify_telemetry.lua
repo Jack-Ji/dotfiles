@@ -103,12 +103,19 @@ for _, hg in ipairs({
   "InkstoneFeedbackModule",
   "InkstoneFeedbackDetail",
   "InkstoneFeedbackMuted",
-  "InkstoneFeedbackQuestion",
-  "InkstoneFeedbackReply",
 }) do
   local info = vim.api.nvim_get_hl(0, { name = hg, link = false })
   check(type(info) == "table" and (info.fg ~= nil or info.ctermfg ~= nil),
     "highlight group defined: " .. hg)
+end
+
+local function round_colors(buf)
+  local rows = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, tel._panel_ns, 0, -1, { details = true })) do
+    local name = mark[4].line_hl_group
+    if name then rows[mark[2] + 1] = name end
+  end
+  return rows
 end
 
 local function collect_panel_hls(buf)
@@ -784,6 +791,17 @@ if nh_row then
   local ref_alive = ref_w ~= nil and vim.api.nvim_win_is_valid(ref_w)
   check(ref_alive, "followup reference float survives sweep_orphaned_scrollbars (#42/#66)")
   if ref_alive then
+    for _, buf in ipairs({ pb_n, vim.api.nvim_win_get_buf(ref_w) }) do
+      local rows = round_colors(buf)
+      local a, b = rows[find_row_in(buf, "意见一：补充列表")], rows[find_row_in(buf, "意见二：支持空格多选")]
+      local function bg(name)
+        local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
+        return hl.bg or hl.ctermbg
+      end
+      check(a and b and a == rows[find_row_in(buf, "修复一：已加列表")]
+        and b == rows[find_row_in(buf, "修复二：已支持空格多选")] and bg(a) and bg(b) and bg(a) ~= bg(b),
+        "#188: each question and reply share a background and adjacent rounds alternate")
+    end
     local ref_lc = vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(ref_w))
     local ref_bot = 0
     vim.api.nvim_win_call(ref_w, function() ref_bot = vim.fn.line("w$") end)
@@ -1103,9 +1121,11 @@ do
     vim.api.nvim_feedkeys("K", "mx", false)
   end
   check(tel._preview_win() ~= nil, "opening K preview for multiline note/followup succeeds without buffer error (#48 #F1)")
-  local colors = collect_panel_hls(vim.api.nvim_win_get_buf(tel._preview_win()))
-  check(colors.InkstoneFeedbackQuestion and colors.InkstoneFeedbackReply,
-    "#188: detail distinguishes followup text and replies")
+  local preview = vim.api.nvim_win_get_buf(tel._preview_win())
+  local rows = round_colors(preview)
+  local first = find_row_in(preview, "追问第一行")
+  check(first and rows[first] and rows[first] == rows[first + 1],
+    "#188: multiline follow-ups keep the same full-line background")
   pcall(vim.api.nvim_win_close, pwin, true)
   vim.wait(30, function() return false end)
 end
