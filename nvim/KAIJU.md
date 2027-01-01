@@ -88,7 +88,7 @@ nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 
 
 | 命令 | 说明 |
 | --- | --- |
-| `:Kaiju` / `:Kaiju info` | 默认子命令，查看当前已连接编辑器会话信息 |
+| `:Kaiju` / `:Kaiju info` | 默认子命令，查看编辑器会话、当前渲染器和重启后生效的渲染器偏好 |
 | `:Kaiju selection` | 查看编辑器视口当前选中内容 |
 | `:Kaiju validate` | 校验当前 Kaiju 工程 |
 | `:Kaiju build [debug|release]` | 触发编辑器构建（默认 `debug`，先确认保存，返回任务 ID） |

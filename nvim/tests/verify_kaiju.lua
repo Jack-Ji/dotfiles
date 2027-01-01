@@ -206,6 +206,8 @@ local function test()
   mock_dispatch(function(cmd, _, cb)
     if cmd[2] == "inspect" then
       cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root }, secret = "test-key" }) })
+    elseif cmd[2] == "eval" and cmd[3] == "return kaiju.editor.state()" then
+      cb({ code = 0, stdout = vim.json.encode({ value = { renderer = "vulkan", rendererPreference = "d3d12" } }) })
     elseif cmd[2] == "eval" and cmd[3]:find("selection", 1, true) then
       cb({ code = 0, stdout = vim.json.encode({ value = { "Player" } }) })
     elseif cmd[2] == "validate" then
@@ -216,6 +218,7 @@ local function test()
   vim.cmd("Kaiju info")
   assert(vim.wait(1000, function() return vim.bo.filetype == "inkstone_kaiju" end), "info float did not open")
   local info_txt = buf_text(vim.api.nvim_get_current_buf())
+  assert(info_txt:find('renderer = "vulkan"', 1, true) and info_txt:find('rendererPreference = "d3d12"', 1, true), info_txt)
   assert(info_txt:find("%[REDACTED%]") and not info_txt:find("test-key", 1, true), info_txt)
   press("q")
   assert(vim.bo.filetype ~= "inkstone_kaiju", "q should close Kaiju float")

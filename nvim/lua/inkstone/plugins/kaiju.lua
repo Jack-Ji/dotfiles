@@ -1973,7 +1973,18 @@ dispatch = function(raw_args)
   pcall(vim.api.nvim_echo, { { "[Kaiju] Running " .. label .. "...", "Comment" } }, false, {})
   connect(cfg, function(session, err)
     if not session then return notify_err(err, cfg.token) end
-    if sub == "info" then return show_float(sub, session, cfg.token) end
+    if sub == "info" then
+      return run(cfg, { "eval", "return kaiju.editor.state()" }, function(data, problem)
+        local state = extract_action_result(data)
+        if state then
+          session.renderer = state.renderer
+          session.rendererPreference = state.rendererPreference
+        elseif problem then
+          notify_err(problem, cfg.token)
+        end
+        show_float(sub, session, cfg.token)
+      end)
+    end
     if sub == "selection" then
       return run(cfg, { "eval", "return kaiju.viewport.selection()" }, function(data, problem)
         if problem then return notify_err(problem, cfg.token) end
