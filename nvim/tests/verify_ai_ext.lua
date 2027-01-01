@@ -1172,8 +1172,17 @@ end)()
   pcall(vim.fn.delete, mock_lua)
 end)()
 
--- :AI clear! clears all findings AND dismissed fingerprints
+-- :AI clear! requires danger confirmation and clears all findings AND dismissed fingerprints (#194)
 vim.cmd("AI clear!")
+local clear_w = vim.api.nvim_get_current_win()
+local clear_wh = vim.wo[clear_w].winhighlight
+if clear_wh:find("InkstoneFloatBorderDanger", 1, true) then
+  vim.api.nvim_feedkeys("1", "tx", false)
+  check(#ai._review_findings() > 0 or astore.dismissed_count(tmp_repo) > 0,
+    "9f: :AI clear! cancel preserves findings and dismissed fingerprints (#194)")
+  vim.cmd("AI clear!")
+  vim.api.nvim_feedkeys("2", "tx", false)
+end
 check(#ai._review_findings() == 0 and astore.dismissed_count(tmp_repo) == 0,
   "9f: :Ai! clear cleared all persisted findings and dismissed fingerprints")
 

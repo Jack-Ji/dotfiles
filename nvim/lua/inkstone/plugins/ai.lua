@@ -5227,26 +5227,99 @@ function M.toggle_auto()
   refresh_statusline()
 end
 
-function M.clear(bufnr, clear_all)
+local function collect_clear_roots(bufnr)
+  local roots = {}
+  local seen_r = {}
+  local function add_root(r)
+    if not r or r == "" then return end
+    local nr = platform.normalize(r)
+    local rk = platform.path_key(nr)
+    if not seen_r[rk] then
+      seen_r[rk] = true
+      roots[#roots + 1] = nr
+    end
+  end
+  add_root(review_findings.root)
+  local cur_b = resolve_bufnr(bufnr)
+  if vim.api.nvim_buf_is_valid(cur_b) then
+    add_root(find_root(cur_b))
+  end
+  add_root(vim.fn.getcwd())
+  return roots
+end
+
+local function count_clear_targets(bufnr, clear_all)
   if clear_all then
-    local roots = {}
-    local seen_r = {}
-    local function add_root(r)
-      if not r or r == "" then return end
-      local nr = platform.normalize(r)
-      local rk = platform.path_key(nr)
-      if not seen_r[rk] then
-        seen_r[rk] = true
-        roots[#roots + 1] = nr
+    local total_sugs = 0
+    local total_dismissed = 0
+    local loaded_keys = {}
+    for b, s in pairs(buf_state) do
+      local sc = type(s.suggestions) == "table" and #s.suggestions or 0
+      total_sugs = total_sugs + sc
+      if vim.api.nvim_buf_is_valid(b) then
+        local bn = vim.api.nvim_buf_get_name(b)
+        if bn ~= "" then
+          loaded_keys[platform.path_key(bn)] = true
+        end
       end
     end
-    add_root(review_findings.root)
-    local cur_b = resolve_bufnr(bufnr)
-    if vim.api.nvim_buf_is_valid(cur_b) then
-      add_root(find_root(cur_b))
+    local diag_total = #vim.diagnostic.get(nil, { namespace = diag_ns })
+    if diag_total > total_sugs then
+      total_sugs = diag_total
     end
-    add_root(vim.fn.getcwd())
+    local rev_total = #review_findings.items
+    local roots = collect_clear_roots(bufnr)
+    for _, r in ipairs(roots) do
+      total_dismissed = total_dismissed + (ai_store.dismissed_count(r) or 0)
+      if rev_total == 0 then
+        local rev = ai_store.get_review(r)
+        if rev and type(rev.items) == "table" then
+          rev_total = rev_total + #rev.items
+        end
+      end
+      for _, rec in ipairs(ai_store.get_all_file_records(r) or {}) do
+        local fkey = platform.path_key(rec.path or "")
+        if fkey ~= "" and not loaded_keys[fkey] then
+          loaded_keys[fkey] = true
+          if type(rec.suggestions) == "table" then
+            total_sugs = total_sugs + #rec.suggestions
+          end
+        end
+      end
+    end
+    return total_sugs + rev_total, total_dismissed
+  end
 
+  bufnr = resolve_bufnr(bufnr)
+  local s = buf_state[bufnr]
+  local buf_sugs = (s and type(s.suggestions) == "table") and #s.suggestions or 0
+  local buf_diags = vim.api.nvim_buf_is_valid(bufnr)
+    and #vim.diagnostic.get(bufnr, { namespace = diag_ns }) or 0
+  local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  local store_cnt = 0
+  local rev_cnt = 0
+  if bname ~= "" then
+    if buf_sugs == 0 then
+      local rec = ai_store.get_file_record(find_root(bufnr), platform.normalize(bname))
+      if rec and type(rec.suggestions) == "table" then
+        store_cnt = #rec.suggestions
+      end
+    end
+    if #review_findings.items > 0 then
+      local bkey = platform.path_key(bname)
+      for _, f in ipairs(review_findings.items) do
+        if f.file and platform.path_key(f.file) == bkey then
+          rev_cnt = rev_cnt + 1
+        end
+      end
+    end
+  end
+  return math.max(buf_sugs, buf_diags, store_cnt) + rev_cnt, 0
+end
+
+function M.clear(bufnr, clear_all)
+  if clear_all then
+    local roots = collect_clear_roots(bufnr)
     for b, s in pairs(buf_state) do
       s.timer = stop_timer(s.timer)
       s.edited_at = nil
@@ -5299,6 +5372,53 @@ function M.clear(bufnr, clear_all)
   vim.diagnostic.reset(diag_ns, bufnr)
   clear_echo_hint()
   refresh_statusline()
+end
+
+function M.clear_with_confirm(bufnr, clear_all)
+  bufnr = resolve_bufnr(bufnr)
+  local sug_cnt, dis_cnt = count_clear_targets(bufnr, clear_all)
+  local ui = require("inkstone.plugins.ui")
+  if clear_all then
+    if sug_cnt == 0 and dis_cnt == 0 then
+      pcall(vim.api.nvim_echo, { { "[AI] 当前工作区没有可清理的 AI 建议或忽略指纹", "Comment" } }, false, {})
+      clear_echo_hint()
+      refresh_statusline()
+      return false
+    end
+    ui.confirm(string.format("清空全部 %d 条 AI 建议与 %d 条忽略指纹？", sug_cnt, dis_cnt), {
+      cancel_label = "取消",
+      confirm_label = "确认清空全部建议与忽略指纹",
+      confirm_msg = string.format("[AI] 已清空全部 AI 建议（%d 条）与忽略指纹（%d 条）", sug_cnt, dis_cnt),
+      cancel_msg = "[AI] 已取消清空全部 AI 建议",
+      danger = true,
+    }, function(confirmed)
+      if confirmed then
+        M.clear(bufnr, true)
+      end
+    end)
+    return true
+  end
+
+  if sug_cnt == 0 then
+    pcall(vim.api.nvim_echo, { { "[AI] 当前文件没有可清理的 AI 建议", "Comment" } }, false, {})
+    clear_echo_hint()
+    refresh_statusline()
+    return false
+  end
+  local raw_name = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
+  local fname = raw_name ~= "" and vim.fn.fnamemodify(raw_name, ":t") or "[No Name]"
+  ui.confirm(string.format("清理当前文件（%s）的 %d 条 AI 建议？（保留忽略指纹）", fname, sug_cnt), {
+    cancel_label = "取消",
+    confirm_label = "确认清理当前文件建议",
+    confirm_msg = string.format("[AI] 已清理当前文件 %d 条 AI 建议（保留忽略指纹）", sug_cnt),
+    cancel_msg = "[AI] 已取消清理当前文件 AI 建议",
+    danger = true,
+  }, function(confirmed)
+    if confirmed then
+      M.clear(bufnr, false)
+    end
+  end)
+  return true
 end
 
 function M.cancel()
@@ -6439,7 +6559,7 @@ function M.setup()
     if sub == "status" then
       M.show_status()
     elseif sub == "clear" or sub == "clear!" then
-      M.clear(0, sub == "clear!")
+      M.clear_with_confirm(0, sub == "clear!")
     elseif sub == "cancel" then
       M.cancel()
     elseif sub == "restart" then
@@ -6512,8 +6632,8 @@ function M.setup()
   map("v", "<leader>ac", function() M.ask({ visual = true }) end, { desc = "AI: chat about selection" })
   map("n", "<leader>at", M.toggle_auto, { desc = "AI: toggle auto-analysis" })
   map("n", "<leader>am", function() M.select_model() end, { desc = "AI: switch model" })
-  map("n", "<leader>aX", function() M.clear(0, true) end, { desc = "AI: clear all suggestions and dismissals" })
-  map("n", "<leader>ax", function() M.clear(0, false) end, { desc = "AI: clear diagnostics" })
+  map("n", "<leader>aX", function() M.clear_with_confirm(0, true) end, { desc = "AI: clear all suggestions and dismissals" })
+  map("n", "<leader>ax", function() M.clear_with_confirm(0, false) end, { desc = "AI: clear diagnostics" })
   map("n", "<leader>as", M.show_status, { desc = "AI: ACP status" })
 end
 

@@ -2172,9 +2172,42 @@ end, 50)
 check(exp_ok and #ai._get_suggestions(pbuf) == 2,
   "9f: modifying target line auto-expired dismissed fingerprint (got " .. #ai._get_suggestions(pbuf) .. ")")
 
--- Workspace review_findings persistence across cold restart
-vim.api.nvim_feedkeys(vim.keycode("<Space>aX"), "mx", false)
-check(#ai._get_suggestions(pbuf) == 0, "#186: aX clears suggestions")
+-- #194: <leader>ax / <leader>aX require danger confirmation (default cancel; empty skips modal)
+vim.api.nvim_set_current_buf(pbuf)
+do
+  local pre_n = #ai._get_suggestions(pbuf)
+  local prev_dis = astore.dismissed_count(tmp_repo)
+  vim.api.nvim_feedkeys(vim.keycode("<Space>ax"), "mx", false)
+  local ax_win = vim.api.nvim_get_current_win()
+  local ax_wh = vim.wo[ax_win].winhighlight
+  vim.api.nvim_feedkeys("1", "tx", false)
+  check(ax_wh:find("InkstoneFloatBorderDanger", 1, true) ~= nil and #ai._get_suggestions(pbuf) == pre_n,
+    "#194: <leader>ax opens danger confirm and cancelling preserves current file suggestions")
+  vim.api.nvim_feedkeys(vim.keycode("<Space>ax"), "mx", false)
+  vim.api.nvim_feedkeys("2", "tx", false)
+  check(#ai._get_suggestions(pbuf) == 0 and astore.dismissed_count(tmp_repo) == prev_dis,
+    "#194: <leader>ax confirmed clears current file suggestions while preserving dismissed fingerprints")
+  local before_empty_w = vim.api.nvim_get_current_win()
+  vim.api.nvim_feedkeys(vim.keycode("<Space>ax"), "mx", false)
+  check(vim.api.nvim_get_current_win() == before_empty_w,
+    "#194: <leader>ax skips confirmation modal when current file has nothing to clear")
+end
+
+-- Restore one suggestion before verifying <leader>aX cancel + confirm flow
+do
+  ai.analyze(pbuf, { force = true, manual = true })
+  vim.wait(4000, function() return not ai._spinner_running() and #ai._get_suggestions(pbuf) >= 1 end, 50)
+  vim.api.nvim_feedkeys(vim.keycode("<Space>aX"), "mx", false)
+  local ax_all_win = vim.api.nvim_get_current_win()
+  local ax_all_wh = vim.wo[ax_all_win].winhighlight
+  vim.api.nvim_feedkeys("1", "tx", false)
+  check(ax_all_wh:find("InkstoneFloatBorderDanger", 1, true) ~= nil and #ai._get_suggestions(pbuf) >= 1,
+    "#194: <leader>aX opens danger confirm and cancelling preserves workspace suggestions")
+  vim.api.nvim_feedkeys(vim.keycode("<Space>aX"), "mx", false)
+  vim.api.nvim_feedkeys("2", "tx", false)
+  check(#ai._get_suggestions(pbuf) == 0 and astore.dismissed_count(tmp_repo) == 0,
+    "#186/#194: aX confirmed clears all suggestions and dismissed fingerprints")
+end
 ai.review({ focus = "persist review test" })
 local rrev_ok = vim.wait(4000, function()
   return #ai._review_findings() == 2 and not ai._spinner_running()
