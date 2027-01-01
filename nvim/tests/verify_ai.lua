@@ -521,6 +521,11 @@ io.read("*a")
   local warm_probe = [=[
 local req = vim.json.decode(io.read("*l"))
 assert(req.method == "initialize")
+if fallback then
+  io.stderr:write("[llm-deepseek-api-key] model listing from private-test-data failed (LlmError: DeepSeek model listing request timed out after 20000 ms); using the bundled catalog\n")
+  io.stderr:flush()
+  vim.uv.sleep(180)
+end
 io.write(vim.json.encode({ jsonrpc = "2.0", id = req.id, result = {
   protocolVersion = 1,
   agentCapabilities = { sessionCapabilities = { close = vim.empty_dict() } },
@@ -534,9 +539,9 @@ while true do
   if msg.method == "session/new" then
     count = count + 1
     if count == 1 and fallback then
-      io.stderr:write("[llm-deepseek-account] model listing from https://api.deepseek.com/models failed (LlmError: DeepSeek model listing request timed out after 5000 ms); using the bundled catalog\n")
+      io.stderr:write("[llm-deepseek-account] model listing from https://api.deepseek.com/models failed (LlmError: DeepSeek model listing request timed out after 20000 ms); using the bundled catalog\n")
       io.stderr:flush()
-      vim.uv.sleep(150)
+      vim.uv.sleep(30)
     end
     io.write(vim.json.encode({ jsonrpc = "2.0", id = msg.id, result = {
       sessionId = "warm-s-" .. count,
@@ -560,6 +565,11 @@ end
     and wp_detail and wp_detail:find("冷启动", 1, true) and wp_detail:find("模型列表超时已回退", 1, true),
     string.format("probe_service reports warm session RTT and cold-start fallback detail (#181) (st=%s ms=%s detail=%s)",
       tostring(wp_status), tostring(wp_ms), tostring(wp_detail)))
+  local cold = wp_detail and (tonumber(wp_detail:match("冷启动 (%d+) ms")) or
+    (tonumber(wp_detail:match("冷启动 ([%d.]+)s")) or 0) * 1000)
+  check(cold and cold >= 200 and wp_detail:find("API Key", 1, true) and wp_detail:find("账号", 1, true)
+    and not wp_detail:find("private-test-data", 1, true),
+    "#190 F1: dsh cold time includes initialize and keeps both timeout routes without raw stderr")
   local fast_dir = helpers.tempdir()
   helpers.make_mock_cli(fast_dir, "dsh", "local fallback = false\n" .. warm_probe)
   vim.env.PATH = fast_dir .. sep .. other .. sep .. path

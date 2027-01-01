@@ -1172,7 +1172,12 @@ local function spawn(raw_cmd, probe)
           local msg = clean:lower()
           if msg:find("model listing") and msg:find("failed") then
             if msg:find("timed out") or msg:find("timeout") then
-              probe.hint = "模型列表超时已回退"
+              -- Either provider can time out before initialize returns. Never echo the URL or error.
+              if msg:find("[llm-deepseek-account]", 1, true) then probe.account_timeout = true end
+              if msg:find("[llm-deepseek-api-key]", 1, true) then probe.key_timeout = true end
+              local route = probe.account_timeout and (probe.key_timeout and "账号/API Key " or "账号 ")
+                or probe.key_timeout and "API Key " or ""
+              probe.hint = route .. "模型列表超时已回退"
             else
               probe.hint = "模型列表查询失败"
             end
@@ -2086,6 +2091,8 @@ local function begin_check(id, probe, done)
     local sid = type(result) == "table" and (result.sessionId or result.session_id)
     if type(sid) ~= "string" or sid == "" then return finish(nil, "无法建立 ACP 会话", ms) end
     owned_session_ids[sid:lower()] = true
+    -- dsh may fetch /models during initialize as well as during the first session/new.
+    probe.ready_ms = (vim.uv.hrtime() - probe.started) / 1e6
     local caps = info.agentCapabilities or info.agent_capabilities
     local sessions = type(caps) == "table" and caps.sessionCapabilities
     local has_close = type(sessions) == "table" and sessions.close ~= nil
@@ -2167,11 +2174,12 @@ function M.probe_service(target, cb)
   local function report(info, _, ms, session_res, cold_ms)
     cancel()
     local label
+    local cold_only = target == "dsh" and not cold_ms
+    if target == "dsh" then cold_ms = probe.ready_ms end
     if info and cold_ms and (target == "dsh" or cold_ms >= 1000 or probe.hint) then
       label = cold_ms >= 1000 and string.format("冷启动 %.1fs", cold_ms / 1000)
         or cold_ms < 1 and "冷启动 <1 ms" or string.format("冷启动 %.0f ms", cold_ms)
-    elseif info and target == "dsh" and ms then
-      label = "延时为冷启动"
+      if cold_only then label = "延时为冷启动会话，" .. label end
     end
     local detail = label and probe.hint and (label .. " (" .. probe.hint .. ")") or label or probe.hint
     cb(info and "可用" or "不可用", ms, detail, extract_session_model(session_res))
