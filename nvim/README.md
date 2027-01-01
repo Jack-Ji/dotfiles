@@ -33,7 +33,7 @@
   - 写作增强：Markdown 插入模式 `<C-a>` 回行首、大纲折叠、子树升降移动、中文安全表格对齐、`[[双链]]` 与反链、原生标题 Outline。
   - 跟进与总结：多色 Agenda 仪表盘、带 `file:line` 溯源 Capture、每日日志、归档、计时与 AI 周报/拆解。
   - 远程同步：异步 Git 私有仓库双向同步（`:Org sync` / `:Org sync init` / `:Org sync status`）。
-- **Inkstone 主题**：原生 Lua 高亮，自适应 TrueColor 与 256 / 16 / 8 色终端。
+- **Inkstone 主题**：原生 Lua 高亮，提供 TrueColor 和 256 色索引。低色终端的实际显示取决于终端调色板。
 
 ## 快速安装
 
