@@ -147,7 +147,7 @@ while arg[1] == "--profile" do
   if next_req.method == "session/prompt" then
     local p = next_req.params
     if p.prompt[1].text == "active chat" then return io.read("*a") end
-    assert(p.prompt[1].text:find("已脱敏") and not p.prompt[1].text:find("DSH_READY"))
+    assert(p.prompt[1].text:find("DSH_READY") and p.prompt[1].text:find("修复切换"))
     io.write(vim.json.encode({ jsonrpc = "2.0", method = "session/update", params = {
       sessionId = p.sessionId, update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "目标：修复切换\n进展：验证中" } },
     } }) .. "\n")
@@ -437,14 +437,12 @@ io.read("*a")
   dev.hide()
   choice = 2
   vim.cmd("AI switch codex")
-  check(review and review.default:find("DSH_READY") and acp.status().job_id == dsh_acp,
-    "#180: original service receives nothing before redaction")
-  if accept then accept("已脱敏") end
+  check(not review and ai.is_handoff_busy() and acp.status().job_id == dsh_acp,
+    "#180: choosing source summary directly starts the request")
   vim.cmd("AI cancel")
   check(vim.wait(2000, function() return not acp.is_busy() end) and acp.status().job_id == dsh_acp
     and not ai.is_handoff_busy(), "#180: cancellation discards late session creation")
   vim.cmd("AI switch codex")
-  if accept then accept("已脱敏") end
   review, accept = nil, nil
   check(vim.wait(3000, function() return not ai.is_handoff_busy() end), "#180: summary completes")
   vim.ui.select = select_ui
@@ -474,10 +472,9 @@ io.read("*a")
     cb({ message = "unavailable" })
   end
   vim.cmd("AI switch dsh")
-  if accept then accept("仅保留脱敏摘录") end
   acp.new_session = new_session
-  check(finished() and vim.wait(1500, function() return review.default == "仅保留脱敏摘录" end),
-    "#180: failed summary preserves redactions and still requires confirmation")
+  check(finished() and vim.wait(1500, function() return review.default:find("CODEX_READY") end),
+    "#180: failed summary previews the local excerpt without submitting")
   vim.ui.select, vim.ui.input = select_ui, input
   dev.stop()
   check(vim.fn.jobwait({ initial.job_id }, 2000)[1] ~= -1, "stopping Dev also releases inactive terminals")

@@ -1959,7 +1959,7 @@ end
 
 local function review_text(excerpt, title, action, cb)
   local normal_actions = {
-    { "dd/v+d", "删敏感内容" },
+    { "dd/v+d", "删选中内容" },
     { "u", "撤销" },
     { "/", "搜索" },
     { "<C-f>/<C-b>", "翻页" },
@@ -2000,15 +2000,12 @@ function M.prepare_handoff(target, provider, proceed)
   local function current()
     return term_state.attach_gen == gen and term_state.job_id == jid and is_job_alive() and not M.is_busy()
   end
-  vim.ui.select({ "本地整理", "审阅后交给 " .. provider .. " 总结" }, {
+  vim.ui.select({ "本地整理", "交给 " .. provider .. " 总结" }, {
     prompt = "Dev 交接到 " .. cli_name(raw[1]),
   }, function(choice, index)
     if not choice or not current() then return end
     if index ~= 2 then return proceed() end
-    review_text(excerpt, "发送给 " .. provider .. " 总结前请删去敏感内容", "发送给原服务", function(value)
-      if not current() or not value or vim.trim(value) == "" then return end
-      proceed({ text = value, cwd = cwd, current = current, target = raw })
-    end)
+    proceed({ text = excerpt, cwd = cwd, current = current, target = raw })
   end)
 end
 
@@ -2021,7 +2018,7 @@ local function review_handoff(source, target, jid, prepared)
     if not current() or not vim.api.nvim_buf_is_valid(source.buf) then return end
     local excerpt = prepared and prepared.text or local_excerpt(source.buf)
     if excerpt == "" then return end
-    review_text(excerpt, "Dev 交接到 " .. cli_name(target) .. "，请删去敏感内容", "填入草稿", function(value)
+    review_text(excerpt, "Dev 交接到 " .. cli_name(target) .. "，预览草稿", "填入草稿", function(value)
       if not value or not current() then return end
       local text = vim.trim(value:gsub("%c+", " "):gsub("%s+", " "))
       if text == "" then return end
