@@ -100,6 +100,7 @@ Agenda、Feedback 和 Context Tray 中，`j` / `k` 或上下方向键按条目�
 | 2. Codex | `codex-acp` | `codex` |
 | 3. DeepSeek Harness | `dsh --profile acp` | `dsh-tui` |
 
+DeepSeek 的 Dev 只识别 `dsh-tui`，只安装 `dsh` 时仅可使用 ACP。
 两种入口独立查找 PATH，缺少 `codex-acp` 时仍可在抽屉使用 `codex`。全部不可用时回到 `agy`，缺少命令则提示不可用。
 启动失败自动尝试下一项。服务离线、认证失败或额度耗尽后，下一次请求可切换后端。已发送的任务不会自动转发。
 失败项暂避 60 秒，新连接按优先级重新选择。自动故障切换不影响运行中的抽屉。用 `:AI status` 查看 ACP 命令，需固定服务时设置下方对应命令。

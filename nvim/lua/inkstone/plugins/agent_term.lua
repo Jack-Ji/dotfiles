@@ -133,8 +133,7 @@ local function is_codex(bin)
 end
 
 local function is_dsh(bin)
-  local name = cli_name(bin)
-  return name == "dsh" or name == "dsh-tui"
+  return cli_name(bin) == "dsh-tui"
 end
 
 local function is_tui_cli(bin)

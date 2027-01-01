@@ -45,6 +45,8 @@ do
   vim.env.PATH = dir
   local cmd, available = require("inkstone.plugins.ai_backend").choose("dev", nil, "dsh")
   check(not available and vim.deep_equal(cmd, { "dsh-tui" }), "#187: missing Dev launcher despite installed ACP")
+  local automatic, ok = require("inkstone.plugins.ai_backend").choose("dev", { agy = true, codex = true }, "auto")
+  check(ok and automatic[1] == "agy", "#187: automatic Dev skips missing dsh-tui even when dsh is installed")
   helpers.make_mock_cli(dir, "dsh-tui", marker("dsh-tui") .. helpers.pty_io_preamble() .. [=[
 assert(not arg[1])
 pty_write("DSH_READY\n")
