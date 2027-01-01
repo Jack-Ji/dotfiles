@@ -705,6 +705,119 @@ end
 check(synced_ins ~= nil and synced_ins.related_note_ids and synced_ins.related_note_ids[1] == linked_nid,
   "sync_from_markdown round-trips related_note_ids (#27)")
 
+-- #193: Bidirectional Note -> Insight reconciliation, evidence fallback, safeguards, handled_notes & merge skip
+do
+  tel._reset_for_test()
+  local saved_auto_193 = vim.g.inkstone_telemetry_auto_analyze
+  vim.g.inkstone_telemetry_auto_analyze = false
+
+  -- 1) mark_review("note", ...) merges redundant open insight linked to that note
+  local n_fix = tel.add_note("重复关联待修复问题")
+  tel._merge_insights({
+    {
+      kind = "bug", priority = "P1", module = "org",
+      title = "重复待处理 Bug", evidence = "Note #" .. tostring(n_fix.id),
+      detail = "dup", suggestion = "dup", related_note_ids = { n_fix.id },
+    },
+  })
+  tel.mark_review("note", n_fix.id, "已修复笔记")
+  local md_193 = table.concat(vim.fn.readfile(fb_path), "\n")
+  local rev_193 = md_193:match("## 待确认验收\n(.-)\n## 待处理 Bug") or ""
+  local bug_193 = md_193:match("## 待处理 Bug\n(.-)\n## 体验改进建议") or ""
+  local dup_ins = nil
+  for _, it in ipairs(tel._state().insights) do
+    if it.title == "重复待处理 Bug" then dup_ins = it end
+  end
+  check(dup_ins ~= nil and dup_ins.status == "done"
+    and dup_ins.resolution == "已合并至笔记 #" .. tostring(n_fix.id)
+    and rev_193:find("`#" .. tostring(n_fix.id) .. "`", 1, true) ~= nil
+    and bug_193:find("重复待处理 Bug", 1, true) == nil,
+    "mark_review('note') merges redundant open insight and leaves only [?] note (#193)")
+
+  -- 2) build_diagnostic_prompt includes handled_notes; merge_insights skips already-handled note refs without open_note_ids_at_start
+  local p_193 = tel._build_diagnostic_prompt()
+  check(p_193:find("handled_notes", 1, true) ~= nil and p_193:find("重复关联待修复问题", 1, true) ~= nil,
+    "diagnostic prompt includes handled_notes with review note (#193)")
+  tel._merge_insights({
+    {
+      kind = "improvement", priority = "P2", module = "ui",
+      title = "不应再新增的已处理建议", evidence = "笔记 #" .. tostring(n_fix.id),
+      detail = "dup2", suggestion = "dup2",
+    },
+  })
+  local skipped_193 = true
+  for _, it in ipairs(tel._state().insights) do
+    if it.title == "不应再新增的已处理建议" then skipped_193 = false end
+  end
+  check(skipped_193, "merge_insights skips candidate referencing already-review note via evidence fallback (#193)")
+
+  -- 3) sync_from_markdown reconciles disk FEEDBACK.md (explicit link + evidence fallback) & preserves safeguards
+  local disk_md_193 = {
+    "# Inkstone 体验反馈与改进清单",
+    "",
+    "## 待确认验收",
+    "",
+    "### [?] #141 [P2] `ui` 已在待确认的改进项",
+    "- **依据**：关联已归档笔记 #191",
+    "  - **处理说明**：保持待确认",
+    "- **关联笔记**：#191",
+    "- **状态**：`review` · 类型 `improvement` · 出现 1 次 · 更新于 2027-01-01 13:50:00",
+    "",
+    "- [?] `#192` [2027-01-01 12:44:56] (`ft=org`, `model=test`, `lsp=none`): Ctrl-A 行首问题",
+    "  - **处理说明**：已修复",
+    "",
+    "## 待处理 Bug",
+    "",
+    "### [ ] #140 [P1] `org` 重复 Ctrl-A Bug",
+    "- **依据**：笔记 #192 反馈",
+    "- **关联笔记**：#192",
+    "- **状态**：`open` · 类型 `bug` · 出现 1 次 · 更新于 2027-01-01 12:50:29",
+    "",
+    "### [ ] #142 [P1] `org` 仅通过依据引用 #192",
+    "- **依据**：笔记 #192 同样提及",
+    "- **状态**：`open` · 类型 `bug` · 出现 1 次 · 更新于 2027-01-01 12:50:29",
+    "",
+    "### [ ] #143 [P2] `org` 同时关联未处理笔记",
+    "- **依据**：涵盖两项",
+    "- **关联笔记**：#192, #195",
+    "- **状态**：`open` · 类型 `improvement` · 出现 1 次 · 更新于 2027-01-01 12:50:29",
+    "",
+    "### [ ] #144 [P1] `org` 有独立开放追问",
+    "- **依据**：关联已归档笔记",
+    "- **关联笔记**：#191",
+    "- **追问记录**：",
+    "  - [ ] #F1 [2027-01-01 13:00:00] 仍有独立问题待处理",
+    "- **状态**：`open` · 类型 `bug` · 出现 1 次 · 更新于 2027-01-01 13:00:00",
+    "",
+    "## 随手体验笔记",
+    "",
+    "- [ ] `#195` [2027-01-01 13:05:00] (`ft=org`, `model=test`, `lsp=none`): 仍待处理的兄弟笔记",
+    "",
+    "## 已处理归档",
+    "",
+    "- [x] `#191` [2027-01-01 12:00:00] (`done`, 更新于 2027-01-01 12:30:00, `ft=none`): 已归档视觉复盘",
+  }
+  vim.fn.writefile(disk_md_193, fb_path)
+  tel.sync_from_markdown({ force = true })
+  local by_id = {}
+  for _, it in ipairs(tel._state().insights) do by_id[it.id] = it end
+  local norm_md = table.concat(vim.fn.readfile(fb_path), "\n")
+  local norm_bugs = norm_md:match("## 待处理 Bug\n(.-)\n## 体验改进建议") or ""
+  check(by_id[140] and by_id[140].status == "done" and norm_bugs:find("#140", 1, true) == nil,
+    "sync_from_markdown merges explicit open duplicate #140 into review note #192 (#193)")
+  check(by_id[142] and by_id[142].status == "done" and norm_bugs:find("#142", 1, true) == nil,
+    "sync_from_markdown merges evidence-only open duplicate #142 into review note #192 (#193)")
+  check(by_id[141] and by_id[141].status == "review",
+    "sync_from_markdown keeps review insight #141 in review even when linked note #191 is done (#193)")
+  check(by_id[143] and by_id[143].status == "open",
+    "sync_from_markdown keeps open insight #143 when sibling note #195 is still open (#193)")
+  check(by_id[144] and by_id[144].status == "open",
+    "sync_from_markdown keeps open insight #144 when it has its own active followup (#193)")
+
+  vim.g.inkstone_telemetry_auto_analyze = saved_auto_193
+  tel._reset_for_test()
+end
+
 -- Verify #40 benign man.lua filter, #39 same-minute archive ordering, #42 multi-round history + ref float survival, #88 <C-n>
 check(tel._is_benign_vim_errmsg("man.lua: no manual entry for odin") == true,
   "man.lua missing entry treated as benign (#40)")
