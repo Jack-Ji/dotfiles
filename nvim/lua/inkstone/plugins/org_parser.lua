@@ -429,26 +429,115 @@ function M.subtree_range(lines, lnum)
   return h.lnum, end_lnum, h.level
 end
 
---- Compute Vim foldexpr strings (">N" for headings, "N" inside sections, ignoring code fences).
+local function line_indent_cols(line)
+  local ws = (line or ""):match("^(%s*)") or ""
+  return #(ws:gsub("\t", "    "))
+end
+
+local function list_item_indent(line)
+  local ws = (line or ""):match("^(%s*)[%-%*%+]%s+")
+  if not ws then
+    ws = (line or ""):match("^(%s*)%d+%.%s+")
+  end
+  if ws then
+    return line_indent_cols(ws)
+  end
+  return nil
+end
+
+--- Compute Vim foldexpr strings (">N" for headings & parent list/checkbox tasks, "N" inside sections, ignoring code fences).
 ---@param lines string[]
 ---@return string[]
 function M.compute_fold_levels(lines)
+  local n = #(lines or {})
   local out = {}
-  local cur_level = 0
+  if n == 0 then
+    return out
+  end
+
+  local in_fence = {}
+  local is_fence_open = {}
+  local is_blank = {}
+  local raw_ind = {}
+  local is_heading = {}
+  local list_ind = {}
   local fence_char, fence_len = nil, 0
-  for i, line in ipairs(lines or {}) do
-    local in_fence
-    fence_char, fence_len, in_fence = update_fence_state(line, fence_char, fence_len)
-    if not in_fence then
+
+  for i = 1, n do
+    local line = lines[i] or ""
+    local prev_fence = fence_char
+    local inf
+    fence_char, fence_len, inf = update_fence_state(line, fence_char, fence_len)
+    in_fence[i] = inf
+    is_fence_open[i] = prev_fence == nil and fence_char ~= nil
+    is_blank[i] = vim.trim(line) == ""
+    raw_ind[i] = line_indent_cols(line)
+    if not inf then
       local hashes = line:match("^(#+)%s+")
       if hashes and #hashes <= 6 then
-        cur_level = #hashes
-        out[i] = ">" .. cur_level
+        is_heading[i] = #hashes
       else
-        out[i] = cur_level > 0 and tostring(cur_level) or "0"
+        list_ind[i] = list_item_indent(line)
+      end
+    end
+  end
+
+  local next_nonblank = {}
+  local nxt = nil
+  for i = n, 1, -1 do
+    next_nonblank[i] = nxt
+    if not is_blank[i] then
+      nxt = i
+    end
+  end
+
+  local cur_h = 0
+  local list_stack = {}
+  local function pop_to(col)
+    while #list_stack > 0 and list_stack[#list_stack].indent >= col do
+      table.remove(list_stack)
+    end
+  end
+  local function cur_level()
+    if #list_stack > 0 then
+      return list_stack[#list_stack].level
+    end
+    return cur_h
+  end
+
+  for i = 1, n do
+    if in_fence[i] then
+      if is_fence_open[i] then
+        pop_to(raw_ind[i])
+      end
+      out[i] = tostring(cur_level())
+    elseif is_heading[i] then
+      cur_h = is_heading[i]
+      list_stack = {}
+      out[i] = ">" .. cur_h
+    elseif is_blank[i] then
+      local j = next_nonblank[i]
+      if not j or is_heading[j] then
+        list_stack = {}
+        out[i] = tostring(cur_h)
+      else
+        pop_to(raw_ind[j])
+        out[i] = tostring(cur_level())
+      end
+    elseif list_ind[i] ~= nil then
+      pop_to(list_ind[i])
+      local j = next_nonblank[i]
+      local has_child = j ~= nil and not is_heading[j] and raw_ind[j] > list_ind[i]
+      if has_child then
+        local lvl = cur_h + #list_stack + 1
+        out[i] = ">" .. lvl
+        list_stack[#list_stack + 1] = { indent = list_ind[i], level = lvl }
+      else
+        out[i] = tostring(cur_level())
       end
     else
-      out[i] = cur_level > 0 and tostring(cur_level) or "0"
+      pop_to(raw_ind[i])
+      out[i] = tostring(cur_level())
     end
   end
   return out

@@ -1736,6 +1736,144 @@ end
   pcall(vim.api.nvim_buf_delete, tb, { force = true })
 end)()
 
+-- #204: nested checkbox/list subtree folding (unit + live Neovim folding & edits)
+;(function()
+  -- 1. Heading + nested checkboxes + grandchild + sibling leaf + subheading + sibling heading
+  local fl1 = parser.compute_fold_levels({
+    "## Parent",            -- 1: >2
+    "- [ ] Task 1",         -- 2: >3
+    "  - [ ] Sub 1.1",      -- 3: 3
+    "  - [ ] Sub 1.2",      -- 4: >4
+    "    - [ ] Grand 1.2.1",-- 5: 4
+    "- [ ] Task 2",         -- 6: 2
+    "### Sub",              -- 7: >3
+    "## Next",              -- 8: >2
+  })
+  check(vim.deep_equal(fl1, { ">2", ">3", "3", ">4", "4", "2", ">3", ">2" }),
+    "compute_fold_levels folds nested checkboxes under headings (#204, got " .. vim.inspect(fl1) .. ")")
+
+  -- 2. Blank lines inside parent stay at parent level; trailing blank before sibling/heading drops out
+  local fl2 = parser.compute_fold_levels({
+    "## H",                 -- 1: >2
+    "- [ ] Task 1",         -- 2: >3
+    "  - [ ] Sub 1.1",      -- 3: 3
+    "",                     -- 4: 3 (next nonblank is indented Sub 1.2)
+    "  - [ ] Sub 1.2",      -- 5: 3
+    "",                     -- 6: 2 (next nonblank is sibling Task 2)
+    "- [ ] Task 2",         -- 7: 2
+    "",                     -- 8: 2 (next nonblank is heading)
+    "## Next",              -- 9: >2
+  })
+  check(vim.deep_equal(fl2, { ">2", ">3", "3", "3", "3", "2", "2", "2", ">2" }),
+    "compute_fold_levels handles internal vs trailing blank lines (#204, got " .. vim.inspect(fl2) .. ")")
+
+  -- 3. Indented vs column-0 fenced code blocks (# inside fence ignored)
+  local fl3 = parser.compute_fold_levels({
+    "## H",                 -- 1: >2
+    "- [ ] Task 1",         -- 2: >3
+    "  ```bash",            -- 3: 3
+    "  # comment in fence", -- 4: 3
+    "  ```",                -- 5: 3
+    "```bash",              -- 6: 2
+    "# col0 fence comment", -- 7: 2
+    "```",                  -- 8: 2
+  })
+  check(vim.deep_equal(fl3, { ">2", ">3", "3", "3", "3", "2", "2", "2" }),
+    "compute_fold_levels keeps indented fence inside task and drops col-0 fence to heading (#204, got " .. vim.inspect(fl3) .. ")")
+
+  -- 4. Top-level checkboxes with no preceding heading
+  local fl4 = parser.compute_fold_levels({
+    "- [ ] Root",           -- 1: >1
+    "  - [ ] Child",        -- 2: 1
+    "- [ ] Leaf",           -- 3: 0
+  })
+  check(vim.deep_equal(fl4, { ">1", "1", "0" }),
+    "compute_fold_levels folds top-level checkboxes without headings (#204, got " .. vim.inspect(fl4) .. ")")
+
+  -- 5. Tab-indented subtasks & ordered checkboxes
+  local fl5 = parser.compute_fold_levels({
+    "1. [ ] Ordered Parent", -- 1: >1
+    "   - [ ] Sub A",        -- 2: 1
+    "- [ ] Tab Parent",      -- 3: >1
+    "\t- [ ] Tab Child",     -- 4: 1
+  })
+  check(vim.deep_equal(fl5, { ">1", "1", ">1", "1" }),
+    "compute_fold_levels supports ordered and tab-indented subtasks (#204, got " .. vim.inspect(fl5) .. ")")
+
+  -- 6. Live Neovim buffer folding: za on heading, za on parent task, za on nested parent, <Right>, <S-Tab>, live edit
+  local ffile = base .. "/fold_subtasks_204.md"
+  vim.fn.writefile({
+    "# Title",              -- 1: >1
+    "## Parent",            -- 2: >2
+    "- [ ] Task 1",         -- 3: >3
+    "  - [ ] Sub 1.1",      -- 4: 3
+    "",                     -- 5: 3
+    "  - [ ] Sub 1.2",      -- 6: >4
+    "    - [ ] Grand 1.2.1",-- 7: 4
+    "",                     -- 8: 2
+    "- [ ] Task 2",         -- 9: 2
+    "- [ ] Leaf Edit",      -- 10: 2
+  }, ffile)
+  vim.cmd("edit! " .. vim.fn.fnameescape(ffile))
+  local fb = vim.api.nvim_get_current_buf()
+
+  -- za on ## Parent folds entire section through line 10
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd("normal! za")
+  check(vim.fn.foldclosed(2) == 2 and vim.fn.foldclosedend(2) == 10,
+    string.format("za on ## Parent folds all nested subtasks (closed=%d end=%d) (#204)",
+      vim.fn.foldclosed(2), vim.fn.foldclosedend(2)))
+  vim.cmd("normal! za")
+
+  -- za on - [ ] Task 1 folds only lines 3..7, leaving Task 2 (line 9) visible
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  vim.cmd("normal! za")
+  check(vim.fn.foldclosed(3) == 3 and vim.fn.foldclosedend(3) == 7 and vim.fn.foldclosed(9) == -1,
+    string.format("za on - [ ] Task 1 folds only its subtree (closed=%d end=%d task2=%d) (#204)",
+      vim.fn.foldclosed(3), vim.fn.foldclosedend(3), vim.fn.foldclosed(9)))
+
+  -- <Right> opens folded Task 1 and places cursor at { 3, 0 }
+  vim.api.nvim_win_set_cursor(0, { 3, 5 })
+  vim.api.nvim_feedkeys(vim.keycode("<Right>"), "mx", false)
+  local rp = vim.api.nvim_win_get_cursor(0)
+  check(vim.fn.foldclosed(3) == -1 and rp[1] == 3 and rp[2] == 0,
+    string.format("<Right> opens folded task and lands at col 0 (closed=%d pos=%d:%d) (#204)",
+      vim.fn.foldclosed(3), rp[1], rp[2]))
+
+  -- za on nested parent Sub 1.2 folds only lines 6..7
+  vim.api.nvim_win_set_cursor(0, { 6, 2 })
+  vim.cmd("normal! za")
+  check(vim.fn.foldclosed(6) == 6 and vim.fn.foldclosedend(6) == 7 and vim.fn.foldclosed(4) == -1,
+    string.format("za on nested Sub 1.2 folds only its grandchild (closed=%d end=%d sub1=%d) (#204)",
+      vim.fn.foldclosed(6), vim.fn.foldclosedend(6), vim.fn.foldclosed(4)))
+  vim.cmd("normal! za")
+
+  -- <S-Tab> overview level 1 under # Title (top-level without heading test)
+  local fl_top_file = base .. "/fold_top_204.md"
+  vim.fn.writefile({
+    "- [ ] Top Parent",
+    "  - [ ] Top Child",
+    "- [ ] Top Leaf",
+  }, fl_top_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(fl_top_file))
+  local tb2 = vim.api.nvim_get_current_buf()
+  vim.wo.foldlevel = 0
+  check(vim.fn.foldclosed(1) == 1 and vim.fn.foldclosedend(1) == 2 and vim.fn.foldclosed(3) == -1,
+    "foldlevel=0 folds top-level parent task while keeping leaf visible (#204)")
+  pcall(vim.api.nvim_buf_delete, tb2, { force = true })
+
+  -- Live edit: adding an indented subtask under Leaf Edit makes it foldable
+  vim.cmd("edit! " .. vim.fn.fnameescape(ffile))
+  vim.api.nvim_buf_set_lines(fb, 10, 10, false, { "  - [ ] Added Sub" })
+  org._refresh_buf(fb)
+  vim.api.nvim_win_set_cursor(0, { 10, 0 })
+  vim.cmd("normal! za")
+  check(vim.fn.foldclosed(10) == 10 and vim.fn.foldclosedend(10) == 11,
+    string.format("adding indented subtask makes previous leaf foldable (closed=%d end=%d fl10=%d fl11=%d) (#204)",
+      vim.fn.foldclosed(10), vim.fn.foldclosedend(10), vim.fn.foldlevel(10), vim.fn.foldlevel(11)))
+  pcall(vim.api.nvim_buf_delete, fb, { force = true })
+end)()
+
 -- #59 #F2: cookie refresh merges into preceding user edit undo block via undojoin
 do
   local ub = vim.api.nvim_create_buf(true, false)
