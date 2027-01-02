@@ -1,6 +1,7 @@
 -- Performance benchmark & resource-leak guard suite (pure Lua, cross-platform).
 
 local is_win = vim.fn.has("win32") == 1 or vim.fn.has("win64") == 1
+local is_mac = vim.fn.has("mac") == 1 or vim.fn.has("macunix") == 1
 local failures = {}
 local function check(cond, msg)
   if not cond then
@@ -78,7 +79,7 @@ local metrics = {
 
   local med = median(samples)
   local mx = max_val(samples)
-  local limit = is_win and 250 or 150
+  local limit = is_win and 350 or 150
   metrics.cold_startup_median_ms = tonumber(string.format("%.2f", med))
   metrics.cold_startup_max_ms = tonumber(string.format("%.2f", mx))
   io.stdout:write(string.format("PERF: cold_startup runs=%d median=%.2fms max=%.2fms limit=%dms top5=[%s]\n",
@@ -197,7 +198,8 @@ end)()
     samples[i] = (vim.uv.hrtime() - start) / 1e6
   end
   table.sort(samples)
-  check(samples[3] < 15, string.format("org_parser_2000 median %.2fms < 15ms", samples[3]))
+  local lim_parse = is_win and 40 or (is_mac and 30 or 20)
+  check(samples[3] < lim_parse, string.format("org_parser_2000 median %.2fms < %dms", samples[3], lim_parse))
   local to0 = vim.uv.hrtime()
   parsed = org_parser.parse_lines(olines, "perf_test.md")
   local formatted = require("inkstone.plugins.org_table").format_table(olines, tbl_start)

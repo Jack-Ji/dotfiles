@@ -11,6 +11,7 @@ local function check(cond, msg)
   end
 end
 
+local platform = require("inkstone.core.platform")
 local org = require("inkstone.plugins.org")
 local parser = require("inkstone.plugins.org_parser")
 local cal = require("inkstone.plugins.org_calendar")
@@ -20,6 +21,7 @@ local capture = require("inkstone.plugins.org_capture")
 
 local base = vim.fn.tempname()
 vim.fn.mkdir(base, "p", 0x1ed)
+base = platform.canonical(base)
 local notes_dir = base .. "/notes"
 local repo_dir = base .. "/repo"
 vim.fn.mkdir(notes_dir, "p", 0x1ed)
@@ -427,6 +429,7 @@ end
 local function test_note_files()
   local picker = require("inkstone.plugins.picker")
   local ui = require("inkstone.plugins.ui")
+  local function same_path(p1, p2) return platform.path_key(p1) == platform.path_key(p2) end
   local src = notes_dir .. "/move note.md"
   local dst = notes_dir .. "/archive/move note.md"
   local raw = { "\239\187\191# Note\r", "无末尾换行" }
@@ -435,7 +438,7 @@ local function test_note_files()
     org.find_notes()
     local st = assert(picker._active())
     for i, item in ipairs(st.filtered) do
-      if vim.fs.normalize(item.path) == vim.fs.normalize(src) then
+      if same_path(item.path, src) then
         st.cursor = i
         keys(key)
         return assert(ui._active_confirm())
@@ -468,7 +471,7 @@ local function test_note_files()
   local unlink = vim.uv.fs_unlink
   local function fail_unlink(rollback)
     vim.uv.fs_unlink = function(path)
-      if path == src or (rollback and path == dst) then return nil, "injected unlink failure" end
+      if same_path(path, src) or (rollback and same_path(path, dst)) then return nil, "injected unlink failure" end
       return unlink(path)
     end
     local ok, why = org._archive_note_file(src)
@@ -488,40 +491,40 @@ local function test_note_files()
   local count = org._archive_undo_count()
   vim.uv.fs_unlink = function(path)
     local ok, err = unlink(path)
-    if path == src and ok then vim.fn.writefile({ "concurrent" }, dst) end
+    if same_path(path, src) and ok then vim.fn.writefile({ "concurrent" }, dst) end
     return ok, err
   end
   local ok = org._archive_note_file(src)
   vim.uv.fs_unlink = unlink
   check(not ok and vim.deep_equal(vim.fn.readfile(src, "b"), raw) and vim.fn.readfile(dst)[1] == "concurrent"
-    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(src)
+    and same_path(vim.api.nvim_buf_get_name(buf), src)
     and vim.bo[buf].bomb and org._archive_undo_count() == count, "post-unlink conflict restores loaded BOM note and keeps concurrent destination")
-  if vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) ~= vim.fs.normalize(src) then vim.api.nvim_buf_set_name(buf, src) end
+  if not same_path(vim.api.nvim_buf_get_name(buf), src) then vim.api.nvim_buf_set_name(buf, src) end
   vim.fn.delete(dst)
   choose("<C-a>")
   keys("2")
   assert(vim.wait(1000, function() return picker._active() ~= nil end), "note picker did not reopen")
   picker.close()
   check(vim.fn.filereadable(dst) == 1 and vim.deep_equal(vim.fn.readfile(dst, "b"), raw)
-    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(dst)
+    and same_path(vim.api.nvim_buf_get_name(buf), dst)
     and org._archive_undo_count() == count + 1, "archive preserves bytes, follows loaded note and registers undo")
   vim.fn.writefile({ "conflict" }, src)
   check(not org.unarchive_last() and vim.fn.readfile(src)[1] == "conflict" and org._archive_undo_count() == count + 1,
     "archive undo keeps history on destination conflict")
   vim.fn.delete(src)
   vim.uv.fs_unlink = function(path)
-    if path == dst then return nil, "injected undo failure" end
+    if same_path(path, dst) then return nil, "injected undo failure" end
     return unlink(path)
   end
   local restored = org.unarchive_last()
   vim.uv.fs_unlink = unlink
   check(not restored and not vim.uv.fs_stat(src) and vim.fn.filereadable(dst) == 1
-    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(dst) and org._archive_undo_count() == count + 1,
+    and same_path(vim.api.nvim_buf_get_name(buf), dst) and org._archive_undo_count() == count + 1,
     "failed undo rolls back buffer name and retains retry history")
   keys("<leader>nU2")
   check(vim.fn.filereadable(src) == 1 and vim.deep_equal(vim.fn.readfile(src, "b"), raw)
     and not vim.uv.fs_stat(dst) and org._archive_undo_count() == count
-    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(src), "confirmed retry restores exact note bytes and buffer")
+    and same_path(vim.api.nvim_buf_get_name(buf), src), "confirmed retry restores exact note bytes and buffer")
   vim.api.nvim_buf_delete(buf, { force = true })
 end
 
@@ -637,8 +640,20 @@ local function test_sync_lifecycle()
   local sync = require("inkstone.plugins.org_sync")
   local system, start = vim.system, sync.sync
   local reply, started = nil, 0
+  local function is_repo_git_cmd(cmd)
+    if type(cmd) ~= "table" then return false end
+    local has_git, has_dir = false, false
+    for i, arg in ipairs(cmd) do
+      local low = vim.fs.basename(tostring(arg)):lower()
+      if low == "git" or low == "git.exe" or low == "git.cmd" then has_git = true end
+      if arg == "-C" and cmd[i + 1] and platform.path_key(cmd[i + 1]) == platform.path_key(repo_dir) then
+        has_dir = true
+      end
+    end
+    return has_git and has_dir
+  end
   vim.system = function(cmd, opts, cb)
-    if cmd[1] == "git" and cmd[3] == repo_dir then
+    if is_repo_git_cmd(cmd) then
       reply = cb
       return {}
     end
@@ -713,7 +728,7 @@ local function test_review()
   vim.fs.mkdir(vim.fs.dirname(journal), { parents = true, mode = 0x1ed })
   vim.fn.writefile({ "other writer" }, journal)
   keys("2")
-  check(vim.fn.readfile(journal)[1] == "other writer" and vim.api.nvim_buf_get_name(0) ~= journal,
+  check(vim.fn.readfile(journal)[1] == "other writer" and platform.path_key(vim.api.nvim_buf_get_name(0)) ~= platform.path_key(journal),
     "journal confirmation cannot overwrite or jump to a concurrently created file")
 
   local inbox = notes_dir .. "/inbox.md"
