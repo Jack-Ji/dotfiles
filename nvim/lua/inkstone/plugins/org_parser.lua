@@ -218,7 +218,18 @@ local function parse_checkbox(line, lnum, file_path)
     prio = p
     cursor = after_p
   end
-  local title, tags, due, sched, done = extract_meta(cursor)
+  local cookie = cursor:match("%[(%d+/%d+)%]")
+    or cursor:match("%[(%d+%%)%]")
+    or cursor:match("%[(/)%]")
+    or cursor:match("%[(%%)%]")
+  local title_no_cookie = vim.trim(
+    cursor
+      :gsub("%s*%[%d+/%d+%]", "")
+      :gsub("%s*%[%d+%%%]", "")
+      :gsub("%s*%[/%]", "")
+      :gsub("%s*%[%%%]", "")
+  )
+  local title, tags, due, sched, done = extract_meta(title_no_cookie)
   return {
     kind = "checkbox",
     indent = #indent,
@@ -229,6 +240,7 @@ local function parse_checkbox(line, lnum, file_path)
     raw = line,
     state = st,
     priority = prio,
+    cookie = cookie,
     title = title,
     tags = tags,
     due = due,
@@ -717,14 +729,15 @@ end
 local function replace_cookie_token(orig_line, done_n, total_n)
   local pfx, body = split_checkbox_prefix(orig_line)
   local pct = total_n > 0 and math.floor(done_n / total_n * 100 + 0.5) or 0
-  if body:find("%[%d+/%d+%]") then
-    return pfx .. (body:gsub("%[%d+/%d+%]", string.format("[%d/%d]", done_n, total_n), 1))
-  elseif body:find("%[/%]") then
-    return pfx .. (body:gsub("%[/%]", string.format("[%d/%d]", done_n, total_n), 1))
-  elseif body:find("%[%d+%%%]") then
-    return pfx .. (body:gsub("%[%d+%%%]", string.format("[%d%%]", pct), 1))
-  elseif body:find("%[%%%]") then
-    return pfx .. (body:gsub("%[%%%]", string.format("[%d%%]", pct), 1))
+  local frac_str = string.format("[%d/%d]", done_n, total_n)
+  local pct_str = string.format("[%d%%%%]", pct)
+  local updated = body
+    :gsub("%[%d+/%d+%]", frac_str)
+    :gsub("%[/%]", frac_str)
+    :gsub("%[%d+%%%]", pct_str)
+    :gsub("%[%%%]", pct_str)
+  if updated ~= body then
+    return pfx .. updated
   end
   return orig_line
 end
@@ -789,20 +802,42 @@ function M.normalize_checkbox_line(line, opts)
   end
 
   -- 3) Double-char typo inside brackets: `[x ]` / `[ x]` / `[/ ]` / `[ /]` / `[- ]` / `[ -]` / `[  ]`
+  -- Also handles typing a replacement mark next to an existing one in Insert mode (`[x/]` / `[/x]`, #203 #F1).
   local pfx, inner, after = line:match("^(%s*[%-%*%+]%s+%[)([%s/xX%-][%s/xX%-])(%].*)$")
   if not pfx then
     pfx, inner, after = line:match("^(%s*%d+%.%s+%[)([%s/xX%-][%s/xX%-])(%].*)$")
   end
   if pfx then
     local fixed_mark = nil
-    if inner:find("[xX]") then fixed_mark = "x"
-    elseif inner:find("/") then fixed_mark = "/"
-    elseif inner:find("%-") then fixed_mark = "-"
-    elseif inner == "  " then fixed_mark = " "
+    local col_delta = nil
+    local c1, c2 = inner:sub(1, 1), inner:sub(2, 2)
+    if c1 ~= " " and c2 ~= " " and (is_ins or opts.col0 ~= nil) then
+      if is_ins then
+        if col0 == #pfx + 1 then
+          fixed_mark = c1:lower()
+          col_delta = 0
+        else
+          fixed_mark = c2:lower()
+          col_delta = -1
+        end
+      elseif col0 == #pfx then
+        fixed_mark = c1:lower()
+        col_delta = 0
+      elseif col0 == #pfx + 1 then
+        fixed_mark = c2:lower()
+        col_delta = -1
+      end
+    end
+    if not fixed_mark then
+      if inner:find("[xX]") then fixed_mark = "x"
+      elseif inner:find("/") then fixed_mark = "/"
+      elseif inner:find("%-") then fixed_mark = "-"
+      elseif inner == "  " then fixed_mark = " "
+      end
     end
     if fixed_mark then
       local nl = pfx .. fixed_mark .. after
-      return nl, true, #nl - #line
+      return nl, true, col_delta ~= nil and col_delta or (#nl - #line)
     end
   end
 
@@ -856,13 +891,15 @@ local function derive_parent_state(child_states, is_heading)
   return "TODO"
 end
 
---- Recalculate parent task states (bottom-up) and [x/y], [/], [p%], [%] progress cookies (#59, #203).
+--- Recalculate parent task states (bottom-up), sync @done stamps, and refresh progress cookies (#59, #203).
 ---@param lines string[]
----@param opts table|nil  { skip_lnum = integer|nil }
+---@param opts table|nil  { skip_lnum = integer|nil, stamp_done_lnums = table<integer, boolean>|nil, in_insert = boolean|nil }
 ---@return string[], boolean
 function M.update_cookies(lines, opts)
   opts = opts or {}
   local skip_lnum = tonumber(opts.skip_lnum)
+  local stamp_done_lnums = type(opts.stamp_done_lnums) == "table" and opts.stamp_done_lnums or nil
+  local in_insert = opts.in_insert == true
   local copy = vim.deepcopy(lines)
   local changed = false
   local all_nodes = {}
@@ -948,6 +985,28 @@ function M.update_cookies(lines, opts)
     return done_n, total_n
   end
 
+  local function sync_node_done_stamp(node)
+    local tl = M.task_line(copy, node.lnum)
+    local has_done = tl:match("@done%(%d%d%d%d%-%d%d%-%d%d%)") ~= nil
+    if node.state ~= "DONE" and has_done then
+      if node.kind == "checkbox" or node.state ~= nil or not in_insert then
+        local ok = M.edit_task(copy, node.lnum, function(l)
+          return update_done_stamp(l, false)
+        end)
+        if ok then
+          changed = true
+        end
+      end
+    elseif node.state == "DONE" and not has_done and stamp_done_lnums and stamp_done_lnums[node.lnum] then
+      local ok = M.edit_task(copy, node.lnum, function(l)
+        return update_done_stamp(l, true)
+      end)
+      if ok then
+        changed = true
+      end
+    end
+  end
+
   for i = #all_nodes, 1, -1 do
     local node = all_nodes[i]
     if node.kind == "checkbox" then
@@ -967,6 +1026,7 @@ function M.update_cookies(lines, opts)
           end
         end
       end
+      sync_node_done_stamp(node)
       if node.has_cookie then
         local done_n, total_n = count_done_active(node.children)
         local orig_line = copy[node.lnum]
@@ -1000,6 +1060,7 @@ function M.update_cookies(lines, opts)
           end
         end
       end
+      sync_node_done_stamp(node)
       if node.has_cookie then
         local done_n, total_n = count_done_active(child_nodes)
         local orig_line = copy[node.lnum]

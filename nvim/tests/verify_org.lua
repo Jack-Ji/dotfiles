@@ -1518,6 +1518,224 @@ do
     "Agenda 't' completing child rolls up parent to DONE on disk (#203, got " .. tostring(disk_lines[1]) .. ")")
 end
 
+-- #203 #F1: manually editing [x] / DONE to another state removes stale @done; transitioning into DONE stamps @done
+;(function()
+  local today = parser.today_str(0)
+  -- Parser unit checks: stale @done stripped on non-DONE checkboxes, headings, multiline tasks, and skip_lnum
+  local d1, dch1 = parser.update_cookies({
+    "- [ ] Reopened leaf @done(2026-12-01)",
+    "- [/] Resumed leaf @done(2026-12-01) @clock(5m)",
+    "- [-] Canceled leaf @done(2026-12-01)",
+    "1. [ ] Ordered leaf @done(2026-12-01)",
+    "- [ ] Multiline leaf\\",
+    "      second line @due(2026-12-30) @done(2026-12-01)",
+    "## TODO Reopened heading @done(2026-12-01)",
+    "## Plain heading @done(2026-12-01)",
+    "```markdown",
+    "- [ ] Fenced example @done(2026-12-01)",
+    "```",
+  })
+  check(dch1
+    and d1[1] == "- [ ] Reopened leaf"
+    and d1[2] == "- [/] Resumed leaf @clock(5m)"
+    and d1[3] == "- [-] Canceled leaf"
+    and d1[4] == "1. [ ] Ordered leaf"
+    and d1[5] == "- [ ] Multiline leaf\\"
+    and d1[6] == "      second line @due(2026-12-30)"
+    and d1[7] == "## TODO Reopened heading"
+    and d1[8] == "## Plain heading"
+    and d1[10] == "- [ ] Fenced example @done(2026-12-01)",
+    "update_cookies strips stale @done on non-DONE tasks/multiline while skipping code fences (#203 #F1)")
+
+  -- in_insert protects mid-typing plain heading from premature @done strip, while valid non-DONE state still strips
+  local d2, dch2 = parser.update_cookies({
+    "## DON Typing @done(2026-12-01)",
+    "## TODO Ready @done(2026-12-01)",
+  }, { in_insert = true })
+  check(dch2 and d2[1] == "## DON Typing @done(2026-12-01)" and d2[2] == "## TODO Ready",
+    "update_cookies with in_insert preserves @done on transient heading keyword while stripping valid non-DONE (#203 #F1)")
+
+  -- skip_lnum still strips stale @done on manually edited parent without reverting its state
+  local d3, dch3 = parser.update_cookies({
+    "- [/] Parent @done(2026-12-01)",
+    "  - [x] Child @done(2026-12-01)",
+  }, { skip_lnum = 1 })
+  check(dch3 and d3[1] == "- [/] Parent" and d3[2] == "  - [x] Child @done(2026-12-01)",
+    "update_cookies strips stale @done on skip_lnum parent while keeping its manual state (#203 #F1)")
+
+  -- stamp_done_lnums stamps only transitioned DONE lines, preserving legacy [x] and old @done dates
+  local d4, dch4 = parser.update_cookies({
+    "- [x] Newly done",
+    "- [x] Legacy done",
+    "- [x] Old done @done(2026-11-11)",
+  }, { stamp_done_lnums = { [1] = true, [3] = true } })
+  check(dch4
+    and d4[1] == ("- [x] Newly done @done(" .. today .. ")")
+    and d4[2] == "- [x] Legacy done"
+    and d4[3] == "- [x] Old done @done(2026-11-11)",
+    "stamp_done_lnums stamps newly DONE task without touching legacy [x] or existing @done date (#203 #F1)")
+
+  -- Multiple cookies on the same line ([x/y] + [p%]) and checkbox cookie parsing/highlighting
+  local d5, dch5 = parser.update_cookies({
+    "## TODO MultiCookie [/] [%]",
+    "- [ ] Parent [/] [%]",
+    "  - [x] Sub 1",
+    "  - [ ] Sub 2",
+  })
+  local d5_parsed = parser.parse_lines(d5)
+  check(dch5
+    and d5[1] == "## DOING MultiCookie [0/1] [0%]"
+    and d5[2] == "- [/] Parent [1/2] [50%]"
+    and d5_parsed.tasks[2] and d5_parsed.tasks[2].cookie == "1/2" and d5_parsed.tasks[2].title == "Parent",
+    "update_cookies updates multiple cookies on one line and parses checkbox cookie (#203 #F1)")
+
+  -- Insert-mode and InsertLeave double non-space mark inside brackets keeps newly typed mark instead of reverting to x
+  local nm1, nch1, nd1 = parser.normalize_checkbox_line("- [x/] task", { insert_mode = true, col0 = 5 })
+  local nm2, nch2, nd2 = parser.normalize_checkbox_line("- [/x] task", { insert_mode = true, col0 = 4 })
+  local nm3, nch3 = parser.normalize_checkbox_line("- [x-] task", { insert_mode = true, col0 = 5 })
+  local nm4, nch4 = parser.normalize_checkbox_line("- [x/] task", { insert_mode = false, col0 = 4 })
+  local nm5, nch5 = parser.normalize_checkbox_line("- [/x] task", { insert_mode = false, col0 = 3 })
+  check(nch1 and nm1 == "- [/] task" and nd1 == -1
+    and nch2 and nm2 == "- [/] task" and nd2 == 0
+    and nch3 and nm3 == "- [-] task"
+    and nch4 and nm4 == "- [/] task"
+    and nch5 and nm5 == "- [/] task",
+    "normalize_checkbox_line keeps newly typed non-space mark next to x in insert and InsertLeave (#203 #F1)")
+
+  -- Live buffer: standalone completed task edited [x] -> [ ] / [/] / [-] strips @done, preserves cursor col,
+  -- supports single-step undo, and transitioning back -> [x] stamps @done
+  local solo_file = base .. "/done_sync_solo.md"
+  vim.fn.writefile({ "- [x] Solo task @done(2026-12-01)" }, solo_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(solo_file))
+  local sb = vim.api.nvim_get_current_buf()
+  vim.cmd("let &undolevels = &undolevels")
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  vim.cmd("normal! r ")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = sb })
+  check(vim.wait(1000, function()
+    return vim.api.nvim_buf_get_lines(sb, 0, 1, false)[1] == "- [ ] Solo task"
+  end), "live Normal r<Space> on standalone [x] removes trailing @done (#203 #F1)")
+  check(vim.api.nvim_win_get_cursor(0)[2] == 3,
+    "live @done removal at EOL keeps cursor column inside checkbox (#203 #F1, got col=" .. tostring(vim.api.nvim_win_get_cursor(0)[2]) .. ")")
+  vim.cmd("normal! u")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = sb })
+  check(vim.api.nvim_buf_get_lines(sb, 0, 1, false)[1] == "- [x] Solo task @done(2026-12-01)",
+    "single undo restores both [x] and @done on standalone task (#203 #F1)")
+
+  -- Normal r/ -> [/] strips @done, then Normal rx -> [x] re-stamps @done(today)
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  vim.cmd("normal! r/")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = sb })
+  check(vim.wait(1000, function()
+    return vim.api.nvim_buf_get_lines(sb, 0, 1, false)[1] == "- [/] Solo task"
+  end), "live Normal r/ on standalone [x] removes trailing @done (#203 #F1)")
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  vim.cmd("normal! rx")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = sb })
+  check(vim.wait(1000, function()
+    return vim.api.nvim_buf_get_lines(sb, 0, 1, false)[1] == ("- [x] Solo task @done(" .. today .. ")")
+  end), "live Normal rx transitioning [/] -> [x] stamps @done(today) (#203 #F1)")
+
+  -- Task tree: editing completed child [x] -> [ ] removes @done on BOTH child and rolled-back parent;
+  -- single undo restores both; BufWritePre flushes pending @done removal to disk
+  local tree_file = base .. "/done_sync_tree.md"
+  vim.fn.writefile({
+    "## DONE Parent @done(" .. today .. ")",
+    "- [x] Child 1 @done(" .. today .. ")",
+    "- [x] Child 2 @done(" .. today .. ")",
+    "- [x] Legacy sibling",
+  }, tree_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(tree_file))
+  local tb = vim.api.nvim_get_current_buf()
+  vim.cmd("let &undolevels = &undolevels")
+  vim.api.nvim_win_set_cursor(0, { 3, 3 })
+  vim.cmd("normal! r ")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
+  check(vim.wait(1000, function()
+    local ls = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+    return ls[1] == "## DOING Parent" and ls[3] == "- [ ] Child 2"
+  end), "editing completed child [x] -> [ ] clears @done on both child and rolled-back parent (#203 #F1)")
+  local tlines = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check(tlines[2] == ("- [x] Child 1 @done(" .. today .. ")") and tlines[4] == "- [x] Legacy sibling",
+    "sibling completed task and legacy [x] task remain untouched (#203 #F1)")
+  vim.cmd("normal! u")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
+  local undone_tree = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check(undone_tree[1] == ("## DONE Parent @done(" .. today .. ")")
+    and undone_tree[3] == ("- [x] Child 2 @done(" .. today .. ")"),
+    "single undo reverts child edit, child @done removal, and parent rollback together (#203 #F1)")
+
+  -- Immediate :write after Normal r- flushes pending @done removal before writing to disk
+  vim.api.nvim_win_set_cursor(0, { 3, 3 })
+  vim.cmd("normal! r-")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
+  vim.cmd("silent write")
+  local saved_tree = vim.fn.readfile(tree_file)
+  check(saved_tree[3] == "- [-] Child 2" and saved_tree[1] == ("## DONE Parent @done(" .. today .. ")"),
+    "BufWritePre flushes pending @done sync before writing to disk (#203 #F1, got " .. vim.inspect(saved_tree) .. ")")
+
+  -- Insert mode: typing `/` right after `x` in `[x]` switches to `[/]` and clears `@done`
+  vim.api.nvim_win_set_cursor(0, { 2, 3 })
+  vim.api.nvim_feedkeys(vim.keycode("a/<Esc>"), "tx", false)
+  check(vim.wait(1000, function()
+    local ls = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+    return ls[2] == "- [/] Child 1" and ls[1] == "## DOING Parent"
+  end), "Insert mode typing '/' after 'x' converts [x] -> [/], clears @done, and rolls parent back (#203 #F1)")
+
+  -- Swapping non-DONE and legacy [x] via ddp does NOT falsely stamp @done onto legacy [x]
+  vim.api.nvim_buf_set_lines(tb, 0, -1, false, {
+    "- [ ] Open item",
+    "- [x] Legacy item",
+  })
+  org._refresh_buf(tb)
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd("normal! ddp")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = tb })
+  vim.wait(200, function() return false end)
+  local swapped = vim.api.nvim_buf_get_lines(tb, 0, -1, false)
+  check(swapped[1] == "- [x] Legacy item" and swapped[2] == "- [ ] Open item",
+    "ddp swapping open and legacy [x] does not falsely stamp @done on legacy [x] (#203 #F1)")
+
+  -- Capture into inbox with DONE heading rolls back DONE heading & updates cookie on disk
+  local cap_prev = vim.fn.readfile(notes_dir .. "/inbox.md")
+  vim.fn.writefile({ "## DONE InboxDone [1/1] @done(" .. today .. ")", "- [x] Old done" }, notes_dir .. "/inbox.md")
+  org.capture({ target = "inbox", text = "Captured open task", no_ref = true })
+  local cap_after = vim.fn.readfile(notes_dir .. "/inbox.md")
+  check(cap_after[1] == "## DOING InboxDone [1/2]",
+    "capture updates parent DONE heading and cookie on disk (#203 #F1, got " .. tostring(cap_after[1]) .. ")")
+  vim.fn.writefile(cap_prev, notes_dir .. "/inbox.md")
+
+  -- Unloaded-file Agenda archive 'a' updates parent heading status & cookie on disk
+  local unl_file = notes_dir .. "/unloaded_arch_203f1.md"
+  vim.fn.writefile({
+    "## DOING UnloadedParent [1/2]",
+    "### DONE UnloadedDone @done(" .. today .. ")",
+    "### TODO UnloadedOpen",
+  }, unl_file)
+  org.open_agenda({ scope = "global", filter = "UnloadedOpen" })
+  local aw_u = org._agenda_win()
+  local ab_u = org._agenda_buf()
+  if aw_u and ab_u then
+    for i, l in ipairs(vim.api.nvim_buf_get_lines(ab_u, 0, -1, false)) do
+      if l:match("^%s+%[[GP]%]") and l:find("UnloadedOpen", 1, true) then
+        vim.api.nvim_win_set_cursor(aw_u, { i, 0 })
+        vim.api.nvim_feedkeys("a2", "tx", false)
+        break
+      end
+    end
+    pcall(vim.api.nvim_win_close, aw_u, true)
+  end
+  org.open_agenda({ scope = "global", filter = "" })
+  if org._agenda_win() then pcall(vim.api.nvim_win_close, org._agenda_win(), true) end
+  local unl_after = vim.fn.readfile(unl_file)
+  check(unl_after[1] and unl_after[1]:find("^## DONE UnloadedParent %[1/1%] @done%(") ~= nil,
+    "Agenda archive on unloaded file updates parent status & cookie on disk (#203 #F1, got " .. tostring(unl_after[1]) .. ")")
+  vim.fn.delete(unl_file)
+
+  pcall(vim.api.nvim_buf_delete, sb, { force = true })
+  pcall(vim.api.nvim_buf_delete, tb, { force = true })
+end)()
+
 -- #59 #F2: cookie refresh merges into preceding user edit undo block via undojoin
 do
   local ub = vim.api.nvim_create_buf(true, false)

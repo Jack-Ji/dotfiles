@@ -339,9 +339,21 @@ local function apply_buf_highlights(bufnr, parsed, lines)
       if ps then hl(row0, ps - 1, pe, prio_hl_for(task.priority)) end
     end
     if task.cookie then
-      local ctok = "[" .. task.cookie .. "]"
-      local cs, ce = line:find(ctok, 1, true)
-      if cs then hl(row0, cs - 1, ce, "InkstoneOrgCookie") end
+      local start_at = 1
+      if task.kind == "checkbox" then
+        local cb_pfx = line:match("^%s*[%-%*%+]%s+%[[%s/xX%-]%]")
+          or line:match("^%s*%d+%.%s+%[[%s/xX%-]%]")
+        if cb_pfx then start_at = #cb_pfx + 1 end
+      end
+      for _, pat in ipairs({ "%[%d+/%d+%]", "%[%d+%%%]", "%[/%]", "%[%%%]" }) do
+        local pos = start_at
+        while true do
+          local cs, ce = line:find(pat, pos)
+          if not cs then break end
+          hl(row0, cs - 1, ce, "InkstoneOrgCookie")
+          pos = ce + 1
+        end
+      end
     end
     for _, tag in ipairs(task.tags or {}) do
       local ttok = ":" .. tag .. ":"
@@ -438,6 +450,80 @@ local function apply_buf_highlights(bufnr, parsed, lines)
   end
 end
 
+local cookie_timers = {}
+local cookie_timer_active = {}
+local last_undo_seq = {}
+local buf_task_states = {}
+
+local function task_states_from_parsed(parsed, line_count)
+  local by_lnum = {}
+  for _, h in ipairs(parsed.headings) do
+    by_lnum[h.lnum] = { kind = "heading", state = h.state, title = h.title or "" }
+  end
+  for _, t in ipairs(parsed.tasks) do
+    if t.kind == "checkbox" then
+      by_lnum[t.lnum] = { kind = "checkbox", state = t.state, title = t.title or "" }
+    end
+  end
+  return { line_count = line_count, by_lnum = by_lnum }
+end
+
+local function snapshot_task_states(lines)
+  return task_states_from_parsed(org_parser.parse_lines(lines), #lines)
+end
+
+local function detect_manual_done_transitions(prev, lines)
+  if not prev or prev.line_count ~= #lines then
+    return nil
+  end
+  local parsed = org_parser.parse_lines(lines)
+  local stamp = nil
+  for _, t in ipairs(parsed.tasks) do
+    if t.state == "DONE" and not t.done and t.title and t.title ~= "" then
+      local p = prev.by_lnum[t.lnum]
+      if p and p.kind == t.kind and p.state ~= "DONE" and p.title == t.title then
+        stamp = stamp or {}
+        stamp[t.lnum] = true
+      end
+    end
+  end
+  return stamp
+end
+
+local function adjust_cursor_col(old_line, new_line, col0, in_insert)
+  local new_len = #new_line
+  local max_col = in_insert and new_len or math.max(0, new_len - 1)
+  local old_len = #old_line
+  local min_len = math.min(old_len, new_len)
+  local pref = 0
+  while pref < min_len and old_line:byte(pref + 1) == new_line:byte(pref + 1) do
+    pref = pref + 1
+  end
+  local res
+  if col0 <= pref then
+    res = math.max(0, math.min(max_col, col0))
+  else
+    local suff = 0
+    while suff < (min_len - pref) and old_line:byte(old_len - suff) == new_line:byte(new_len - suff) do
+      suff = suff + 1
+    end
+    if col0 >= old_len - suff then
+      res = math.max(0, math.min(max_col, col0 + (new_len - old_len)))
+    else
+      res = math.max(0, math.min(max_col, pref))
+    end
+  end
+  while res > 0 and res < new_len do
+    local b = new_line:byte(res + 1)
+    if b and b >= 0x80 and b < 0xC0 then
+      res = res - 1
+    else
+      break
+    end
+  end
+  return res
+end
+
 local function refresh_buf_decorations(bufnr)
   bufnr = resolve_bufnr(bufnr)
   if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].filetype ~= "markdown" then
@@ -461,6 +547,9 @@ local function refresh_buf_decorations(bufnr)
   c.todo_done = done_n
   c.todo_total = total_n
   buf_cache[bufnr] = c
+  if not cookie_timer_active[bufnr] and vim.fn.mode(1):sub(1, 1) ~= "i" then
+    buf_task_states[bufnr] = task_states_from_parsed(parsed, #lines)
+  end
   apply_buf_highlights(bufnr, parsed, lines)
   refresh_statusline()
 end
@@ -497,9 +586,6 @@ function M._foldexpr(lnum)
   return c.fold_levels[lnum] or "0"
 end
 
-local cookie_timers = {}
-local last_undo_seq = {}
-
 local function get_buf_undo_seq(bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return 0
@@ -522,6 +608,7 @@ local function update_cookies_in_buf(bufnr, opts)
     local win = vim.api.nvim_get_current_win()
     local is_cur = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr
     local pos = is_cur and vim.api.nvim_win_get_cursor(win) or nil
+    local in_insert = vim.fn.mode(1):sub(1, 1) == "i"
     pcall(vim.api.nvim_buf_call, bufnr, function()
       -- Merge cookie refresh into the preceding user edit's undo block so a single `u` reverts both (#59 #F2).
       pcall(vim.cmd, "undojoin")
@@ -529,12 +616,9 @@ local function update_cookies_in_buf(bufnr, opts)
         if lines[i] ~= new_lines[i] then
           vim.api.nvim_buf_set_lines(bufnr, i - 1, i, false, { new_lines[i] })
           if pos and pos[1] == i then
-            local delta = #new_lines[i] - #lines[i]
-            if delta ~= 0 then
-              local next_col = math.max(0, math.min(#new_lines[i], pos[2] + delta))
-              pcall(vim.api.nvim_win_set_cursor, win, { pos[1], next_col })
-              pos[2] = next_col
-            end
+            local next_col = adjust_cursor_col(lines[i], new_lines[i], pos[2], in_insert)
+            pcall(vim.api.nvim_win_set_cursor, win, { pos[1], next_col })
+            pos[2] = next_col
           end
         end
       end
@@ -544,31 +628,25 @@ local function update_cookies_in_buf(bufnr, opts)
   return changed
 end
 
-local function schedule_cookie_refresh(bufnr, delay_ms)
-  bufnr = resolve_bufnr(bufnr)
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+local function run_cookie_refresh(bufnr)
+  cookie_timer_active[bufnr] = nil
+  if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].filetype ~= "markdown" then
     return
   end
-  local old = cookie_timers[bufnr]
-  if old and not old:is_closing() then
-    old:stop()
-  else
-    old = vim.uv.new_timer()
-    cookie_timers[bufnr] = old
+  local cur_seq = get_buf_undo_seq(bufnr)
+  if cur_seq < (last_undo_seq[bufnr] or 0) then
+    return
   end
-  old:start(delay_ms or 150, 0, vim.schedule_wrap(function()
-    if not vim.api.nvim_buf_is_valid(bufnr) or vim.bo[bufnr].filetype ~= "markdown" then
-      return
-    end
-    local cur_seq = get_buf_undo_seq(bufnr)
-    if cur_seq < (last_undo_seq[bufnr] or 0) then
-      return
-    end
-    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    local has_any = false
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local in_insert = vim.fn.mode(1):sub(1, 1) == "i"
+  local stamp_done_lnums = detect_manual_done_transitions(buf_task_states[bufnr], lines)
+  local has_any = stamp_done_lnums ~= nil
+  if not has_any then
     local task_n = 0
     for _, l in ipairs(lines) do
-      if org_parser.has_cookie_token and org_parser.has_cookie_token(l) then
+      if (org_parser.has_cookie_token and org_parser.has_cookie_token(l))
+        or l:find("@done(", 1, true) ~= nil
+      then
         has_any = true
         break
       end
@@ -583,17 +661,43 @@ local function schedule_cookie_refresh(bufnr, delay_ms)
         end
       end
     end
-    if has_any then
-      local skip_lnum = nil
-      local win = vim.api.nvim_get_current_win()
-      if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
-        skip_lnum = vim.api.nvim_win_get_cursor(win)[1]
-      end
-      local changed = update_cookies_in_buf(bufnr, skip_lnum and { skip_lnum = skip_lnum } or nil)
-      if changed then
-        refresh_buf_decorations(bufnr)
-      end
+  end
+  local changed = false
+  if has_any then
+    local skip_lnum = nil
+    local win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+      skip_lnum = vim.api.nvim_win_get_cursor(win)[1]
     end
+    changed = update_cookies_in_buf(bufnr, {
+      skip_lnum = skip_lnum,
+      stamp_done_lnums = stamp_done_lnums,
+      in_insert = in_insert,
+    })
+    if changed then
+      refresh_buf_decorations(bufnr)
+    end
+  end
+  if changed or not in_insert then
+    buf_task_states[bufnr] = snapshot_task_states(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+  end
+end
+
+local function schedule_cookie_refresh(bufnr, delay_ms)
+  bufnr = resolve_bufnr(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  local old = cookie_timers[bufnr]
+  if old and not old:is_closing() then
+    old:stop()
+  else
+    old = vim.uv.new_timer()
+    cookie_timers[bufnr] = old
+  end
+  cookie_timer_active[bufnr] = true
+  old:start(delay_ms or 150, 0, vim.schedule_wrap(function()
+    run_cookie_refresh(bufnr)
   end))
 end
 
@@ -1195,6 +1299,7 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     for i = e, s, -1 do
       table.remove(updated_src, i)
     end
+    updated_src = org_parser.update_cookies(updated_src)
     local ok_src, serr = write_file_lines(src_path, updated_src)
     if not ok_src then
       if prev_existing then
@@ -1299,6 +1404,7 @@ function M.unarchive_last()
       for i = #rec.orig_lines, 1, -1 do
         table.insert(src_lines, insert_at, rec.orig_lines[i])
       end
+      src_lines = org_parser.update_cookies(src_lines)
       local ok_src, serr = write_file_lines(rec.src_path, src_lines)
       if not ok_src then
         vim.notify("[Org] 回退恢复源文件失败，已保留归档记录: " .. tostring(serr or rec.src_path), vim.log.levels.ERROR)
@@ -1374,7 +1480,10 @@ local function append_capture_line(target_kind, text, prio, ref, origin_bufnr)
   local lines = read_or_create(path, title)
   if not lines then return end
   lines[#lines + 1] = line
+  lines = org_parser.update_cookies(lines)
   if not persist_lines(path, lines) then return end
+  local lb = find_loaded_buf(path)
+  if lb then refresh_buf_decorations(lb) end
   vim.notify("Captured to " .. vim.fn.fnamemodify(path, ":t"), vim.log.levels.INFO)
   return path, line
 end
@@ -2765,6 +2874,7 @@ function M.open_agenda(opts)
         for i = #restored, 1, -1 do
           table.insert(dst_lines, insert_at, restored[i])
         end
+        dst_lines = org_parser.update_cookies(dst_lines)
         local ok_dst, derr = write_file_lines(dst, dst_lines)
         if not ok_dst then
           vim.notify("[Org] 恢复目标文件写入失败，已保留归档记录: " .. tostring(derr or dst), vim.log.levels.ERROR)
@@ -4080,6 +4190,7 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, pos[2] + 1 })
       update_cookies_in_buf(bufnr, { skip_lnum = row })
+      refresh_buf_decorations(bufnr)
       return
     end
     if cur:match("^%s*[%-%*%+]%s+%[[%s/xX%-]%]") or cur:match("^%s*%d+%.%s+%[[%s/xX%-]%]") then
@@ -4087,6 +4198,7 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, pos[2] + sw })
       update_cookies_in_buf(bufnr, { skip_lnum = row })
+      refresh_buf_decorations(bufnr)
       return
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "n", false)
@@ -4110,6 +4222,7 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] - 1) })
       update_cookies_in_buf(bufnr, { skip_lnum = row })
+      refresh_buf_decorations(bufnr)
       return
     end
     if cur:match("^%s+[%-%*%+]%s+%[[%s/xX%-]%]") or cur:match("^%s+%d+%.%s+%[[%s/xX%-]%]") then
@@ -4119,6 +4232,7 @@ local function attach_markdown_buffer(bufnr)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] - drop) })
       update_cookies_in_buf(bufnr, { skip_lnum = row })
+      refresh_buf_decorations(bufnr)
       return
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true), "n", false)
@@ -4280,6 +4394,8 @@ function M.teardown()
   for b, t in pairs(cookie_timers) do
     cookie_timers[b] = stop_timer(t)
   end
+  cookie_timer_active = {}
+  buf_task_states = {}
   hint_timer = stop_timer(hint_timer)
   clock_timer = stop_timer(clock_timer)
   org_sync.stop_timers()
@@ -4340,11 +4456,14 @@ function M.setup()
           if t and not t:is_closing() then
             t:stop()
           end
+          cookie_timer_active[ev.buf] = nil
+          buf_task_states[ev.buf] = snapshot_task_states(vim.api.nvim_buf_get_lines(ev.buf, 0, -1, false))
         else
           normalize_empty_checkbox_line(ev.buf, { insert_mode = false })
           schedule_cookie_refresh(ev.buf, ev.event == "InsertLeave" and 10 or 80)
         end
         schedule_refresh(ev.buf)
+        schedule_cursor_hint(60)
       end
     end,
   })
@@ -4355,6 +4474,19 @@ function M.setup()
         normalize_empty_checkbox_line(ev.buf, { insert_mode = true })
         last_undo_seq[ev.buf] = get_buf_undo_seq(ev.buf)
         schedule_cookie_refresh(ev.buf, 120)
+        schedule_refresh(ev.buf)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWritePre", {
+    group = group,
+    callback = function(ev)
+      if vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].filetype == "markdown" and cookie_timer_active[ev.buf] then
+        local t = cookie_timers[ev.buf]
+        if t and not t:is_closing() then
+          t:stop()
+        end
+        run_cookie_refresh(ev.buf)
       end
     end,
   })
@@ -4380,7 +4512,9 @@ function M.setup()
         buf_cache[ev.buf] = nil
       end
       cookie_timers[ev.buf] = stop_timer(cookie_timers[ev.buf])
+      cookie_timer_active[ev.buf] = nil
       last_undo_seq[ev.buf] = nil
+      buf_task_states[ev.buf] = nil
     end,
   })
   vim.api.nvim_create_autocmd({ "CursorMoved", "BufEnter", "WinEnter" }, {
@@ -4391,7 +4525,12 @@ function M.setup()
   })
   vim.api.nvim_create_autocmd({ "InsertEnter", "CmdlineEnter", "BufLeave" }, {
     group = group,
-    callback = function()
+    callback = function(ev)
+      if ev.event == "InsertEnter" and vim.api.nvim_buf_is_valid(ev.buf)
+        and vim.bo[ev.buf].filetype == "markdown" and not cookie_timer_active[ev.buf]
+      then
+        buf_task_states[ev.buf] = snapshot_task_states(vim.api.nvim_buf_get_lines(ev.buf, 0, -1, false))
+      end
       hint_timer = stop_timer(hint_timer)
       clear_echo_hint()
     end,
