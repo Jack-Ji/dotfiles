@@ -811,9 +811,45 @@ local cmd_hints = {
     sig = ":Org [sub] [args]",
     desc = "任务仪表盘、捕获、日志、计时、周报与同步",
     subcommands = {
-      { "agenda", "仪表盘", usage = "agenda [filter]", default = true, key = "<leader>na" },
-      { "capture", "快速捕获", usage = "capture [text]", key = "<leader>nc" },
+      {
+        "agenda",
+        "仪表盘",
+        default = true,
+        key = "<leader>na",
+        sub = {
+          { "list", "分区列表", default = true },
+          { "week", "周视图" },
+          { "day", "日视图" },
+          { "archived", "归档视图" },
+        },
+      },
+      {
+        "capture",
+        "快速捕获",
+        usage = "capture [tpl|text]",
+        key = "<leader>nc",
+        sub = {
+          { "task", "待办", default = true },
+          { "heading", "标题" },
+          { "journal", "日志" },
+          { "meeting", "会议" },
+          { "code", "代码" },
+        },
+      },
       { "journal", "工作日志", usage = "journal [+/-天]", key = "<leader>nj" },
+      { "refile", "跨文件移动子树", key = "<leader>nR" },
+      {
+        "table",
+        "表格管理",
+        sub = {
+          { "menu", "表格动作菜单", default = true, key = "<leader>nT" },
+          { "create", "新建表格 [列x行]" },
+          { "align", "对齐当前表" },
+          { "sort", "按当前列排序" },
+          { "calc", "重算表格公式" },
+          { "csv", "CSV/TSV互转" },
+        },
+      },
       {
         "report",
         "AI周/日报",
@@ -1229,6 +1265,8 @@ function M.audit_command_surfaces()
     ["<leader>lo"] = true,
     ["<leader>th"] = true,
     ["<leader>ni"] = true,
+    ["<leader>nT"] = true,
+    ["<leader>nR"] = true,
     ["<leader>r"] = true,
   }
   if ok_ui and type(ui._build_keymaps_help) == "function" then

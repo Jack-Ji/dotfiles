@@ -176,18 +176,21 @@ Capture 读取或写入失败时可保留草稿重试。目标缓冲区已有未
 | --- | --- | --- |
 | 优先级 | `[#A]` / `[#B]` / `[#C]` | 紧跟在状态词或复选框之后；`[#A]` 会自动进入 Agenda 的 Active 区 |
 | 进度 Cookie | `[2/5]` / `[40%]` | 写在标题或父复选框行上；统计直属复选框与直属子标题任务（忽略 `CANCEL`），同行支持多个计数 |
-| 标签 | `:work:backend:` | 写在行尾或 `@due/@sched` 之前，可在 Agenda 中按 `/` 过滤 |
-| 截止日期 | `@due(2026-12-25)` | 逾期标红进入 `Overdue`；当天标黄进入 `Today`；未来 `N` 天内进入 `Upcoming` |
-| 计划日期 | `@sched(2026-12-22)` | 无 `@due` 时参与 Agenda 日期归类 |
+| 标签 | `:work:后端:` | 写在行尾或 `@due/@sched` 之前，支持中英文，可在 Agenda 中按 `/` 过滤 |
+| 截止日期 | `@due(2026-12-25)` | 可带时间与周期（如 `2026-12-25 14:30 +1w`）；逾期标红、当天标黄 |
+| 计划日期 | `@sched(2026-12-22)` | 可带时间与周期（`+` 原基准顺延、`.+` 按完成日、`++` 追赶至未来） |
+| 预估工时 | `@effort(1h30m)` | 支持 `2h`、`30m`、`1h30m`、`0:45` 格式，在 Agenda 列表与详情中展示 |
 | 完成/归档时间戳 | `@done(...)` / `@archived(...)` | 自动维护，周报据此筛选近期完成项 |
+
+> YAML Frontmatter、围栏代码块与行内反引号 `` `...` `` 内的 `@due(...)`、`[[...]]`、`[0/3]` 与 `path:line` 会自动忽略，不会被误解析或误改写。
 
 ### 日期快捷输入
 
 `<leader>nd` / `<leader>ns` / Agenda 中按 `d` 或 `s` 均支持：
-- `today`（或 `0`）、`tomorrow`（或 `tmr`）
-- `+Nd` / `+N`（N 天后，如 `+3d`）
-- `+Nw`（N 周后，如 `+2w`）
-- `YYYY-MM-DD`（绝对日期）
+- `today`（或 `0`）、`tomorrow`（或 `tmr`）、`yesterday`
+- 相对偏移：`+Nd` / `-Nd`、`+Nw` / `-Nw`、`+Nm` / `-Nm`、`+Ny` / `-Ny`（月末自动钳制）
+- 星期：`mon`..`sun`（即将到来的星期几）、`next fri`（下周对应星期）
+- 绝对日期：`YYYY-MM-DD`，可附加 `HH:MM` 与周期（`+1w`、`.+2d`、`++1m`）
 - 留空或 `clear` / `none`（清除该日期）
 
 ### 链接与代码引用
@@ -226,8 +229,8 @@ Agenda 中切换状态或优先级、归档、还原、删除和撤销，以及�
 
 | 快捷键 | 命令 | 功能 |
 | --- | --- | --- |
-| `<leader>na` | `:Org agenda [filter]` | 打开多色 Agenda 仪表盘 |
-| `<leader>nc` | `:Org capture [text]` | 快速捕获（自动附带 `file:line`） |
+| `<leader>na` | `:Org agenda [list\|week\|day\|archived]` | 打开多视图 Agenda 仪表盘 |
+| `<leader>nc` | `:Org capture [tpl\|text]` | 多行模板捕获（Visual 选区自动带代码与 `file:L1-L2`） |
 | `<leader>nj` | `:Org journal [offset]` | 打开工作日志（可传 `-1` 看昨天） |
 | `<leader>fn` | — | 模糊搜索全部笔记与标题 |
 | `<leader>n?` | `:Org help` | 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
@@ -242,12 +245,13 @@ Agenda 中切换状态或优先级、归档、还原、删除和撤销，以及�
 | `za` / `zA` / `<Right>` | — | 切换折叠 / 递归切换 / 展开 |
 | `<S-Tab>`（Normal） | — | 循环全局折叠概览（99 / 0 / 1） |
 | `gd` | — | 跳转 `[[双链]]` 或 `file:line`（未命中则回退 LSP） |
-| `<M-h>` / `<M-l>` | — | 提升 / 降低当前子树标题层级 |
-| `<M-k>` / `<M-j>` | — | 上移 / 下移整棵子树 |
+| `<M-h>` / `<M-l>` | — | 提升/降低子树层级（表格内改为左右移整列） |
+| `<M-k>` / `<M-j>` | — | 上移/下移整棵子树（表格内改为上下移整行） |
 | `<leader>nt` | — | 循环 TODO / 复选框状态并刷新 `[x/y]` |
 | `<leader>np` | — | 循环优先级 `[#A/#B/#C]` |
-| `<leader>nd` | — | 设置 / 清除 `@due(...)` |
-| `<leader>ns` | — | 设置 / 清除 `@sched(...)` |
+| `<leader>nd` / `ns` | — | 打开月历选择器设置 / 清除 `@due` / `@sched`（支持时间与周期） |
+| `<leader>nT` | `:Org table [menu\|create\|align\|sort\|calc\|csv]` | 表格动作菜单、排序、CSV 互转与安全公式重算 |
+| `<leader>nR` | `:Org refile` | 跨文件移动当前标题/列表子树（自动调整层级并支持撤销） |
 | `<leader>nA` | — | 归档当前子树到 `archive.md`（带 `@src(...)`） |
 | `<leader>nU` | — | 撤销最近一次归档（同时回滚 `archive.md` 与原文件） |
 | `<leader>ni` | `:Org clock in` | 对光标所在任务开始计时 |
@@ -260,9 +264,10 @@ Agenda 中切换状态或优先级、归档、还原、删除和撤销，以及�
 
 | 浮窗 | 按键 |
 | --- | --- |
-| **Agenda** | `<CR>` 跳转 · `t` 状态 · `p` 优先级 · `d` 截止 · `s` 计划 · `a` 归档 · `<Tab>` 切已归档 · `f` 范围 · `/` 过滤 · `X` 清筛选 · `<C-s>` 同步 · `q` 关闭 |
+| **Agenda** | `<CR>` 跳 · `v`/`1..4` 视图 · `[/]/.` 翻期 · `S` 分组 · `V` 预设 · `R` Refile · `c` 捕获 · `e` 改标 · `t`/`p`/`d`/`s`/`a` · `<Tab>` 归档 · `/`/`X` · `r`/`q` |
 | **Agenda（已归档）** | `<CR>` 跳转 · `u` 还原回原文件 · `D` 删除 · `<Tab>` 返回待办 · `f` 范围 · `/` 过滤 · `X` 清筛选 · `q` 关闭 |
-| **Capture** | `<C-t>` 切目标（Inbox / Journal / Project TODO）· `<C-p>` 切优先级 · `<CR>` 保存 · `<Esc>`/`q`/`<C-c>` 取消 |
+| **Capture** | `<C-s>` 保存 · `<CR>` 换行 · `<C-x>` 模板 · `<C-t>`/`<C-f>` 目标 · `<C-d/g>` 日历 · `<C-p>` 优 · `<C-k>` 标签 · `<C-o>` 引用开关 · `<C-r>` 恢复草稿 · `<C-c>`/`<Esc>`(N) 关闭 |
+| **Date 日历** | Insert `<M-h/j/k/l>` · `<M-[/]>` · `<M-r>` 周期 · `<M-t>` 今；Normal `h/j/k/l` · `[/]` · `t`/`r`/`T`/`c` · `<CR>`/`q` |
 | **AI 报告** | `s` 保存到 `reports/` · `y` 复制到剪贴板 · `q` 关闭 |
 | **AI 拆解预览** | `<CR>` 或 `a` 插入子任务 · `q` 放弃 |
 | **同步状态** | `s` 立即同步 · `q` 关闭 |
@@ -273,7 +278,24 @@ Agenda 中切换状态或优先级、归档、还原、删除和撤销，以及�
 - **全局级（`~/notes`）**：标题或任务打 `:INKSTONE-AI:`（含 `journal/`）作为全局偏好注入；打 `:<repo>:`（排除 `journal/`）作为工程设计笔记注入；始终跳过 `archive.md`、`archive/` 与 `reports/`。
 - **手动引用**：在 Chat / Review 中可用 `@org` 或 Chat 会话内按 `C` 打开 Context Tray 勾选 `o`；可设 `vim.g.inkstone_ai_org_context = false` 关闭自动注入。
 
-其他辅助命令：`:Org sync init [remote_url]`、`:Org sync status`。
+### 表格公式示例（GitHub/飞书自动隐藏）
+
+```markdown
+| 项目 | 单价 | 数量 | 小计 |
+| :--- | ---: | ---: | ---: |
+| 书籍 | 45.5 | 2 | 91.00 |
+| 外设 | 199 | 1 | 199.00 |
+| 合计 | | 3 | 290.00 |
+<!-- calc: $4 = $2 * $3; %.2f | @last$3 = SUM($3); @last$4 = SUM($4); %.2f -->
+```
+
+> 使用 `:Org table calc` 或 `<leader>nT` 重算；支持 `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`ROUND`/`ABS` 与 `@-$c` 累计余额。
+
+### 高级过滤语法（Agenda `/`）
+
+除 `空格=OR`、`逗号=AND` 和 `:tag` 外，还支持：`-:tag` / `-word` 排除、`prio=A` / `prio<=B`、`state=WAIT`、`effort<=1h`、`due=none`、`sched=none`、`has:repeater`。
+
+其他辅助命令：`:Org sync init [remote_url]`、`:Org sync status`、`:Org table [menu|create|align|sort|calc|csv]`、`:Org refile`。
 
 ---
 
@@ -289,6 +311,8 @@ vim.g.inkstone_org_auto_sync = false       -- 保存 ~/notes 内文件后是否�
 vim.g.inkstone_org_auto_sync_ms = 5000     -- 自动同步防抖延迟（毫秒）
 vim.g.inkstone_org_cursor_hint = true          -- 编辑时在底部显示光标行上下文快捷键提示
 vim.g.inkstone_org_enforce_dependencies = true -- 有未完成子任务时阻止将父任务标为 DONE
+vim.g.inkstone_org_agenda_views = {}           -- 自定义 Agenda 预设视图列表
+vim.g.inkstone_org_capture_templates = {}      -- 自定义或覆写 Capture 多行模板
 ```
 
 ---

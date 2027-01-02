@@ -658,10 +658,10 @@ do
 end
 local dcands = parser.date_candidates("to")
 check(vim.tbl_contains(dcands, "today") and vim.tbl_contains(dcands, "tomorrow")
-  and not vim.tbl_contains(parser.date_candidates(""), "+1m"),
+  and not vim.tbl_contains(parser.date_candidates(""), "+1x"),
   "org_parser.date_candidates contains only supported date formats (#17/#28)")
 local dv_ok, _, dv_msg = org._validate_date_preview("today")
-local dv_bad = org._validate_date_preview("+1m")
+local dv_bad = org._validate_date_preview("+1x")
 check(dv_ok == true and dv_msg:find("合法", 1, true) ~= nil and dv_bad == false,
   "org._validate_date_preview validates legal and illegal dates in real time (#17)")
 local h_todo = vim.api.nvim_get_hl(0, { name = "InkstoneOrgHintTodo", link = false })
@@ -2401,6 +2401,162 @@ do
   end
   vim.g.inkstone_org_dir = prev_dir
 end
+
+-- Phase 1: Parsing robustness (frontmatter, CommonMark fences, inline code masking,
+-- multiline unification, CJK tags, extended dates/time/repeaters, @effort, single-source spans)
+;(function()
+  -- 1) YAML frontmatter immunity vs unclosed horizontal rule
+  local fm_lines = {
+    "---",
+    "title: 测试笔记",
+    "tags: demo",
+    "---",
+    "# TODO Real Heading",
+    "- [ ] Real Task",
+  }
+  local fm_parsed = parser.parse_lines(fm_lines, "fm.md")
+  check(fm_parsed.frontmatter ~= nil and fm_parsed.frontmatter.end_lnum == 4
+    and fm_parsed.frontmatter.fields.title == "测试笔记",
+    "frontmatter parsed with fields and end_lnum")
+  check(#fm_parsed.headings == 1 and fm_parsed.headings[1].lnum == 5 and #fm_parsed.tasks == 2,
+    "frontmatter skipped by parse_lines")
+  local fm_folds = parser.compute_fold_levels(fm_lines)
+  check(fm_folds[1] == "0" and fm_folds[2] == "0" and fm_folds[4] == "0" and fm_folds[5] == ">1",
+    "frontmatter lines have fold level 0")
+  local hr_lines = { "---", "# TODO After HR", "- [ ] Task After HR" }
+  local hr_parsed = parser.parse_lines(hr_lines, "hr.md")
+  check(hr_parsed.frontmatter == nil and #hr_parsed.headings == 1 and #hr_parsed.tasks == 2,
+    "unclosed leading --- treated as horizontal rule, does not swallow document")
+  local fm_tbl_lines = { "---", "| a | b |", "| --- | --- |", "| 1 | 2 |", "---", "| c|d |", "| ---|--- |", "| 3|4 |" }
+  local fm_tbl_out, fm_tbl_ch = parser.format_all_tables(fm_tbl_lines)
+  check(fm_tbl_ch and fm_tbl_out[2] == "| a | b |" and fm_tbl_out[6] == "| c   | d   |",
+    "format_all_tables skips frontmatter and formats body table")
+  local fm_wc = parser.count_words({ "---", "ignored words here", "---", "hi 你好" })
+  check(fm_wc.words == 3, "count_words ignores YAML frontmatter (got " .. tostring(fm_wc.words) .. ")")
+
+  -- 2) CommonMark backtick fence bug fix: single-line ```inline``` does NOT open a fence
+  local cm_lines = {
+    "```inline code```",
+    "# TODO Heading After Inline Triple Backtick",
+    "- [ ] Task After Inline Triple Backtick",
+  }
+  local cm_parsed = parser.parse_lines(cm_lines, "cm.md")
+  check(#cm_parsed.headings == 1 and #cm_parsed.tasks == 2,
+    "single-line triple-backtick inline span does not open unclosed code fence")
+  check(not parser.is_ignored_line(cm_lines, 2),
+    "is_ignored_line returns false after single-line triple-backtick inline span")
+
+  -- 3) Inline code span masking & immunity (links, metadata, cookies, mutations)
+  local ic_line = "示例 `[[fake]]` 和 `` `@due(2026-01-01)` `` 与 `[0/3]` 以及 `a/b.lua:12` :real: @due(2027-02-03)"
+  local masked = parser.mask_inline_code(ic_line)
+  check(#masked == #ic_line and not masked:find("fake", 1, true)
+    and not masked:find("2026-01-01", 1, true) and not masked:find("0/3", 1, true)
+    and masked:find(":real:", 1, true) ~= nil and masked:find("@due(2027-02-03)", 1, true) ~= nil,
+    "mask_inline_code preserves byte offsets and masks inline code spans only")
+  local ic_task_line = "## TODO Task `[0/3]` `[[fake]]` `@due(2026-01-01)` :real: @due(2027-02-03)"
+  local ic_parsed = parser.parse_lines({ ic_task_line }, "ic.md")
+  check(#ic_parsed.links == 0 and ic_parsed.tasks[1].due == "2027-02-03"
+    and ic_parsed.tasks[1].cookie == nil
+    and #ic_parsed.tasks[1].tags == 1 and ic_parsed.tasks[1].tags[1] == "real",
+    "parse_lines ignores links, dates, cookies inside inline code spans")
+  local fake_col = ic_task_line:find("fake", 1, true) - 1
+  check(parser.link_at_cursor(ic_task_line, fake_col) == nil,
+    "link_at_cursor ignores wiki links inside inline code spans")
+  local ic_upd = parser.set_date_on_line(ic_task_line, "due", "2027-03-04")
+  check(ic_upd:find("`@due(2026-01-01)`", 1, true) ~= nil
+    and ic_upd:find("@due(2027-03-04)", 1, true) ~= nil
+    and ic_upd:find("@due(2027-02-03)", 1, true) == nil,
+    "set_date_on_line leaves inline-code @due untouched")
+  local ck_in = { "## TODO Parent `[0/3]` [0/1]", "- [x] Done Child" }
+  local ck_out = parser.update_cookies(ck_in)
+  check(ck_out[1]:find("`[0/3]`", 1, true) ~= nil and ck_out[1]:find("[1/1]", 1, true) ~= nil,
+    "update_cookies preserves inline-code cookie text while updating real cookie")
+
+  -- 4) CJK tags vs Chinese prose colons
+  local cjk_parsed = parser.parse_lines({
+    "## TODO 优化查询性能 :工作:后端:p0: @effort(1h30m) @due(2027-01-10)",
+    "## TODO 说明：测试：结果",
+  }, "cjk.md")
+  check(#cjk_parsed.tasks[1].tags == 3 and cjk_parsed.tasks[1].tags[1] == "工作"
+    and cjk_parsed.tasks[1].tags[2] == "后端" and cjk_parsed.tasks[1].effort == "1h30m",
+    "CJK tags and @effort parsed cleanly")
+  check(#cjk_parsed.tasks[2].tags == 0,
+    "Chinese fullwidth punctuation is not misparsed as tags")
+
+  -- 5) Multi-line task unification & exact span line numbers
+  local ml_lines = {
+    "## TODO 多行任务标题 \\",
+    "        续行内容 :工作: @due(2027-01-15 14:30 +1w) @effort(2h)",
+  }
+  local ml_parsed = parser.parse_lines(ml_lines, "ml.md")
+  local mlt = ml_parsed.tasks[1]
+  check(mlt and mlt.end_lnum == 2 and mlt.due == "2027-01-15" and mlt.due_time == "14:30"
+    and mlt.due_repeater == "+1w" and mlt.effort == "2h" and mlt.tags[1] == "工作",
+    "multi-line task merges continuation-line tags, date/time/repeater, and effort")
+  local due_span_line, eff_span_line = nil, nil
+  for _, sp in ipairs(ml_parsed.spans) do
+    if sp.kind == "due" then due_span_line = sp.lnum end
+    if sp.kind == "effort" then eff_span_line = sp.lnum end
+  end
+  check(due_span_line == 2 and eff_span_line == 2,
+    "multi-line metadata highlight spans placed on exact continuation line")
+
+  -- 6) Live buffer extmark immunity via single-source parsed.spans
+  local sp_file = notes_dir .. "/spans_p1.md"
+  vim.fn.writefile({
+    "## TODO 实时高亮 `@due(2026-01-01)` :后端: @due(2027-02-05)",
+  }, sp_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(sp_file))
+  org._refresh_buf(0)
+  local sp_marks = vim.api.nvim_buf_get_extmarks(0, org._org_ns, 0, -1, { details = true })
+  local overdue_cnt, date_cnt, tag_cnt = 0, 0, 0
+  for _, m in ipairs(sp_marks) do
+    local g = m[4] and m[4].hl_group
+    if g == "InkstoneOrgOverdue" then overdue_cnt = overdue_cnt + 1
+    elseif g == "InkstoneOrgDate" then date_cnt = date_cnt + 1
+    elseif g == "InkstoneOrgTag" then tag_cnt = tag_cnt + 1 end
+  end
+  check(overdue_cnt == 0 and date_cnt == 1 and tag_cnt == 1,
+    "live highlights use parsed.spans (inline-code fake overdue date not highlighted)")
+
+  -- 7) Extended date/time/repeater resolution & validation
+  local base_d = "2027-01-31" -- Sunday
+  check(parser.resolve_date_input("yesterday", base_d) == "2027-01-30", "yesterday resolves relative to base")
+  check(parser.resolve_date_input("-2d", base_d) == "2027-01-29", "-2d resolves cleanly")
+  check(parser.resolve_date_input("+1m", "2027-01-31") == "2027-02-28", "+1m clamps Jan 31 to Feb 28")
+  check(parser.resolve_date_input("+1m", "2028-01-31") == "2028-02-29", "+1m clamps Jan 31 to leap-year Feb 29")
+  check(parser.resolve_date_input("+1y", "2028-02-29") == "2029-02-28", "+1y clamps leap day to Feb 28")
+  check(parser.resolve_date_input("mon", "2027-01-31") == "2027-02-01", "weekday 'mon' resolves to upcoming Monday")
+  check(parser.resolve_date_input("next fri", "2027-01-31") == "2027-02-05", "'next fri' resolves to next week Friday")
+  check(parser.resolve_date_input("2027-02-10 23:59 +1w", base_d) == "2027-02-10 23:59 +1w",
+    "full date + time + repeater resolves")
+  local _, err_tm = parser.resolve_date_input("2027-02-10 25:00", base_d)
+  check(err_tm ~= nil, "invalid time 25:00 rejected")
+  local _, err_rep = parser.resolve_date_input("2027-02-10 +0d", base_d)
+  check(err_rep ~= nil, "invalid repeater +0d rejected")
+  local ok_t1 = org._check_sched_vs_due("2027-02-10 14:00", "2027-02-10 15:00")
+  local ok_t2 = org._check_sched_vs_due("2027-02-10 14:00", "2027-02-10 13:00")
+  check(ok_t1 == false and ok_t2 == true, "_check_sched_vs_due compares same-day HH:MM times")
+
+  -- 8) Repeater advancement (+, .+, ++) & empty checkbox cycling
+  local r1 = parser.advance_repeater_date("2027-01-01 +1w", "2027-01-20")
+  local r2 = parser.advance_repeater_date("2027-01-01 .+3d", "2027-01-20")
+  local r3 = parser.advance_repeater_date("2027-01-01 09:00 ++1w", "2027-01-20")
+  check(r1 == "2027-01-08 +1w" and r2 == "2027-01-23 .+3d" and r3 == "2027-01-22 09:00 ++1w",
+    "advance_repeater_date supports +, .+, ++ catch-up semantics")
+  local rc_line, rc_ch, rc_st, rc_info = parser.cycle_todo_line("- [/] 每周复盘 @due(2027-01-05 +1w)", { base_date = "2027-01-05" })
+  check(rc_ch and rc_st == "TODO" and rc_info and rc_info.repeated
+    and rc_line == "- [ ] 每周复盘 @due(2027-01-12 +1w)",
+    "cycle_todo_line auto-advances repeating checkbox back to TODO without @done")
+  local rh_line, rh_ch, rh_info = parser.set_state_on_line("## TODO 月度账单 @sched(2027-01-31 +1m)", "DONE", { base_date = "2027-01-31" })
+  check(rh_ch and rh_info and rh_info.repeated
+    and rh_line == "## TODO 月度账单 @sched(2027-02-28 +1m)",
+    "set_state_on_line DONE auto-advances repeating heading back to TODO")
+  local empty_cb_parsed = parser.parse_lines({ "- [ ]" }, "empty_cb.md")
+  local ec_next = parser.cycle_todo_line("- [ ]")
+  check(#empty_cb_parsed.tasks == 1 and ec_next == "- [/]",
+    "empty checkbox '- [ ]' parses and cycles cleanly")
+end)()
 
 acp.stop({ force = true })
 vim.fn.delete(base, "rf")

@@ -147,8 +147,10 @@ Dev 忙、有待发送内容或目标命令缺失时，会中止切换。不同�
 
 | 快捷键 / 命令 | 说明 |
 | --- | --- |
-| `<leader>na` / `:Org agenda` | 多色 Agenda 仪表盘（`I/O` 计时 · `d` 截止 · `s` 计划 · `<C-s>` 同步 · `u` 撤销 · `K` 详情 · `<Tab>` 已归档 · `/` 过滤） |
-| `<leader>nc` / `:Org capture` | 快速捕获待办（纯插入模式，自动附带 `file:line`，`<C-t>` 切目标，`<C-p>` 切优先级） |
+| `<leader>na` / `:Org agenda` | 多视图 Agenda 仪表盘（List/Week/Day/Archived · `v`/`1..4` · `S` 分组 · `V` 预设 · `R` Refile · `d/s` 日历 · `I/O` 计时 · `/` 过滤） |
+| `<leader>nc` / `:Org capture` | 多行模板捕获（Normal/Visual，`<C-s>` 保存、`<CR>` 换行，`<C-x>` 模板，`<C-d/g>` 日历，`<C-f>` 选标题，`<C-r>` 恢复草稿） |
+| `<leader>nT` / `:Org table` | 表格管理与安全公式（行列增删移、对齐、多类型排序、CSV 互转、`<!-- calc: -->` 重算） |
+| `<leader>nR` / `:Org refile` | 跨文件移动当前标题/列表子树（自动调整层级、原子回滚与撤销） |
 | `<leader>nj` / `<leader>n?` | 打开今日工作日志 / 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
 | `<leader>fn` | 搜索笔记与标题（`:tag` 按标签 · `<C-a>` 归档 · `<C-d>` 删除） |
 | `<leader>nS` / `:Org sync status` | 异步 Git 双向同步（状态栏动画与 diff 统计）/ 查看同步状态（初始化用 `:Org sync init [remote]`） |

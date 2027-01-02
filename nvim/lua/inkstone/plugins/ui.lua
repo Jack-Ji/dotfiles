@@ -3230,22 +3230,39 @@ function M._build_commands_help(max_width)
             parts[#parts + 1] = l2_label .. " " .. tostring(l2[2] or "") .. (l2.key and (" " .. l2.key) or "")
           end
           local l2_prefix = "      ↳ "
-          local l2_line = fit_help_width(l2_prefix .. table.concat(parts, " · "), total_w)
-          local l2_row = #lines
-          lines[#lines + 1] = l2_line
-          push_hl(l2_row, 0, math.min(#l2_prefix, #l2_line), "FloatBorder")
-          if #l2_line > #l2_prefix then
-            push_hl(l2_row, #l2_prefix, #l2_line, "Comment")
-          end
-          for _, l2 in ipairs(sub.sub) do
-            if l2.key then
-              local ks, ke = l2_line:find(l2.key, 1, true)
-              if ks then
-                push_hl(l2_row, ks - 1, ke, "Special")
-              end
+          local l2_cont = "        "
+          local max_body_w = math.max(20, total_w - vim.fn.strdisplaywidth(l2_prefix))
+          local chunks = {}
+          local cur = ""
+          for _, p in ipairs(parts) do
+            local sep = cur == "" and "" or " · "
+            if cur ~= "" and vim.fn.strdisplaywidth(cur .. sep .. p) > max_body_w then
+              chunks[#chunks + 1] = cur
+              cur = p
+            else
+              cur = cur .. sep .. p
             end
           end
-          highlight_default_tags(l2_row, l2_line)
+          if cur ~= "" then chunks[#chunks + 1] = cur end
+          for ci2, chunk in ipairs(chunks) do
+            local pfx = ci2 == 1 and l2_prefix or l2_cont
+            local l2_line = fit_help_width(pfx .. chunk, total_w)
+            local l2_row = #lines
+            lines[#lines + 1] = l2_line
+            push_hl(l2_row, 0, math.min(#pfx, #l2_line), "FloatBorder")
+            if #l2_line > #pfx then
+              push_hl(l2_row, #pfx, #l2_line, "Comment")
+            end
+            for _, l2 in ipairs(sub.sub) do
+              if l2.key then
+                local ks, ke = l2_line:find(l2.key, 1, true)
+                if ks then
+                  push_hl(l2_row, ks - 1, ke, "Special")
+                end
+              end
+            end
+            highlight_default_tags(l2_row, l2_line)
+          end
         end
       end
     end

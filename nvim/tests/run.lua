@@ -273,6 +273,7 @@ local parallel_suites = {
   "verify_feedback.lua",
   "verify_kaiju.lua",
   "verify_org.lua",
+  "verify_org_ext.lua",
   "verify_nvim.lua",
   "verify_directory.lua",
 }
