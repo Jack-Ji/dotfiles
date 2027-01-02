@@ -309,14 +309,8 @@ local function max_blink_toggles()
   if platform.reduced_motion() then
     return 0
   end
-  local raw = vim.g.inkstone_notify_blink_cycles
-  if raw == nil then
-    return 6 -- default: 3 full pulse cycles (6 toggles), then settle steady ON
-  end
-  local cycles = tonumber(raw)
-  if not cycles then
-    return 6
-  end
+  local cycles = tonumber(vim.g.inkstone_notify_blink_cycles)
+  if not cycles then return math.huge end
   return math.max(0, math.floor(cycles)) * 2
 end
 

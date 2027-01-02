@@ -1257,6 +1257,41 @@ do
   end, 20)
   check(saw_dim and settled, "finite unread blink cycles transition through dim and settle steady ON (#141)")
 
+  -- Dev unread, open improvement and pending review share one pulse.
+  vim.g.inkstone_notify_blink_cycles = nil
+  local dev = require("inkstone.plugins.agent_term")
+  local unread = dev.has_unread_reply
+  dev.has_unread_reply = function() return true end
+  tel.upsert_insight({ title = "同时显示三条提醒", module = "ui", kind = "improvement" })
+  statusline.notify_activity_change()
+  local transitions, last = 0, nil
+  local pulsing = vim.wait(1400, function()
+    local line = statusline.render()
+    local dim = line:find("InkstoneAiNotifyDim", 1, true) ~= nil
+    if not (line:find("Dev新回复", 1, true) and line:find("改进:1", 1, true) and line:find("待确认:1", 1, true)) then return false end
+    if dim ~= (line:find("InkstoneFeedbackOpenNotifyDim", 1, true) ~= nil)
+      or dim ~= (line:find("InkstoneFeedbackReviewNotifyDim", 1, true) ~= nil) then return false end
+    if last ~= nil and last ~= dim then transitions = transitions + 1 end
+    last = dim
+    return transitions >= 8
+  end, 10)
+  check(pulsing and statusline._blink_running(), "three status reminders keep pulsing together until cleared (#201)")
+  local analyzing = tel.is_analyzing
+  tel.is_analyzing = function() return true end
+  statusline.notify_activity_change()
+  check(statusline._spinner_running() and vim.wait(800, function()
+    return statusline.render():find("InkstoneAiNotifyDim", 1, true) ~= nil
+  end, 10), "Dev unread still pulses while the feedback spinner runs")
+  tel.is_analyzing = analyzing
+  statusline.notify_activity_change()
+  check(statusline._blink_running() and not statusline._spinner_running(), "reminders resume their timer when the spinner stops")
+  dev.has_unread_reply = unread
+  vim.g.inkstone_notify_blink_cycles = 0
+  statusline.notify_activity_change()
+  check(not statusline._blink_running() and not statusline.render():find("InkstoneFeedbackReviewNotifyDim", 1, true),
+    "zero cycles leaves remaining reminders steady without a timer")
+  vim.g.inkstone_notify_blink_cycles = nil
+
   -- Reduced motion keeps unread pill steady ON without starting a blink timer.
   vim.g.inkstone_reduced_motion = true
   tel._reset_for_test()

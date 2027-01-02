@@ -155,7 +155,7 @@
 | --- | --- | --- | --- |
 | 瞬态微反馈 | Yank / Put 操作确认 | `150 ms` 一次性 | 零定时器泄漏；`reduced_motion` 跳过 |
 | 连续进度 | 后台异步任务与服务探测 | 主节奏 `120 ms` · 面板次节奏 `240 ms` | 同任务只留一个主要运动位；完成立即停表 |
-| 有限提醒 | 未读回复、会话 `[NEW]` 与待处理反馈脉冲 | `600 ms` 间隔 × 默认 `3` 周期 | 到期自动停表常亮；新提醒变化重置计数 |
+| 消息提醒 | 未读回复、会话 `[NEW]` 与待处理反馈脉冲 | `600 ms` 间隔 | 状态栏提醒共用计时器，清空即停。会话列表默认闪烁 3 轮 |
 | 结构过渡与节流 | 分屏缩放、预览延迟、滚屏、终端贴底跟随 | `16–160 ms` 防抖 / 合并 | 优先减少抖动与多余 `SIGWINCH` |
 
 ### 全量动效点位与静音退化（`vim.g.inkstone_reduced_motion`）
@@ -167,13 +167,13 @@
 | 状态栏后台任务徽标 | `plugins/statusline.lua` | `120 ms` 主转帧（共享帧序列） | 停表，静态 `*` 前缀 |
 | `:AI switch` 服务探测 | `plugins/ai.lua` | `120 ms` 延时/额度转帧 | 停表，静态 `*` 前缀 |
 | Feedback 诊断行 | `plugins/telemetry.lua` | `240 ms` 低对比 extmark；左侧标签纯文字 | 停表，静态 `*` 前缀 |
-| 未读回复 / 反馈 / Chat 会话 `[NEW]` 脉冲 | `plugins/statusline.lua` / `ai_chat.lua` | `600 ms` × `3` 周期后常亮 | 停表，直接常亮 |
+| 未读回复 / 反馈 / Chat 会话 `[NEW]` 脉冲 | `plugins/statusline.lua` / `ai_chat.lua` | 状态栏持续闪烁，列表闪烁 3 轮后常亮 | 停表，直接常亮 |
 | Agenda 悬停预览防抖 | `plugins/org.lua` | 光标停留 `120 ms` 后弹出详情 | 保留（属交互防抖） |
 | 终端分屏缩放预览 | `core/keymaps.lua` | 中性焦点蓝竖线预览，`160 ms` 后一次性提交 | 保留（属防卡顿节流） |
 | 长段折行翻页 | `plugins/ui.lua` 等 | `smoothscroll = true` 视觉行滚动 | 保留（属结构可读性） |
 | Dev 终端贴底跟随 | `plugins/agent_term.lua` | `35 ms` 节流，上翻自动暂停 | 保留（属输入防抖） |
 
-配置项：`vim.g.inkstone_notify_blink_ms`（默认 `600`）、`vim.g.inkstone_notify_blink_cycles`（默认 `3`，`0` 直接常亮）、
+配置项：`vim.g.inkstone_notify_blink_ms`（默认 `600`）、`vim.g.inkstone_notify_blink_cycles`（正整数限制两处闪烁轮数，`0` 直接常亮）、
 `vim.g.inkstone_reduced_motion`（默认 `false`）。
 
 ---
