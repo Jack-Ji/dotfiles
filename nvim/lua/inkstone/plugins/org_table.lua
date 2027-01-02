@@ -644,35 +644,37 @@ local function parse_records(lines, delim)
   end
   for _, raw in ipairs(lines) do
     local line = raw:gsub("\r$", "")
-    local i = 1
-    while i <= #line do
-      local ch = line:sub(i, i)
-      if quoted then
-        if ch ~= '"' then
-          field[#field + 1] = ch
-        elseif line:sub(i + 1, i + 1) == '"' then
-          field[#field + 1] = '"'
-          i = i + 1
+    if not (not quoted and line == "" and #row == 0 and #field == 0) then
+      local i = 1
+      while i <= #line do
+        local ch = line:sub(i, i)
+        if quoted then
+          if ch ~= '"' then
+            field[#field + 1] = ch
+          elseif line:sub(i + 1, i + 1) == '"' then
+            field[#field + 1] = '"'
+            i = i + 1
+          else
+            quoted, closed = false, true
+          end
+        elseif ch == delim then
+          finish_field()
+        elseif closed then
+          return nil, "引号后存在多余字符"
+        elseif ch == '"' and #field == 0 then
+          quoted = true
         else
-          quoted, closed = false, true
+          field[#field + 1] = ch
         end
-      elseif ch == delim then
-        finish_field()
-      elseif closed then
-        return nil, "引号后存在多余字符"
-      elseif ch == '"' and #field == 0 then
-        quoted = true
-      else
-        field[#field + 1] = ch
+        i = i + 1
       end
-      i = i + 1
-    end
-    if quoted then
-      field[#field + 1] = "\n"
-    else
-      finish_field()
-      rows[#rows + 1] = row
-      row = {}
+      if quoted then
+        field[#field + 1] = "\n"
+      else
+        finish_field()
+        rows[#rows + 1] = row
+        row = {}
+      end
     end
   end
   if quoted then return nil, "引号未闭合" end
@@ -682,11 +684,16 @@ end
 function M.from_delimited(src_lines, delim)
   if not src_lines or #src_lines == 0 then return {} end
   if not delim then
-    local header = src_lines[1]:gsub('"[^"]*"', "")
+    local sample = ""
+    for _, l in ipairs(src_lines) do
+      if vim.trim(l) ~= "" then sample = l; break end
+    end
+    local header = sample:gsub('"[^"]*"', "")
     delim = header:find("\t", 1, true) and "\t" or ","
   end
   local rows, err = parse_records(src_lines, delim)
   if not rows then return nil, err end
+  if #rows == 0 then return {} end
   local cols = 0
   for _, row in ipairs(rows) do cols = math.max(cols, #row) end
   local raw = {}
@@ -1122,6 +1129,22 @@ local function confirm_op(bufnr, label, danger, apply)
   end)
 end
 
+function M._get_clip()
+  local ok, val = pcall(vim.fn.getreg, "+")
+  if ok and type(val) == "string" then return val end
+  return ""
+end
+
+function M._set_clip(val)
+  return pcall(vim.fn.setreg, "+", val)
+end
+
+local function is_in_table(bufnr)
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  return M.table_bounds(lines, row) ~= nil
+end
+
 local function run_command(bufnr, sub, rest)
   if sub == "create" then
     local c, r = rest:match("^(%d+)%s*[xX×,%s]%s*(%d+)$")
@@ -1170,12 +1193,12 @@ local function run_command(bufnr, sub, rest)
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     if M.table_bounds(lines, row) then
       local csv_lines = M.to_delimited(lines, row, rest == "tsv" and "\t" or ",")
-      vim.fn.setreg("+", table.concat(csv_lines, "\n"))
+      M._set_clip(table.concat(csv_lines, "\n"))
       vim.notify("[Org Table] 已导出 " .. #csv_lines .. " 行至系统剪贴板", vim.log.levels.INFO)
     else
-      local clip = vim.fn.getreg("+")
+      local clip = M._get_clip()
       if clip and vim.trim(clip) ~= "" then
-        local src = vim.split(clip:gsub("\r\n", "\n"), "\n", { trimempty = true })
+        local src = vim.split(clip:gsub("\r\n", "\n"):gsub("\n+$", ""), "\n", { plain = true })
         local tbl, err = M.from_delimited(src, rest == "tsv" and "\t" or nil)
         if not tbl then vim.notify("[Org Table] " .. err, vim.log.levels.WARN); return end
         if #tbl > 0 then
@@ -1195,17 +1218,30 @@ function M.handle_command(bufnr, sub, rest)
   bufnr = (bufnr and bufnr ~= 0) and bufnr or vim.api.nvim_get_current_buf()
   if not sub or sub == "" or sub == "menu" then return M.open_menu(bufnr) end
   rest = vim.trim(rest or "")
-  confirm_op(bufnr, sub .. " " .. rest, sub == "csv" or sub == "calc", function()
-    run_command(bufnr, sub, rest)
-  end)
+  if sub == "csv" then
+    if is_in_table(bufnr) or vim.trim(M._get_clip() or "") == "" then
+      run_command(bufnr, sub, rest)
+    else
+      confirm_op(bufnr, "从剪贴板导入表格", false, function()
+        run_command(bufnr, sub, rest)
+      end)
+    end
+    return
+  end
+  if sub == "create" or sub == "align" or sub == "sort" or sub == "calc" then
+    confirm_op(bufnr, sub .. (rest ~= "" and (" " .. rest) or ""), sub == "calc", function()
+      run_command(bufnr, sub, rest)
+    end)
+    return
+  end
+  run_command(bufnr, sub, rest)
 end
 
 function M.move(bufnr, axis, delta)
-  confirm_op(bufnr, axis == "move_col" and "移动列" or "移动行", false, function()
-    apply_buf_op(bufnr, function(lines, row, col)
-      if axis == "move_col" then return M.move_col(lines, row, col, delta) end
-      return M.move_row(lines, row, delta)
-    end)
+  bufnr = (bufnr and bufnr ~= 0) and bufnr or vim.api.nvim_get_current_buf()
+  apply_buf_op(bufnr, function(lines, row, col)
+    if axis == "move_col" then return M.move_col(lines, row, col, delta) end
+    return M.move_row(lines, row, delta)
   end)
 end
 
@@ -1233,11 +1269,21 @@ function M.open_menu(bufnr)
   }
   ui.choose("Org 表格操作", choices, { cancel_id = "cancel" }, function(id)
     if not id or id == "cancel" then return end
+    if id == "csv" then
+      if is_in_table(bufnr) or vim.trim(M._get_clip() or "") == "" then
+        run_command(bufnr, "csv", "")
+      else
+        confirm_op(bufnr, "从剪贴板导入表格", false, function()
+          run_command(bufnr, "csv", "")
+        end)
+      end
+      return
+    end
     local label = id
     for _, choice in ipairs(choices) do
       if choice.id == id then label = choice.label end
     end
-    confirm_op(bufnr, label, id == "del_row" or id == "del_col" or id == "csv" or id == "calc", function()
+    confirm_op(bufnr, label, id == "del_row" or id == "del_col" or id == "calc", function()
       if id == "ins_row_below" then apply_buf_op(bufnr, function(ls, r) return M.insert_row(ls, r, 1) end)
       elseif id == "ins_row_above" then apply_buf_op(bufnr, function(ls, r) return M.insert_row(ls, r, -1) end)
       elseif id == "del_row" then apply_buf_op(bufnr, function(ls, r) return M.delete_row(ls, r) end)
@@ -1249,7 +1295,6 @@ function M.open_menu(bufnr)
       elseif id == "sort_desc" then run_command(bufnr, "sort", "auto desc")
       elseif id == "calc" then run_command(bufnr, "calc", "")
       elseif id == "create" then run_command(bufnr, "create", "3x3")
-      elseif id == "csv" then run_command(bufnr, "csv", "")
       end
     end)
   end)

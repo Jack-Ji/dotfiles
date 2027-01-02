@@ -601,6 +601,54 @@ local function test_review()
   keys("42")
   check(vim.api.nvim_buf_line_count(0) == #previous - 1, "confirmed row deletion applies once")
 
+  -- CSV multiline blank line inside quotes + direct export + confirmed import + direct move
+  local csv_blank = tbl.from_delimited({ "a,b", '1,"line1', "", 'line3"', "" })
+  local csv_blank_back = tbl.to_delimited(csv_blank, 1, ",")
+  check(csv_blank and #csv_blank == 3 and csv_blank[3]:find("line1<br><br>line3", 1, true) ~= nil
+    and #csv_blank_back == 2 and csv_blank_back[2] == '1,"line1\n\nline3"',
+    "CSV preserves blank lines inside quoted fields and skips empty physical lines outside quotes")
+
+  local orig_get_clip, orig_set_clip = tbl._get_clip, tbl._set_clip
+  local exported = nil
+  tbl._set_clip = function(val) exported = val; return true end
+  tbl._get_clip = function() return 'a,b\n1,"line1\n\nline3"\n\n' end
+
+  vim.cmd("enew!")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+    "| c1 | c2 |",
+    "| --- | --- |",
+    "| r1a | r1b |",
+    "| r2a | r2b |",
+  })
+  vim.api.nvim_win_set_cursor(0, { 3, 2 })
+  local before_move = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  vim.cmd("Org table csv")
+  check(exported and exported:find("r1a,r1b", 1, true) ~= nil,
+    "CSV export inside table runs directly without confirmation modal")
+
+  tbl.move(0, "move_col", 1)
+  local after_col = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  check(after_col[1] ~= before_move[1] and after_col[3]:find("| r1b | r1a |", 1, true) ~= nil,
+    "table move_col applies immediately without confirmation modal")
+  tbl.move(0, "move_row", 1)
+  local after_row = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  check(after_row[3]:find("r2b", 1, true) ~= nil and after_row[4]:find("r1b", 1, true) ~= nil,
+    "table move_row applies immediately without confirmation modal")
+
+  vim.cmd("enew!")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "outside table" })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd("Org table csv")
+  keys("<CR>")
+  check(vim.api.nvim_buf_line_count(0) == 1, "CSV import outside table defaults to Cancel")
+  vim.cmd("Org table csv")
+  keys("2")
+  local imported_txt = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  check(vim.api.nvim_buf_line_count(0) == 4 and imported_txt:find("line1<br><br>line3", 1, true) ~= nil,
+    "confirmed CSV import preserves blank lines inside quoted cells")
+
+  tbl._get_clip, tbl._set_clip = orig_get_clip, orig_set_clip
+
   local draft = org.capture({ template = "task", no_ref = true })
   vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "- [ ] retry" })
   local file = require("inkstone.core.file")
