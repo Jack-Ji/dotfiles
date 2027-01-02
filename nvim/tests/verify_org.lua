@@ -1210,8 +1210,8 @@ do
   })
   check(c_changed
     and c_lines[1] == "# Project [1/2]"
-    and c_lines[2] == "- [ ] Parent [1/2]",
-    string.format("update_cookies handles [/] and nested parent checkboxes (h=%q p=%q) (#59)",
+    and c_lines[2] == "- [/] Parent [1/2]",
+    string.format("update_cookies handles [/] and nested parent checkboxes (h=%q p=%q) (#59, #203)",
       tostring(c_lines[1]), tostring(c_lines[2])))
   local nbuf = vim.api.nvim_create_buf(false, true)
   vim.bo[nbuf].filetype = "markdown"
@@ -1331,6 +1331,191 @@ do
   local ok3 = org._check_sched_vs_due("2026-12-25", "2026-12-25")
   check(not ok1 and msg1 ~= nil and msg1:find("晚于截止日期", 1, true) ~= nil and ok2 and ok3,
     "_check_sched_vs_due flags sched > due and allows sched <= due (#124)")
+end
+
+-- #203: auto-rollup Org task tree status on subtask add/delete/complete (bottom-up)
+do
+  local today = parser.today_str(0)
+  -- Multi-level tree: heading -> child heading / checkbox -> grandchild checkbox
+  local t1, ch1 = parser.update_cookies({
+    "# TODO Root",
+    "## TODO Branch A",
+    "- [x] Leaf 1",
+    "- [ ] Leaf 2",
+    "## DONE Branch B",
+    "1. [ ] Num Parent",
+    "   - [x] Num Child 1",
+    "   - [x] Num Child 2",
+  })
+  check(ch1
+    and t1[1] == "# DOING Root"
+    and t1[2] == "## DOING Branch A"
+    and t1[5] == "## DONE Branch B"
+    and t1[6] == ("1. [x] Num Parent @done(" .. today .. ")"),
+    "tree rollup: partial completion -> DOING, all done -> DONE + @done on ordered checkbox (#203)")
+
+  -- Complete all leaves -> Branch A & Root become DONE with @done stamp
+  local t2 = parser.update_cookies({
+    "# DOING Root",
+    "## DOING Branch A",
+    "- [x] Leaf 1",
+    "- [x] Leaf 2",
+    "## DONE Branch B",
+  })
+  check(t2[2]:find("^## DONE Branch A @done%(") ~= nil
+    and t2[1]:find("^# DONE Root @done%(") ~= nil,
+    "tree rollup: completing last leaf propagates DONE + @done to ancestors (#203)")
+
+  -- All children CANCEL -> parent CANCEL; WAIT children on heading -> WAIT; checkbox parent falls back to TODO
+  local t3 = parser.update_cookies({
+    "# TODO Root",
+    "## TODO Cancel Group",
+    "- [-] C1",
+    "- [-] C2",
+    "## TODO Wait Group",
+    "### WAIT W1",
+  })
+  local t3_cb = parser.update_cookies({
+    "- [ ] Cb Parent",
+    "  - [-] Sub cancel",
+  })
+  check(t3[2] == "## CANCEL Cancel Group"
+    and t3[5] == "## WAIT Wait Group"
+    and t3[1] == "# WAIT Root"
+    and t3_cb[1] == "- [-] Cb Parent",
+    "tree rollup: CANCEL/WAIT rules propagate cleanly (#203)")
+
+  -- Adding an open subtask to a DONE parent rolls back to DOING (if done siblings exist) or TODO, stripping @done
+  local t4 = parser.update_cookies({
+    "## DONE Parent @done(2026-12-01)",
+    "- [x] Done sub",
+    "- [ ] New open sub",
+  })
+  check(t4[1] == "## DOING Parent", "tree rollup: adding open child to DONE parent with done sibling -> DOING without @done (#203)")
+
+  local t5 = parser.update_cookies({
+    "## DONE Solo @done(2026-12-01)",
+    "- [ ] Newly added child",
+  })
+  check(t5[1] == "## TODO Solo", "tree rollup: adding only open child to DONE parent -> TODO without @done (#203)")
+
+  -- Deleting subtasks: remaining all done -> DONE; remaining all open -> TODO; deleting all -> leaf keeps own state
+  local t6 = parser.update_cookies({
+    "## DOING Parent",
+    "- [x] Kept done",
+  })
+  check(t6[1]:find("^## DONE Parent @done%(") ~= nil, "tree rollup: deleting open child leaves all done -> DONE (#203)")
+  local t7 = parser.update_cookies({
+    "## DOING Parent",
+    "- [ ] Kept open",
+  })
+  check(t7[1] == "## TODO Parent", "tree rollup: deleting done child leaves all open -> TODO (#203)")
+  local t8, ch8 = parser.update_cookies({ "## DONE Leaf" })
+  check(not ch8 and t8[1] == "## DONE Leaf", "tree rollup: deleting last child preserves leaf state (#203)")
+
+  -- Plain heading without state keyword never gains a task keyword
+  local t9, ch9 = parser.update_cookies({ "# Plain Title", "- [x] Done item" })
+  check(not ch9 and t9[1] == "# Plain Title", "tree rollup: plain heading never gains TODO/DONE keyword (#203)")
+
+  -- Multiline parent heading keeps continuation alignment and stamps @done on last title line
+  local t10, ch10 = parser.update_cookies({
+    "## TODO Parent\\",
+    "        continued",
+    "- [x] Done sub",
+  })
+  check(ch10 and t10[1] == "## DONE Parent\\" and t10[2]:match("^        continued @done%(") ~= nil,
+    "tree rollup: multiline parent heading aligns continuation & stamps @done on last line (#203)")
+
+  -- skip_lnum protects manual edit on parent line itself
+  local t11, ch11 = parser.update_cookies({
+    "## DONE Manual Parent",
+    "- [ ] Child still open",
+  }, { skip_lnum = 1 })
+  check(not ch11 and t11[1] == "## DONE Manual Parent", "tree rollup: skip_lnum protects direct parent edit (#203)")
+
+  -- Live buffer: toggle_todo on child rolls up parent (no cookie required), toggle on parent keeps manual state,
+  -- InsertLeave/TextChanged refreshes parent without cookie, single 'u' reverts both child and parent.
+  local rb = vim.api.nvim_create_buf(true, false)
+  vim.bo[rb].filetype = "markdown"
+  vim.api.nvim_set_current_buf(rb)
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, {
+    "## TODO Parent",
+    "- [ ] Child 1",
+    "- [ ] Child 2",
+  })
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  org.toggle_todo(rb) -- Child 1 -> DOING
+  check(vim.api.nvim_buf_get_lines(rb, 0, 1, false)[1] == "## DOING Parent",
+    "live toggle_todo on child updates cookie-less parent to DOING (#203)")
+  org.toggle_todo(rb) -- Child 1 -> DONE
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  org.toggle_todo(rb) -- Child 2 -> DOING
+  org.toggle_todo(rb) -- Child 2 -> DONE
+  check(vim.api.nvim_buf_get_lines(rb, 0, 1, false)[1]:find("^## DONE Parent @done%(") ~= nil,
+    "live toggle_todo completing last child marks parent DONE (#203)")
+  -- Manual toggle on parent itself must not snap back
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  org.toggle_todo(rb)
+  check(vim.api.nvim_buf_get_lines(rb, 0, 1, false)[1] == "## CANCEL Parent",
+    "live toggle_todo directly on parent is not overwritten by skip_lnum (#203)")
+
+  -- Reset to DONE parent with 1 done child, add new child via edit + single undo reverts both
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, {
+    "## DONE Parent @done(" .. today .. ")",
+    "- [x] Child 1",
+  })
+  vim.cmd("let &undolevels = &undolevels")
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd("normal! o- [ ] Child 2")
+  vim.cmd("stopinsert")
+  vim.api.nvim_exec_autocmds("InsertLeave", { buffer = rb })
+  check(vim.wait(1000, function()
+    return vim.api.nvim_buf_get_lines(rb, 0, 1, false)[1] == "## DOING Parent"
+  end), "InsertLeave without cookie auto-updates parent DONE -> DOING (#203)")
+  vim.cmd("normal! u")
+  local after_u = vim.api.nvim_buf_get_lines(rb, 0, -1, false)
+  check(#after_u == 2 and after_u[1]:find("^## DONE Parent @done%(") ~= nil,
+    "single undo reverts added subtask and parent rollup together (#203)")
+
+  -- Subtree promote/demote updates parent heading state
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, {
+    "## TODO Parent",
+    "## DONE Sibling",
+  })
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  org.demote_subtree()
+  check(vim.api.nvim_buf_get_lines(rb, 0, 1, false)[1]:find("^## DONE Parent @done%(") ~= nil,
+    "demote_subtree attaching DONE heading under TODO parent rolls up parent to DONE (#203)")
+  org.promote_subtree()
+  check(vim.api.nvim_buf_get_lines(rb, 0, 2, false)[1]:find("^## DONE Parent") ~= nil,
+    "promote_subtree detaching child keeps former parent valid without crashing (#203)")
+  pcall(vim.api.nvim_buf_delete, rb, { force = true })
+
+  -- Agenda 't' toggle on child task persists rolled-up parent status to disk
+  local ag_tree_file = notes_dir .. "/tree_rollup_agenda.md"
+  vim.fn.writefile({
+    "## TODO AgendaParent",
+    "- [x] AgendaChildDone",
+    "- [/] AgendaChildDoing",
+  }, ag_tree_file)
+  org.open_agenda({ scope = "global", filter = "AgendaChildDoing" })
+  local aw_t = org._agenda_win()
+  local ab_t = org._agenda_buf()
+  if aw_t and ab_t then
+    for i, l in ipairs(vim.api.nvim_buf_get_lines(ab_t, 0, -1, false)) do
+      if l:match("^%s+%[[GP]%]") and l:find("AgendaChildDoing", 1, true) then
+        vim.api.nvim_win_set_cursor(aw_t, { i, 0 })
+        vim.api.nvim_feedkeys("t2", "tx", false)
+        break
+      end
+    end
+    pcall(vim.api.nvim_win_close, aw_t, true)
+  end
+  org.open_agenda({ scope = "global", filter = "" })
+  if org._agenda_win() then pcall(vim.api.nvim_win_close, org._agenda_win(), true) end
+  local disk_lines = vim.fn.readfile(ag_tree_file)
+  check(disk_lines[1] and disk_lines[1]:find("^## DONE AgendaParent @done%(") ~= nil,
+    "Agenda 't' completing child rolls up parent to DONE on disk (#203, got " .. tostring(disk_lines[1]) .. ")")
 end
 
 -- #59 #F2: cookie refresh merges into preceding user edit undo block via undojoin

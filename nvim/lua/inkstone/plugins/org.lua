@@ -511,13 +511,13 @@ local function get_buf_undo_seq(bufnr)
   return seq
 end
 
-local function update_cookies_in_buf(bufnr)
+local function update_cookies_in_buf(bufnr, opts)
   bufnr = resolve_bufnr(bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not vim.bo[bufnr].modifiable then
     return false
   end
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local new_lines, changed = org_parser.update_cookies(lines)
+  local new_lines, changed = org_parser.update_cookies(lines, opts)
   if changed then
     local win = vim.api.nvim_get_current_win()
     local is_cur = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr
@@ -566,14 +566,30 @@ local function schedule_cookie_refresh(bufnr, delay_ms)
     end
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     local has_any = false
+    local task_n = 0
     for _, l in ipairs(lines) do
       if org_parser.has_cookie_token and org_parser.has_cookie_token(l) then
         has_any = true
         break
       end
+      if l:match("^#+%s+%u+")
+        or l:match("^%s*[%-%*%+]%s+%[[%s/xX%-]%]")
+        or l:match("^%s*%d+%.%s+%[[%s/xX%-]%]")
+      then
+        task_n = task_n + 1
+        if task_n >= 2 then
+          has_any = true
+          break
+        end
+      end
     end
     if has_any then
-      local changed = update_cookies_in_buf(bufnr)
+      local skip_lnum = nil
+      local win = vim.api.nvim_get_current_win()
+      if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+        skip_lnum = vim.api.nvim_win_get_cursor(win)[1]
+      end
+      local changed = update_cookies_in_buf(bufnr, skip_lnum and { skip_lnum = skip_lnum } or nil)
       if changed then
         refresh_buf_decorations(bufnr)
       end
@@ -826,7 +842,7 @@ function M.toggle_todo(bufnr)
     return false
   end
   vim.api.nvim_buf_set_lines(bufnr, row - 1, last, false, vim.list_slice(lines, row, last))
-  update_cookies_in_buf(bufnr)
+  update_cookies_in_buf(bufnr, { skip_lnum = row })
   refresh_buf_decorations(bufnr)
   update_cursor_hint()
   return true
@@ -1053,6 +1069,7 @@ function M.promote_subtree()
   local next_lines, changed = org_parser.promote_subtree(lines, row, -1)
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
+    update_cookies_in_buf(bufnr)
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1064,6 +1081,7 @@ function M.demote_subtree()
   local next_lines, changed = org_parser.promote_subtree(lines, row, 1)
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
+    update_cookies_in_buf(bufnr)
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1076,6 +1094,7 @@ function M.move_subtree_up()
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
     vim.api.nvim_win_set_cursor(0, { next_row, 0 })
+    update_cookies_in_buf(bufnr)
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1088,6 +1107,7 @@ function M.move_subtree_down()
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
     vim.api.nvim_win_set_cursor(0, { next_row, 0 })
+    update_cookies_in_buf(bufnr)
     refresh_buf_decorations(bufnr)
   end
 end
@@ -2294,24 +2314,27 @@ local function mutate_agenda_item(fn, record_undo)
     return nil
   end
   local first = entry.task.lnum
-  local last = org_parser.task_title_end(lines, first)
-  local previous = vim.list_slice(lines, first, last)
   local prev_line = lines[first]
   local current = org_parser.parse_lines({ prev_line }, entry.file).tasks[1]
   if not current or current.title ~= entry.task.title or current.state ~= entry.task.state then
     refresh_agenda()
     return nil
   end
+  local orig_lines = vim.deepcopy(lines)
   local changed = fn(lines, entry.task.lnum, entry, loaded_b)
   if changed then
-    local updated = org_parser.update_cookies(lines)
+    local updated = org_parser.update_cookies(lines, { skip_lnum = entry.task.lnum })
     if not persist_lines(entry.file, updated) then return nil end
     if record_undo ~= false then
+      local diffs = {}
+      for i = 1, math.max(#orig_lines, #updated) do
+        if orig_lines[i] ~= updated[i] then
+          diffs[#diffs + 1] = { lnum = i, before = orig_lines[i], after = updated[i] }
+        end
+      end
       agenda_state.undo_stack[#agenda_state.undo_stack + 1] = {
         file = entry.file,
-        lnum = entry.task.lnum,
-        previous = previous,
-        expected = vim.list_slice(updated, first, last),
+        diffs = diffs,
       }
       if #agenda_state.undo_stack > 30 then
         table.remove(agenda_state.undo_stack, 1)
@@ -2331,12 +2354,18 @@ local function agenda_undo_last()
     return false
   end
   local lines, loaded_b = read_file_lines(snap.file)
-  if not lines or not vim.deep_equal(vim.list_slice(lines, snap.lnum, snap.lnum + #snap.expected - 1), snap.expected) then
+  if not lines or type(snap.diffs) ~= "table" then
     return false
   end
-  for i, line in ipairs(snap.previous) do lines[snap.lnum + i - 1] = line end
-  local updated = org_parser.update_cookies(lines)
-  if not persist_lines(snap.file, updated) then return false end
+  for _, d in ipairs(snap.diffs) do
+    if lines[d.lnum] ~= d.after then
+      return false
+    end
+  end
+  for _, d in ipairs(snap.diffs) do
+    lines[d.lnum] = d.before
+  end
+  if not persist_lines(snap.file, lines) then return false end
   table.remove(agenda_state.undo_stack)
   if loaded_b then refresh_buf_decorations(loaded_b) end
   refresh_agenda()
@@ -3331,7 +3360,7 @@ local function update_task_line_in_file(file, lnum, transform)
   local lines, loaded_b = read_file_lines(file)
   if not lines or not lines[lnum] then return nil end
   if org_parser.edit_task(lines, lnum, transform) then
-    local updated = org_parser.update_cookies(lines)
+    local updated = org_parser.update_cookies(lines, { skip_lnum = lnum })
     if not persist_lines(file, updated) then return nil end
     if loaded_b then refresh_buf_decorations(loaded_b) end
     return true
@@ -4050,14 +4079,14 @@ local function attach_markdown_buffer(bufnr)
       local nl = "#" .. cur
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, pos[2] + 1 })
-      update_cookies_in_buf(bufnr)
+      update_cookies_in_buf(bufnr, { skip_lnum = row })
       return
     end
     if cur:match("^%s*[%-%*%+]%s+%[[%s/xX%-]%]") or cur:match("^%s*%d+%.%s+%[[%s/xX%-]%]") then
       local nl = string.rep(" ", sw) .. cur
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, pos[2] + sw })
-      update_cookies_in_buf(bufnr)
+      update_cookies_in_buf(bufnr, { skip_lnum = row })
       return
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "n", false)
@@ -4080,7 +4109,7 @@ local function attach_markdown_buffer(bufnr)
       local nl = cur:sub(2)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] - 1) })
-      update_cookies_in_buf(bufnr)
+      update_cookies_in_buf(bufnr, { skip_lnum = row })
       return
     end
     if cur:match("^%s+[%-%*%+]%s+%[[%s/xX%-]%]") or cur:match("^%s+%d+%.%s+%[[%s/xX%-]%]") then
@@ -4089,7 +4118,7 @@ local function attach_markdown_buffer(bufnr)
       local nl = cur:sub(drop + 1)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] - drop) })
-      update_cookies_in_buf(bufnr)
+      update_cookies_in_buf(bufnr, { skip_lnum = row })
       return
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true), "n", false)

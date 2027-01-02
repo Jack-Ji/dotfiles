@@ -830,134 +830,182 @@ function M.normalize_checkbox_line(line, opts)
   return line, false, 0
 end
 
-function M.update_cookies(lines)
-  local parsed = M.parse_lines(lines)
+local function derive_parent_state(child_states, is_heading)
+  local active_n, done_n, doing_n, wait_n = 0, 0, 0, 0
+  for _, st in ipairs(child_states) do
+    if st ~= "CANCEL" then
+      active_n = active_n + 1
+      if st == "DONE" then
+        done_n = done_n + 1
+      elseif st == "DOING" then
+        doing_n = doing_n + 1
+      elseif st == "WAIT" then
+        wait_n = wait_n + 1
+      end
+    end
+  end
+  if active_n == 0 then
+    return "CANCEL"
+  elseif done_n == active_n then
+    return "DONE"
+  elseif done_n > 0 or doing_n > 0 then
+    return "DOING"
+  elseif wait_n == active_n and is_heading then
+    return "WAIT"
+  end
+  return "TODO"
+end
+
+--- Recalculate parent task states (bottom-up) and [x/y], [/], [p%], [%] progress cookies (#59, #203).
+---@param lines string[]
+---@param opts table|nil  { skip_lnum = integer|nil }
+---@return string[], boolean
+function M.update_cookies(lines, opts)
+  opts = opts or {}
+  local skip_lnum = tonumber(opts.skip_lnum)
   local copy = vim.deepcopy(lines)
   local changed = false
-  local hs = parsed.headings
+  local all_nodes = {}
+  local heading_stack = {}
+  local cb_stack = {}
+  local fence_char, fence_len = nil, 0
+  local skip_until = 0
 
-  -- 1) Update heading cookies ([d/d], [/], [d%], [%]).
-  for idx, h in ipairs(hs) do
-    if h.cookie then
-      local _, e = M.subtree_range(lines, h.lnum)
-      e = e or #lines
-      local next_heading_line = #lines + 1
-      for j = idx + 1, #hs do
-        next_heading_line = hs[j].lnum
-        break
-      end
-
-      -- Prefer direct (shallowest-indent) checkboxes under this heading (before first child heading).
-      local done_n, total_n = 0, 0
-      local top_indent = nil
-      local fence_char, fence_len = nil, 0
-      local direct_cbs = {}
-      for ln = h.lnum + 1, math.min(e, next_heading_line - 1) do
-        local in_fence
-        fence_char, fence_len, in_fence = update_fence_state(lines[ln], fence_char, fence_len)
-        if not in_fence then
-          local cb = parse_checkbox(lines[ln], ln)
-          if cb and cb.state ~= "CANCEL" then
-            local ind = tonumber(cb.indent) or 0
-            if not top_indent or ind < top_indent then
-              top_indent = ind
-            end
-            direct_cbs[#direct_cbs + 1] = { cb = cb, ind = ind }
+  for ln = 1, #lines do
+    local line = lines[ln]
+    local in_fence
+    fence_char, fence_len, in_fence = update_fence_state(line, fence_char, fence_len)
+    if not in_fence and ln > skip_until then
+      local h = parse_heading(line, ln)
+      if h then
+        cb_stack = {}
+        while #heading_stack > 0 and heading_stack[#heading_stack].level >= h.level do
+          table.remove(heading_stack)
+        end
+        local node = {
+          kind = "heading",
+          lnum = ln,
+          level = h.level,
+          state = h.state,
+          has_cookie = h.cookie ~= nil,
+          direct_cbs = {},
+          child_task_headings = {},
+        }
+        if node.state ~= nil and #heading_stack > 0 then
+          local parent_h = heading_stack[#heading_stack]
+          parent_h.child_task_headings[#parent_h.child_task_headings + 1] = node
+        end
+        heading_stack[#heading_stack + 1] = node
+        all_nodes[#all_nodes + 1] = node
+        local last_ln = M.task_title_end(lines, ln)
+        if last_ln > skip_until then skip_until = last_ln end
+      else
+        local cb = parse_checkbox(line, ln)
+        if cb then
+          local ind = tonumber(cb.indent) or 0
+          while #cb_stack > 0 and cb_stack[#cb_stack].indent >= ind do
+            table.remove(cb_stack)
+          end
+          local node = {
+            kind = "checkbox",
+            lnum = ln,
+            indent = ind,
+            state = cb.state,
+            has_cookie = has_cookie_token(line),
+            children = {},
+          }
+          if #cb_stack > 0 then
+            local parent_cb = cb_stack[#cb_stack]
+            parent_cb.children[#parent_cb.children + 1] = node
+          elseif #heading_stack > 0 then
+            local parent_h = heading_stack[#heading_stack]
+            parent_h.direct_cbs[#parent_h.direct_cbs + 1] = node
+          end
+          cb_stack[#cb_stack + 1] = node
+          all_nodes[#all_nodes + 1] = node
+          local last_ln = M.task_title_end(lines, ln)
+          if last_ln > skip_until then skip_until = last_ln end
+        elseif vim.trim(line) ~= "" then
+          local raw_ind = #(line:match("^(%s*)") or "")
+          while #cb_stack > 0 and cb_stack[#cb_stack].indent >= raw_ind do
+            table.remove(cb_stack)
           end
         end
-      end
-      if top_indent ~= nil then
-        for _, entry in ipairs(direct_cbs) do
-          if entry.ind == top_indent then
-            total_n = total_n + 1
-            if entry.cb.state == "DONE" then
-              done_n = done_n + 1
-            end
-          end
-        end
-      end
-
-      -- Fallback: count direct child headings with task keywords.
-      if total_n == 0 then
-        local child_lvl = h.level + 1
-        for j = idx + 1, #hs do
-          local ch = hs[j]
-          if ch.level <= h.level then
-            break
-          end
-          if ch.level == child_lvl and ch.state and ch.state ~= "CANCEL" then
-            total_n = total_n + 1
-            if ch.state == "DONE" then
-              done_n = done_n + 1
-            end
-          end
-        end
-      end
-
-      local orig_line = copy[h.lnum]
-      local new_line = replace_cookie_token(orig_line, done_n, total_n)
-      if new_line ~= orig_line then
-        copy[h.lnum] = new_line
-        changed = true
       end
     end
   end
 
-  -- 2) Update parent checkbox cookies ([d/d], [/], [d%], [%]) from deeper child checkboxes (#59).
-  local fence_char, fence_len = nil, 0
-  for ln = 1, #lines do
-    local in_fence
-    fence_char, fence_len, in_fence = update_fence_state(lines[ln], fence_char, fence_len)
-    if not in_fence then
-      local parent_cb = parse_checkbox(lines[ln], ln)
-      if parent_cb and has_cookie_token(lines[ln]) then
-        local parent_ind = tonumber(parent_cb.indent) or 0
-        local child_ind = nil
-        local children = {}
-        local fc2, fl2 = fence_char, fence_len
-        for cln = ln + 1, #lines do
-          local in_f2
-          fc2, fl2, in_f2 = update_fence_state(lines[cln], fc2, fl2)
-          if not in_f2 then
-            local cl = lines[cln]
-            if cl:match("^#+%s+") then
-              break
-            end
-            local ccb = parse_checkbox(cl, cln)
-            if ccb then
-              local cind = tonumber(ccb.indent) or 0
-              if cind <= parent_ind then
-                break
-              end
-              if ccb.state ~= "CANCEL" then
-                if not child_ind or cind < child_ind then
-                  child_ind = cind
-                end
-                children[#children + 1] = { cb = ccb, ind = cind }
-              end
-            elseif vim.trim(cl) ~= "" then
-              local raw_ind = #(cl:match("^(%s*)") or "")
-              if raw_ind <= parent_ind then
-                break
-              end
-            end
+  local function count_done_active(nodes)
+    local done_n, total_n = 0, 0
+    for _, ch in ipairs(nodes) do
+      if ch.state ~= "CANCEL" then
+        total_n = total_n + 1
+        if ch.state == "DONE" then
+          done_n = done_n + 1
+        end
+      end
+    end
+    return done_n, total_n
+  end
+
+  for i = #all_nodes, 1, -1 do
+    local node = all_nodes[i]
+    if node.kind == "checkbox" then
+      if #node.children > 0 then
+        local states = {}
+        for _, ch in ipairs(node.children) do
+          states[#states + 1] = ch.state
+        end
+        local target = derive_parent_state(states, false)
+        if node.lnum ~= skip_lnum and target ~= node.state then
+          local ok = M.edit_task(copy, node.lnum, function(l)
+            return M.set_state_on_line(l, target)
+          end)
+          if ok then
+            changed = true
+            node.state = target
           end
         end
-        local done_n, total_n = 0, 0
-        if child_ind ~= nil then
-          for _, ch in ipairs(children) do
-            if ch.ind == child_ind then
-              total_n = total_n + 1
-              if ch.cb.state == "DONE" then
-                done_n = done_n + 1
-              end
-            end
-          end
-        end
-        local orig_line = copy[ln]
+      end
+      if node.has_cookie then
+        local done_n, total_n = count_done_active(node.children)
+        local orig_line = copy[node.lnum]
         local new_line = replace_cookie_token(orig_line, done_n, total_n)
         if new_line ~= orig_line then
-          copy[ln] = new_line
+          copy[node.lnum] = new_line
+          changed = true
+        end
+      end
+    else
+      local child_nodes = {}
+      for _, ch in ipairs(node.direct_cbs) do
+        child_nodes[#child_nodes + 1] = ch
+      end
+      for _, ch in ipairs(node.child_task_headings) do
+        child_nodes[#child_nodes + 1] = ch
+      end
+      if node.state ~= nil and #child_nodes > 0 then
+        local states = {}
+        for _, ch in ipairs(child_nodes) do
+          states[#states + 1] = ch.state
+        end
+        local target = derive_parent_state(states, true)
+        if node.lnum ~= skip_lnum and target ~= node.state then
+          local ok = M.edit_task(copy, node.lnum, function(l)
+            return M.set_state_on_line(l, target)
+          end)
+          if ok then
+            changed = true
+            node.state = target
+          end
+        end
+      end
+      if node.has_cookie then
+        local done_n, total_n = count_done_active(child_nodes)
+        local orig_line = copy[node.lnum]
+        local new_line = replace_cookie_token(orig_line, done_n, total_n)
+        if new_line ~= orig_line then
+          copy[node.lnum] = new_line
           changed = true
         end
       end
@@ -1260,6 +1308,9 @@ function M.set_state_on_line(line, target_state)
     return line, false
   end
   local indent, bullet, mark, rest = line:match("^(%s*)([%-%*%+])%s+%[([ /xX%-])%]%s*(.*)$")
+  if not indent then
+    indent, bullet, mark, rest = line:match("^(%s*)(%d+%.)%s+%[([ /xX%-])%]%s*(.*)$")
+  end
   if indent then
     local nmark = CHECKBOX_BY_STATE[target_state]
     if mark == nmark then
@@ -1275,6 +1326,15 @@ function M.set_state_on_line(line, target_state)
       return line, false
     end
     local out = string.format("%s %s %s", hashes, target_state, hrest)
+    out = update_done_stamp(out, target_state == "DONE")
+    return out, out ~= line
+  end
+  local h_only, kw_only = line:match("^(#+)%s+([A-Z]+)%s*$")
+  if h_only and CHECKBOX_BY_STATE[kw_only] then
+    if kw_only == target_state then
+      return line, false
+    end
+    local out = string.format("%s %s", h_only, target_state)
     out = update_done_stamp(out, target_state == "DONE")
     return out, out ~= line
   end
