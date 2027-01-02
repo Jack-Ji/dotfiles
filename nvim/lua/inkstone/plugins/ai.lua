@@ -2532,13 +2532,29 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
   -- Keep one snapshot of the preview range. Empty insertions and deleted
   -- hunks have no target text of their own to compare against.
   local expected = old_lines
+  local expected_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local emptied_buf = false
   local function change_hunks(apply, index)
     if not vim.api.nvim_win_is_valid(list_win) or not vim.api.nvim_buf_is_loaded(bufnr) then return false end
     local first = start_line - 1
-    local current = vim.api.nvim_buf_get_lines(bufnr, first, first + #expected, false)
-    if not lines_equal(current, expected) then
-      vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
-      return false
+    local prev_total = vim.api.nvim_buf_line_count(bufnr)
+    if emptied_buf then
+      local cur_all = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      if vim.api.nvim_buf_get_changedtick(bufnr) ~= expected_tick or #cur_all ~= 1 or cur_all[1] ~= "" then
+        vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
+        return false
+      end
+    elseif #expected == 0 then
+      if vim.api.nvim_buf_get_changedtick(bufnr) ~= expected_tick then
+        vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
+        return false
+      end
+    else
+      local current = vim.api.nvim_buf_get_lines(bufnr, first, first + #expected, false)
+      if not lines_equal(current, expected) then
+        vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
+        return false
+      end
     end
     local edits, offsets, delta = {}, {}, 0
     for i, h in ipairs(hunks) do
@@ -2561,8 +2577,13 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
       vim.list_extend(replacement, edit.lines)
       cursor = edit.to
     end
-    if not write_ai_lines(bufnr, first + from, first + to, replacement) then return false end
-    expected = vim.api.nvim_buf_get_lines(bufnr, first, first + #expected + delta, false)
+    local set_from = first + from
+    local set_to = emptied_buf and 1 or (first + to)
+    if not write_ai_lines(bufnr, set_from, set_to, replacement) then return false end
+    local new_len = #expected + delta
+    emptied_buf = (new_len == 0 and first == 0 and #expected == prev_total)
+    expected = new_len > 0 and vim.api.nvim_buf_get_lines(bufnr, first, first + new_len, false) or {}
+    expected_tick = vim.api.nvim_buf_get_changedtick(bufnr)
     for i, h in ipairs(hunks) do h.cur_start = offsets[i] end
     for _, edit in ipairs(edits) do edit.h.applied = apply end
     render(false)
@@ -4807,9 +4828,12 @@ function M.list_suggestions(opts)
         cancel_msg = "[AI] 已取消应用修复",
       },
       function(confirmed)
-        if confirmed and active_popup == p and p.filtered[p.cursor] == rec then
-          apply_selected_fix()
+        if not confirmed then return end
+        if active_popup ~= p or p.filtered[p.cursor] ~= rec then
+          vim.notify("[AI] 建议列表选择已变化，请重新选择", vim.log.levels.WARN)
+          return
         end
+        apply_selected_fix()
       end
     )
   end
@@ -4826,9 +4850,12 @@ function M.list_suggestions(opts)
         danger = true,
       },
       function(confirmed)
-        if confirmed and active_popup == p and p.filtered[p.cursor] == rec then
-          revert_selected_fix()
+        if not confirmed then return end
+        if active_popup ~= p or p.filtered[p.cursor] ~= rec then
+          vim.notify("[AI] 建议列表选择已变化，请重新选择", vim.log.levels.WARN)
+          return
         end
+        revert_selected_fix()
       end
     )
   end
@@ -4845,9 +4872,12 @@ function M.list_suggestions(opts)
         danger = true,
       },
       function(confirmed)
-        if confirmed and active_popup == p and p.filtered[p.cursor] == rec then
-          delete_selected_suggestion()
+        if not confirmed then return end
+        if active_popup ~= p or p.filtered[p.cursor] ~= rec then
+          vim.notify("[AI] 建议列表选择已变化，请重新选择", vim.log.levels.WARN)
+          return
         end
+        delete_selected_suggestion()
       end
     )
   end

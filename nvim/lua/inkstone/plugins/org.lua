@@ -1294,8 +1294,12 @@ local function confirm_new_note(relative, template, open)
   local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
   local tick = vim.b[buf].changedtick
   require("inkstone.plugins.ui").confirm("创建笔记 " .. relative .. "？", { confirm_label = "创建" }, function(ok)
-    if not ok or vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf
-      or vim.b[buf].changedtick ~= tick or org_dir() ~= root then return end
+    if not ok then return end
+    if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf
+      or vim.b[buf].changedtick ~= tick or org_dir() ~= root then
+      vim.notify("[Org] 当前上下文已变化，已取消创建，请重试", vim.log.levels.WARN)
+      return
+    end
     local dir = root
     for part in relative:gmatch("([^/]+)/") do
       if part == ".." then return end
@@ -1713,7 +1717,10 @@ function M.follow_link()
     open_note(found)
   else
     local stem = lk.target:gsub("\\", "/"):gsub("%.md$", "")
-    if stem == "" or stem:match("^/") or stem:find(":", 1, true) or ("/" .. stem .. "/"):find("/../", 1, true) then
+    local bad_path = stem == "" or stem:match("^/") or stem:match("/$") or stem:find(":", 1, true)
+      or ("/" .. stem .. "/"):find("/../", 1, true) or ("/" .. stem .. "/"):find("/./", 1, true)
+      or stem:find("//", 1, true)
+    if bad_path then
       vim.notify("请输入笔记目录内的相对路径", vim.log.levels.WARN)
       return true
     end

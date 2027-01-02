@@ -319,7 +319,7 @@ function M.blame_line()
   if file == "" then return end
   local lnum = vim.api.nvim_win_get_cursor(0)[1]
   local dir = vim.fn.fnamemodify(file, ":p:h")
-  vim.system({ "git", "-C", dir, "blame", "-L", lnum .. "," .. lnum, "--porcelain", file }, { text = true }, function(res)
+  vim.system({ "git", "-C", dir, "blame", "-L", lnum .. "," .. lnum, "--porcelain", "--", file }, { text = true }, function(res)
     vim.schedule(function()
       if res.code ~= 0 then
         vim.notify("Git blame unavailable.", vim.log.levels.INFO)
@@ -471,15 +471,25 @@ function M.status_panel()
           vim.notify("Git 选择已变化，请重新选择。", vim.log.levels.WARN)
           return
         end
-        local cmd = { "git", "-C", git_root, "--literal-pathspecs", action }
-        if action == "reset" then cmd[#cmd + 1] = "HEAD" end
-        vim.list_extend(cmd, { "--", rel })
-        vim.system(cmd, { text = true }, vim.schedule_wrap(function(res)
-          if res.code ~= 0 then
-            vim.notify("Git " .. action .. " failed: " .. vim.trim(res.stderr or ""), vim.log.levels.ERROR)
-          end
-          if vim.api.nvim_buf_is_valid(buf) then reload() end
-        end))
+        local function run_cmd(cmd)
+          vim.system(cmd, { text = true }, vim.schedule_wrap(function(res)
+            if res.code ~= 0 then
+              vim.notify("Git " .. action .. " failed: " .. vim.trim(res.stderr or ""), vim.log.levels.ERROR)
+            end
+            if vim.api.nvim_buf_is_valid(buf) then reload() end
+          end))
+        end
+        if action == "reset" then
+          vim.system({ "git", "-C", git_root, "rev-parse", "--verify", "-q", "HEAD" }, { text = true }, vim.schedule_wrap(function(hres)
+            if hres.code == 0 then
+              run_cmd({ "git", "-C", git_root, "--literal-pathspecs", "reset", "HEAD", "--", rel })
+            else
+              run_cmd({ "git", "-C", git_root, "--literal-pathspecs", "rm", "--cached", "--", rel })
+            end
+          end))
+        else
+          run_cmd({ "git", "-C", git_root, "--literal-pathspecs", "add", "--", rel })
+        end
       end
 
       local o = { buf = buf, silent = true, nowait = true }
@@ -521,6 +531,7 @@ function M.status_panel()
         if not rel then return end
         vim.system({ "git", "-C", git_root, "--literal-pathspecs", "diff", "--", rel }, { text = true }, function(dres)
           vim.schedule(function()
+            if not vim.api.nvim_buf_is_valid(buf) then return end
             local dlines = split_lines(dres.stdout)
             if #dlines == 0 then dlines = { "(no unstaged diff)" } end
             require("inkstone.plugins.ui").float_win(dlines, { title = "Diff: " .. rel, filetype = "diff", status_hints = { label = "Git Diff", hints = { { "q", "关闭" }, { "<C-f/b>", "翻页" } } } })

@@ -1641,6 +1641,71 @@ end)()
     vim.api.nvim_set_current_win(prev_win)
     vim.api.nvim_win_set_buf(prev_win, gbuf)
 
+    -- Dash-prefixed filename blame uses `--` separator
+    do
+      local dash_file = vim.fs.joinpath(grepo, "-dash.txt")
+      vim.fn.writefile({ "dash line" }, dash_file)
+      gsys({ "add", "--", "-dash.txt" })
+      gsys({ "commit", "-m", "dash filename commit" })
+      vim.cmd("edit " .. vim.fn.fnameescape(dash_file))
+      local dbuf = vim.api.nvim_get_current_buf()
+      vim.api.nvim_win_set_cursor(prev_win, { 1, 0 })
+      git_mod.blame_line()
+      local dwin = nil
+      vim.wait(2000, function()
+        for _, w in ipairs(vim.api.nvim_list_wins()) do
+          if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "inkstone_blame" then
+            dwin = w
+            return true
+          end
+        end
+        return false
+      end, 25)
+      local dtext = dwin and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(dwin), 0, -1, false), "\n") or ""
+      assert_ok(dwin ~= nil and dtext:find("dash filename commit", 1, true) ~= nil,
+        "git.blame_line handles dash-prefixed filename with -- separator")
+      if dwin and vim.api.nvim_win_is_valid(dwin) then vim.api.nvim_win_close(dwin, true) end
+      vim.api.nvim_set_current_win(prev_win)
+      vim.api.nvim_win_set_buf(prev_win, gbuf)
+      if vim.api.nvim_buf_is_valid(dbuf) then vim.api.nvim_buf_delete(dbuf, { force = true }) end
+    end
+
+    -- Unborn HEAD repo: unstaging [a].txt uses git rm --cached without affecting a.txt
+    do
+      local unborn = vim.fs.joinpath(tmp_test_dir, "git_unborn_repo")
+      vim.fs.mkdir(unborn, { parents = true, mode = 0x1ed })
+      local function usys(args)
+        return vim.system(vim.list_extend({ "git", "-C", unborn }, args), { text = true }):wait()
+      end
+      usys({ "init" })
+      for _, name in ipairs({ "[a].txt", "a.txt" }) do
+        vim.fn.writefile({ name }, vim.fs.joinpath(unborn, name))
+      end
+      usys({ "add", "--", "[a].txt", "a.txt" })
+      local cwd = vim.fn.getcwd()
+      vim.api.nvim_set_current_dir(unborn)
+      git_mod.status_panel()
+      local function select_unborn(prefix)
+        return vim.wait(2000, function()
+          if vim.bo.filetype ~= "inkstone_git" then return false end
+          for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+            if line == prefix .. " [a].txt" then
+              vim.api.nvim_win_set_cursor(0, { i, 0 })
+              return true
+            end
+          end
+        end, 10)
+      end
+      assert(select_unborn("A "))
+      vim.api.nvim_feedkeys("u2", "mx", false)
+      assert_ok(select_unborn("??") and vim.trim(usys({ "diff", "--cached", "--name-only" }).stdout) == "a.txt",
+        "Git panel unstages literal path on unborn HEAD without touching a.txt")
+      vim.api.nvim_feedkeys("q", "mx", false)
+      vim.api.nvim_set_current_dir(cwd)
+      vim.api.nvim_set_current_win(prev_win)
+      vim.api.nvim_win_set_buf(prev_win, gbuf)
+    end
+
     git_mod.diff_this()
     local dsplit_win = vim.api.nvim_get_current_win()
     local dsplit_buf = vim.api.nvim_get_current_buf()

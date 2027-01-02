@@ -659,6 +659,28 @@ local function test_review()
   check(vim.api.nvim_buf_is_valid(draft) and capture._last_draft().lines[1] == "- [ ] retry",
     "failed Capture keeps both editor and recoverable draft")
   capture.teardown()
+
+  if vim.fn.has("win32") == 0 then
+    local created_p = notes_dir .. "/perm_create.md"
+    local replaced_p = notes_dir .. "/perm_replace.md"
+    local ok_c = file.create_lines(created_p, { "# perm" })
+    local ok_r = file.write_lines(replaced_p, { "# perm" })
+    local st_c = vim.uv.fs_stat(created_p)
+    local st_r = vim.uv.fs_stat(replaced_p)
+    check(ok_c and st_c and (st_c.mode % 512) == 0x1a4,
+      "create_lines creates new file with POSIX mode 0644")
+    check(ok_r and st_r and (st_r.mode % 512) == 0x1a4,
+      "write_lines creates new file with POSIX mode 0644")
+  end
+
+  vim.cmd("enew!")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "[[sub/]]", "[[.]]" })
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  org.follow_link()
+  vim.api.nvim_win_set_cursor(0, { 2, 3 })
+  org.follow_link()
+  check(not vim.uv.fs_stat(notes_dir .. "/sub/.md") and not vim.uv.fs_stat(notes_dir .. "/..md"),
+    "follow_link rejects trailing slash and dot wiki paths")
 end
 
 test_stage_1_5()

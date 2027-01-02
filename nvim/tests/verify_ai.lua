@@ -2945,6 +2945,59 @@ end
     and ic.revert_all() and vim.deep_equal(vim.api.nvim_buf_get_lines(rb, 0, -1, false), lines),
     "insertion and rollback preserve unchanged anchors")
   vim.api.nvim_win_close(iw, true)
+
+  -- Whole-buffer pure deletion: conflict detection & exact revert without extra blank line
+  local del_lines = { "del_a", "del_b" }
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, del_lines)
+  local _, dw, dc = ai._open_refactor_preview(rb, 1, 2, "")
+  dc.hunks[1].new_lines = {}
+  dc.hunks[1].new_count = 0
+  check(dc.apply_all() and vim.deep_equal(vim.api.nvim_buf_get_lines(rb, 0, -1, false), { "" }),
+    "whole-buffer pure deletion empties buffer")
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, { "external" })
+  check(not dc.revert_all() and vim.deep_equal(vim.api.nvim_buf_get_lines(rb, 0, -1, false), { "external" }),
+    "whole-buffer pure deletion detects external edit before revert")
+  vim.api.nvim_win_close(dw, true)
+
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, del_lines)
+  local _, dw2, dc2 = ai._open_refactor_preview(rb, 1, 2, "")
+  dc2.hunks[1].new_lines = {}
+  dc2.hunks[1].new_count = 0
+  check(dc2.apply_all() and dc2.revert_all()
+    and vim.deep_equal(vim.api.nvim_buf_get_lines(rb, 0, -1, false), del_lines),
+    "whole-buffer pure deletion reverts cleanly without extra blank line")
+  vim.api.nvim_win_close(dw2, true)
+end)()
+
+-- list_suggestions: switching selected record during ui.confirm cancels mutation
+;(function()
+  local sb = vim.api.nvim_create_buf(false, true)
+  local orig_lines = { "local x = 1", "local y = 2" }
+  vim.api.nvim_buf_set_lines(sb, 0, -1, false, orig_lines)
+  local f1 = {
+    line = 1, end_line = 1, severity = "warn", title = "Fix x",
+    message = "m1", suggestion = "local x = 10", accepted = false,
+  }
+  local f2 = {
+    line = 2, end_line = 2, severity = "warn", title = "Fix y",
+    message = "m2", suggestion = "local y = 20", accepted = false,
+  }
+  local st = ai._get_buf_state(sb)
+  st.suggestions = { f1, f2 }
+  vim.api.nvim_set_current_buf(sb)
+  ai.list_suggestions({ scope = "buffer" })
+  local sp = ai._suggestions_popup()
+  assert(sp and #sp.filtered == 2, "expected 2 suggestions in shift test")
+  sp.cursor = 1
+  vim.api.nvim_feedkeys("y", "mx", false)
+  sp.cursor = 2
+  vim.api.nvim_feedkeys("2", "mx", false)
+  vim.wait(50, function() return false end)
+  check(not f1.accepted and not f2.accepted
+    and vim.deep_equal(vim.api.nvim_buf_get_lines(sb, 0, -1, false), orig_lines),
+    "list_suggestions refuses apply when selection shifts during confirm")
+  ai._close_suggestions_popup()
+  vim.api.nvim_buf_delete(sb, { force = true })
 end)()
 
 -- #126, #126 #F1 & #126 #F2: AI Chat multiline <M-CR>/<BS>/<C-k>, <C-p>/<C-n> vertical move, Insert-only <C-u> & block recall after reply

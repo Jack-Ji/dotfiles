@@ -16,17 +16,21 @@ local function publish(path, data, create_only)
     uv.fs_unlink(tmp)
     return nil, why or cerr or "Incomplete write"
   end
+  local mode = st and (st.mode % 512) or 0x1a4
+  local chmod_ok, chmod_err = uv.fs_chmod(tmp, mode)
+  if not chmod_ok then
+    uv.fs_unlink(tmp)
+    return nil, chmod_err
+  end
   if create_only then
     -- A same-directory link publishes complete contents only if the name is free.
     local linked, reason = uv.fs_link(tmp, path)
     uv.fs_unlink(tmp)
     return linked, reason
   end
-  local ok = true
-  if st then ok, why = uv.fs_chmod(tmp, st.mode % 512) end
-  if ok then ok, why = uv.fs_rename(tmp, path) end
+  local ok, rename_err = uv.fs_rename(tmp, path)
   if not ok then uv.fs_unlink(tmp) end
-  return ok, why
+  return ok, rename_err
 end
 
 function M.replace(path, data)
