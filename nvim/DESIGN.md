@@ -46,7 +46,7 @@
 - `vim.g.inkstone_ui2`（`boolean`）：是否启用 Neovim 0.12+/0.13 实验性 `vim._core.ui2` 消息与命令行浮层，默认 `false`。
 - `vim.g.inkstone_resize_debounce_ms`（`number`）：终端分屏宽度调整的预览合并延迟（毫秒），默认 `160`。
 - `vim.g.inkstone_notify_blink_ms`（`number`）：状态栏未读/待处理提醒闪烁间隔（毫秒），默认 `600`。
-- `vim.g.inkstone_notify_blink_cycles`（`number`）：未设置时，状态栏未读与反馈提醒共用一个计时器，持续闪烁至提醒清空，Chat 会话列表的 `[NEW]` 默认闪烁 3 轮。显式正整数限定两处的完整周期数，结束后常亮，设 `0` 直接常亮。
+- `vim.g.inkstone_notify_blink_cycles`（`number`）：状态栏未读与反馈提醒共用一个计时器，默认闪烁 3 轮后常亮，未读标记或各类反馈数量变化时重新计数。Chat 会话列表的 `[NEW]` 使用相同周期数。设 `0` 直接常亮。
 - `vim.g.inkstone_reduced_motion`（`boolean`）：全局减少动态效果开关（关闭光标闪烁、未读闪烁及转帧动画，改为静态 `*` 标识），默认 `false`。
 
 #### ACP 与 AI

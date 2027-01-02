@@ -309,8 +309,7 @@ local function max_blink_toggles()
   if platform.reduced_motion() then
     return 0
   end
-  local cycles = tonumber(vim.g.inkstone_notify_blink_cycles)
-  if not cycles then return math.huge end
+  local cycles = tonumber(vim.g.inkstone_notify_blink_cycles) or 3
   return math.max(0, math.floor(cycles)) * 2
 end
 

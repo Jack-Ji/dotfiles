@@ -1264,18 +1264,21 @@ do
   dev.has_unread_reply = function() return true end
   tel.upsert_insight({ title = "同时显示三条提醒", module = "ui", kind = "improvement" })
   statusline.notify_activity_change()
-  local transitions, last = 0, nil
-  local pulsing = vim.wait(1400, function()
+  local function three_reminders(dim)
     local line = statusline.render()
-    local dim = line:find("InkstoneAiNotifyDim", 1, true) ~= nil
-    if not (line:find("Dev新回复", 1, true) and line:find("改进:1", 1, true) and line:find("待确认:1", 1, true)) then return false end
-    if dim ~= (line:find("InkstoneFeedbackOpenNotifyDim", 1, true) ~= nil)
-      or dim ~= (line:find("InkstoneFeedbackReviewNotifyDim", 1, true) ~= nil) then return false end
-    if last ~= nil and last ~= dim then transitions = transitions + 1 end
-    last = dim
-    return transitions >= 8
-  end, 10)
-  check(pulsing and statusline._blink_running(), "three status reminders keep pulsing together until cleared (#201)")
+    local suffix = dim and "Dim#" or "#"
+    return line:find("Dev新回复", 1, true) and line:find("改进:1", 1, true) and line:find("待确认:1", 1, true)
+      and line:find("InkstoneAiNotify" .. suffix, 1, true)
+      and line:find("InkstoneFeedbackOpenNotify" .. suffix, 1, true)
+      and line:find("InkstoneFeedbackReviewNotify" .. suffix, 1, true) ~= nil
+  end
+  check(vim.wait(600, function() return three_reminders(true) end, 10)
+    and vim.wait(900, function() return not statusline._blink_running() and three_reminders(false) end, 10),
+    "three status reminders pulse together then settle bright by default (#201 #F1)")
+  statusline.notify_activity_change()
+  check(not statusline._blink_running(), "unchanged reminders stay settled")
+  tel.upsert_insight({ title = "新改进重新触发提醒", module = "ui", kind = "improvement" })
+  check(statusline._blink_running(), "new improvement restarts the shared reminder timer")
   local analyzing = tel.is_analyzing
   tel.is_analyzing = function() return true end
   statusline.notify_activity_change()
