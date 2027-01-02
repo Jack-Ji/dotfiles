@@ -1874,6 +1874,271 @@ end)()
   pcall(vim.api.nvim_buf_delete, fb, { force = true })
 end)()
 
+-- Emacs Org parity: scoped rollup, Tab/Space indent, auto clock-out on DONE,
+-- checkbox/list subtree promote/demote/move, ordered list repair, and TODO dependency enforcement
+;(function()
+  local today = parser.today_str(0)
+
+  -- 1. Tab/Space indentation unification: 2-space parent + \t (4-col) child
+  local tab_lines, tab_ch = parser.update_cookies({
+    "  - [ ] Two-space parent [/]",
+    "\t- [x] Tab child",
+  })
+  local tab_fl = parser.compute_fold_levels(tab_lines)
+  check(tab_ch
+    and tab_lines[1] == ("  - [x] Two-space parent [1/1] @done(" .. today .. ")")
+    and tab_fl[1] == ">1" and tab_fl[2] == "1",
+    "Tab/Space indent unified across update_cookies and compute_fold_levels (got " .. vim.inspect(tab_lines) .. ")")
+
+  -- 2. Scoped ancestor rollup: editing Epic B does not overwrite manually set CANCEL Epic A
+  local sc_lines, sc_ch = parser.update_cookies({
+    "## CANCEL Epic A",
+    "- [ ] Open under A",
+    "## TODO Epic B",
+    "- [x] Done under B",
+  }, { changed_lnums = { [4] = true } })
+  check(sc_ch
+    and sc_lines[1] == "## CANCEL Epic A"
+    and sc_lines[3]:find("^## DONE Epic B @done%(") ~= nil,
+    "scoped changed_lnums rolls up Epic B without overwriting manual CANCEL Epic A")
+
+  -- Live buffer: toggle_todo under Epic B preserves Epic A manual CANCEL; toggle under Epic A updates Epic A
+  local sc_buf = vim.api.nvim_create_buf(true, false)
+  vim.bo[sc_buf].filetype = "markdown"
+  vim.api.nvim_set_current_buf(sc_buf)
+  vim.api.nvim_buf_set_lines(sc_buf, 0, -1, false, {
+    "## CANCEL Epic A",
+    "- [ ] Open under A",
+    "## TODO Epic B",
+    "- [ ] Open under B",
+  })
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+  org.toggle_todo(sc_buf) -- Open under B -> DOING
+  local sc_after = vim.api.nvim_buf_get_lines(sc_buf, 0, -1, false)
+  check(sc_after[1] == "## CANCEL Epic A" and sc_after[3] == "## DOING Epic B",
+    "live toggle_todo under Epic B leaves unrelated manual CANCEL Epic A untouched")
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  org.toggle_todo(sc_buf) -- Open under A -> DOING
+  check(vim.api.nvim_buf_get_lines(sc_buf, 0, 1, false)[1] == "## DOING Epic A",
+    "live toggle_todo under Epic A rolls up Epic A as expected")
+  pcall(vim.api.nvim_buf_delete, sc_buf, { force = true })
+
+  -- 3. Ordered list auto-renumbering (org-list-repair) & preserving intentional custom starts (12./13.)
+  local ren1, rch1 = parser.renumber_ordered_lists({
+    "1. [ ] First",
+    "3. [ ] Third",
+    "4. [ ] Fourth",
+  })
+  check(rch1 and ren1[1] == "1. [ ] First" and ren1[2] == "2. [ ] Third" and ren1[3] == "3. [ ] Fourth",
+    "renumber_ordered_lists repairs gap after deleting middle item")
+
+  local ren2, rch2 = parser.renumber_ordered_lists({
+    "2. [ ] Was second",
+    "3. [ ] Was third",
+  })
+  check(rch2 and ren2[1] == "1. [ ] Was second" and ren2[2] == "2. [ ] Was third",
+    "renumber_ordered_lists shifts list starting at 2 back to 1")
+
+  local ren3, rch3 = parser.renumber_ordered_lists({
+    "12. [ ] Custom twelve",
+    "13. [ ] Custom thirteen",
+  })
+  check(not rch3 and ren3[1] == "12. [ ] Custom twelve" and ren3[2] == "13. [ ] Custom thirteen",
+    "renumber_ordered_lists preserves consecutive custom start 12./13.")
+
+  -- Live delete of middle ordered item repairs numbering and single undo restores all
+  local ol_buf = vim.api.nvim_create_buf(true, false)
+  vim.bo[ol_buf].filetype = "markdown"
+  vim.api.nvim_set_current_buf(ol_buf)
+  vim.api.nvim_buf_set_lines(ol_buf, 0, -1, false, {
+    "1. [ ] One",
+    "2. [ ] Two",
+    "3. [ ] Three",
+  })
+  org._refresh_buf(ol_buf)
+  vim.cmd("let &undolevels = &undolevels")
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd("normal! dd")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = ol_buf })
+  check(vim.wait(1000, function()
+    local ls = vim.api.nvim_buf_get_lines(ol_buf, 0, -1, false)
+    return #ls == 2 and ls[1] == "1. [ ] One" and ls[2] == "2. [ ] Three"
+  end), "live dd of item 2 repairs ordered list to 1., 2.")
+  vim.cmd("normal! u")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = ol_buf })
+  local ol_undo = vim.api.nvim_buf_get_lines(ol_buf, 0, -1, false)
+  check(#ol_undo == 3 and ol_undo[2] == "2. [ ] Two" and ol_undo[3] == "3. [ ] Three",
+    "single undo restores deleted ordered item and original numbering")
+  pcall(vim.api.nvim_buf_delete, ol_buf, { force = true })
+
+  -- 4. Checkbox/list subtree promote/demote/move & Insert <Tab>/<S-Tab>
+  local cb_doc = {
+    "## TODO Heading",
+    "1. [ ] Parent A",
+    "   - [ ] Sub A1",
+    "   - [ ] Sub A2",
+    "2. [ ] Parent B",
+    "   - [ ] Sub B1",
+  }
+  local dem_cb, dem_ok = parser.promote_subtree(cb_doc, 5, 1, { shiftwidth = 2 })
+  check(dem_ok
+    and dem_cb[1] == "## TODO Heading"
+    and dem_cb[5] == "  1. [ ] Parent B"
+    and dem_cb[6] == "     - [ ] Sub B1",
+    "promote_subtree(+1) demotes checkbox subtree with children & renumbers without touching heading")
+  local pro_cb, pro_ok = parser.promote_subtree(dem_cb, 5, -1, { shiftwidth = 2 })
+  check(pro_ok
+    and pro_cb[5] == "2. [ ] Parent B"
+    and pro_cb[6] == "   - [ ] Sub B1",
+    "promote_subtree(-1) promotes checkbox subtree with children & renumbers outer list")
+  local mv_cb, mv_row, mv_ok = parser.move_subtree(cb_doc, 5, -1)
+  check(mv_ok and mv_row == 2
+    and mv_cb[2] == "1. [ ] Parent B" and mv_cb[3] == "   - [ ] Sub B1"
+    and mv_cb[4] == "2. [ ] Parent A" and mv_cb[5] == "   - [ ] Sub A1",
+    "move_subtree(-1) swaps ordered checkbox subtrees with children and renumbers cleanly")
+
+  -- Live Insert <Tab> / <S-Tab> on parent checkbox carries nested children
+  local it_buf = vim.api.nvim_create_buf(true, false)
+  vim.bo[it_buf].filetype = "markdown"
+  vim.bo[it_buf].shiftwidth = 2
+  vim.api.nvim_set_current_buf(it_buf)
+  vim.api.nvim_buf_set_lines(it_buf, 0, -1, false, {
+    "- [ ] Outer",
+    "- [ ] Middle",
+    "  - [ ] Nested",
+  })
+  vim.api.nvim_win_set_cursor(0, { 2, 6 })
+  vim.api.nvim_feedkeys(vim.keycode("i<Tab><Esc>"), "mx", false)
+  local it_after = vim.api.nvim_buf_get_lines(it_buf, 0, -1, false)
+  check(it_after[2] == "  - [ ] Middle" and it_after[3] == "    - [ ] Nested",
+    "Insert <Tab> on parent checkbox indents entire subtree (got " .. vim.inspect(it_after) .. ")")
+  vim.api.nvim_win_set_cursor(0, { 2, 8 })
+  vim.api.nvim_feedkeys(vim.keycode("i<S-Tab><Esc>"), "mx", false)
+  local ist_after = vim.api.nvim_buf_get_lines(it_buf, 0, -1, false)
+  check(ist_after[2] == "- [ ] Middle" and ist_after[3] == "  - [ ] Nested",
+    "Insert <S-Tab> on parent checkbox dedents entire subtree (got " .. vim.inspect(ist_after) .. ")")
+  pcall(vim.api.nvim_buf_delete, it_buf, { force = true })
+
+  -- 5. Auto clock-out when clocked task transitions to DONE (toggle_todo, Agenda t, manual rx)
+  local ac_file = notes_dir .. "/auto_clock_done.md"
+  vim.fn.writefile({
+    "- [ ] ClockViaToggle",
+    "- [ ] ClockViaManual",
+    "- [ ] ClockViaAgenda",
+  }, ac_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(ac_file))
+  local ac_buf = vim.api.nvim_get_current_buf()
+  -- 5a. toggle_todo -> DONE auto clocks out & writes @clock(...)
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local a1 = org.clock_in()
+  check(a1 ~= nil and org.active_clock() ~= nil, "clocked into ClockViaToggle")
+  if a1 then a1.started_at = os.time() - 120 end
+  org.toggle_todo(ac_buf) -- DOING -> DONE
+  local ac1_line = vim.api.nvim_buf_get_lines(ac_buf, 0, 1, false)[1]
+  check(org.active_clock() == nil and ac1_line:find("^%- %[x%] ClockViaToggle") ~= nil
+    and ac1_line:find("@clock%(", 1, false) ~= nil,
+    "toggle_todo -> DONE auto clocks out and stamps @clock (line=" .. tostring(ac1_line) .. ")")
+  -- 5b. manual rx -> DONE auto clocks out & writes @clock(...)
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  local a2 = org.clock_in()
+  if a2 then a2.started_at = os.time() - 90 end
+  org._refresh_buf(ac_buf)
+  vim.api.nvim_win_set_cursor(0, { 2, 3 })
+  vim.cmd("normal! rx")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = ac_buf })
+  check(vim.wait(1000, function()
+    local l = vim.api.nvim_buf_get_lines(ac_buf, 1, 2, false)[1]
+    return org.active_clock() == nil and l:find("@clock%(", 1, false) ~= nil and l:find("@done%(", 1, false) ~= nil
+  end), "manual rx -> [x] auto clocks out and stamps both @done and @clock")
+  -- 5c. Agenda 't' -> DONE auto clocks out & writes @clock(...) to disk
+  vim.cmd("silent write")
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  local a3 = org.clock_in()
+  if a3 then a3.started_at = os.time() - 60 end
+  vim.cmd("silent write")
+  org.open_agenda({ scope = "global", filter = "ClockViaAgenda" })
+  local aw_ac = org._agenda_win()
+  local ab_ac = org._agenda_buf()
+  if aw_ac and ab_ac then
+    for i, l in ipairs(vim.api.nvim_buf_get_lines(ab_ac, 0, -1, false)) do
+      if l:match("^%s+%[[GP]%]") and l:find("ClockViaAgenda", 1, true) then
+        vim.api.nvim_win_set_cursor(aw_ac, { i, 0 })
+        vim.api.nvim_feedkeys("t2", "tx", false)
+        break
+      end
+    end
+    pcall(vim.api.nvim_win_close, aw_ac, true)
+  end
+  org.open_agenda({ scope = "global", filter = "" })
+  if org._agenda_win() then pcall(vim.api.nvim_win_close, org._agenda_win(), true) end
+  local ac_disk = vim.fn.readfile(ac_file)
+  check(org.active_clock() == nil and ac_disk[3] and ac_disk[3]:find("@clock%(", 1, false) ~= nil,
+    "Agenda 't' -> DONE auto clocks out and persists @clock (line=" .. tostring(ac_disk[3]) .. ")")
+  pcall(vim.api.nvim_buf_delete, ac_buf, { force = true })
+  vim.fn.delete(ac_file)
+
+  -- 6. Dependency enforcement (org-enforce-todo-dependencies)
+  local dep_file = notes_dir .. "/dep_enforce.md"
+  vim.fn.writefile({
+    "## DOING DepParent",
+    "- [ ] DepChildOpen",
+    "- [x] DepChildDone @done(" .. today .. ")",
+  }, dep_file)
+  vim.cmd("edit! " .. vim.fn.fnameescape(dep_file))
+  local dep_buf = vim.api.nvim_get_current_buf()
+  -- 6a. toggle_todo blocked on heading with incomplete child
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local t_res = org.toggle_todo(dep_buf) -- DOING -> WAIT (allowed)
+  check(t_res and vim.api.nvim_buf_get_lines(dep_buf, 0, 1, false)[1] == "## WAIT DepParent",
+    "dependency enforcement allows DOING -> WAIT even with open child")
+  local t_block = org.toggle_todo(dep_buf) -- WAIT -> DONE (blocked)
+  check(not t_block and vim.api.nvim_buf_get_lines(dep_buf, 0, 1, false)[1] == "## WAIT DepParent",
+    "dependency enforcement blocks toggle_todo WAIT -> DONE with open child")
+
+  -- 6b. Agenda 't' blocked on parent with incomplete child
+  vim.cmd("silent write")
+  org.open_agenda({ scope = "global", filter = "DepParent" })
+  local aw_d = org._agenda_win()
+  local ab_d = org._agenda_buf()
+  if aw_d and ab_d then
+    for i, l in ipairs(vim.api.nvim_buf_get_lines(ab_d, 0, -1, false)) do
+      if l:match("^%s+%[[GP]%]") and l:find("DepParent", 1, true) then
+        vim.api.nvim_win_set_cursor(aw_d, { i, 0 })
+        vim.api.nvim_feedkeys("t2", "tx", false)
+        break
+      end
+    end
+    pcall(vim.api.nvim_win_close, aw_d, true)
+  end
+  org.open_agenda({ scope = "global", filter = "" })
+  if org._agenda_win() then pcall(vim.api.nvim_win_close, org._agenda_win(), true) end
+  check(vim.api.nvim_buf_get_lines(dep_buf, 0, 1, false)[1] == "## WAIT DepParent",
+    "dependency enforcement blocks Agenda 't' WAIT -> DONE with open child")
+
+  -- 6c. Manual rx on parent checkbox blocked & reverted while child is open
+  vim.api.nvim_buf_set_lines(dep_buf, 0, -1, false, {
+    "- [/] CbDepParent",
+    "  - [ ] CbDepChild",
+  })
+  org._refresh_buf(dep_buf)
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  vim.cmd("normal! rx")
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = dep_buf })
+  check(vim.wait(1000, function()
+    return vim.api.nvim_buf_get_lines(dep_buf, 0, 1, false)[1] == "- [/] CbDepParent"
+  end), "dependency enforcement reverts manual rx on parent checkbox with open child")
+
+  -- 6d. Once child is completed/canceled, parent completes; disabling config allows override
+  vim.g.inkstone_org_enforce_dependencies = false
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local t_override = org.toggle_todo(dep_buf)
+  check(t_override and vim.api.nvim_buf_get_lines(dep_buf, 0, 1, false)[1]:find("^%- %[x%] CbDepParent") ~= nil,
+    "inkstone_org_enforce_dependencies=false allows manual DONE override")
+  vim.g.inkstone_org_enforce_dependencies = nil
+  pcall(vim.api.nvim_buf_delete, dep_buf, { force = true })
+  vim.fn.delete(dep_file)
+end)()
+
 -- #59 #F2: cookie refresh merges into preceding user edit undo block via undojoin
 do
   local ub = vim.api.nvim_create_buf(true, false)

@@ -65,6 +65,10 @@ local function include_repo()
   return cfg_bool("inkstone_org_include_repo", true)
 end
 
+local function enforce_dependencies()
+  return cfg_bool("inkstone_org_enforce_dependencies", true)
+end
+
 local function agenda_days()
   return math.max(1, cfg_num("inkstone_org_agenda_days", 7))
 end
@@ -454,8 +458,9 @@ local cookie_timers = {}
 local cookie_timer_active = {}
 local last_undo_seq = {}
 local buf_task_states = {}
+local auto_clock_out_if_done
 
-local function task_states_from_parsed(parsed, line_count)
+local function task_states_from_parsed(parsed, lines)
   local by_lnum = {}
   for _, h in ipairs(parsed.headings) do
     by_lnum[h.lnum] = { kind = "heading", state = h.state, title = h.title or "" }
@@ -465,11 +470,43 @@ local function task_states_from_parsed(parsed, line_count)
       by_lnum[t.lnum] = { kind = "checkbox", state = t.state, title = t.title or "" }
     end
   end
-  return { line_count = line_count, by_lnum = by_lnum }
+  return { line_count = #lines, raw_lines = vim.deepcopy(lines), by_lnum = by_lnum }
 end
 
 local function snapshot_task_states(lines)
-  return task_states_from_parsed(org_parser.parse_lines(lines), #lines)
+  return task_states_from_parsed(org_parser.parse_lines(lines), lines)
+end
+
+local function compute_changed_lnums(prev_lines, cur_lines, cursor_lnum)
+  local changed = {}
+  local cur_n = #(cur_lines or {})
+  if cursor_lnum and cursor_lnum >= 1 and cursor_lnum <= cur_n then
+    changed[cursor_lnum] = true
+  end
+  if type(prev_lines) == "table" then
+    local prev_n = #prev_lines
+    local min_n = math.min(prev_n, cur_n)
+    local p = 0
+    while p < min_n and prev_lines[p + 1] == cur_lines[p + 1] do
+      p = p + 1
+    end
+    local s = 0
+    while s < (min_n - p) and prev_lines[prev_n - s] == cur_lines[cur_n - s] do
+      s = s + 1
+    end
+    if not (p == prev_n and prev_n == cur_n) then
+      for i = math.max(1, p + 1), math.min(cur_n, cur_n - s) do
+        changed[i] = true
+      end
+      if cur_n < prev_n or p + s >= cur_n then
+        if cur_n > 0 then
+          changed[math.max(1, math.min(cur_n, p))] = true
+          changed[math.min(cur_n, p + 1)] = true
+        end
+      end
+    end
+  end
+  return next(changed) ~= nil and changed or nil
 end
 
 local function detect_manual_done_transitions(prev, lines)
@@ -548,7 +585,7 @@ local function refresh_buf_decorations(bufnr)
   c.todo_total = total_n
   buf_cache[bufnr] = c
   if not cookie_timer_active[bufnr] and vim.fn.mode(1):sub(1, 1) ~= "i" then
-    buf_task_states[bufnr] = task_states_from_parsed(parsed, #lines)
+    buf_task_states[bufnr] = task_states_from_parsed(parsed, lines)
   end
   apply_buf_highlights(bufnr, parsed, lines)
   refresh_statusline()
@@ -638,14 +675,69 @@ local function run_cookie_refresh(bufnr)
     return
   end
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local prev = buf_task_states[bufnr]
   local in_insert = vim.fn.mode(1):sub(1, 1) == "i"
-  local stamp_done_lnums = detect_manual_done_transitions(buf_task_states[bufnr], lines)
+  local stamp_done_lnums = detect_manual_done_transitions(prev, lines)
+  local reverted_dep = false
+  if stamp_done_lnums and enforce_dependencies() then
+    local win = vim.api.nvim_get_current_win()
+    local is_cur = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr
+    local pos = is_cur and vim.api.nvim_win_get_cursor(win) or nil
+    local blocked_lnums = {}
+    for ln in pairs(stamp_done_lnums) do
+      local open_n = org_parser.incomplete_children_count(lines, ln)
+      if open_n > 0 then
+        blocked_lnums[#blocked_lnums + 1] = { lnum = ln, open_n = open_n }
+      end
+    end
+    if #blocked_lnums > 0 then
+      table.sort(blocked_lnums, function(a, b) return a.lnum < b.lnum end)
+      local new_lines = vim.deepcopy(lines)
+      for _, bl in ipairs(blocked_lnums) do
+        stamp_done_lnums[bl.lnum] = nil
+        local prev_ent = prev and prev.by_lnum and prev.by_lnum[bl.lnum]
+        local restore_st = (prev_ent and prev_ent.state and prev_ent.state ~= "DONE") and prev_ent.state or "TODO"
+        org_parser.edit_task(new_lines, bl.lnum, function(l)
+          return org_parser.set_state_on_line(l, restore_st)
+        end)
+        vim.notify(string.format("[Org] 还有 %d 个未完成子任务，无法将父任务标记为 DONE（请先完成或取消子任务）", bl.open_n), vim.log.levels.WARN)
+      end
+      pcall(vim.api.nvim_buf_call, bufnr, function()
+        pcall(vim.cmd, "undojoin")
+        for i = 1, #lines do
+          if lines[i] ~= new_lines[i] then
+            vim.api.nvim_buf_set_lines(bufnr, i - 1, i, false, { new_lines[i] })
+            if pos and pos[1] == i then
+              local next_col = adjust_cursor_col(lines[i], new_lines[i], pos[2], in_insert)
+              pcall(vim.api.nvim_win_set_cursor, win, { pos[1], next_col })
+              pos[2] = next_col
+            end
+          end
+        end
+      end)
+      last_undo_seq[bufnr] = get_buf_undo_seq(bufnr)
+      lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      reverted_dep = true
+      if next(stamp_done_lnums) == nil then
+        stamp_done_lnums = nil
+      end
+    end
+  end
+
+  local cur_row = nil
+  local win = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
+    cur_row = vim.api.nvim_win_get_cursor(win)[1]
+  end
+  local changed_lnums = compute_changed_lnums(prev and prev.raw_lines, lines, cur_row)
+
   local has_any = stamp_done_lnums ~= nil
   if not has_any then
     local task_n = 0
     for _, l in ipairs(lines) do
       if (org_parser.has_cookie_token and org_parser.has_cookie_token(l))
         or l:find("@done(", 1, true) ~= nil
+        or l:match("^%s*%d+%.%s+") ~= nil
       then
         has_any = true
         break
@@ -662,24 +754,31 @@ local function run_cookie_refresh(bufnr)
       end
     end
   end
-  local changed = false
+  local changed = reverted_dep
   if has_any then
-    local skip_lnum = nil
-    local win = vim.api.nvim_get_current_win()
-    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == bufnr then
-      skip_lnum = vim.api.nvim_win_get_cursor(win)[1]
-    end
-    changed = update_cookies_in_buf(bufnr, {
-      skip_lnum = skip_lnum,
+    local c2 = update_cookies_in_buf(bufnr, {
+      skip_lnum = cur_row,
       stamp_done_lnums = stamp_done_lnums,
       in_insert = in_insert,
+      changed_lnums = changed_lnums,
+      renumber_lists = not in_insert,
     })
-    if changed then
-      refresh_buf_decorations(bufnr)
+    if c2 then
+      changed = true
     end
   end
+  local latest_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  if auto_clock_out_if_done and not in_insert then
+    if auto_clock_out_if_done(vim.api.nvim_buf_get_name(bufnr), latest_lines, bufnr) then
+      changed = true
+      latest_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    end
+  end
+  if changed then
+    refresh_buf_decorations(bufnr)
+  end
   if changed or not in_insert then
-    buf_task_states[bufnr] = snapshot_task_states(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+    buf_task_states[bufnr] = snapshot_task_states(latest_lines)
   end
 end
 
@@ -940,13 +1039,27 @@ function M.toggle_todo(bufnr)
   bufnr = resolve_bufnr(bufnr)
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local orig_lines = vim.deepcopy(lines)
   local changed, last = org_parser.edit_task(lines, row, org_parser.cycle_todo_line)
   if not changed then
     vim.notify("No heading or checkbox on current line.", vim.log.levels.INFO)
     return false
   end
+  if enforce_dependencies() then
+    local next_task = org_parser.parse_lines({ lines[row] }).tasks[1]
+    if next_task and next_task.state == "DONE" then
+      local open_n = org_parser.incomplete_children_count(orig_lines, row)
+      if open_n > 0 then
+        vim.notify(string.format("[Org] 还有 %d 个未完成子任务，无法将父任务标记为 DONE（请先完成或取消子任务）", open_n), vim.log.levels.WARN)
+        return false
+      end
+    end
+  end
   vim.api.nvim_buf_set_lines(bufnr, row - 1, last, false, vim.list_slice(lines, row, last))
-  update_cookies_in_buf(bufnr, { skip_lnum = row })
+  update_cookies_in_buf(bufnr, { skip_lnum = row, changed_lnums = { [row] = true } })
+  if auto_clock_out_if_done then
+    auto_clock_out_if_done(vim.api.nvim_buf_get_name(bufnr), vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), bufnr)
+  end
   refresh_buf_decorations(bufnr)
   update_cursor_hint()
   return true
@@ -1170,10 +1283,11 @@ function M.promote_subtree()
   local bufnr = vim.api.nvim_get_current_buf()
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local next_lines, changed = org_parser.promote_subtree(lines, row, -1)
+  local sw = math.max(1, vim.bo[bufnr].shiftwidth or 2)
+  local next_lines, changed = org_parser.promote_subtree(lines, row, -1, { shiftwidth = sw })
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
-    update_cookies_in_buf(bufnr)
+    update_cookies_in_buf(bufnr, { changed_lnums = compute_changed_lnums(lines, next_lines, row) })
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1182,10 +1296,11 @@ function M.demote_subtree()
   local bufnr = vim.api.nvim_get_current_buf()
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local next_lines, changed = org_parser.promote_subtree(lines, row, 1)
+  local sw = math.max(1, vim.bo[bufnr].shiftwidth or 2)
+  local next_lines, changed = org_parser.promote_subtree(lines, row, 1, { shiftwidth = sw })
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
-    update_cookies_in_buf(bufnr)
+    update_cookies_in_buf(bufnr, { changed_lnums = compute_changed_lnums(lines, next_lines, row) })
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1198,7 +1313,7 @@ function M.move_subtree_up()
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
     vim.api.nvim_win_set_cursor(0, { next_row, 0 })
-    update_cookies_in_buf(bufnr)
+    update_cookies_in_buf(bufnr, { changed_lnums = compute_changed_lnums(lines, next_lines, next_row) })
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1211,7 +1326,7 @@ function M.move_subtree_down()
   if changed then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
     vim.api.nvim_win_set_cursor(0, { next_row, 0 })
-    update_cookies_in_buf(bufnr)
+    update_cookies_in_buf(bufnr, { changed_lnums = compute_changed_lnums(lines, next_lines, next_row) })
     refresh_buf_decorations(bufnr)
   end
 end
@@ -1287,7 +1402,10 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
       end)
     end)
     vim.api.nvim_buf_set_lines(src_bufnr, s - 1, e, false, {})
-    update_cookies_in_buf(src_bufnr)
+    update_cookies_in_buf(src_bufnr, {
+      changed_lnums = { [math.max(1, s - 1)] = true, [math.max(1, math.min(vim.api.nvim_buf_line_count(src_bufnr), s))] = true },
+      renumber_lists = true,
+    })
     pcall(function()
       undo_after = vim.api.nvim_buf_call(src_bufnr, function()
         return vim.fn.undotree().seq_cur
@@ -1299,7 +1417,11 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     for i = e, s, -1 do
       table.remove(updated_src, i)
     end
-    updated_src = org_parser.update_cookies(updated_src)
+    local arch_ch = #updated_src > 0 and {
+      [math.max(1, math.min(#updated_src, s - 1))] = true,
+      [math.min(#updated_src, s)] = true,
+    } or nil
+    updated_src = org_parser.update_cookies(updated_src, { changed_lnums = arch_ch, renumber_lists = true })
     local ok_src, serr = write_file_lines(src_path, updated_src)
     if not ok_src then
       if prev_existing then
@@ -1397,14 +1519,14 @@ function M.unarchive_last()
       restored_buf = src_buf
       restored_insert_at = insert_at
       vim.api.nvim_buf_set_lines(src_buf, insert_at - 1, insert_at - 1, false, rec.orig_lines)
-      update_cookies_in_buf(src_buf)
+      update_cookies_in_buf(src_buf, { changed_lnums = { [insert_at] = true } })
       refresh_buf_decorations(src_buf)
     else
       prev_src_lines = vim.deepcopy(src_lines)
       for i = #rec.orig_lines, 1, -1 do
         table.insert(src_lines, insert_at, rec.orig_lines[i])
       end
-      src_lines = org_parser.update_cookies(src_lines)
+      src_lines = org_parser.update_cookies(src_lines, { changed_lnums = { [insert_at] = true } })
       local ok_src, serr = write_file_lines(rec.src_path, src_lines)
       if not ok_src then
         vim.notify("[Org] 回退恢复源文件失败，已保留归档记录: " .. tostring(serr or rec.src_path), vim.log.levels.ERROR)
@@ -1480,7 +1602,7 @@ local function append_capture_line(target_kind, text, prio, ref, origin_bufnr)
   local lines = read_or_create(path, title)
   if not lines then return end
   lines[#lines + 1] = line
-  lines = org_parser.update_cookies(lines)
+  lines = org_parser.update_cookies(lines, { changed_lnums = { [#lines] = true } })
   if not persist_lines(path, lines) then return end
   local lb = find_loaded_buf(path)
   if lb then refresh_buf_decorations(lb) end
@@ -2161,7 +2283,7 @@ end
 
 local function indent_width(line)
   local ws = (line or ""):match("^(%s*)") or ""
-  return #ws:gsub("\t", "  ")
+  return #(ws:gsub("\t", "    "))
 end
 
 --- Extract complete task body, parent heading (for checkboxes), and raw first line (`#92`).
@@ -2432,7 +2554,14 @@ local function mutate_agenda_item(fn, record_undo)
   local orig_lines = vim.deepcopy(lines)
   local changed = fn(lines, entry.task.lnum, entry, loaded_b)
   if changed then
-    local updated = org_parser.update_cookies(lines, { skip_lnum = entry.task.lnum })
+    local updated = org_parser.update_cookies(lines, {
+      skip_lnum = entry.task.lnum,
+      changed_lnums = { [entry.task.lnum] = true },
+    })
+    if auto_clock_out_if_done then
+      local _, clocked_lines = auto_clock_out_if_done(entry.file, updated, loaded_b, { in_place_only = true })
+      updated = clocked_lines
+    end
     if not persist_lines(entry.file, updated) then return nil end
     if record_undo ~= false then
       local diffs = {}
@@ -2549,6 +2678,13 @@ function M.open_agenda(opts)
     local nl, ch = org_parser.cycle_todo_line(lines[entry.task.lnum])
     if not ch then return end
     local parsed_next = org_parser.parse_lines({ nl }, entry.file).tasks[1]
+    if enforce_dependencies() and parsed_next and parsed_next.state == "DONE" then
+      local open_n = org_parser.incomplete_children_count(lines, entry.task.lnum)
+      if open_n > 0 then
+        vim.notify(string.format("[Org] 还有 %d 个未完成子任务，无法将父任务标记为 DONE（请先完成或取消子任务）", open_n), vim.log.levels.WARN)
+        return
+      end
+    end
     local next_lbl = (parsed_next and parsed_next.state and parsed_next.state ~= "") and parsed_next.state or "无状态"
     require("inkstone.plugins.ui").confirm(
       string.format("将任务「%s」状态切换为 %s？", tostring(entry.task.title or ""), next_lbl),
@@ -2868,13 +3004,13 @@ function M.open_agenda(opts)
       end
       if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
         vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1, false, restored)
-        update_cookies_in_buf(dst_buf)
+        update_cookies_in_buf(dst_buf, { changed_lnums = { [insert_at] = true } })
         refresh_buf_decorations(dst_buf)
       else
         for i = #restored, 1, -1 do
           table.insert(dst_lines, insert_at, restored[i])
         end
-        dst_lines = org_parser.update_cookies(dst_lines)
+        dst_lines = org_parser.update_cookies(dst_lines, { changed_lnums = { [insert_at] = true } })
         local ok_dst, derr = write_file_lines(dst, dst_lines)
         if not ok_dst then
           vim.notify("[Org] 恢复目标文件写入失败，已保留归档记录: " .. tostring(derr or dst), vim.log.levels.ERROR)
@@ -3470,7 +3606,7 @@ local function update_task_line_in_file(file, lnum, transform)
   local lines, loaded_b = read_file_lines(file)
   if not lines or not lines[lnum] then return nil end
   if org_parser.edit_task(lines, lnum, transform) then
-    local updated = org_parser.update_cookies(lines, { skip_lnum = lnum })
+    local updated = org_parser.update_cookies(lines, { skip_lnum = lnum, changed_lnums = { [lnum] = true } })
     if not persist_lines(file, updated) then return nil end
     if loaded_b then refresh_buf_decorations(loaded_b) end
     return true
@@ -3482,6 +3618,91 @@ local function clock_task_snapshot(lines, row)
   if not lines or not lines[row] then return end
   local last = org_parser.task_title_end(lines, row)
   return table.concat(lines, "\n", row, last)
+end
+
+auto_clock_out_if_done = function(file, lines, loaded_buf, opts)
+  opts = opts or {}
+  load_clock()
+  if not clock_state.active or not file or file == "" then
+    return false, lines
+  end
+  local act = clock_state.active
+  if platform.path_key(act.file or "") ~= platform.path_key(file) then
+    return false, lines
+  end
+  local parsed = org_parser.parse_lines(lines, file)
+  local target_lnum = nil
+  for _, t in ipairs(parsed.tasks) do
+    if t.lnum == act.lnum and t.state == "DONE" and (not act.title or act.title == "" or t.title == act.title) then
+      target_lnum = t.lnum
+      break
+    end
+  end
+  if not target_lnum and act.title and act.title ~= "" then
+    local matches = {}
+    for _, t in ipairs(parsed.tasks) do
+      if t.state == "DONE" and t.title == act.title then
+        matches[#matches + 1] = t.lnum
+      end
+    end
+    if #matches == 1 then
+      target_lnum = matches[1]
+    end
+  end
+  if not target_lnum then
+    return false, lines
+  end
+  if not can_change_clock() then
+    return false, lines
+  end
+  local now = os.time()
+  local dur = math.max(1, now - (tonumber(act.started_at) or now))
+  local out_lines = opts.in_place_only and lines or vim.deepcopy(lines)
+  org_parser.edit_task(out_lines, target_lnum, function(l)
+    local nl = org_parser.add_clock_on_line(l, dur)
+    return nl, nl ~= l
+  end)
+  if not opts.in_place_only then
+    if loaded_buf and vim.api.nvim_buf_is_valid(loaded_buf) and vim.bo[loaded_buf].modifiable then
+      local win = vim.api.nvim_get_current_win()
+      local is_cur = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == loaded_buf
+      local pos = is_cur and vim.api.nvim_win_get_cursor(win) or nil
+      local in_insert = vim.fn.mode(1):sub(1, 1) == "i"
+      pcall(vim.api.nvim_buf_call, loaded_buf, function()
+        pcall(vim.cmd, "undojoin")
+        for i = 1, #lines do
+          if lines[i] ~= out_lines[i] then
+            vim.api.nvim_buf_set_lines(loaded_buf, i - 1, i, false, { out_lines[i] })
+            if pos and pos[1] == i then
+              local next_col = adjust_cursor_col(lines[i], out_lines[i], pos[2], in_insert)
+              pcall(vim.api.nvim_win_set_cursor, win, { pos[1], next_col })
+              pos[2] = next_col
+            end
+          end
+        end
+      end)
+      last_undo_seq[loaded_buf] = get_buf_undo_seq(loaded_buf)
+      refresh_buf_decorations(loaded_buf)
+    else
+      persist_lines(file, out_lines)
+    end
+  end
+  local entry = {
+    file = act.file,
+    lnum = target_lnum,
+    title = act.title,
+    started_at = act.started_at,
+    ended_at = now,
+    duration_sec = dur,
+  }
+  clock_state.entries[#clock_state.entries + 1] = entry
+  clock_state.active = nil
+  clock_timer = stop_timer(clock_timer)
+  clock_state.dirty = true
+  save_clock()
+  refresh_statusline()
+  vim.notify(string.format("Clocked out: %s (%s) · 任务已完成自动结束计时", entry.title, format_duration(dur)), vim.log.levels.INFO)
+  return true, out_lines
 end
 
 function M.clock_out(silent)
@@ -3517,19 +3738,28 @@ function M.clock_out(silent)
       if not lines or not act.expected or clock_task_snapshot(lines, act.lnum) ~= act.expected then
         mark_done = false
         vim.notify("[Org] 任务已变更或不可读，仅记录计时，跳过任务回写", vim.log.levels.WARN)
-      elseif dur < 60 and act.prev_state and act.prev_state ~= "DOING" and not mark_done then
-        reverted = update_task_line_in_file(act.file, act.lnum, function(line)
-          return org_parser.set_state_on_line(line, act.prev_state)
-        end)
-      else
-        local ok = update_task_line_in_file(act.file, act.lnum, function(line)
-          local nl = org_parser.add_clock_on_line(line, dur)
-          if mark_done then
-            nl = org_parser.set_state_on_line(nl, "DONE")
-          end
-          return nl, nl ~= line
-        end)
-        if ok == nil then return end
+      elseif mark_done and enforce_dependencies() then
+        local open_n = org_parser.incomplete_children_count(lines, act.lnum)
+        if open_n > 0 then
+          mark_done = false
+          vim.notify(string.format("[Org] 还有 %d 个未完成子任务，已记录计时但未标记 DONE", open_n), vim.log.levels.WARN)
+        end
+      end
+      if lines and act.expected and clock_task_snapshot(lines, act.lnum) == act.expected then
+        if dur < 60 and act.prev_state and act.prev_state ~= "DOING" and not mark_done then
+          reverted = update_task_line_in_file(act.file, act.lnum, function(line)
+            return org_parser.set_state_on_line(line, act.prev_state)
+          end)
+        else
+          local ok = update_task_line_in_file(act.file, act.lnum, function(line)
+            local nl = org_parser.add_clock_on_line(line, dur)
+            if mark_done then
+              nl = org_parser.set_state_on_line(nl, "DONE")
+            end
+            return nl, nl ~= line
+          end)
+          if ok == nil then return end
+        end
       end
       if reverted == nil then return end
       local loaded_b = find_loaded_buf(act.file)
@@ -3941,7 +4171,7 @@ function M.ai_breakdown(opts)
         end
         if vim.api.nvim_buf_is_valid(bufnr) then
           vim.api.nvim_buf_set_lines(bufnr, target_row, target_row, false, new_sub)
-          update_cookies_in_buf(bufnr)
+          update_cookies_in_buf(bufnr, { changed_lnums = { [math.min(vim.api.nvim_buf_line_count(bufnr), target_row + 1)] = true } })
           refresh_buf_decorations(bufnr)
           vim.notify(string.format("Inserted %d subtask(s) (press 'u' to undo).", #new_sub), vim.log.levels.INFO)
         end
@@ -4189,16 +4419,20 @@ local function attach_markdown_buffer(bufnr)
       local nl = "#" .. cur
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, pos[2] + 1 })
-      update_cookies_in_buf(bufnr, { skip_lnum = row })
+      update_cookies_in_buf(bufnr, { skip_lnum = row, changed_lnums = { [row] = true } })
       refresh_buf_decorations(bufnr)
       return
     end
     if cur:match("^%s*[%-%*%+]%s+%[[%s/xX%-]%]") or cur:match("^%s*%d+%.%s+%[[%s/xX%-]%]") then
-      local nl = string.rep(" ", sw) .. cur
-      vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
-      pcall(vim.api.nvim_win_set_cursor, 0, { row, pos[2] + sw })
-      update_cookies_in_buf(bufnr, { skip_lnum = row })
-      refresh_buf_decorations(bufnr)
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local next_lines, ch = org_parser.promote_subtree(lines, row, 1, { shiftwidth = sw })
+      if ch then
+        local col_delta = #next_lines[row] - #lines[row]
+        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
+        pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] + col_delta) })
+        update_cookies_in_buf(bufnr, { skip_lnum = row, changed_lnums = compute_changed_lnums(lines, next_lines, row) })
+        refresh_buf_decorations(bufnr)
+      end
       return
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Tab>", true, false, true), "n", false)
@@ -4221,18 +4455,20 @@ local function attach_markdown_buffer(bufnr)
       local nl = cur:sub(2)
       vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
       pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] - 1) })
-      update_cookies_in_buf(bufnr, { skip_lnum = row })
+      update_cookies_in_buf(bufnr, { skip_lnum = row, changed_lnums = { [row] = true } })
       refresh_buf_decorations(bufnr)
       return
     end
     if cur:match("^%s+[%-%*%+]%s+%[[%s/xX%-]%]") or cur:match("^%s+%d+%.%s+%[[%s/xX%-]%]") then
-      local lead = #(cur:match("^(%s*)") or "")
-      local drop = math.min(lead, sw)
-      local nl = cur:sub(drop + 1)
-      vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { nl })
-      pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] - drop) })
-      update_cookies_in_buf(bufnr, { skip_lnum = row })
-      refresh_buf_decorations(bufnr)
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local next_lines, ch = org_parser.promote_subtree(lines, row, -1, { shiftwidth = sw })
+      if ch then
+        local col_delta = #next_lines[row] - #lines[row]
+        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, next_lines)
+        pcall(vim.api.nvim_win_set_cursor, 0, { row, math.max(0, pos[2] + col_delta) })
+        update_cookies_in_buf(bufnr, { skip_lnum = row, changed_lnums = compute_changed_lnums(lines, next_lines, row) })
+        refresh_buf_decorations(bufnr)
+      end
       return
     end
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<S-Tab>", true, false, true), "n", false)

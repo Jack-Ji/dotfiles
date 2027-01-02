@@ -61,8 +61,14 @@ type Workspace struct {
 	onCloseID       events.Id
 	projectRoot     string
 	defaultFile     string
+	nvimExe         string
+	editorExe       string
 	closingDepth    atomic.Int32
 	yieldInputUntil atomic.Int64
+	rebootPending   atomic.Bool
+	rebootArmedAt   atomic.Int64
+	requestCloseFn  func()
+	launchRebootFn  func(nvimExe string, waitPID int, editorExe, projectRoot, workDir string) error
 }
 
 func (*Workspace) ID() string { return "inkstone" }
@@ -96,6 +102,9 @@ func (w *Workspace) PrepareForClose() func() {
 		if w.closingDepth.Add(-1) < 0 {
 			w.closingDepth.Store(0)
 		}
+		if w.rebootPending.Load() && (w.Host == nil || !w.Host.Closing) {
+			w.rebootPending.Store(false)
+		}
 		if prev != nil {
 			prev()
 		}
@@ -106,7 +115,7 @@ func (w *Workspace) Initialize(ed editor_workspace.WorkspaceEditorInterface) err
 	w.ed = ed
 	w.Host = ed.Host()
 	if w.Host != nil {
-		w.onCloseID = w.Host.OnClose.Add(w.shutdownClient)
+		w.onCloseID = w.Host.OnClose.Add(w.onHostClose)
 	}
 	w.UiMan.Init(w.Host)
 	w.UiMan.Suspend()
@@ -147,6 +156,7 @@ func (w *Workspace) start() error {
 	if err != nil {
 		return err
 	}
+	w.editorExe = cleanExecutablePath(editorPath)
 	env := append(childEnv(exe), "KAIJU_EDITOR="+editorPath, "KAIJU_PROJECT="+root, "KAIJU_MCP_TOKEN=")
 	w.defaultFile = ""
 	if fs.Exists("src/game.go") {
@@ -171,6 +181,7 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 		w.metrics = scaled(1)
 	}
 	w.projectRoot = root
+	w.nvimExe = exe
 	w.grid = newGrid(w.metrics)
 	changed, exited := new(atomic.Bool), new(atomic.Bool)
 	w.changed, w.exited = changed, exited
@@ -209,6 +220,9 @@ func (w *Workspace) attach(exe, root string, env, args []string) error {
 			}
 			return true, nil
 		})
+	}
+	if err == nil {
+		err = v.RegisterHandler("inkstone_reboot", w.handleReboot)
 	}
 	if err != nil {
 		v.Close()
@@ -292,6 +306,11 @@ func (w *Workspace) Open() {
 		w.ime = openIME()
 	}
 	w.UiMan.EnableUpdate()
+	if w.rebootPending.Load() && w.closingDepth.Load() == 0 && !w.IsBlurred && (w.Host == nil || !w.Host.Closing) {
+		if armedAt := w.rebootArmedAt.Load(); armedAt > 0 && time.Since(time.Unix(0, armedAt)) > rebootCancelGrace {
+			w.rebootPending.Store(false)
+		}
+	}
 	if w.client == nil {
 		if err := w.start(); err != nil {
 			slog.Error("Inkstone startup failed", "error", err)
@@ -407,6 +426,11 @@ return n`, &unnamed); err != nil {
 }
 
 func (w *Workspace) Update(float64) {
+	if w.rebootPending.Load() && w.closingDepth.Load() == 0 && !w.IsBlurred && (w.Host == nil || !w.Host.Closing) {
+		if armedAt := w.rebootArmedAt.Load(); armedAt > 0 && time.Since(time.Unix(0, armedAt)) > rebootCancelGrace {
+			w.rebootPending.Store(false)
+		}
+	}
 	if w.client == nil {
 		return
 	}

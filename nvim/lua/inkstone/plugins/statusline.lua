@@ -880,6 +880,7 @@ local cmd_hints = {
       },
       { "playtest", "运行默认 Playtest（可选超时秒数）", usage = "playtest [1..600]" },
       { "rebuild", "重编译 Go 插件并重启编辑器" },
+      { "reboot", "重启 Kaiju 编辑器（仅嵌入模式）" },
       {
         "sync",
         "同步 Kaiju 源码并检查接口",

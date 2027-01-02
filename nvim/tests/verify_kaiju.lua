@@ -5,14 +5,16 @@ local function check_discovery()
   local api = vim.api
   local picker = require("inkstone.plugins.picker")
   local status = require("inkstone.plugins.statusline")
-  local names = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "sync" }
+  local names = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "reboot", "sync" }
   local function text(buf) return table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n") end
   local function press(keys) api.nvim_feedkeys(vim.keycode(keys), "mx", false) end
   assert(vim.fn.exists(":Kaiji") == 0)
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju ", "cmdline"), names))
-  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju r", "cmdline"), { "rebuild" }), "rebuild prefix completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju r", "cmdline"), { "rebuild", "reboot" }), "rebuild/reboot prefix completion")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju rebo", "cmdline"), { "reboot" }), "reboot prefix completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju info ", "cmdline"), {}), "no 2nd-arg completion for info")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju rebuild ", "cmdline"), {}), "no 2nd-arg completion for rebuild")
+  assert(vim.deep_equal(vim.fn.getcompletion("Kaiju reboot ", "cmdline"), {}), "no 2nd-arg completion for reboot")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju playtest ", "cmdline"), {}), "no 2nd-arg fixed completion for playtest")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju build ", "cmdline"), { "debug", "release" }), "build mode completion")
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju play r", "cmdline"), { "release" }), "play mode prefix completion")
@@ -1365,6 +1367,128 @@ local function test()
     vim.env.KAIJU_EMBEDDED = orig_env
     vim.env.NVIM = orig_nvim
     vim.g.inkstone_kaiju_auto_sync = orig_auto
+  end
+
+  -- :Kaiju reboot (embedded-only host RPC restart with danger confirmation, independent of MCP).
+  do
+    local orig_emb = vim.g.inkstone_kaiju_embedded
+    local orig_host = package.loaded["inkstone.kaiju_host"]
+    local orig_tok = vim.env.KAIJU_MCP_TOKEN
+    local orig_rpc = vim.rpcrequest
+    local orig_sys = vim.system
+    local orig_ntf = vim.notify
+    local ui_mod = require("inkstone.plugins.ui")
+    vim.notify = function(msg, level, opts)
+      notifies[#notifies + 1] = { msg = tostring(msg), level = level, opts = opts }
+    end
+    local rpc_calls = {}
+    local rpc_impl = function() return { ok = true } end
+    vim.rpcrequest = function(ch, method, ...)
+      rpc_calls[#rpc_calls + 1] = { ch = ch, method = method, args = { ... } }
+      return rpc_impl(ch, method, ...)
+    end
+    vim.system = function(cmd, opts, cb)
+      if cmd[1] == "kaiju" then return end
+      return orig_sys(cmd, opts, cb)
+    end
+    vim.env.KAIJU_MCP_TOKEN = nil
+
+    -- Non-embedded mode rejected without confirm or RPC.
+    vim.g.inkstone_kaiju_embedded = false
+    package.loaded["inkstone.kaiju_host"] = { channel = 9, token = "" }
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    assert(#rpc_calls == 0 and ui_mod._active_confirm() == nil, "non-embedded reboot must not confirm or send RPC")
+    assert(last_notify() and last_notify().msg:find("嵌入模式", 1, true), tostring(last_notify() and last_notify().msg))
+
+    -- Extra args rejected locally.
+    vim.g.inkstone_kaiju_embedded = true
+    clear_notifies()
+    vim.cmd("Kaiju reboot extra")
+    assert(#rpc_calls == 0 and ui_mod._active_confirm() == nil)
+    assert(last_notify() and last_notify().msg:find("Usage: :Kaiju reboot", 1, true))
+
+    -- Missing channel rejected cleanly.
+    package.loaded["inkstone.kaiju_host"] = { token = "" }
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    assert(#rpc_calls == 0 and ui_mod._active_confirm() == nil)
+    assert(last_notify() and last_notify().msg:find("RPC", 1, true))
+
+    -- Embedded mode without MCP token opens danger confirm; default cancel does not call RPC.
+    package.loaded["inkstone.kaiju_host"] = { channel = 77, token = "" }
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    local cf = assert(ui_mod._active_confirm(), "reboot must open ui.confirm")
+    assert(vim.wo[cf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true) ~= nil, "reboot confirm must use danger border")
+    press("<CR>")
+    assert(#rpc_calls == 0, "default cancel must not invoke inkstone_reboot RPC")
+
+    -- Confirm invokes inkstone_reboot and notifies restarting.
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    assert(ui_mod._active_confirm() ~= nil)
+    press("2")
+    assert(#rpc_calls == 1 and rpc_calls[1].ch == 77 and rpc_calls[1].method == "inkstone_reboot", vim.inspect(rpc_calls))
+    assert(last_notify() and last_notify().msg:find("正在重启", 1, true), tostring(last_notify() and last_notify().msg))
+
+    -- Business error returned by plugin surfaces error message.
+    rpc_calls = {}
+    rpc_impl = function() return { ok = false, error = "busy" } end
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    press("2")
+    assert(#rpc_calls == 1 and last_notify() and last_notify().msg:find("busy", 1, true), tostring(last_notify() and last_notify().msg))
+
+    -- RPC failure (e.g. outdated host binary missing handler) guides user to sync & rebuild.
+    rpc_calls = {}
+    rpc_impl = function() error("unknown method inkstone_reboot") end
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    press("2")
+    assert(#rpc_calls == 1 and last_notify() and last_notify().msg:find("./nvim/install.sh --kaiju", 1, true),
+      tostring(last_notify() and last_notify().msg))
+
+    -- Rejected while rebuild is in flight.
+    rpc_calls = {}
+    rpc_impl = function() return true end
+    mod._rebuild_poll_ms = 20
+    local orig_tok_hold = vim.env.KAIJU_MCP_TOKEN
+    local prev_cwd = vim.fn.getcwd()
+    vim.cmd.cd(vim.fn.fnameescape(root .. "/src"))
+    package.loaded["inkstone.kaiju_host"] = { channel = 77, token = "test-key" }
+    local hold_cb
+    vim.system = function(cmd, _, cb)
+      if cmd[1] ~= "kaiju" then return orig_sys(cmd, _, cb) end
+      if cmd[2] == "inspect" then
+        cb({ code = 0, stdout = vim.json.encode({ mode = "editor", project = { root = root } }) })
+      elseif cmd[2] == "eval" and cmd[3]:find("actions.can_run", 1, true) then
+        cb({ code = 0, stdout = vim.json.encode({ value = { ok = true, data = {} } }) })
+      elseif cmd[2] == "eval" and cmd[3]:find("actions.run", 1, true) then
+        cb({ code = 0, stdout = vim.json.encode({ value = { ok = true, data = { jobId = "plugin-REBOOT" } } }) })
+      elseif cmd[2] == "eval" and cmd[3]:find("actions.status", 1, true) then
+        hold_cb = cb
+      end
+    end
+    vim.cmd("Kaiju rebuild")
+    assert(vim.wait(1000, function() return ui_mod._active_confirm() ~= nil end), tostring(last_notify() and last_notify().msg))
+    press("2")
+    assert(vim.wait(1000, function() return mod.is_rebuilding() and hold_cb ~= nil end))
+    rpc_calls = {}
+    clear_notifies()
+    vim.cmd("Kaiju reboot")
+    assert(#rpc_calls == 0 and ui_mod._active_confirm() == nil and last_notify() and last_notify().msg:find("重编译", 1, true))
+    mod.teardown()
+    mod._rebuild_poll_ms = nil
+    vim.cmd.cd(vim.fn.fnameescape(prev_cwd))
+    vim.env.KAIJU_MCP_TOKEN = orig_tok_hold
+
+    vim.rpcrequest = orig_rpc
+    vim.system = orig_sys
+    vim.notify = orig_ntf
+    vim.g.inkstone_kaiju_embedded = orig_emb
+    package.loaded["inkstone.kaiju_host"] = orig_host
+    vim.env.KAIJU_MCP_TOKEN = orig_tok
   end
 
   vim.fn.delete(root, "rf")

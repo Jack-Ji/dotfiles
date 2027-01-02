@@ -2,7 +2,7 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
-local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "sync" }
+local DEFAULT_SUBCOMMANDS = { "info", "selection", "validate", "build", "play", "playtest", "rebuild", "reboot", "sync" }
 local BUILD_MODES = { "debug", "release" }
 local SYNC_SUBCOMMANDS = { "status" }
 local PLAYTEST_TIMEOUT_MIN = 1
@@ -1967,6 +1967,54 @@ dispatch = function(raw_args)
       return M.open_sync_panel()
     end
     return confirm_sync(true)
+  elseif sub == "reboot" then
+    if #parts > 1 then
+      return notify_err("Usage: :Kaiju reboot")
+    end
+    if not M.is_embedded() then
+      return notify_err("reboot 仅支持在 Kaiju 嵌入模式（Inkstone 工作区）下使用")
+    end
+    if rebuild_in_flight then
+      return notify_err("正在重编译插件，请等待完成后再重启")
+    end
+    local host = package.loaded["inkstone.kaiju_host"]
+    local ch = type(host) == "table" and tonumber(host.channel) or nil
+    if not ch or ch <= 0 then
+      return notify_err("未检测到 Kaiju 宿主 RPC 通道，请先同步插件并重编译 Kaiju")
+    end
+    local ui = require("inkstone.plugins.ui")
+    local dispatch_gen = teardown_gen
+    local token = (type(host) == "table" and type(host.token) == "string" and host.token ~= "") and host.token or vim.env.KAIJU_MCP_TOKEN
+    ui.confirm("重启 Kaiju 编辑器并重新打开当前工程？", {
+      cancel_label = "取消",
+      confirm_label = "重启 Kaiju",
+      cancel_msg = "[Kaiju] 已取消重启",
+      danger = true,
+    }, function(confirmed)
+      if not confirmed or dispatch_gen ~= teardown_gen then return end
+      if not M.is_embedded() then
+        return notify_err("reboot 仅支持在 Kaiju 嵌入模式（Inkstone 工作区）下使用", token)
+      end
+      if rebuild_in_flight then
+        return notify_err("正在重编译插件，请等待完成后再重启", token)
+      end
+      local cur_host = package.loaded["inkstone.kaiju_host"]
+      local cur_ch = type(cur_host) == "table" and tonumber(cur_host.channel) or nil
+      if not cur_ch or cur_ch <= 0 then
+        return notify_err("未检测到 Kaiju 宿主 RPC 通道，请先同步插件并重编译 Kaiju", token)
+      end
+      local ok, res = pcall(vim.rpcrequest, cur_ch, "inkstone_reboot")
+      if not ok then
+        return notify_err("宿主插件不支持重启命令或 RPC 调用失败；若运行旧版插件，请先执行 ./nvim/install.sh --kaiju 并重编译重启 Kaiju（" .. tostring(res) .. "）", token)
+      end
+      if res == true or (type(res) == "table" and res.ok == true) then
+        vim.notify("[Kaiju] 正在重启 Kaiju 编辑器...", vim.log.levels.INFO)
+        return
+      end
+      local err_msg = (type(res) == "table" and res.error) or res or "unknown error"
+      return notify_err("重启失败: " .. tostring(err_msg), token)
+    end)
+    return
   elseif #parts > 1 then
     return notify_err("Usage: :Kaiju [" .. table.concat(commands, "|") .. "]")
   end

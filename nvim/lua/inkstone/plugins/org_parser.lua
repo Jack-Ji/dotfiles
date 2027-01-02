@@ -202,6 +202,22 @@ local function parse_heading(line, lnum, file_path)
   }
 end
 
+local function line_indent_cols(line)
+  local ws = (line or ""):match("^(%s*)") or ""
+  return #(ws:gsub("\t", "    "))
+end
+
+local function list_item_indent(line)
+  local ws = (line or ""):match("^(%s*)[%-%*%+]%s+")
+  if not ws then
+    ws = (line or ""):match("^(%s*)%d+%.%s+")
+  end
+  if ws then
+    return line_indent_cols(ws)
+  end
+  return nil
+end
+
 local function parse_checkbox(line, lnum, file_path)
   local indent, marker, mark, rest = line:match("^(%s*)([%-%*%+])%s+%[([%s/xX%-])%]%s+(.*)$")
   if not indent then
@@ -232,7 +248,7 @@ local function parse_checkbox(line, lnum, file_path)
   local title, tags, due, sched, done = extract_meta(title_no_cookie)
   return {
     kind = "checkbox",
-    indent = #indent,
+    indent = line_indent_cols(indent),
     marker = marker,
     mark = mark,
     lnum = lnum,
@@ -429,22 +445,6 @@ function M.subtree_range(lines, lnum)
   return h.lnum, end_lnum, h.level
 end
 
-local function line_indent_cols(line)
-  local ws = (line or ""):match("^(%s*)") or ""
-  return #(ws:gsub("\t", "    "))
-end
-
-local function list_item_indent(line)
-  local ws = (line or ""):match("^(%s*)[%-%*%+]%s+")
-  if not ws then
-    ws = (line or ""):match("^(%s*)%d+%.%s+")
-  end
-  if ws then
-    return line_indent_cols(ws)
-  end
-  return nil
-end
-
 --- Compute Vim foldexpr strings (">N" for headings & parent list/checkbox tasks, "N" inside sections, ignoring code fences).
 ---@param lines string[]
 ---@return string[]
@@ -543,12 +543,307 @@ function M.compute_fold_levels(lines)
   return out
 end
 
---- Promote (delta=-1) or demote (delta=+1) all headings inside the subtree containing lnum.
+local function range_set(s, e)
+  local out = {}
+  for i = s, e do
+    out[i] = true
+  end
+  return out
+end
+
+local function strip_leading_cols(line, drop_cols)
+  if drop_cols <= 0 then
+    return line
+  end
+  local ws, rest = line:match("^(%s*)(.*)$")
+  local expanded = (ws or ""):gsub("\t", "    ")
+  if #expanded <= drop_cols then
+    return rest
+  end
+  return string.rep(" ", #expanded - drop_cols) .. rest
+end
+
+--- Return list/checkbox subtree range (start_lnum, end_lnum, base_indent_cols) for line lnum.
+---@param lines string[]
+---@param lnum integer 1-indexed
+---@return integer|nil, integer|nil, integer|nil
+function M.list_subtree_range(lines, lnum)
+  if not lines or type(lnum) ~= "number" or lnum < 1 or lnum > #lines then
+    return nil, nil, nil
+  end
+  local fence_char, fence_len = nil, 0
+  for i = 1, lnum do
+    local inf
+    fence_char, fence_len, inf = update_fence_state(lines[i] or "", fence_char, fence_len)
+    if i == lnum and inf then
+      return nil, nil, nil
+    end
+  end
+  local base_ind = list_item_indent(lines[lnum] or "")
+  if base_ind == nil then
+    return nil, nil, nil
+  end
+  local n = #lines
+  local end_lnum = lnum
+  local i = lnum + 1
+  while i <= n do
+    local line = lines[i] or ""
+    local prev_fence = fence_char
+    local inf
+    fence_char, fence_len, inf = update_fence_state(line, fence_char, fence_len)
+    local is_open = prev_fence == nil and fence_char ~= nil
+    if inf then
+      if is_open and line_indent_cols(line) <= base_ind then
+        break
+      end
+      end_lnum = i
+    elseif line:match("^#+%s+") then
+      break
+    elseif vim.trim(line) == "" then
+      local j = i + 1
+      while j <= n and vim.trim(lines[j] or "") == "" do
+        j = j + 1
+      end
+      if j > n or (lines[j] or ""):match("^#+%s+") or line_indent_cols(lines[j] or "") <= base_ind then
+        break
+      end
+      -- Blank line is strictly inside the subtree; keep scanning and let j update end_lnum.
+    elseif line_indent_cols(line) <= base_ind then
+      break
+    else
+      end_lnum = i
+    end
+    i = i + 1
+  end
+  return lnum, end_lnum, base_ind
+end
+
+--- Count incomplete (non-DONE, non-CANCEL) descendant tasks under heading/checkbox at lnum.
+---@param lines string[]
+---@param lnum integer 1-indexed
+---@return integer
+function M.incomplete_children_count(lines, lnum)
+  if not lines or type(lnum) ~= "number" or lnum < 1 or lnum > #lines then
+    return 0
+  end
+  local fence_char, fence_len = nil, 0
+  for i = 1, lnum do
+    local inf
+    fence_char, fence_len, inf = update_fence_state(lines[i] or "", fence_char, fence_len)
+    if i == lnum and inf then
+      return 0
+    end
+  end
+  local s, e
+  if parse_heading(lines[lnum] or "", lnum) then
+    s, e = M.subtree_range(lines, lnum)
+    if s ~= lnum then
+      return 0
+    end
+  elseif parse_checkbox(lines[lnum] or "", lnum) then
+    s, e = M.list_subtree_range(lines, lnum)
+    if s ~= lnum then
+      return 0
+    end
+  else
+    return 0
+  end
+  if not s or not e or e <= s then
+    return 0
+  end
+  local count = 0
+  local skip_until = M.task_title_end(lines, s)
+  for i = s + 1, e do
+    local line = lines[i] or ""
+    local inf
+    fence_char, fence_len, inf = update_fence_state(line, fence_char, fence_len)
+    if not inf and i > skip_until then
+      local h = parse_heading(line, i)
+      if h then
+        if h.state ~= nil and h.state ~= "DONE" and h.state ~= "CANCEL" then
+          count = count + 1
+        end
+        local last_ln = M.task_title_end(lines, i)
+        if last_ln > skip_until then skip_until = last_ln end
+      else
+        local cb = parse_checkbox(line, i)
+        if cb then
+          if cb.state ~= "DONE" and cb.state ~= "CANCEL" then
+            count = count + 1
+          end
+          local last_ln = M.task_title_end(lines, i)
+          if last_ln > skip_until then skip_until = last_ln end
+        end
+      end
+    end
+  end
+  return count
+end
+
+--- Repair ordered list numbering (1., 2., 3. ...) while preserving intentional custom starts like 12./13.
+---@param lines string[]
+---@param opts table|nil  { changed_lnums = table<integer, boolean>|nil, force_from_one = boolean|nil }
+---@return string[], boolean
+function M.renumber_ordered_lists(lines, opts)
+  opts = opts or {}
+  local changed_lnums = type(opts.changed_lnums) == "table" and next(opts.changed_lnums) ~= nil and opts.changed_lnums or nil
+  local force_from_one = opts.force_from_one == true
+  local n = #(lines or {})
+  if n == 0 then
+    return lines, false
+  end
+
+  local in_fence = {}
+  local is_blank = {}
+  local raw_ind = {}
+  local is_heading = {}
+  local fence_char, fence_len = nil, 0
+  for i = 1, n do
+    local line = lines[i] or ""
+    local inf
+    fence_char, fence_len, inf = update_fence_state(line, fence_char, fence_len)
+    in_fence[i] = inf
+    is_blank[i] = vim.trim(line) == ""
+    raw_ind[i] = line_indent_cols(line)
+    if not inf then
+      local hashes = line:match("^(#+)%s+")
+      if hashes and #hashes <= 6 then
+        is_heading[i] = true
+      end
+    end
+  end
+
+  local next_nonblank = {}
+  local nxt = nil
+  for i = n, 1, -1 do
+    next_nonblank[i] = nxt
+    if not is_blank[i] then
+      nxt = i
+    end
+  end
+
+  local all_groups = {}
+  local active_groups = {}
+  local skip_until = 0
+  for i = 1, n do
+    if not in_fence[i] and i > skip_until then
+      local line = lines[i] or ""
+      if is_heading[i] then
+        active_groups = {}
+      elseif is_blank[i] then
+        local j = next_nonblank[i]
+        if not j or is_heading[j] then
+          active_groups = {}
+        else
+          while #active_groups > 0 and active_groups[#active_groups].indent > raw_ind[j] do
+            table.remove(active_groups)
+          end
+        end
+      else
+        local ws, num_str = line:match("^(%s*)(%d+)%.%s+")
+        if ws and num_str then
+          local ind = line_indent_cols(ws)
+          while #active_groups > 0 and active_groups[#active_groups].indent > ind do
+            table.remove(active_groups)
+          end
+          local item = { lnum = i, num = tonumber(num_str) or 1 }
+          local top = active_groups[#active_groups]
+          if top and top.indent == ind then
+            top.items[#top.items + 1] = item
+          else
+            local grp = { indent = ind, items = { item } }
+            active_groups[#active_groups + 1] = grp
+            all_groups[#all_groups + 1] = grp
+          end
+          local last_ln = M.task_title_end(lines, i)
+          if last_ln > skip_until then skip_until = last_ln end
+        else
+          local u_ws = line:match("^(%s*)[%-%*%+]%s+")
+          local cmp_ind = u_ws and line_indent_cols(u_ws) or raw_ind[i]
+          while #active_groups > 0 and active_groups[#active_groups].indent >= cmp_ind do
+            table.remove(active_groups)
+          end
+        end
+      end
+    end
+  end
+
+  local copy = nil
+  local changed = false
+  for _, grp in ipairs(all_groups) do
+    local items = grp.items
+    local touched = not changed_lnums
+    if changed_lnums then
+      local lo = math.max(1, items[1].lnum - 1)
+      local hi = math.min(n, items[#items].lnum + 1)
+      for ln in pairs(changed_lnums) do
+        if ln >= lo and ln <= hi then
+          touched = true
+          break
+        end
+      end
+    end
+    if touched then
+      local consecutive = true
+      local min_n = items[1].num
+      for idx = 1, #items do
+        if items[idx].num < min_n then
+          min_n = items[idx].num
+        end
+        if items[idx].num ~= items[1].num + idx - 1 then
+          consecutive = false
+        end
+      end
+      local should_renumber = (not consecutive) or items[1].num == 2 or (force_from_one and items[1].num ~= 1)
+      if should_renumber then
+        local start_n = (items[1].num <= 2 or min_n == 1 or force_from_one) and 1 or items[1].num
+        for idx, it in ipairs(items) do
+          local target_n = start_n + idx - 1
+          if it.num ~= target_n then
+            copy = copy or vim.deepcopy(lines)
+            local ok = M.edit_task(copy, it.lnum, function(l)
+              local nl = l:gsub("^(%s*)%d+(%.%s+)", "%1" .. tostring(target_n) .. "%2", 1)
+              return nl, nl ~= l
+            end)
+            if ok then
+              changed = true
+            end
+          end
+        end
+      end
+    end
+  end
+  return copy or lines, changed
+end
+
+--- Promote (delta=-1) or demote (delta=+1) the heading or list/checkbox subtree at lnum.
 ---@param lines string[]
 ---@param lnum integer
 ---@param delta integer
+---@param opts table|nil  { shiftwidth = integer|nil }
 ---@return string[], boolean
-function M.promote_subtree(lines, lnum, delta)
+function M.promote_subtree(lines, lnum, delta, opts)
+  local ls, le, base_ind = M.list_subtree_range(lines, lnum)
+  if ls ~= nil then
+    local sw = math.max(1, tonumber(opts and opts.shiftwidth) or 2)
+    if delta < 0 and base_ind == 0 then
+      return lines, false
+    end
+    local drop = delta < 0 and math.min(base_ind, sw) or 0
+    local copy = vim.deepcopy(lines)
+    for i = ls, le do
+      if vim.trim(copy[i] or "") ~= "" then
+        if delta > 0 then
+          copy[i] = string.rep(" ", sw) .. copy[i]
+        else
+          copy[i] = strip_leading_cols(copy[i], drop)
+        end
+      end
+    end
+    copy = M.renumber_ordered_lists(copy, { changed_lnums = range_set(ls, le), force_from_one = true })
+    return copy, true
+  end
+
   local s, e, lvl = M.subtree_range(lines, lnum)
   if not s then
     return lines, false
@@ -576,12 +871,100 @@ function M.promote_subtree(lines, lnum, delta)
   return copy, changed
 end
 
---- Move the subtree containing lnum up (dir=-1) or down (dir=+1) past its adjacent sibling subtree.
+--- Move the heading or list/checkbox subtree containing lnum up (dir=-1) or down (dir=+1) past its adjacent sibling.
 ---@param lines string[]
 ---@param lnum integer
 ---@param dir integer
 ---@return string[], integer, boolean
 function M.move_subtree(lines, lnum, dir)
+  local ls1, le1, base_ind = M.list_subtree_range(lines, lnum)
+  if ls1 ~= nil then
+    local n = #lines
+    local in_fence = {}
+    local fc, fl = nil, 0
+    for i = 1, n do
+      fc, fl, in_fence[i] = update_fence_state(lines[i] or "", fc, fl)
+    end
+    -- Find contiguous block of sibling list items at exact base_ind inside the same parent.
+    local bound_s = ls1
+    for i = ls1 - 1, 1, -1 do
+      if not in_fence[i] then
+        local line = lines[i] or ""
+        if line:match("^#+%s+") then
+          break
+        elseif vim.trim(line) ~= "" and line_indent_cols(line) < base_ind then
+          break
+        end
+      end
+      bound_s = i
+    end
+    local bound_e = le1
+    for i = le1 + 1, n do
+      if not in_fence[i] then
+        local line = lines[i] or ""
+        if line:match("^#+%s+") then
+          break
+        elseif vim.trim(line) ~= "" and line_indent_cols(line) < base_ind then
+          break
+        end
+      end
+      bound_e = i
+    end
+    local siblings = {}
+    local i = bound_s
+    while i <= bound_e do
+      if not in_fence[i] and list_item_indent(lines[i] or "") == base_ind then
+        local ss, ee = M.list_subtree_range(lines, i)
+        if ss then
+          siblings[#siblings + 1] = { s = ss, e = ee }
+          i = ee + 1
+        else
+          i = i + 1
+        end
+      else
+        i = i + 1
+      end
+    end
+    local cur_k = nil
+    for k, sib in ipairs(siblings) do
+      if sib.s == ls1 then
+        cur_k = k
+        break
+      end
+    end
+    local sib = cur_k and siblings[cur_k + dir] or nil
+    if not sib then
+      return lines, lnum, false
+    end
+    local copy = {}
+    local function append_range(a, b)
+      for idx = a, b do
+        copy[#copy + 1] = lines[idx]
+      end
+    end
+    local new_start
+    local offset = lnum - ls1
+    if dir < 0 then
+      append_range(1, sib.s - 1)
+      new_start = #copy + 1
+      append_range(ls1, le1)
+      append_range(sib.e + 1, ls1 - 1)
+      append_range(sib.s, sib.e)
+      append_range(le1 + 1, n)
+    else
+      append_range(1, ls1 - 1)
+      append_range(sib.s, sib.e)
+      append_range(le1 + 1, sib.s - 1)
+      new_start = #copy + 1
+      append_range(ls1, le1)
+      append_range(sib.e + 1, n)
+    end
+    copy = M.renumber_ordered_lists(copy, {
+      changed_lnums = range_set(math.min(ls1, sib.s), math.max(le1, sib.e)),
+    })
+    return copy, new_start + offset, true
+  end
+
   local parsed = M.parse_lines(lines)
   local hs = parsed.headings
   local cur_idx = nil
@@ -980,18 +1363,21 @@ local function derive_parent_state(child_states, is_heading)
   return "TODO"
 end
 
---- Recalculate parent task states (bottom-up), sync @done stamps, and refresh progress cookies (#59, #203).
+--- Recalculate parent task states (bottom-up), sync @done stamps, refresh cookies, and optionally renumber lists (#59, #203).
 ---@param lines string[]
----@param opts table|nil  { skip_lnum = integer|nil, stamp_done_lnums = table<integer, boolean>|nil, in_insert = boolean|nil }
+---@param opts table|nil  { skip_lnum = integer|nil, stamp_done_lnums = table<integer, boolean>|nil, in_insert = boolean|nil, changed_lnums = table<integer, boolean>|nil, renumber_lists = boolean|nil }
 ---@return string[], boolean
 function M.update_cookies(lines, opts)
   opts = opts or {}
   local skip_lnum = tonumber(opts.skip_lnum)
   local stamp_done_lnums = type(opts.stamp_done_lnums) == "table" and opts.stamp_done_lnums or nil
   local in_insert = opts.in_insert == true
+  local changed_lnums = type(opts.changed_lnums) == "table" and next(opts.changed_lnums) ~= nil and opts.changed_lnums or nil
   local copy = vim.deepcopy(lines)
   local changed = false
   local all_nodes = {}
+  local node_by_lnum = {}
+  local enclosing_at = {}
   local heading_stack = {}
   local cb_stack = {}
   local fence_char, fence_len = nil, 0
@@ -1008,21 +1394,24 @@ function M.update_cookies(lines, opts)
         while #heading_stack > 0 and heading_stack[#heading_stack].level >= h.level do
           table.remove(heading_stack)
         end
+        local parent_h = heading_stack[#heading_stack]
         local node = {
           kind = "heading",
           lnum = ln,
           level = h.level,
           state = h.state,
           has_cookie = h.cookie ~= nil,
+          parent = parent_h,
           direct_cbs = {},
           child_task_headings = {},
         }
-        if node.state ~= nil and #heading_stack > 0 then
-          local parent_h = heading_stack[#heading_stack]
+        if node.state ~= nil and parent_h then
           parent_h.child_task_headings[#parent_h.child_task_headings + 1] = node
         end
         heading_stack[#heading_stack + 1] = node
         all_nodes[#all_nodes + 1] = node
+        node_by_lnum[ln] = node
+        enclosing_at[ln] = node
         local last_ln = M.task_title_end(lines, ln)
         if last_ln > skip_until then skip_until = last_ln end
       else
@@ -1032,31 +1421,52 @@ function M.update_cookies(lines, opts)
           while #cb_stack > 0 and cb_stack[#cb_stack].indent >= ind do
             table.remove(cb_stack)
           end
+          local parent_cb = cb_stack[#cb_stack]
+          local parent_h = heading_stack[#heading_stack]
           local node = {
             kind = "checkbox",
             lnum = ln,
             indent = ind,
             state = cb.state,
             has_cookie = has_cookie_token(line),
+            parent = parent_cb or parent_h,
             children = {},
           }
-          if #cb_stack > 0 then
-            local parent_cb = cb_stack[#cb_stack]
+          if parent_cb then
             parent_cb.children[#parent_cb.children + 1] = node
-          elseif #heading_stack > 0 then
-            local parent_h = heading_stack[#heading_stack]
+          elseif parent_h then
             parent_h.direct_cbs[#parent_h.direct_cbs + 1] = node
           end
           cb_stack[#cb_stack + 1] = node
           all_nodes[#all_nodes + 1] = node
+          node_by_lnum[ln] = node
+          enclosing_at[ln] = node
           local last_ln = M.task_title_end(lines, ln)
           if last_ln > skip_until then skip_until = last_ln end
         elseif vim.trim(line) ~= "" then
-          local raw_ind = #(line:match("^(%s*)") or "")
+          local raw_ind = line_indent_cols(line)
           while #cb_stack > 0 and cb_stack[#cb_stack].indent >= raw_ind do
             table.remove(cb_stack)
           end
+          enclosing_at[ln] = cb_stack[#cb_stack] or heading_stack[#heading_stack]
+        else
+          enclosing_at[ln] = cb_stack[#cb_stack] or heading_stack[#heading_stack]
         end
+      end
+    else
+      enclosing_at[ln] = cb_stack[#cb_stack] or heading_stack[#heading_stack]
+    end
+  end
+
+  local allowed_rollup = nil
+  if changed_lnums then
+    allowed_rollup = {}
+    for ln in pairs(changed_lnums) do
+      local clamped = math.max(1, math.min(#lines, ln))
+      local cur = node_by_lnum[clamped] or enclosing_at[clamped]
+      while cur do
+        allowed_rollup[cur.lnum] = true
+        cur = cur.parent
       end
     end
   end
@@ -1105,7 +1515,7 @@ function M.update_cookies(lines, opts)
           states[#states + 1] = ch.state
         end
         local target = derive_parent_state(states, false)
-        if node.lnum ~= skip_lnum and target ~= node.state then
+        if (not allowed_rollup or allowed_rollup[node.lnum]) and node.lnum ~= skip_lnum and target ~= node.state then
           local ok = M.edit_task(copy, node.lnum, function(l)
             return M.set_state_on_line(l, target)
           end)
@@ -1139,7 +1549,7 @@ function M.update_cookies(lines, opts)
           states[#states + 1] = ch.state
         end
         local target = derive_parent_state(states, true)
-        if node.lnum ~= skip_lnum and target ~= node.state then
+        if (not allowed_rollup or allowed_rollup[node.lnum]) and node.lnum ~= skip_lnum and target ~= node.state then
           local ok = M.edit_task(copy, node.lnum, function(l)
             return M.set_state_on_line(l, target)
           end)
@@ -1159,6 +1569,14 @@ function M.update_cookies(lines, opts)
           changed = true
         end
       end
+    end
+  end
+
+  if opts.renumber_lists == true and not in_insert then
+    local ren_copy, ren_ch = M.renumber_ordered_lists(copy, { changed_lnums = changed_lnums })
+    if ren_ch then
+      copy = ren_copy
+      changed = true
     end
   end
 

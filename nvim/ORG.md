@@ -90,7 +90,7 @@ Inkstone 会自动把两类地方的 `.md` 合并到同一个视图里：
 3. **日期设置**：按 `<leader>nd` 设置截止日期（试试输入 `today`、`tomorrow`、`+3d`、`+1w` 或空值清空）；`<leader>ns` 设置计划日期 `@sched(...)`。
 4. **大纲折叠**：Normal 模式按 `za` / `zA` 折叠或展开当前标题或含子任务的列表/复选框子树（折叠行按 `<Right>` 展开并定位首行 col 0，`<Left>` 保持折叠）。
    按 `<S-Tab>` 在 `99 → 0 → 1` 全局层级间循环（非表格行 `<Tab>` 保留 `<C-i>` 前进跳转）。
-5. **子树操纵**：把光标放在 `## TODO` 上，按 `<M-l>` 降级为 `###`、`<M-h>` 升回 `##`；按 `<M-j>` / `<M-k>` 将整棵子树（连同正文）与相邻同级标题整体互换。
+5. **子树操纵**：把光标放在 `## TODO` 或父复选框/列表任务上，按 `<M-l>` / `<M-h>` 整体升降级（含全部子任务），按 `<M-j>` / `<M-k>` 与相邻同级子树互换并自动重排编号列表。
 
 ### 实验 4：写代码时零打断 Capture
 
@@ -287,7 +287,8 @@ vim.g.inkstone_org_include_repo = true     -- 是否自动聚合当前仓库 TOD
 vim.g.inkstone_org_agenda_days = 7         -- Agenda Upcoming 分区展望天数
 vim.g.inkstone_org_auto_sync = false       -- 保存 ~/notes 内文件后是否自动触发 Git 同步
 vim.g.inkstone_org_auto_sync_ms = 5000     -- 自动同步防抖延迟（毫秒）
-vim.g.inkstone_org_cursor_hint = true      -- 编辑时在底部显示光标行上下文快捷键提示
+vim.g.inkstone_org_cursor_hint = true          -- 编辑时在底部显示光标行上下文快捷键提示
+vim.g.inkstone_org_enforce_dependencies = true -- 有未完成子任务时阻止将父任务标为 DONE
 ```
 
 ---

@@ -95,6 +95,7 @@ nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 
 | `:Kaiju play [debug|release]` | 构建并运行（默认 `debug`） |
 | `:Kaiju playtest [1..600]` | 以 `default` profile 运行 Playtest，可选指定 1–600 秒超时上限 |
 | `:Kaiju rebuild` | 通过 MCP 重编译已启用 Go 插件并重启编辑器（经 `ui.confirm` 确认） |
+| `:Kaiju reboot` | 仅嵌入模式：经 `ui.confirm` 确认后触发宿主未保存检查、保存会话并重启重开工程 |
 | `:Kaiju sync [status]` | 确认后拉取 Kaiju 源码并检查接口，打开实时详情窗（无强制超时，`c` 确认取消 / `r` 重试 / `q` 后台运行） |
 
 ### 状态栏显示
@@ -127,6 +128,7 @@ nvm 支持 `node`、数字版本前缀及 `lts/*`，其他别名可显式设置 
 - `:Kaiju rebuild` 需开启 Kaiju **Settings -> MCP** 的 **Allow plugin rebuilds and editor restarts**、**Allow builds** 与 **Allow launching**。
   - 嵌入 Inkstone 标签页可直接触发：预检时自动短时让渡输入焦点，编译完成后通过 `PrepareForClose()` 配合重启与会话恢复。
   - 若使用尚未重编译的旧版插件二进制被焦点检查拦截，请先执行 `./nvim/install.sh --kaiju` 并重编译编辑器，或先切至 Stage/Settings 标签页。
+- `:Kaiju reboot` 仅在嵌入模式下可用（不依赖 MCP）：确认后触发宿主未保存检查、保存会话并重开当前工程（默认落回首标签页，切回 Inkstone 自动恢复）；首次生效需同步插件并重编译编辑器。
 
 ---
 
