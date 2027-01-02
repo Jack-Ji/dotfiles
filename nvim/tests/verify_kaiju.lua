@@ -218,15 +218,26 @@ local function test()
   badge("online")
 
   local cols = vim.o.columns
+  local ai_mod = require("inkstone.plugins.ai")
+  local orig_ai_badge = ai_mod.status_badge
+  ai_mod.status_badge = function() return { text = "AI:ready", hl = "InkstoneStatusMuted" } end
   vim.o.columns = 128
   local wide_line = status.render()
   assert(wide_line:find(" Kaiju:online ", 1, true) and not wide_line:find("MCP:", 1, true))
+  local wide_sep = wide_line:find("%=", 1, true)
+  local wide_kaiju = wide_line:find(" Kaiju:online ", 1, true)
+  local wide_ai = wide_line:find(" AI:ready ", 1, true)
+  assert(wide_sep and wide_kaiju and wide_ai and wide_sep < wide_kaiju and wide_kaiju < wide_ai,
+    "expected Kaiju badge left of AI status in wide statusline (#202): " .. wide_line)
   vim.o.columns = 72
   local narrow_line = status.render()
   assert(narrow_line:find(" Kaiju:online ", 1, true) and not narrow_line:find("MCP:", 1, true))
   local sep_pos = narrow_line:find("%=", 1, true)
   local badge_pos = narrow_line:find(" Kaiju:online ", 1, true)
-  assert(sep_pos and badge_pos and badge_pos > sep_pos, "expected Kaiju badge on right side in normal statusline")
+  local narrow_ai = narrow_line:find(" AI:ready ", 1, true)
+  assert(sep_pos and badge_pos and narrow_ai and badge_pos > sep_pos and badge_pos < narrow_ai,
+    "expected Kaiju badge on right side left of AI status in narrow statusline (#202): " .. narrow_line)
+  ai_mod.status_badge = orig_ai_badge
   vim.b[0].inkstone_status_hints = { label = "Panel", hints = { { "r", "刷新" }, { "q", "关闭" } } }
   local ctx_line = status.render()
   vim.b[0].inkstone_status_hints = nil
