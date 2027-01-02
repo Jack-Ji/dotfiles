@@ -1167,22 +1167,24 @@ end
 -- ---------------------------------------------------------------------------
 -- Mutations, Undo & Cross-File Refile
 -- ---------------------------------------------------------------------------
-local function mutate_agenda_item(fn, record_undo)
+local function still_selected(entry)
+  local win = agenda_state.win
+  if win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == agenda_state.buf
+    and agenda_state.rows[vim.api.nvim_win_get_cursor(win)[1]] == entry then return true end
+  vim.notify("[Org] 选择已变化，请重新选择后重试", vim.log.levels.WARN)
+  return false
+end
+
+local function mutate_agenda_item(entry, fn)
   local ctx = get_ctx()
-  if not agenda_state.win or not vim.api.nvim_win_is_valid(agenda_state.win) then return nil end
-  local row = vim.api.nvim_win_get_cursor(agenda_state.win)[1]
-  local entry = agenda_state.rows[row]
-  if not entry then return nil end
+  if not still_selected(entry) then return nil end
   local lines, loaded_b = ctx.read_file_lines(entry.file)
-  if not lines or not lines[entry.task.lnum] then return nil end
-  local first = entry.task.lnum
-  local last_end = org_parser.task_title_end(lines, first)
-  local current = org_parser.parse_lines(vim.list_slice(lines, first, last_end), entry.file).tasks[1]
-  if not current or current.title ~= entry.task.title or current.state ~= entry.task.state then
+  if not lines or not vim.deep_equal(lines, entry.expected) then
+    vim.notify("[Org] 任务已变化，请刷新后重试", vim.log.levels.WARN)
     refresh_agenda()
     return nil
   end
-  local orig_lines = vim.deepcopy(lines)
+  local orig_lines = entry.expected
   local changed, extra = fn(lines, entry.task.lnum, entry, loaded_b)
   if changed then
     local updated = org_parser.update_cookies(lines, {
@@ -1198,20 +1200,14 @@ local function mutate_agenda_item(fn, record_undo)
       updated = clocked_lines
     end
     if not ctx.persist_lines(entry.file, updated) then return nil end
-    if record_undo ~= false then
-      local diffs = {}
-      for i = 1, math.max(#orig_lines, #updated) do
-        if orig_lines[i] ~= updated[i] then
-          diffs[#diffs + 1] = { lnum = i, before = orig_lines[i], after = updated[i] }
-        end
+    local diffs = {}
+    for i = 1, math.max(#orig_lines, #updated) do
+      if orig_lines[i] ~= updated[i] then
+        diffs[#diffs + 1] = { lnum = i, before = orig_lines[i], after = updated[i] }
       end
-      agenda_state.undo_stack[#agenda_state.undo_stack + 1] = {
-        kind = "edit",
-        file = entry.file,
-        diffs = diffs,
-      }
-      if #agenda_state.undo_stack > 30 then table.remove(agenda_state.undo_stack, 1) end
     end
+    agenda_state.undo_stack[#agenda_state.undo_stack + 1] = { kind = "edit", file = entry.file, diffs = diffs }
+    if #agenda_state.undo_stack > 30 then table.remove(agenda_state.undo_stack, 1) end
     if loaded_b then ctx.refresh_buf_decorations(loaded_b) end
     refresh_agenda()
     return entry
@@ -1508,7 +1504,7 @@ function M.open(ctx, opts)
       confirm_label = "确认切换", cancel_label = "取消", cancel_msg = "[Org] 已取消切换状态",
     }, function(confirmed)
       if not confirmed then return end
-      mutate_agenda_item(function(ls, lnum)
+      mutate_agenda_item(entry, function(ls, lnum)
         local ok, _, meta = org_parser.edit_task(ls, lnum, org_parser.cycle_todo_line)
         if ok and meta and meta.repeated then
           vim.schedule(function()
@@ -1533,7 +1529,7 @@ function M.open(ctx, opts)
       confirm_label = "确认切换", cancel_label = "取消", cancel_msg = "[Org] 已取消切换优先级",
     }, function(confirmed)
       if not confirmed then return end
-      mutate_agenda_item(function(ls, lnum)
+      mutate_agenda_item(entry, function(ls, lnum)
         local nline, changed = org_parser.cycle_priority_line(ls[lnum])
         if changed then ls[lnum] = nline end
         return changed
@@ -1541,6 +1537,7 @@ function M.open(ctx, opts)
     end)
   end, o)
   vim.keymap.set("n", "d", function()
+    if agenda_state.mode == "archived" then return end
     local row = vim.api.nvim_win_get_cursor(win)[1]
     local entry = agenda_state.rows[row]
     if not entry then return end
@@ -1548,7 +1545,7 @@ function M.open(ctx, opts)
       if val == nil then return end
       local resolved, err = org_parser.resolve_date_input(val)
       if err then vim.notify("[Org] " .. err, vim.log.levels.WARN); return end
-      mutate_agenda_item(function(ls, lnum)
+      mutate_agenda_item(entry, function(ls, lnum)
         if not org_parser.edit_task(ls, lnum, function(line)
           return org_parser.set_date_on_line(line, "due", resolved)
         end) then return false end
@@ -1578,7 +1575,7 @@ function M.open(ctx, opts)
       if val == nil then return end
       local resolved, err = org_parser.resolve_date_input(val)
       if err then vim.notify("[Org] " .. err, vim.log.levels.WARN); return end
-      mutate_agenda_item(function(ls, lnum)
+      mutate_agenda_item(entry, function(ls, lnum)
         if not org_parser.edit_task(ls, lnum, function(line)
           return org_parser.set_date_on_line(line, "sched", resolved)
         end) then return false end
@@ -1612,7 +1609,7 @@ function M.open(ctx, opts)
         confirm_label = "确认修改", cancel_label = "取消", cancel_msg = "[Org] 已取消编辑标题",
       }, function(confirmed)
         if not confirmed then return end
-        mutate_agenda_item(function(ls, lnum)
+        mutate_agenda_item(entry, function(ls, lnum)
           local ok = org_parser.edit_task(ls, lnum, function(line)
             local old_t = entry.task.title or ""
             if old_t ~= "" then
@@ -1710,7 +1707,7 @@ function M.open(ctx, opts)
       cancel_msg = "[Org] 已取消归档",
       danger = true,
     }, function(confirmed)
-      if not confirmed then return end
+      if not confirmed or not still_selected(entry) then return end
       local ls, loaded_b = ctx.read_file_lines(entry.file)
       if not ls or not vim.deep_equal(ls, entry.expected) then
         vim.notify("[Org] 任务已变化，请刷新后再归档", vim.log.levels.WARN)
@@ -1734,10 +1731,13 @@ function M.open(ctx, opts)
         vim.notify("[Org] No agenda change to undo.", vim.log.levels.INFO)
         return
       end
+      local snap = agenda_state.undo_stack[#agenda_state.undo_stack]
       ui.confirm("撤销上一次 Agenda 修改？", {
         confirm_label = "确认撤销", cancel_label = "取消", cancel_msg = "[Org] 已取消撤销", danger = true,
       }, function(confirmed)
-        if confirmed then agenda_undo_last() end
+        if confirmed and agenda_state.win == win and agenda_state.undo_stack[#agenda_state.undo_stack] == snap then
+          agenda_undo_last()
+        end
       end)
       return
     end
@@ -1747,7 +1747,7 @@ function M.open(ctx, opts)
     ui.confirm(string.format("撤销归档并恢复「%s」？", tostring(entry.task and entry.task.title or "")), {
       confirm_label = "确认恢复", cancel_label = "取消", cancel_msg = "[Org] 已取消恢复", danger = true,
     }, function(confirmed)
-      if not confirmed then return end
+      if not confirmed or not still_selected(entry) then return end
       if ctx.restore_archived_entry(entry) then refresh_agenda() end
     end)
   end, o)
@@ -1758,14 +1758,15 @@ function M.open(ctx, opts)
     if not entry or not entry.is_archived then return end
     ui.confirm("永久删除该归档记录？", {
       confirm_label = "确认删除", cancel_label = "取消",
-      confirm_msg = "[Org] 已永久删除归档记录", cancel_msg = "[Org] 已取消删除归档记录", danger = true,
+      cancel_msg = "[Org] 已取消删除归档记录", danger = true,
     }, function(confirmed)
-      if not confirmed then return end
-      local arch_lines = ctx.read_file_lines(entry.file)
-      if not arch_lines then return end
+      if not confirmed or not still_selected(entry) then return end
+      local arch_lines = vim.deepcopy(entry.expected)
       local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
       for i = e, s, -1 do table.remove(arch_lines, i) end
-      if not ctx.persist_lines(entry.file, arch_lines) then return end
+      local ok, err = ctx.replace_lines(entry.file, entry.expected, arch_lines)
+      if ok then vim.notify("[Org] 已永久删除归档记录", vim.log.levels.INFO)
+      else vim.notify("[Org] 删除失败: " .. tostring(err), vim.log.levels.WARN) end
       refresh_agenda()
     end)
   end, o)

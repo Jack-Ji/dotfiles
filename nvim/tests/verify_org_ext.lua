@@ -384,6 +384,147 @@ local function choose_heading()
   error("Missing target in real Picker")
 end
 
+local function test_agenda_confirmation()
+  local src = notes_dir .. "/guard.md"
+  local archive = notes_dir .. "/archive.md"
+  local original = { "## TODO GuardAlpha", "## TODO GuardBeta" }
+  vim.fn.writefile(original, src)
+  vim.fn.writefile({ "# Archive", "## DONE GuardArchived" }, archive)
+  local function select_row(title)
+    for row, item in pairs(agenda._state().rows) do
+      if item.task and item.task.title == title then
+        vim.api.nvim_win_set_cursor(org._agenda_win(), { row, 0 })
+        return
+      end
+    end
+    error("missing Agenda row " .. title)
+  end
+  org.open_agenda({ view = "list", scope = "global", filter = "Guard" })
+  select_row("GuardAlpha")
+  keys("p")
+  select_row("GuardBeta")
+  local notify, warned = vim.notify, false
+  vim.notify = function(msg, level)
+    if level == vim.log.levels.WARN and msg:find("选择已变化", 1, true) then warned = true end
+  end
+  keys("2")
+  vim.notify = notify
+  check(warned, "Agenda warns when the confirmed row changes")
+  check(vim.deep_equal(vim.fn.readfile(src), original), "Agenda confirmation cannot apply priority to a different row")
+  keys("4")
+  select_row("GuardArchived")
+  keys("D")
+  local replacement = { "# Archive", "## DONE New entry", "## DONE GuardArchived" }
+  vim.fn.writefile(replacement, archive)
+  keys("2")
+  check(vim.deep_equal(vim.fn.readfile(archive), replacement), "Agenda D rejects stale archive line numbers")
+  select_row("GuardArchived")
+  keys("D2")
+  check(vim.deep_equal(vim.fn.readfile(archive), { "# Archive", "## DONE New entry" }), "fresh Agenda D deletes only the confirmed record")
+  keys("q")
+end
+
+local function test_note_files()
+  local picker = require("inkstone.plugins.picker")
+  local ui = require("inkstone.plugins.ui")
+  local src = notes_dir .. "/move note.md"
+  local dst = notes_dir .. "/archive/move note.md"
+  local raw = { "\239\187\191# Note\r", "无末尾换行" }
+  vim.fn.writefile(raw, src, "b")
+  local function choose(key)
+    org.find_notes()
+    local st = assert(picker._active())
+    for i, item in ipairs(st.filtered) do
+      if vim.fs.normalize(item.path) == vim.fs.normalize(src) then
+        st.cursor = i
+        keys(key)
+        return assert(ui._active_confirm())
+      end
+    end
+    error("missing note")
+  end
+  local cf = choose("<C-d>")
+  check(vim.wo[cf.win].winhighlight:find("InkstoneFloatBorderDanger", 1, true), "note deletion shows danger confirmation")
+  keys("<CR>")
+  check(vim.fn.filereadable(src) == 1 and picker._active(), "note deletion cancels by default")
+  picker.close()
+  for _, key in ipairs({ "<C-a>", "<C-d>" }) do
+    choose(key)
+    vim.fn.writefile({ "replacement" }, src)
+    keys("2")
+    check(vim.fn.filereadable(src) == 1 and vim.fn.readfile(src)[1] == "replacement"
+      and not vim.uv.fs_stat(dst), "note action rejects replacement during confirmation " .. key)
+    check(picker._active() ~= nil, "note conflict keeps Picker available for reselection")
+    picker.close()
+    vim.fn.delete(dst)
+    vim.fn.writefile(raw, src, "b")
+  end
+  local file = require("inkstone.core.file")
+  local create = file.create_bytes
+  file.create_bytes = function() return false, "injected publish failure" end
+  local moved = org._archive_note_file(src)
+  file.create_bytes = create
+  check(not moved and vim.fn.filereadable(src) == 1 and not vim.uv.fs_stat(dst), "failed note publication leaves source intact")
+  local unlink = vim.uv.fs_unlink
+  local function fail_unlink(rollback)
+    vim.uv.fs_unlink = function(path)
+      if path == src or (rollback and path == dst) then return nil, "injected unlink failure" end
+      return unlink(path)
+    end
+    local ok, why = org._archive_note_file(src)
+    vim.uv.fs_unlink = unlink
+    return not ok and vim.fn.filereadable(src) == 1, tostring(why)
+  end
+  check(fail_unlink(false) and not vim.uv.fs_stat(dst), "archive source removal failure rolls back destination")
+  local kept, err = fail_unlink(true)
+  check(kept and vim.fn.filereadable(dst) == 1 and err:find(src, 1, true) and err:find(dst, 1, true),
+    "failed archive compensation keeps both files and reports both paths")
+  vim.fn.delete(dst)
+  vim.cmd("edit! " .. vim.fn.fnameescape(src))
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "dirty" })
+  check(not org._archive_note_file(src) and not vim.uv.fs_stat(dst), "archive rejects dirty note")
+  vim.cmd("edit!")
+  local count = org._archive_undo_count()
+  vim.uv.fs_unlink = function(path)
+    local ok, err = unlink(path)
+    if path == src and ok then vim.fn.writefile({ "concurrent" }, dst) end
+    return ok, err
+  end
+  local ok = org._archive_note_file(src)
+  vim.uv.fs_unlink = unlink
+  check(not ok and vim.deep_equal(vim.fn.readfile(src, "b"), raw) and vim.fn.readfile(dst)[1] == "concurrent"
+    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(src)
+    and vim.bo[buf].bomb and org._archive_undo_count() == count, "post-unlink conflict restores loaded BOM note and keeps concurrent destination")
+  if vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) ~= vim.fs.normalize(src) then vim.api.nvim_buf_set_name(buf, src) end
+  vim.fn.delete(dst)
+  choose("<C-a>")
+  keys("2")
+  assert(vim.wait(1000, function() return picker._active() ~= nil end), "note picker did not reopen")
+  picker.close()
+  check(vim.fn.filereadable(dst) == 1 and vim.deep_equal(vim.fn.readfile(dst, "b"), raw)
+    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(dst)
+    and org._archive_undo_count() == count + 1, "archive preserves bytes, follows loaded note and registers undo")
+  vim.fn.writefile({ "conflict" }, src)
+  check(not org.unarchive_last() and vim.fn.readfile(src)[1] == "conflict" and org._archive_undo_count() == count + 1,
+    "archive undo keeps history on destination conflict")
+  vim.fn.delete(src)
+  vim.uv.fs_unlink = function(path)
+    if path == dst then return nil, "injected undo failure" end
+    return unlink(path)
+  end
+  local restored = org.unarchive_last()
+  vim.uv.fs_unlink = unlink
+  check(not restored and not vim.uv.fs_stat(src) and vim.fn.filereadable(dst) == 1
+    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(dst) and org._archive_undo_count() == count + 1,
+    "failed undo rolls back buffer name and retains retry history")
+  keys("<leader>nU2")
+  check(vim.fn.filereadable(src) == 1 and vim.deep_equal(vim.fn.readfile(src, "b"), raw)
+    and not vim.uv.fs_stat(dst) and org._archive_undo_count() == count
+    and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == vim.fs.normalize(src), "confirmed retry restores exact note bytes and buffer")
+  vim.api.nvim_buf_delete(buf, { force = true })
+end
+
 local function test_transactions()
   local file = require("inkstone.core.file")
   local store = require("inkstone.plugins.org_store")
@@ -691,6 +832,8 @@ test_stage_5_capture()
 test_transactions()
 test_sync_lifecycle()
 test_review()
+test_agenda_confirmation()
+test_note_files()
 
 vim.fn.delete(base, "rf")
 io.stdout:write("ORG EXT E2E SUMMARY: " .. #failures .. " failure(s)\n")

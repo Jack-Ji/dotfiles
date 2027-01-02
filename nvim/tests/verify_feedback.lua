@@ -31,6 +31,20 @@ local function verify()
   vim.fn.writefile({ "{" }, json)
   local _, broken = file.snapshot(json)
   check(not broken({}) and vim.fn.readfile(json)[1] == "{", "invalid JSON is preserved")
+  do
+    vim.fn.writefile({ '{"id":1}' }, json)
+    local _, writer = file.snapshot(json)
+    local replace = file.replace
+    file.replace = function(path, payload, expected)
+      local ok, err = replace(path, payload, expected)
+      if ok and path == json then vim.fn.writefile({ '{"id":3}' }, json) end
+      return ok, err
+    end
+    local saved = writer({ id = 2 })
+    file.replace = replace
+    check(not saved and not writer({ id = 4 }) and file.snapshot(json).id == 3
+      and not vim.uv.fs_lstat(json .. ".lock"), "snapshot writer never adopts a competing post-write revision")
+  end
   local org, parser = plugin("org"), plugin("org_parser")
   local inbox = dir .. "/inbox.md"
   vim.fn.writefile({ "one\r", "two" }, inbox, "b")

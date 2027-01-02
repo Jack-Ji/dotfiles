@@ -1,5 +1,6 @@
 -- Shared Org file snapshots, persistence and reversible subtree moves.
 local platform = require("inkstone.core.platform")
+local file = require("inkstone.core.file")
 local org_parser = require("inkstone.plugins.org_parser")
 local M = {}
 
@@ -211,6 +212,16 @@ local function matches(path, expected)
     local _, _, code = vim.uv.fs_lstat(path)
     return not b and code == "ENOENT"
   end
+  if expected.bytes then
+    local st = vim.uv.fs_lstat(path)
+    if not st or st.type ~= "file" or st.mode % 512 ~= expected.mode then return false end
+    local rev, _, raw = file.revision(path, true)
+    if raw ~= expected.bytes then return false end
+    if not b then return true, rev end
+    if vim.bo[b].modified or vim.bo[b].readonly or not vim.bo[b].modifiable then return false end
+    local read, lines = pcall(vim.fn.readfile, path)
+    return read and vim.deep_equal(#lines == 0 and { "" } or lines, vim.api.nvim_buf_get_lines(b, 0, -1, false)), rev
+  end
   local function equal(lines)
     return vim.deep_equal(lines, expected) or (#expected == 0 and #lines == 1 and lines[1] == "")
   end
@@ -219,19 +230,44 @@ local function matches(path, expected)
   return ok and equal(disk)
 end
 
-local function replace(path, before, after)
+local function replace(path, before, after, moved_to)
   if not matches(path, before) then return false, "内容已变化或未保存: " .. path end
   if after == false then
-    if find_loaded_buf(path) then return false, "文件已打开: " .. path end
-    return vim.uv.fs_unlink(path)
+    local b = find_loaded_buf(path)
+    if b and not (moved_to and before.bytes) then return false, "文件已打开: " .. path end
+    if b then
+      local ok, err = pcall(vim.api.nvim_buf_set_name, b, moved_to)
+      if not ok then return false, tostring(err) end
+    end
+    -- BufFilePost can change either participant. Never unlink on a mismatch.
+    local ok, err
+    if not moved_to or not before.bytes or (matches(path, before) and matches(moved_to, before)) then
+      ok, err = vim.uv.fs_unlink(path)
+    end
+    if not ok then
+      if b and not pcall(vim.api.nvim_buf_set_name, b, path) then
+        return false, "缓冲区名称恢复失败，请核对 " .. path .. " 和 " .. moved_to
+      end
+      return false, "移除失败 " .. path .. ": " .. tostring(err or "文件已变化")
+    end
+    if not matches(path, false) then return false, "请核对移除结果: " .. path end
+    return true
   end
-  local writer = before == false and require("inkstone.core.file").create_lines or write_file_lines
+  if after.bytes then
+    local ok, err = file.create_bytes(path, after.bytes, after.mode)
+    if not ok then return false, tostring(err) end
+    if not matches(path, after) then return false, "写后校验失败，请核对 " .. path end
+    return true
+  end
+  local writer = before == false and file.create_lines or write_file_lines
   local ok, written, err = pcall(writer, path, after)
   if not ok then return false, tostring(written) end
   if not written then return false, tostring(err) end
   if not matches(path, after) then return false, "写后校验失败，请核对 " .. path end
   return true
 end
+
+M.replace_lines = replace
 
 -- Copy first, remove second. Undo uses the same protocol in reverse.
 -- false denotes a destination that did not exist before the operation.
@@ -240,14 +276,25 @@ function M.transfer(to, old_to, new_to, from, old_from, new_from)
   if not matches(from, old_from) then return false, "请保存并刷新后重试: " .. from end
   local ok, err = replace(to, old_to, new_to)
   if not ok then return false, err end
-  ok, err = replace(from, old_from, new_from)
+  local moved_buf = old_from.bytes and find_loaded_buf(from)
+  local tick = moved_buf and vim.api.nvim_buf_get_changedtick(moved_buf)
+  ok, err = replace(from, old_from, new_from, to)
   if ok then
-    if not matches(to, new_to) then
+    local verified, revision = matches(to, new_to)
+    if not verified then
       local restored, reason = replace(from, new_from, old_from)
+      if restored and moved_buf then
+        local can_restore = find_loaded_buf(to) == moved_buf and not vim.bo[moved_buf].modified
+          and vim.api.nvim_buf_get_changedtick(moved_buf) == tick
+        if not can_restore or not pcall(vim.api.nvim_buf_set_name, moved_buf, from)
+          or find_loaded_buf(from) ~= moved_buf or not matches(from, old_from) then
+          return false, "源已写回但缓冲区恢复未通过校验，请核对 " .. from .. " 和 " .. to
+        end
+      end
       local status = restored and "源已恢复" or ("源恢复失败: " .. tostring(reason))
       return false, "目标写后已变化，" .. status .. "，请核对 " .. to .. " 和 " .. from
     end
-    return true
+    return true, revision
   end
   if not matches(from, old_from) then
     return false, err .. "；保留副本，请核对 " .. to
@@ -255,6 +302,17 @@ function M.transfer(to, old_to, new_to, from, old_from, new_from)
   local restored, reason = replace(to, new_to, old_to)
   if not restored then return false, err .. "；回滚失败: " .. reason .. "，请核对 " .. to end
   return false, err .. "；已回滚 " .. to
+end
+
+-- Whole notes move byte-for-byte, including BOM, mixed line endings and final EOL.
+-- Reversing the two paths uses the same checks and compensation as the forward move.
+function M.move_note(from, to, expected)
+  local rev, _, bytes = file.revision(from, true)
+  if not bytes or rev ~= expected then return false, "笔记已变化: " .. from end
+  local st = vim.uv.fs_lstat(from)
+  if not st or vim.fn.filewritable(from) ~= 1 then return false, "笔记不可写: " .. from end
+  local snapshot = { bytes = bytes, mode = st.mode % 512 }
+  return M.transfer(to, false, snapshot, from, snapshot, false)
 end
 
 function M.undo_move(rec)

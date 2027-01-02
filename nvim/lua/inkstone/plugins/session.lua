@@ -1,5 +1,6 @@
 -- Session manager replacing vsession, storing files in stdpath("state")/sessions.
 local platform = require("inkstone.core.platform")
+local file = require("inkstone.core.file")
 local M = {}
 
 local side_fts = {
@@ -37,10 +38,12 @@ end
 
 function M.list()
   local dir = session_dir()
-  local files = vim.fn.glob(dir .. "/*.vim", false, true)
   local names = {}
-  for _, path in ipairs(files) do
-    names[#names + 1] = vim.fn.fnamemodify(path, ":t:r"):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+  for entry, kind in vim.fs.dir(dir) do
+    local stem = entry:match("^(.+)%.vim$")
+    if stem and kind == "file" then
+      names[#names + 1] = stem:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+    end
   end
   table.sort(names)
   return names
@@ -81,78 +84,61 @@ local function has_named_file_buffer()
   return false
 end
 
+local function session_name(name)
+  return name and name ~= "" and name or M.cwd_session_name()
+end
+
 function M.save_quiet(name, opts)
   opts = opts or {}
-  if not name or name == "" then
-    name = M.cwd_session_name()
-  end
+  local path = session_path(session_name(name))
+  local rev, kind = file.revision(path, true)
+  if not rev or (rev ~= "missing" and kind ~= "file") then return nil, "Cannot save session: " .. path end
   close_utility_windows(opts)
-  local path = session_path(name)
+  if file.revision(path, true) ~= rev then return nil, "Session changed: " .. path end
   if opts.require_named_file and not has_named_file_buffer() then
-    if vim.fn.filereadable(path) == 1 then
-      pcall(vim.fn.delete, path)
-    end
+    if kind == "file" then vim.uv.fs_unlink(path) end
     return nil
   end
-  local old_opts = vim.o.sessionoptions
-  vim.o.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,winpos"
-  local ok = pcall(vim.cmd, "silent! mksession! " .. vim.fn.fnameescape(path))
+  local old_opts, previous = vim.o.sessionoptions, vim.v.this_session
+  local ok, err = file.generate(path, rev, function(tmp)
+    vim.o.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,winpos"
+    vim.cmd("silent mksession! " .. vim.fn.fnameescape(tmp))
+  end)
   vim.o.sessionoptions = old_opts
-  if not ok then
-    return nil
-  end
+  vim.v.this_session = ok and path or previous
+  if not ok then return nil, err end
   return path
 end
 
 function M.load_quiet(name)
-  if not name or name == "" then
-    name = M.cwd_session_name()
-  end
-  local path = session_path(name)
-  if vim.fn.filereadable(path) == 0 then
-    return false
+  local path = session_path(session_name(name))
+  local _, kind = file.revision(path)
+  if kind ~= "file" or vim.fn.filereadable(path) == 0 then
+    return false, "Session not readable: " .. path
   end
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.bo[b].buftype == "" then
-      return false
+      return false, "Save modified buffers before loading a session."
     end
   end
-  local ok = pcall(vim.cmd, "silent! source " .. vim.fn.fnameescape(path))
-  return ok
+  local previous = vim.v.this_session
+  local ok, err = pcall(vim.cmd, "silent source " .. vim.fn.fnameescape(path))
+  if not ok then vim.v.this_session = previous end
+  return ok, err
 end
 
 function M.save(name)
-  if not name or name == "" then
-    name = M.cwd_session_name()
-  end
-  close_utility_windows()
-  local path = session_path(name)
-  local old_opts = vim.o.sessionoptions
-  vim.o.sessionoptions = "buffers,curdir,folds,help,tabpages,winsize,winpos"
-  local ok, err = pcall(vim.cmd, "mksession! " .. vim.fn.fnameescape(path))
-  vim.o.sessionoptions = old_opts
-  if not ok then vim.notify(tostring(err), vim.log.levels.ERROR); return nil end
+  name = session_name(name)
+  local path, err = M.save_quiet(name)
+  if not path then vim.notify(tostring(err), vim.log.levels.ERROR); return nil end
   vim.notify("Session saved: " .. name, vim.log.levels.INFO)
   return path
 end
 
 function M.load(name)
-  if not name or name == "" then
-    name = M.cwd_session_name()
-  end
-  local path = session_path(name)
-  if vim.fn.filereadable(path) == 0 then
-    vim.notify("Session not found: " .. name, vim.log.levels.WARN)
-    return false
-  end
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.bo[b].buftype == "" then
-      vim.notify("Save modified buffers before loading a session.", vim.log.levels.WARN)
-      return false
-    end
-  end
-  local ok, err = pcall(vim.cmd, "source " .. vim.fn.fnameescape(path))
-  if not ok then vim.notify(tostring(err), vim.log.levels.ERROR); return false end
+  name = session_name(name)
+  local ok, err = M.load_quiet(name)
+  if not ok then vim.notify(tostring(err), vim.log.levels.WARN); return false end
   vim.notify("Session loaded: " .. name, vim.log.levels.INFO)
   return true
 end
@@ -162,8 +148,12 @@ function M.delete(name)
     return false
   end
   local path = session_path(name)
-  if vim.fn.filereadable(path) == 1 then
-    if vim.fn.delete(path) ~= 0 then return false end
+  local _, kind = file.revision(path)
+  if kind == "file" then
+    if not vim.uv.fs_unlink(path) then
+      vim.notify("Failed to delete session: " .. path, vim.log.levels.ERROR)
+      return false
+    end
     vim.notify("Session deleted: " .. name, vim.log.levels.INFO)
     return true
   end
@@ -186,7 +176,13 @@ end
 
 local function confirm_session(action, name)
   if not name or name == "" then name = M.cwd_session_name() end
-  local exists = vim.fn.filereadable(session_path(name)) == 1
+  local path, cwd = session_path(name), vim.fn.getcwd()
+  local rev, kind = file.revision(path, true)
+  if not rev or (rev ~= "missing" and kind ~= "file") then
+    vim.notify("Cannot access session: " .. path, vim.log.levels.WARN)
+    return
+  end
+  local exists = rev ~= "missing"
   if action ~= "save" and not exists then
     vim.notify("Session not found: " .. name, vim.log.levels.WARN)
     return
@@ -197,7 +193,12 @@ local function confirm_session(action, name)
     confirm_label = "确认" .. label,
     danger = action ~= "save" or exists,
   }, function(confirmed)
-    if confirmed then M[action](name) end
+    if not confirmed then return end
+    if vim.fn.getcwd() ~= cwd or file.revision(path, true) ~= rev then
+      vim.notify("Session or directory changed, retry: " .. path, vim.log.levels.WARN)
+      return
+    end
+    M[action](name)
   end)
 end
 

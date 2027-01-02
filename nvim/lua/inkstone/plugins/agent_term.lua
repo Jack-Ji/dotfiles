@@ -300,22 +300,22 @@ local function conv_field(provider)
   return "conv_id", "updated_at"
 end
 
+local function session_snapshot(path)
+  return require("inkstone.core.file").snapshot(path, function(data)
+    if data.version ~= 1 or type(data.sessions) ~= "table" then return false end
+    for key, entry in pairs(data.sessions) do
+      if type(key) ~= "string" or type(entry) ~= "table" then return false end
+    end
+    return true
+  end)
+end
+
 local function load_saved_conv(cwd, provider)
   if type(cwd) ~= "string" or cwd == "" then
     return nil
   end
-  local path = sessions_store_path()
-  if vim.fn.filereadable(path) ~= 1 then
-    return nil
-  end
-  local ok_r, lines = pcall(vim.fn.readfile, path)
-  if not ok_r or type(lines) ~= "table" or #lines == 0 then
-    return nil
-  end
-  local ok_j, data = pcall(vim.json.decode, table.concat(lines, "\n"))
-  if not ok_j or type(data) ~= "table" or type(data.sessions) ~= "table" then
-    return nil
-  end
+  local data = session_snapshot(sessions_store_path())
+  if not data then return nil end
   local entry = data.sessions[platform.path_key(cwd)]
   local field = conv_field(provider)
   local cid = type(entry) == "table" and entry[field] or nil
@@ -333,18 +333,15 @@ local function update_saved_conv(cwd, updater)
   if vim.fn.isdirectory(dir) == 0 then
     pcall(vim.fs.mkdir, dir, { parents = true, mode = 0x1ed })
   end
-  local file_mod = require("inkstone.core.file")
   local key = platform.path_key(cwd)
   for attempt = 1, 2 do
     local ok_call, ok_save, err = pcall(function()
-      local data, save = file_mod.snapshot(path)
-      if type(data) ~= "table" then
-        data = {}
+      local data, save, check = session_snapshot(path)
+      if not data then
+        local valid, reason = check()
+        if not valid then return false, reason end
+        data = { version = 1, sessions = {} }
       end
-      if type(data.sessions) ~= "table" then
-        data.sessions = {}
-      end
-      data.version = 1
       local changed = updater(data.sessions, key)
       if not changed then
         return true, nil

@@ -5346,9 +5346,32 @@ local function count_clear_targets(bufnr, clear_all)
   return math.max(buf_sugs, buf_diags, store_cnt) + rev_cnt, 0
 end
 
-function M.clear(bufnr, clear_all)
+local function prepare_file_clear(bufnr)
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  local root, review = find_root(bufnr), review_findings
+  local roots = { root }
+  if review.root and platform.path_key(root) ~= platform.path_key(review.root) then
+    roots[#roots + 1] = review.root
+  end
+  local commit = ai_store.prepare_clear(roots, name)
+  local suggestions = buf_state[bufnr] and buf_state[bufnr].suggestions
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  return function()
+    if not vim.api.nvim_buf_is_loaded(bufnr) or vim.api.nvim_buf_get_name(bufnr) ~= name
+      or vim.api.nvim_buf_get_changedtick(bufnr) ~= tick or find_root(bufnr) ~= root
+      or review_findings ~= review or (buf_state[bufnr] and buf_state[bufnr].suggestions) ~= suggestions then
+      return false, "建议或目标已变化，请重新确认"
+    end
+    return commit()
+  end
+end
+
+function M.clear(bufnr, clear_all, prepared)
   if clear_all then
-    local roots = collect_clear_roots(bufnr)
+    local commit = prepared or ai_store.prepare_clear(collect_clear_roots(bufnr))
+    local ok, err = commit()
+    if err then vim.notify("[AI] " .. err, ok and vim.log.levels.WARN or vim.log.levels.ERROR) end
+    if not ok then return false end
     for b, s in pairs(buf_state) do
       s.timer = stop_timer(s.timer)
       s.edited_at = nil
@@ -5361,15 +5384,15 @@ function M.clear(bufnr, clear_all)
     end
     review_findings = { root = nil, mode = nil, items = {} }
     review_loaded_roots = {}
-    for _, r in ipairs(roots) do
-      ai_store.clear_workspace(r, true)
-    end
     clear_echo_hint()
     refresh_statusline()
-    return
+    return err == nil
   end
   bufnr = resolve_bufnr(bufnr)
-  local root = find_root(bufnr)
+  if not vim.api.nvim_buf_is_loaded(bufnr) then return false end
+  local ok, err = (prepared or prepare_file_clear(bufnr))()
+  if err then vim.notify("[AI] " .. err, ok and vim.log.levels.WARN or vim.log.levels.ERROR) end
+  if not ok then return false end
   local s = buf_state[bufnr]
   if s then
     s.timer = stop_timer(s.timer)
@@ -5378,9 +5401,6 @@ function M.clear(bufnr, clear_all)
     s.last_hash = nil
   end
   local bname = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
-  if bname ~= "" then
-    ai_store.clear_file_record(root, platform.normalize(bname))
-  end
   if bname ~= "" and #review_findings.items > 0 then
     local bkey = platform.path_key(bname)
     local kept = {}
@@ -5390,17 +5410,11 @@ function M.clear(bufnr, clear_all)
       end
     end
     review_findings.items = kept
-    if review_findings.root then
-      if #kept > 0 then
-        ai_store.set_review(review_findings.root, review_findings.mode, kept)
-      else
-        ai_store.clear_review(review_findings.root)
-      end
-    end
   end
   vim.diagnostic.reset(diag_ns, bufnr)
   clear_echo_hint()
   refresh_statusline()
+  return err == nil
 end
 
 function M.clear_with_confirm(bufnr, clear_all)
@@ -5414,15 +5428,20 @@ function M.clear_with_confirm(bufnr, clear_all)
       refresh_statusline()
       return false
     end
+    local roots = collect_clear_roots(bufnr)
+    local prepared = ai_store.prepare_clear(roots)
     ui.confirm(string.format("清空全部 %d 条 AI 建议与 %d 条忽略指纹？", sug_cnt, dis_cnt), {
       cancel_label = "取消",
       confirm_label = "确认清空全部建议与忽略指纹",
-      confirm_msg = string.format("[AI] 已清空全部 AI 建议（%d 条）与忽略指纹（%d 条）", sug_cnt, dis_cnt),
       cancel_msg = "[AI] 已取消清空全部 AI 建议",
       danger = true,
     }, function(confirmed)
-      if confirmed then
-        M.clear(bufnr, true)
+      if not confirmed then return end
+      local count, dismissed = count_clear_targets(bufnr, true)
+      if not vim.deep_equal(roots, collect_clear_roots(bufnr)) or count ~= sug_cnt or dismissed ~= dis_cnt then
+        vim.notify("[AI] 工作区或建议已变化，请重新确认", vim.log.levels.WARN)
+      elseif M.clear(bufnr, true, prepared) then
+        vim.notify(string.format("[AI] 已清空全部 AI 建议（%d 条）与忽略指纹（%d 条）", count, dismissed), vim.log.levels.INFO)
       end
     end)
     return true
@@ -5436,15 +5455,18 @@ function M.clear_with_confirm(bufnr, clear_all)
   end
   local raw_name = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_get_name(bufnr) or ""
   local fname = raw_name ~= "" and vim.fn.fnamemodify(raw_name, ":t") or "[No Name]"
+  local prepared = prepare_file_clear(bufnr)
   ui.confirm(string.format("清理当前文件（%s）的 %d 条 AI 建议？（保留忽略指纹）", fname, sug_cnt), {
     cancel_label = "取消",
     confirm_label = "确认清理当前文件建议",
-    confirm_msg = string.format("[AI] 已清理当前文件 %d 条 AI 建议（保留忽略指纹）", sug_cnt),
     cancel_msg = "[AI] 已取消清理当前文件 AI 建议",
     danger = true,
   }, function(confirmed)
-    if confirmed then
-      M.clear(bufnr, false)
+    if not confirmed then return end
+    if vim.api.nvim_get_current_buf() ~= bufnr or count_clear_targets(bufnr, false) ~= sug_cnt then
+      vim.notify("[AI] 建议或目标已变化，请重新确认", vim.log.levels.WARN)
+    elseif M.clear(bufnr, false, prepared) then
+      vim.notify(string.format("[AI] 已清理当前文件 %d 条 AI 建议（保留忽略指纹）", sug_cnt), vim.log.levels.INFO)
     end
   end)
   return true

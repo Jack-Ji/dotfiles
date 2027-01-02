@@ -193,6 +193,49 @@ assert_ok(vim.tbl_contains(session.list(), sname_cf), ":Session delete default c
 vim.cmd("Session delete " .. sname_cf)
 vim.api.nvim_feedkeys("2", "mx", false)
 assert_ok(not vim.tbl_contains(session.list(), sname_cf), ":Session delete confirmed removes session")
+do
+  local name = "session 测试"
+  local path = session.save_quiet(name)
+  assert_ok(path and vim.v.this_session == path, "session name with spaces and CJK points at the published script")
+  for _, action in ipairs({ "save", "load", "delete" }) do
+    vim.cmd("Session " .. action .. " " .. name)
+    local marker = "let g:inkstone_session_marker = '" .. action .. "'"
+    vim.fn.writefile({ marker }, path)
+    vim.api.nvim_feedkeys("2", "mx", false)
+    assert_ok(vim.fn.filereadable(path) == 1 and vim.fn.readfile(path)[1] == marker and not vim.g.inkstone_session_marker,
+      "session " .. action .. " refuses a replacement made during confirmation")
+    vim.g.inkstone_session_marker = nil
+  end
+  local bad = "InvalidSessionCommand"
+  vim.fn.writefile({ bad }, path)
+  assert_ok(not session.load_quiet(name), "embedded restore reports a script error")
+  local rename, opts, prev = vim.uv.fs_rename, vim.o.sessionoptions, vim.v.this_session
+  vim.uv.fs_rename = function(src, dst)
+    if dst == path then return nil, "publish failed" end
+    return rename(src, dst)
+  end
+  local saved = session.save_quiet(name)
+  vim.uv.fs_rename = rename
+  assert_ok(not saved and vim.fn.readfile(path)[1] == bad and vim.o.sessionoptions == opts
+    and vim.v.this_session == prev and #vim.fn.glob(path .. ".*", false, true) == 0,
+    "failed session publication preserves original, options and session identity and cleans temp file")
+  session.delete(name)
+  vim.cmd("Session save " .. name)
+  vim.fn.writefile({ bad }, path)
+  vim.api.nvim_feedkeys("2", "mx", false)
+  assert_ok(vim.fn.readfile(path)[1] == bad, "new session never overwrites a file created during confirmation")
+  session.delete(name)
+  local real = session.save_quiet(".hidden session")
+  assert_ok(vim.tbl_contains(session.list(), ".hidden session"), "named dot sessions can be picked")
+  if vim.uv.fs_symlink(real, path) then
+    local bytes = vim.fn.readblob(real)
+    assert_ok(not session.save_quiet(name) and not session.load_quiet(name)
+      and vim.fn.readblob(real) == bytes, "session scripts reject symlinks without changing the target")
+    assert_ok(not session.delete(name) and vim.uv.fs_lstat(path) ~= nil, "session deletion rejects symlinks")
+    vim.uv.fs_unlink(path)
+  end
+  session.delete(".hidden session")
+end
 
 -- 10. Completion buffer-word fallback & editing.smart_cr
 local completion = require("inkstone.plugins.completion")
@@ -207,6 +250,15 @@ assert_ok(type(editing.smart_cr()) == "string", "editing.smart_cr() returned str
 
 -- 11. LSP registry, :Lsp info, orthogonal command surface, and real clangd attach
 local lsp = require("inkstone.plugins.lsp")
+do
+  local log, meta = vim.env.LLS_LOG_PATH, vim.env.LLS_META_PATH
+  vim.env.LLS_LOG_PATH, vim.env.LLS_META_PATH = "", ""
+  local cmd = dofile(nvim_root .. "/lua/inkstone/plugins/lsp.lua").servers.lua_ls.cmd
+  vim.env.LLS_LOG_PATH, vim.env.LLS_META_PATH = log, meta
+  assert_ok(cmd[2] == "--logpath=" .. vim.fs.joinpath(vim.fn.stdpath("cache"), "lua_ls", "log")
+    and cmd[3] == "--metapath=" .. vim.fs.joinpath(vim.fn.stdpath("cache"), "lua_ls", "meta"),
+    "LuaLS falls back to cache paths for empty environment variables")
+end
 assert_ok(lsp.servers.gopls ~= nil and lsp.servers.clangd ~= nil and lsp.servers.ols ~= nil and lsp.servers.goose ~= nil, "lsp.servers registry populated")
 assert_ok(vim.fn.exists(":Lsp") == 2 and vim.fn.exists(":Session") == 2 and vim.fn.exists(":Git") == 2,
   "consolidated :Lsp, :Session, :Git commands registered")
@@ -219,6 +271,24 @@ for _, w in ipairs(vim.api.nvim_list_wins()) do
   end
 end
 assert_ok(lspinfo_ok, ":Lsp info opened and closed cleanly")
+
+if vim.fn.executable("lua-language-server") == 1 then
+  local path = tmp_test_dir .. "/sample.lua"
+  vim.fn.writefile({ "local name = 'Inkstone'", "return name" }, path)
+  vim.cmd("edit " .. vim.fn.fnameescape(path))
+  local b = vim.api.nvim_get_current_buf()
+  local function client() return vim.lsp.get_clients({ name = "lua_ls", bufnr = b })[1] end
+  local ready = vim.wait(8000, function() return client() ~= nil end, 30)
+  local lua = client()
+  assert_ok(ready and lua and lua.initialized, "LuaLS initializes for a real Lua file with isolated writable caches")
+  if lua then
+    lua:stop()
+    vim.wait(1500, function() return lua:is_stopped() end, 20)
+  end
+  vim.api.nvim_buf_delete(b, {})
+else
+  io.stdout:write("SKIP: lua-language-server not found in PATH\n")
+end
 
 if vim.fn.executable("clangd") == 1 then
   local test_c = tmp_test_dir .. "/test.c"
@@ -510,6 +580,140 @@ assert_ok(vim.bo[vim.api.nvim_get_current_buf()].filetype == "inkstone_dir",
   ":vsplit <dir> rendered inkstone_dir in-place inside target split")
 local dview = exp._dir_view()
 assert_ok(dview ~= nil and dview.root == platform.normalize(tmp_dir), "inline dir view root matches opened directory")
+
+do
+  local function press(keys) vim.api.nvim_feedkeys(vim.keycode(keys), "mx", false) end
+  local function select_item(name)
+    press("R")
+    for i, entry in ipairs(dview.entries) do
+      if entry.name == name then vim.api.nvim_win_set_cursor(dir_win, { i + 1, 0 }); return end
+    end
+    error("missing " .. name)
+  end
+  local path = tmp_dir .. "/replace.txt"
+  vim.fn.writefile({ "initial" }, path)
+  select_item("replace.txt")
+  press("d")
+  vim.fn.delete(path)
+  vim.fn.mkdir(path, "p", 0x1ed)
+  vim.fn.writefile({ "replacement" }, path .. "/important")
+  press("2")
+  assert_ok(vim.fn.filereadable(path .. "/important") == 1, "Explorer file deletion never recursively removes a replacement directory")
+  vim.fn.delete(path, "rf")
+  vim.fn.writefile({ "initial" }, path)
+  select_item("replace.txt")
+  press("d")
+  local b = vim.fn.bufadd(path)
+  vim.fn.bufload(b)
+  vim.api.nvim_buf_set_lines(b, 0, -1, false, { "unsaved" })
+  press("2")
+  assert_ok(vim.fn.filereadable(path) == 1 and vim.bo[b].modified, "Explorer protects edits made while confirming")
+  vim.api.nvim_buf_delete(b, { force = true })
+  vim.fn.writefile({ "new" }, path)
+  select_item("replace.txt")
+  press("d<CR>")
+  assert_ok(vim.fn.filereadable(path) == 1, "Explorer defaults to cancel")
+  press("d2")
+  assert_ok(vim.fn.filereadable(path) == 0, "Explorer deletes an unchanged file after confirmation")
+
+  local function submit(key, name)
+    press(key)
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { name })
+    press("<CR>")
+    assert(vim.wait(1000, function() return ui_mod_sess._active_confirm() ~= nil end), "missing confirmation")
+  end
+  select_item("hello.txt")
+  submit("a", "new file.txt")
+  press("<CR>")
+  local new = tmp_dir .. "/new file.txt"
+  assert_ok(not vim.uv.fs_stat(new), "Explorer creation cancels by default")
+  submit("a", "new file.txt")
+  press("2")
+  assert_ok(vim.fn.getfsize(new) == 0, "Explorer creates a new empty file after confirmation")
+  select_item("new file.txt")
+  submit("r", "renamed.txt")
+  local renamed = tmp_dir .. "/renamed.txt"
+  vim.fn.writefile({ "conflict" }, renamed)
+  press("2")
+  assert_ok(vim.fn.filereadable(new) == 1 and vim.fn.readfile(renamed)[1] == "conflict",
+    "Explorer rename protects a concurrently created destination")
+  vim.fn.delete(renamed)
+  select_item("new file.txt")
+  submit("r", "renamed.txt")
+  press("2")
+  assert_ok(not vim.uv.fs_stat(new) and vim.fn.filereadable(renamed) == 1, "Explorer rename succeeds after retry")
+  local other = vim.fn.bufadd(tmp_dir .. "/a.txt")
+  vim.fn.bufload(other)
+  select_item("renamed.txt")
+  submit("r", "race.txt")
+  local link = vim.uv.fs_link
+  vim.uv.fs_link = function(src, dst)
+    if dst == tmp_dir .. "/race.txt" then vim.fn.writefile({ "concurrent" }, dst) end
+    return link(src, dst)
+  end
+  press("2")
+  vim.uv.fs_link = link
+  assert_ok(vim.fn.filereadable(renamed) == 1 and vim.fn.readfile(tmp_dir .. "/race.txt")[1] == "concurrent",
+    "Explorer rename cannot overwrite a file created at publication")
+  vim.fn.delete(tmp_dir .. "/race.txt")
+  select_item("renamed.txt")
+  submit("a", "race-dir/")
+  local mkdir, notify, rejected = vim.uv.fs_mkdir, vim.notify, false
+  vim.uv.fs_mkdir = function(dir, mode)
+    if dir == tmp_dir .. "/race-dir" then mkdir(dir, mode) end
+    return mkdir(dir, mode)
+  end
+  vim.notify = function(msg) rejected = msg:find("Create failed", 1, true) ~= nil end
+  press("2")
+  vim.uv.fs_mkdir, vim.notify = mkdir, notify
+  assert_ok(rejected and vim.fn.isdirectory(tmp_dir .. "/race-dir") == 1, "Explorer reports concurrent directory creation")
+  vim.fn.delete(tmp_dir .. "/race-dir", "d")
+  for _, invalid in ipairs({ "../outside", "/absolute", "C:\\absolute" }) do
+    select_item("renamed.txt")
+    local warn = false
+    vim.notify = function(msg) warn = msg:find("相对路径", 1, true) ~= nil end
+    press("r")
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { invalid })
+    press("<CR>")
+    vim.wait(500, function() return warn or ui_mod_sess._active_confirm() ~= nil end)
+    vim.notify = notify
+    assert_ok(warn and not ui_mod_sess._active_confirm(), "Explorer rejects unsafe rename " .. invalid)
+    if ui_mod_sess._active_confirm() then press("1") end
+  end
+  select_item("renamed.txt")
+  submit("r", "rollback.txt")
+  local unlink = vim.uv.fs_unlink
+  vim.uv.fs_unlink = function(path)
+    if path == renamed then return nil, "injected" end
+    return unlink(path)
+  end
+  press("2")
+  vim.uv.fs_unlink = unlink
+  assert_ok(vim.fn.filereadable(renamed) == 1 and not vim.uv.fs_stat(tmp_dir .. "/rollback.txt"),
+    "Explorer undoes the new link when source removal fails")
+  select_item("renamed.txt")
+  submit("r", "[a].txt")
+  press("2")
+  assert_ok(vim.fn.filereadable(tmp_dir .. "/[a].txt") == 1, "Explorer compares bracketed destinations literally")
+  vim.api.nvim_buf_delete(other, { force = true })
+  vim.fn.delete(tmp_dir .. "/[a].txt")
+  vim.fn.delete(renamed)
+
+  local system, replies = vim.system, {}
+  vim.system = function(cmd, opts, cb)
+    if cmd[1] == "git" and cmd[3] == dview.root then
+      if cmd[4] == "rev-parse" then cb({ code = 0, stdout = dview.root })
+      else replies[#replies + 1] = cb end
+      return
+    end
+    return system(cmd, opts, cb)
+  end
+  press("RR")
+  vim.system = system
+  replies[2]({ code = 0, stdout = "?? hello.txt\0" })
+  replies[1]({ code = 0, stdout = " M hello.txt\0" })
+  assert_ok(dview.git_status[platform.path_key(sample_file)] == "?", "Explorer latest Git refresh wins in the same directory")
+end
 
 local dir_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false)
 local parent_row, sub_row, hello_row = nil, nil, nil

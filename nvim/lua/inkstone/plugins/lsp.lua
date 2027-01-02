@@ -3,6 +3,11 @@
 local platform = require("inkstone.core.platform")
 local M = {}
 
+local function lua_ls_path(key, subdir)
+  local path = vim.env[key]
+  return path and path ~= "" and path or vim.fs.joinpath(vim.fn.stdpath("cache"), "lua_ls", subdir)
+end
+
 M.servers = {
   gopls = {
     cmd = { "gopls" },
@@ -63,7 +68,12 @@ M.servers = {
   },
   -- Optional extras (auto-attach whenever installed in PATH).
   lua_ls = {
-    cmd = { "lua-language-server" },
+    -- LuaLS otherwise writes caches and generated definitions beside the executable.
+    cmd = {
+      "lua-language-server",
+      "--logpath=" .. lua_ls_path("LLS_LOG_PATH", "log"),
+      "--metapath=" .. lua_ls_path("LLS_META_PATH", "meta"),
+    },
     filetypes = { "lua" },
     root_markers = { ".luarc.json", ".luarc.jsonc", ".stylua.toml", ".git" },
     settings = {

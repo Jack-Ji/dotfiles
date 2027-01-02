@@ -1,6 +1,7 @@
 -- Org-flavored Markdown workflow for Inkstone (P0 + P1 + P2 + Git Two-Way Sync).
 -- Pure Lua, zero external dependencies, cross-platform (Linux / macOS / Windows).
 local platform = require("inkstone.core.platform")
+local file = require("inkstone.core.file")
 local org_parser = require("inkstone.plugins.org_parser")
 local org_sync = require("inkstone.plugins.org_sync")
 local M = {}
@@ -1268,6 +1269,24 @@ function M.unarchive_last()
     return false
   end
 
+  if rec.whole_note then
+    local root = vim.uv.fs_realpath(org_dir())
+    local parent = vim.uv.fs_realpath(vim.fs.dirname(rec.src_path))
+    local archived = vim.uv.fs_realpath(rec.arch_path)
+    if not root or root ~= rec.root or not parent or not archived
+      or not platform.relative_to(parent, root) or not platform.relative_to(archived, root) then
+      vim.notify("[Org] 笔记目录已变化，请核对 " .. rec.src_path, vim.log.levels.WARN)
+      return false
+    end
+    local ok, err = store.move_note(rec.arch_path, rec.src_path, rec.revision)
+    if not ok then
+      vim.notify("[Org] 未恢复笔记: " .. tostring(err), vim.log.levels.ERROR)
+      return false
+    end
+    table.remove(archive_undo_stack)
+    vim.notify("[Org] 已恢复 " .. rec.src_path, vim.log.levels.INFO)
+    return true
+  end
   local arch = read_file_lines(rec.arch_path)
   local last = rec.arch_start + rec.arch_len - 1
   if not arch or not vim.deep_equal(vim.list_slice(arch, rec.arch_start, last), rec.archived) then
@@ -1519,6 +1538,7 @@ local function make_agenda_ctx()
     end,
     check_sched_vs_due = function(d, s) return org_parser.check_sched_vs_due(d, s) end,
     archive_block_from_file = archive_block_from_file,
+    replace_lines = store.replace_lines,
     restore_archived_entry = restore_archived_entry,
     undo_move = store.undo_move,
     move_subtree_tx = function(src, dst) return M._move_subtree_tx(src, dst) end,
@@ -1811,28 +1831,30 @@ local function mutable_note(path)
   return true, b
 end
 
-local function archive_note_file(path)
-  if not path or vim.fn.filereadable(path) == 0 then return false end
+local function archive_note_file(path, expected)
+  if not path or not mutable_note(path) then return false end
+  local root = vim.uv.fs_realpath(org_dir())
   local arch_dir = platform.join(org_dir(), "archive")
-  ensure_dir(arch_dir)
+  local created, why = pcall(ensure_dir, arch_dir)
+  if not created then vim.notify(tostring(why), vim.log.levels.ERROR); return false, why end
   local base = vim.fn.fnamemodify(path, ":t")
   local dst = platform.join(arch_dir, base)
-  local allowed, b = mutable_note(path)
-  if not allowed then return false end
-  if not platform.relative_to(vim.uv.fs_realpath(arch_dir), vim.uv.fs_realpath(org_dir()))
+  if not platform.relative_to(vim.uv.fs_realpath(arch_dir), root)
     or vim.uv.fs_lstat(dst) or find_loaded_buf(dst) then
     vim.notify("[Org] 归档目标冲突: " .. dst, vim.log.levels.WARN)
     return false
   end
-  local ok = vim.uv.fs_copyfile(path, dst, { excl = true })
-  if ok and not vim.uv.fs_unlink(path) then vim.uv.fs_unlink(dst); ok = false end
-  if ok then
-    if b then vim.api.nvim_buf_set_name(b, dst) end
-    vim.notify("[Org] Archived note to " .. dst, vim.log.levels.INFO)
-    return true
+  local ok, revision = store.move_note(path, dst, expected or file.revision(path, true))
+  if not ok then
+    vim.notify("[Org] 归档失败: " .. tostring(revision), vim.log.levels.ERROR)
+    return false, revision
   end
-  vim.notify("[Org] Failed to archive note: " .. path, vim.log.levels.ERROR)
-  return false
+  archive_undo_stack[#archive_undo_stack + 1] = {
+    whole_note = true, root = root, src_path = path, arch_path = dst, revision = revision,
+  }
+  if #archive_undo_stack > MAX_ARCHIVE_UNDO then table.remove(archive_undo_stack, 1) end
+  vim.notify("[Org] Archived note to " .. dst .. " (<leader>nU to restore)", vim.log.levels.INFO)
+  return true
 end
 
 local function delete_note_file(path)
@@ -1845,14 +1867,13 @@ local function delete_note_file(path)
     vim.notify("[Org] Deleted note: " .. vim.fn.fnamemodify(path, ":t"), vim.log.levels.INFO)
     return true
   end
+  vim.notify("[Org] 删除失败: " .. path, vim.log.levels.ERROR)
   return false
 end
 
 function M.find_notes()
   local files = collect_source_files(0, { include_archive = true })
   local items = {}
-  local tag_items = {}
-  local seen_tags = {}
   for _, f in ipairs(files) do
     local tag = f.scope == "project" and "[P]" or "[G]"
     items[#items + 1] = {
@@ -1872,12 +1893,6 @@ function M.find_notes()
           tags = h.tags or {},
           display = string.format("%s %s:%d  %s %s%s", tag, f.rel, h.lnum, string.rep("#", h.level), h.title, tstr),
         }
-        for _, tg in ipairs(h.tags or {}) do
-          if tg ~= "" and not seen_tags[tg] then
-            seen_tags[tg] = true
-            tag_items[#tag_items + 1] = tg
-          end
-        end
       end
     end
   end
@@ -1922,48 +1937,43 @@ function M.find_notes()
     end
   end
   local st = picker.open({
-    title = "Org Notes & Headings (:tag 按标签 · <C-a> 归档 · <C-d> 删除)",
+    title = "Org Notes & Headings (:tag 按标签)",
+    extra_hints = { { "<C-a>", "归档" }, { "<C-d>", "删除" } },
     items = items,
     dynamic_query = filter_and_render_notes,
   })
   if st and st.prompt_buf and vim.api.nvim_buf_is_valid(st.prompt_buf) then
     local po = { buf = st.prompt_buf, silent = true, nowait = true }
-    vim.keymap.set({ "i", "n" }, "<C-a>", function()
+    local function confirm_note(archive)
       local choice = st.filtered[st.cursor]
-      if choice and choice.path then
-        local target_path = choice.path
-        local fname = vim.fn.fnamemodify(target_path, ":t")
-        require("inkstone.plugins.ui").confirm("归档笔记 " .. fname .. " 至 archive/？", {
-          confirm_label = "确认归档",
-          cancel_label = "取消",
-          cancel_msg = "[Org] 已取消归档笔记",
-        }, function(confirmed)
-          if confirmed then
-            picker.close()
-            archive_note_file(target_path)
-            vim.schedule(M.find_notes)
-          end
-        end)
+      if not choice or not choice.path then return end
+      local path, root = choice.path, org_dir()
+      local rev, kind = file.revision(path, true)
+      if not rev or kind ~= "file" then
+        vim.notify("[Org] 笔记不可读: " .. path, vim.log.levels.WARN)
+        return
       end
-    end, po)
-    vim.keymap.set({ "i", "n" }, "<C-d>", function()
-      local choice = st.filtered[st.cursor]
-      if choice and choice.path then
-        local target_path = choice.path
-        local fname = vim.fn.fnamemodify(target_path, ":t")
-        require("inkstone.plugins.ui").confirm("永久删除笔记 " .. fname .. "？", {
-          confirm_label = "确认删除",
-          cancel_label = "取消",
-          cancel_msg = "[Org] 已取消删除笔记",
-        }, function(confirmed)
-          if confirmed then
-            picker.close()
-            delete_note_file(target_path)
-            vim.schedule(M.find_notes)
-          end
-        end)
-      end
-    end, po)
+      local name = platform.relative_to(path, root) or path
+      local prompt = archive and ("归档笔记 " .. name .. " 至 archive/？") or ("永久删除笔记 " .. name .. "？")
+      require("inkstone.plugins.ui").confirm(prompt, {
+        confirm_label = archive and "确认归档" or "确认删除", danger = true,
+      }, function(confirmed)
+        if not confirmed then return end
+        if picker._active() ~= st or st.filtered[st.cursor] ~= choice or org_dir() ~= root
+          or file.revision(path, true) ~= rev then
+          vim.notify("[Org] 笔记或选择已变化，请重新选择", vim.log.levels.WARN)
+          return
+        end
+        local ok
+        if archive then ok = archive_note_file(path, rev) else ok = delete_note_file(path) end
+        if ok and picker._active() == st then
+          picker.close()
+          vim.schedule(function() if not picker._active() then M.find_notes() end end)
+        end
+      end)
+    end
+    vim.keymap.set({ "i", "n" }, "<C-a>", function() confirm_note(true) end, po)
+    vim.keymap.set({ "i", "n" }, "<C-d>", function() confirm_note(false) end, po)
   end
 end
 
@@ -1980,12 +1990,10 @@ end
 
 local function load_clock(force)
   if clock_state.dirty or (clock_state.loaded and not force) then return end
-  local dec, writer, check = require("inkstone.core.file").snapshot(clock_store_path())
-  if dec and (dec.version ~= CLOCK_VERSION or not vim.islist(dec.entries)
-      or (dec.active ~= nil and type(dec.active) ~= "table")) then
-    dec = nil
-    check = function() return false, "Invalid clock snapshot: " .. clock_store_path() end
-  end
+  local dec, writer, check = file.snapshot(clock_store_path(), function(data)
+    return data.version == CLOCK_VERSION and vim.islist(data.entries)
+      and (data.active == nil or type(data.active) == "table")
+  end)
   clock_state.loaded = true
   clock_state.writer, clock_state.check = writer, check
   clock_state.active = dec and type(dec.active) == "table" and dec.active or nil
@@ -3089,7 +3097,8 @@ local function attach_markdown_buffer(bufnr)
   vim.keymap.set("n", "<leader>nU", function()
     local rec = archive_undo_stack[#archive_undo_stack]
     if not rec then return M.unarchive_last() end
-    require("inkstone.plugins.ui").confirm("撤销最近归档并恢复源文件？", {
+    local prompt = rec.whole_note and ("恢复整篇笔记 " .. rec.src_path .. "？") or "撤销最近归档并恢复源文件？"
+    require("inkstone.plugins.ui").confirm(prompt, {
       confirm_label = "确认撤销", danger = true,
     }, function(confirmed)
       if confirmed and archive_undo_stack[#archive_undo_stack] == rec then M.unarchive_last() end

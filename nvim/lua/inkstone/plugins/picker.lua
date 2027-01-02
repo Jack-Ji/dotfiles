@@ -559,6 +559,7 @@ function M.open(spec)
   end
   for _, hints in ipairs({ picker_ins, picker_norm }) do
     hints[#hints + 1] = { "<CR>", "确认" }
+    vim.list_extend(hints, spec.extra_hints or {})
     if hints == picker_norm then hints[#hints + 1] = { "i", "输入" } end
     if can_split then hints[#hints + 1] = { "<C-v>/<C-x>", "分屏" } end
     if show_preview then

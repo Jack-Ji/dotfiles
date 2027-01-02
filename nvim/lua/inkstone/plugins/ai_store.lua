@@ -232,8 +232,18 @@ function M.load_workspace(root, opts)
 
   local ws = empty_workspace(root)
   local path = M.store_path(root)
-  local decoded, save = require("inkstone.core.file").snapshot(path)
+  local decoded, save, _, snapshot = require("inkstone.core.file").snapshot(path, function(data)
+    if data.version ~= STORE_VERSION or type(data.root) ~= "string" or root_key(data.root) ~= rk
+      or type(data.files) ~= "table" or type(data.review) ~= "table"
+      or not vim.islist(data.review.items) or not vim.islist(data.dismissed) then return false end
+    for key, rec in pairs(data.files) do
+      if type(key) ~= "string" or type(rec) ~= "table" or type(rec.path) ~= "string"
+        or not vim.islist(rec.suggestions) then return false end
+    end
+    return true
+  end)
   ws.save = save
+  ws.snapshot = snapshot
   if decoded then
     if type(decoded.files) == "table" then
       for fk, rec in pairs(decoded.files) do
@@ -289,13 +299,7 @@ function M.load_workspace(root, opts)
   return ws
 end
 
-function M.save_workspace(root)
-  local ws = M.load_workspace(root)
-  if is_workspace_empty(ws) then return ws.save(nil) end
-
-  prune_files(ws)
-  prune_dismissed(ws)
-
+local function workspace_payload(ws)
   local out_files = {}
   for fk, rec in pairs(ws.files) do
     local sugs = {}
@@ -321,7 +325,7 @@ function M.save_workspace(root)
     end
   end
 
-  local payload = {
+  return {
     version = STORE_VERSION,
     root = ws.root,
     files = out_files,
@@ -332,15 +336,23 @@ function M.save_workspace(root)
     },
     dismissed = ws.dismissed,
   }
+end
 
+function M.save_workspace(root)
+  local ws = M.load_workspace(root)
+  ws.generation = (ws.generation or 0) + 1
+  if is_workspace_empty(ws) then return ws.save(nil) end
+  prune_files(ws)
+  prune_dismissed(ws)
   local dir = M.store_dir()
-  local ok = pcall(function()
+  local ok, err = pcall(function()
     if vim.fn.isdirectory(dir) == 0 then
       vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
     end
-    assert(ws.save(payload))
+    assert(ws.save(workspace_payload(ws)))
   end)
-  return ok
+  if not ok then vim.notify("AI findings: " .. tostring(err), vim.log.levels.ERROR) end
+  return ok, err
 end
 
 function M.get_all_file_records(root)
@@ -516,14 +528,49 @@ function M.validate_restored_findings(findings, cur_lines)
   return kept
 end
 
-function M.clear_workspace(root, include_dismissed)
-  local ws = M.load_workspace(root)
-  ws.files = {}
-  ws.review = { mode = nil, updated_at = 0, items = {} }
-  if include_dismissed then
-    ws.dismissed = {}
+function M.prepare_clear(roots, path)
+  local targets, snapshots = {}, {}
+  for _, root in ipairs(roots) do
+    local ws = M.load_workspace(root)
+    local target = { ws = ws, generation = ws.generation }
+    targets[#targets + 1] = target
+    if not path then
+      snapshots[#snapshots + 1] = ws.snapshot
+    else
+      local key = file_key(path)
+      local kept = vim.tbl_filter(function(f) return not f.file or file_key(f.file) ~= key end, ws.review.items)
+      if ws.files[key] or #kept ~= #ws.review.items then
+        local staged = { root = ws.root, files = vim.tbl_extend("force", {}, ws.files),
+          dismissed = ws.dismissed, review = vim.tbl_extend("force", ws.review, { items = kept }) }
+        staged.files[key] = nil
+        target.staged = staged
+        local update = vim.tbl_extend("force", {}, ws.snapshot)
+        if not is_workspace_empty(staged) then update.payload = vim.json.encode(workspace_payload(staged)) .. "\n" end
+        snapshots[#snapshots + 1] = update
+      end
+    end
   end
-  return M.save_workspace(root)
+  return function()
+    for _, target in ipairs(targets) do
+      local ws = target.ws
+      if workspaces[root_key(ws.root)] ~= ws or ws.generation ~= target.generation then
+        return false, "建议已变化，请重新确认: " .. ws.root
+      end
+    end
+    local ok, err = require("inkstone.core.file").update_snapshots(snapshots)
+    if ok then
+      for _, target in ipairs(targets) do
+        if not path then
+          workspaces[root_key(target.ws.root)] = nil
+        elseif target.staged then
+          local ws = target.ws
+          ws.files, ws.review = target.staged.files, target.staged.review
+          ws.generation = (ws.generation or 0) + 1
+        end
+      end
+    end
+    return ok, err
+  end
 end
 
 function M.dismissed_count(root)

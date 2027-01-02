@@ -649,6 +649,20 @@ end
 
 state.session_writers = state.session_writers or {}
 local session_writers = state.session_writers
+local function chat_snapshot(path, cwd)
+  return require("inkstone.core.file").snapshot(path, function(data)
+    if data.version ~= 1 or type(data.cwd) ~= "string" or platform.path_key(data.cwd) ~= platform.path_key(cwd)
+      or not vim.islist(data.sessions) then return false end
+    for _, s in ipairs(data.sessions) do
+      if type(s) ~= "table" or type(s.id) ~= "number" or not vim.islist(s.history) then return false end
+      for _, turn in ipairs(s.history) do
+        if type(turn) ~= "table" or type(turn.role) ~= "string" or type(turn.text) ~= "string" then return false end
+      end
+    end
+    return true
+  end)
+end
+
 local function save_workspace_sessions(cwd)
   local target_cwd = platform.normalize(cwd or loaded_cwd or vim.fn.getcwd())
   if #sessions == 0 then
@@ -686,7 +700,7 @@ local function save_workspace_sessions(cwd)
   end
   local dir = store_dir()
   local path = store_path_for(target_cwd)
-  pcall(function()
+  local ok, err = pcall(function()
     if vim.fn.isdirectory(dir) == 0 then
       vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
     end
@@ -697,12 +711,11 @@ local function save_workspace_sessions(cwd)
       next_session_id = next_session_id,
       sessions = list_to_save,
     }
-    local writer = session_writers[path]
-    if writer then
-      local saved, err = writer(payload)
-      if not saved then vim.notify("AI chat: " .. tostring(err), vim.log.levels.ERROR) end
-    end
+    local writer = assert(session_writers[path], "Missing chat snapshot: " .. path)
+    assert(writer(payload))
   end)
+  if not ok then vim.notify("AI chat: " .. tostring(err), vim.log.levels.ERROR) end
+  return ok
 end
 
 local function load_workspace_sessions(cwd, opts)
@@ -712,7 +725,7 @@ local function load_workspace_sessions(cwd, opts)
   if not opts.force and loaded_cwd_key == key and #sessions > 0 then
     local path = store_path_for(norm)
     if not session_writers[path] then
-      local _, writer = require("inkstone.core.file").snapshot(path)
+      local _, writer = chat_snapshot(path, norm)
       session_writers[path] = writer
     end
     return
@@ -726,7 +739,7 @@ local function load_workspace_sessions(cwd, opts)
   active_idx = 1
   next_session_id = 1
   local path = store_path_for(norm)
-  local decoded, writer = require("inkstone.core.file").snapshot(path)
+  local decoded, writer = chat_snapshot(path, norm)
   session_writers[path] = writer
   if decoded and type(decoded.sessions) == "table" and #decoded.sessions > 0 then
     next_session_id = math.max(1, tonumber(decoded.next_session_id) or 1)
@@ -4367,9 +4380,10 @@ function M.reload_workspace(cwd)
 end
 
 function M.clear_persisted_store(cwd)
-  local path = store_path_for(cwd or loaded_cwd or vim.fn.getcwd())
+  cwd = cwd or loaded_cwd or vim.fn.getcwd()
+  local path = store_path_for(cwd)
   if vim.fn.filereadable(path) == 1 then
-    local _, writer = require("inkstone.core.file").snapshot(path)
+    local _, writer = chat_snapshot(path, cwd)
     if writer(nil) then session_writers[path] = writer end
   end
 end

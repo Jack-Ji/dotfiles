@@ -2,6 +2,7 @@
 --   1) Dedicated left-side Project Explorer (<leader>e / <leader>E, filetype: inkstone_explorer)
 --   2) In-window directory tree browser for any split (nvim <dir> / :e <dir> / :vsplit <dir>, filetype: inkstone_dir)
 local platform = require("inkstone.core.platform")
+local files = require("inkstone.core.file")
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("InkstoneExplorer")
@@ -40,14 +41,17 @@ end
 
 local function fetch_git_status(view, cb)
   local root = view.root
+  local request = {}
+  view.git_request = request
+  local function current() return view.git_request == request and view.root == root end
   if not root or vim.fn.executable("git") == 0 then
     view.git_status = {}
     view.git_root = nil
     if cb then cb() end
     return
   end
-  vim.system({ "git", "-C", root, "rev-parse", "--show-toplevel" }, { text = true }, function(res)
-    if view.root ~= root then return end
+  vim.system({ "git", "-C", root, "rev-parse", "--show-toplevel" }, { text = true, timeout = 5000 }, function(res)
+    if not current() then return end
     if res.code ~= 0 then
       view.git_status = {}
       view.git_root = nil
@@ -56,8 +60,8 @@ local function fetch_git_status(view, cb)
     end
     local git_root = platform.normalize(vim.trim(res.stdout or ""))
     view.git_root = git_root
-    vim.system({ "git", "-C", git_root, "status", "--porcelain", "-z" }, {}, function(res2)
-      if view.root ~= root then return end
+    vim.system({ "git", "-C", git_root, "status", "--porcelain", "-z" }, { timeout = 10000 }, function(res2)
+      if not current() then return end
       local map = {}
       if res2.code == 0 and res2.stdout then
         for code, rel in platform.git_status_entries(res2.stdout) do
@@ -289,62 +293,137 @@ local function collapse_or_parent(view)
   end
 end
 
+local function guard_entry(view, entry)
+  local win = view_win(view)
+  local limit = 1024 * 1024
+  local rev, kind = files.revision(entry.path, limit)
+  return function()
+    local selected = current_entry(view)
+    if not rev or rev == "missing" or entry.is_dir ~= (kind == "directory")
+      or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= view.buf
+      or not selected or selected.path ~= entry.path or files.revision(entry.path, limit) ~= rev then
+      vim.notify("Selection changed, refresh and retry: " .. entry.path, vim.log.levels.WARN)
+      return false
+    end
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified and vim.bo[b].buftype == "" then
+        local path = vim.api.nvim_buf_get_name(b)
+        local rel = platform.relative_to(path, entry.path)
+        if rel == "" or (entry.is_dir and rel) then
+          vim.notify("Save modified buffer first: " .. path, vim.log.levels.WARN)
+          return false
+        end
+      end
+    end
+    return true
+  end
+end
+
+local function valid_name(name)
+  local path = name:gsub("\\", "/")
+  if path:match("^/") or path:match("^%a:") or ("/" .. path .. "/"):find("/../", 1, true) then
+    vim.notify("请输入相对路径，不能包含上级目录: " .. name, vim.log.levels.WARN)
+    return false
+  end
+  return true
+end
+
 local function create_item(view)
   local e = current_entry(view)
-  local base = view.root
-  if e and not e.is_parent then
-    base = e.is_dir and e.path or e.parent
-  end
+  local root, win = view.root, view_win(view)
+  local base = e and not e.is_parent and (e.is_dir and e.path or e.parent) or root
+  local rev = files.revision(base)
   vim.ui.input({ prompt = "Create (trailing / for dir)" }, function(name)
-    if not name or name == "" then
-      return
-    end
-    local target = platform.join(base, name)
-    if name:sub(-1) == "/" then
-      vim.fs.mkdir(target, { parents = true, mode = 0x1ed })
-    else
-      vim.fs.mkdir(vim.fn.fnamemodify(target, ":h"), { parents = true, mode = 0x1ed })
-      local f = io.open(target, "a")
-      if f then f:close() end
-    end
-    view.expanded[base] = true
-    refresh_view(view)
+    if not name or name == "" or not valid_name(name) then return end
+    local target = platform.join(base, (name:gsub("/+$", "")))
+    local directory = name:sub(-1) == "/"
+    require("inkstone.plugins.ui").confirm("创建 " .. target .. "？", { confirm_label = "确认创建" }, function(yes)
+      if not yes or view.root ~= root or not vim.api.nvim_win_is_valid(win)
+        or vim.api.nvim_win_get_buf(win) ~= view.buf then return end
+      if not rev or rev == "missing" or files.revision(base) ~= rev then
+        vim.notify("Directory changed, refresh and retry: " .. base, vim.log.levels.WARN)
+        return
+      end
+      local ok, err = pcall(function()
+        if vim.uv.fs_lstat(target) then error("Destination exists: " .. target) end
+        vim.fs.mkdir(vim.fs.dirname(target), { parents = true, mode = 0x1ed })
+        if directory then assert(vim.uv.fs_mkdir(target, 0x1ed))
+        else assert(files.create_lines(target, {})) end
+      end)
+      if not ok then vim.notify("Create failed: " .. tostring(err), vim.log.levels.ERROR); return end
+      view.expanded[base] = true
+      refresh_view(view)
+    end)
   end)
+end
+
+local function destination_open(dst)
+  local key = platform.path_key(dst)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) and platform.path_key(vim.api.nvim_buf_get_name(b)) == key then return true end
+  end
+  return false
+end
+
+local function rename_entry(src, dst)
+  local uv = vim.uv
+  local original, why = uv.fs_lstat(src)
+  if not original then return nil, why end
+  if original.type ~= "file" then return uv.fs_rename(src, dst) end
+  -- A hard link publishes the same file without replacing a concurrent creator.
+  local linked, err = uv.fs_link(src, dst)
+  if not linked then return nil, err end
+  local function same(path)
+    local st = uv.fs_lstat(path)
+    return st and st.dev == original.dev and st.ino == original.ino and st.type == "file"
+  end
+  if not same(src) or not same(dst) then return nil, "请核对 " .. src .. " 和 " .. dst end
+  local removed, reason = uv.fs_unlink(src)
+  if removed then return true end
+  if not same(src) or not same(dst) or not uv.fs_unlink(dst) then
+    return nil, "回滚失败，请核对 " .. src .. " 和 " .. dst
+  end
+  return nil, reason
 end
 
 local function rename_item(view)
   local e = current_entry(view)
   if not e or e.is_parent then return end
+  local valid = guard_entry(view, e)
   vim.ui.input({ prompt = "Rename to", default = e.name }, function(new_name)
-    if not new_name or new_name == "" or new_name == e.name then
-      return
-    end
+    if not new_name or new_name == "" or new_name == e.name or not valid_name(new_name) then return end
     local dst = platform.join(e.parent, new_name)
-    if vim.uv.fs_lstat(dst) or vim.fn.bufnr(dst) >= 0 then
-      vim.notify("Destination exists: " .. dst, vim.log.levels.WARN)
-      return
-    end
-    local ok, err = os.rename(e.path, dst)
-    if not ok then
-      vim.notify("Rename failed: " .. tostring(err), vim.log.levels.ERROR)
-    end
-    refresh_view(view)
+    require("inkstone.plugins.ui").confirm("重命名 " .. e.name .. " 为 " .. new_name .. "？", {
+      confirm_label = "确认重命名",
+    }, function(yes)
+      if not yes or not valid() then return end
+      if files.revision(dst) ~= "missing" or destination_open(dst) then
+        vim.notify("Destination exists: " .. dst, vim.log.levels.WARN)
+        return
+      end
+      local ok, err = rename_entry(e.path, dst)
+      if not ok then vim.notify("Rename failed: " .. tostring(err), vim.log.levels.ERROR) end
+      refresh_view(view)
+    end)
   end)
 end
 
 local function delete_item(view)
   local e = current_entry(view)
   if not e or e.is_parent then return end
-  local kind = e.is_dir and "目录" or "文件"
+  local valid = guard_entry(view, e)
+  local kind = e.is_dir and "目录及其内容" or "文件"
   require("inkstone.plugins.ui").confirm(string.format("永久删除%s '%s'？（不可撤销）", kind, e.name), {
-    cancel_label = "取消",
     confirm_label = "确认删除",
-    confirm_msg = string.format("[Explorer] 已删除%s '%s'", kind, e.name),
     cancel_msg = "[Explorer] 已取消删除",
     danger = true,
   }, function(confirmed)
-    if not confirmed then return end
-    if vim.fn.delete(e.path, "rf") ~= 0 then vim.notify("Delete failed: " .. e.path, vim.log.levels.ERROR) end
+    if not confirmed or not valid() then return end
+    if vim.fn.delete(e.path, e.is_dir and "rf" or "") ~= 0 then
+      vim.notify("Delete failed: " .. e.path, vim.log.levels.ERROR)
+    else
+      vim.notify("[Explorer] 已删除 " .. e.path, vim.log.levels.INFO)
+    end
     refresh_view(view)
   end)
 end
@@ -411,6 +490,7 @@ function M.is_open()
 end
 
 function M.close()
+  sidebar_state.git_request = nil
   if sidebar_state.win and vim.api.nvim_win_is_valid(sidebar_state.win) then
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     if ok_ui and type(ui.close_sidebar_win) == "function" then
@@ -566,6 +646,7 @@ function M.open_dir_in_win(dir, target_win, raw_buf)
     buf = buf,
     once = true,
     callback = function()
+      view.git_request = nil
       dir_views[buf] = nil
     end,
   })
@@ -623,6 +704,7 @@ function M.setup()
     open_visible_directories()
   end
   if sidebar_state.buf and vim.api.nvim_buf_is_valid(sidebar_state.buf) then
+    sidebar_state.git_request = nil
     setup_keymaps(sidebar_state.buf, sidebar_state)
     if not M.is_open() then
       local bw = vim.fn.bufwinid(sidebar_state.buf)

@@ -43,7 +43,7 @@
 - `vim.g.inkstone_root`（`string`）：自定义 Inkstone 根目录覆盖（供遥测定位 `FEEDBACK.md` 与 `DESIGN.md`）。
 - `vim.g.inkstone_transparent`（`boolean`）：透明背景开关（需在加载主题前设置）。
 - `vim.g.inkstone_term_colors`（`number`）：显式覆盖非 GUI 终端色数档位（`256` / `16` / `8`），未设置时由 `platform.term_colors()` 自动探测。
-- `vim.g.inkstone_ui2`（`boolean`）：是否启用 Neovim 0.12+/0.13 实验性 `vim._core.ui2` 消息与命令行浮层，默认 `false`。
+- `vim.g.inkstone_ui2`（`boolean`）：是否启用 Neovim 0.13 实验性 `vim._core.ui2` 消息与命令行浮层，默认 `false`。
 - `vim.g.inkstone_resize_debounce_ms`（`number`）：终端分屏宽度调整的预览合并延迟（毫秒），默认 `160`。
 - `vim.g.inkstone_notify_blink_ms`（`number`）：状态栏未读/待处理提醒闪烁间隔（毫秒），默认 `600`。
 - `vim.g.inkstone_notify_blink_cycles`（`number`）：状态栏未读与反馈提醒共用一个计时器，默认闪烁 3 轮后常亮，未读标记或各类反馈数量变化时重新计数。Chat 会话列表的 `[NEW]` 使用相同周期数。设 `0` 直接常亮。
@@ -80,7 +80,7 @@
 - `vim.g.inkstone_telemetry_idle_ms`（`number`）：后台自动诊断前的空闲防抖延迟（毫秒），默认 `45000`。
 - `vim.g.inkstone_telemetry_poll_ms`（`number`）：运行期 `:messages` / `v:errmsg` 增量轮询间隔（毫秒），默认 `5000`。
 - `vim.g.inkstone_telemetry_cooldown_sec`（`number`）：自动诊断冷却时间（秒），默认 `1800`。
-- `vim.g.inkstone_telemetry_error_threshold` / `friction_threshold` / `note_threshold` / `session_threshold`（`number`）：自动分析触发阈值，默认分别为 `3` / `8` / `2` / `5`。
+- `vim.g.inkstone_telemetry_error_threshold` / `vim.g.inkstone_telemetry_friction_threshold` / `vim.g.inkstone_telemetry_note_threshold` / `vim.g.inkstone_telemetry_session_threshold`（`number`）：自动分析触发阈值，默认分别为 `3` / `8` / `2` / `5`。
 - `vim.g.inkstone_feedback_path`（`string`）：自定义导出 Markdown 路径，默认 `<inkstone_root>/FEEDBACK.md`（即 `nvim/FEEDBACK.md`）。
 - `vim.g.inkstone_feedback_archive_roll_limit`（`number`）：归档条目滚动阈值（最小 `20`），默认 `500`。
 - `vim.g.inkstone_telemetry_headless`（`boolean`）：仅用于无头测试，允许在无 UI 环境下采集与自动分析。
@@ -89,6 +89,7 @@
 
 - `vim.g.inkstone_org_dir`（`string`）：全局 Org-flavored Markdown 笔记与任务根目录，默认 `~/notes`。
 - `vim.g.inkstone_org_include_repo`（`boolean`）：是否自动将当前仓库的 `TODO.md` / `NOTES.md` 纳入 Agenda 聚合，默认 `true`。
+- `vim.g.inkstone_org_enforce_dependencies`（`boolean`）：子任务未完成时阻止父任务进入 DONE，默认 `true`。
 - `vim.g.inkstone_org_agenda_days`（`number`）：Agenda `Upcoming` 窗口天数，默认 `7`。
 - `vim.g.inkstone_org_cursor_hint`（`boolean`）：Normal 模式下是否在行内动态提示当前行类型的 Org 可用按键，默认 `true`。
 - `vim.g.inkstone_org_auto_sync`（`boolean`）：保存 `org_dir` 内文件后是否自动防抖执行 Git 双向同步，默认 `false`。
@@ -279,6 +280,8 @@ nvim/
 
 ### 6.3 原生 LSP、诊断浮窗与语法（`lsp.lua`）
 
+- LuaLS 默认尝试在安装目录写入日志、索引和元数据，只读安装会在初始化时退出。启动参数 `--logpath` 和 `--metapath` 指向 `stdpath("cache")/lua_ls/{log,meta}`，分别尊重 `LLS_LOG_PATH` 和 `LLS_META_PATH`。隔离测试清除两项覆盖，有可执行文件时验证真实挂载。
+
 - 优先复用 Neovim 0.13 内置语法（`rust`/`zig`/`odin`/`go`/`dart`/`php`/`c`/`cpp`/`lua`），仅内嵌缺失的 `templ`/`kage`/`glsl`/`hlsl`。
 - `LspAttach` 自动开启 Inlay Hints 与 `CursorHold` Document Highlight；多跳转结果自动接入 `picker.open`，单结果直接跳转。
 - `gopls` 的 `textDocument/inlayHint` 缺少包元数据（`no package metadata`）错误按 `(client_id, root_dir)` 限频（冷却 300s）：首次给出检查 `go.work`/模块根目录/`//go:build` 的可操作 `WARN` 提示（标记 `inkstone_telemetry_recorded` 避免重复 `notify_warn`），完整原始事件持续写入遥测（`lsp_inlay_hint_no_metadata`），并调用 `vim.lsp.inlay_hint.on_inlayhint` 清理 `active_request` 以保证元数据恢复后可正常请求；其他错误与其他 LSP 客户端不受影响。
@@ -343,12 +346,15 @@ nvim/
 - **ACP 队列与容错解析（`acp.lua` / `ai.lua`）**：`acp.lua` 为每个 session 维护 turn token、`cancelling_sessions` 与 `pending_prompts` 队列（消除 cancel/prompt 竞态与旧回调误清状态）；`M.request()` 为 RPC 强制施加超时（控制请求 `30s`、`session/prompt` `180s`，错误码 `-32001`），`initialize` 失败时主动回收卡死进程；**坑点**：`M.stop()` / `fail_all_pending()` 必须先快照并清空 `pending`、`ready_queue`、`pending_prompts`、`cancelling_sessions` 与 `active_turns`，再逐一触发失败回调，避免回调在停止过程中把排队 prompt 重新派发到已停止的进程上。`ai.lua` 自动分析使用 `replace_queued = true` 并收紧至默认 600 行窗口以压低尾延迟，`ai_chat.lua` 使用 FIFO 排队与 `turn_seq`/`in_flight_turns` 确保连发均获回复。`M._parse_findings()` 在 JSON 字符串内转义裸 `\n`/`\r`/`\t`、清洗尾逗号、兼容单行代码围栏与 `issues`/`results` 包装键，并按 fenced → 原文 → 最后一个合法 `[...]` 数组 → 单个 `{...}` 对象顺序解析；回调检查 `res.stopReason == "cancelled"` 并附脱敏解析失败元数据（含 `obj=`）。
 - **会话隔离与轮次上限**：分析会话、深度审查、重构与问答会话相互分离；分析会话每 8 轮自动轮换（可经 `vim.g.inkstone_ai_max_turns` 调整，轮换时自动重注 `project_rules` 与 `org_context`），并启用 `skip_mcp = true` 跳过 Kaiju MCP 探测与握手；重构会话（`refactor_session`）每 6 轮轮换、`skip_mcp = true`、与 `build_bundle`（预算 `16K`、`lsp_timeout_ms = 350`、默认不注入 `org`、按 session 去重规则）并行建连，超过 25 行时采用行号区间 JSON patch 协议（失败自动回退代码块）并记录 `record_ai_call("refactor", ...)` 遥测与生成进度。`acp.lua` 对 `session/prompt` 使用流式活跃重置的无响应超时（收到 chunk/thought/tool_call/usage 更新即顺延），超时后自动发送 `session/cancel` 并轮换对应会话槽位，不再误判为全局 `AI:offline`（控制类 RPC 超时与真实网络/鉴权故障仍会触发 `AI:offline`）。
 
-### 6.6 体验遥测与自我改进闭环（`telemetry.lua`）
+#### L1 自动分析与计时
 
 - **L1 额度暂停**：按 ACP 可执行文件在内存中隔离，明确耗尽时阻止自动分析及排队中的自动请求，保留手动重试。优先取服务端重置时间或剩余额度为零的当前模型重置时间，否则退避 300 秒。同一暂停期提示一次，成功解析后解除。独立事件 `ai_quota` 以 backend/session/turn 对应 L1 的 quota 样本，不计入解析、超时或 ACP 错误。
 - **L1 自动聚焦**：自动首轮和聚焦重试以最近修改标记 `.` 为中心（缺失时回退到当前光标或首行），代码窗口最多 120 行，另保留规则、Org、导入和诊断上下文。仅要求高置信度错误和安全风险，窗口外结果丢弃，最多 3 条，标题与解释分别限 40、100 字符。替换前后最多各 8 行，新代码最多 400 字符，超限移除完整替换。可见输出超过 4096 字符仅请求取消一次，丢弃超限结果并保留已有诊断；不累计思考块，不硬限隐藏推理 token。仅当会话公布可恢复的低推理选项时，自动聚焦轮通过 session/set_config_option 临时选择 low，完成后恢复再放行队列。恢复失败则丢弃该分析会话。自诊按后端、强度、输入规模和缓存命中比较延时与采纳。手动、常规后续轮次和 L2 不受影响。
 - **L1 自动调度与分轮统计**：每个缓冲区只保留最近编辑时间，在途请求结束后按剩余等待时间提交最新版本。编辑导致过期后防抖倍数为 2、4（封顶），成功后复原。连续至少两次 edited 后，若距最近编辑不足 8 倍基础防抖，自动重试沿用首轮聚焦策略，否则直接用常规范围。聚焦重试成功且窗口确有缩小时，再等待 4 倍基础防抖，当前缓冲区、版本和会话轮次保持不变才补查一次常规范围，补查不触发轮换。新编辑替换补查计时器。记录 `stale_reason`、`stale_streak`、`debounce_ms` 与 `edit_to_result_ms`，手动请求不等防抖。`stats.ai.l1_turn_latency` 保留最近 30 次已派发请求的会话摘要（SHA-256 前 16 位）、轮次、结果和耗时；队列中被替换的请求不占轮次。按派发后端、手动或自动、聚焦原因 `focus_reason`（first_turn 或 edited_retry）、补查标记 `settled`、提示字符数及实际无响应超时（0 表示禁用）区分样本。可见响应字符数与后端上报输出 token 分开，`timed_out` 标记超时，`output_limit` 标记超限。记录过滤后的建议与可修复条数，通过会话摘要和轮次关联内存中建议的采纳、回退和忽略，不将正文写入分轮样本。用量按会话当前请求合并流式快照，最终响应逐字段优先，缺失字段省略、真实零值保留。
 - **L1 首响应计时**：`ms` 包含上下文准备、会话准备 `session_prepare_ms`（`session_reused` 区分复用）、ACP 排队 `queue_ms`、派发准备 `dispatch_prepare_ms`（含推理档位切换）、请求与恢复。请求开始至最终响应为 `request_ms`，由 `first_response_ms` 与后续 `generation_ms` 组成。前者再分为本地编码并写入通道的 `send_ms` 与写入后等待首条非空白消息、思考或工具调用的 `backend_wait_ms`（含传输）。`first_response_kind` 记录类型，未收到有效分片时省略对应耗时。按相同后端、推理档位、提示长度、近似输入和缓存读取量比较成功的自动聚焦首轮，缺失数据不计作零。
+
+### 6.6 体验遥测与自我改进闭环（`telemetry.lua`）
+
 - **建议操作链**：自诊从保留事件中按 finding_id 逆序配对回退与前一次应用，缺失配对显式标识。独立 ai_actions 最多 24 条、8192 字节，仅带操作与来源轮次等元数据，不重复附加路径和标题。
 - **静默本地采集与隐私边界**：数据存放于 `stdpath("state")/inkstone_telemetry/`（`events.jsonl` 上限 400 条 + `state.json`，新建目录权限 `0755`）。自动捕获模块加载/setup 异常、`vim.notify`（`ERROR` 计入 `module_errors` / `new_errors_since`，`WARN` 分流为 `notify_warn` friction，带防重入守卫）、运行期 `:messages` 与 `v:errmsg` 增量轮询（支持多行 `stack traceback:` 聚合、`inkstone/` 帧路径与 `[Org]`/`[Org Sync]` 等模块前缀识别，按签名去重并在第 5/20/100/500 次重复时升级记录）、ACP 异常退出（排除主动 `M.stop`）、LSP 异常退出、孤儿补全文档浮窗、未匹配 `<Space>` 快捷键、启动耗时、AI 耗时/取消/解析失败及建议采纳/回退/忽略反馈（按 `category`/`filetype` 聚合）。诊断保留原始路径、错误文本（最多 4096 字节）、调用栈（最多 2048 字节）、来源与建议标题。按消息、来源和栈区分故障，AI 自诊最多取 30 组近期事件（合计不超过 32 KiB）。不会主动附加整个源文件或对话，但诊断文本可能含敏感片段。
 - **异常传播与建议反馈**：5 秒内将命令面板、`:messages`、`v:errmsg` 对同一根消息的转述记入原事件的 `meta.propagation`，保留包装消息和栈；仅原事件增加模块错误和自动分析计数。应用、回退、忽略用同一建议 ID 关联（ID 和应用时间随建议持久化），回退记录耗时及方式（面板、撤销、原文恢复）。
@@ -381,10 +387,17 @@ nvim/
 
 ### 6.9 文件写入与异步操作安全边界（`core/file.lua` 等）
 
+- **清理建议**：`:AI clear` 和 `:AI clear!` 确认前固定工作区集合和各自的内存版本。单文件操作还绑定缓冲区、路径、changedtick 和建议计数，先生成保留其他文件和忽略指纹的快照。确认后 `ai_store.prepare_clear` 返回的操作通过 `core.file.update_snapshots` 复核所有参与文件，拒绝已加载的快照。每个原件都先创建并验证独占的 `.clear-pending` 副本。替换、删除与逆序恢复共用版本检查和锁，全部验证成功后更新内存。补偿遇到冲突时保留副本并报告路径。进程崩溃可能留下部分原件和副本，手动备份后逐个比较，不自动覆盖。成功清空属于永久删除。
+- **整篇笔记补偿**：原始字节用于发布，`readfile()` 普通文本模式用于与缓冲区比较，二者分开处理 UTF-8 BOM。源移除后发现目标被改写，先恢复源文件，再检查原缓冲区身份、修改状态和 changedtick，改回原名并复核。任一步失败都提示核对两端。
+- **文件树创建与重命名**：只接受无上级目录段的相对路径。父目录按需创建，末级目录用 `fs_mkdir` 独占创建。目标缓冲区按 `platform.path_key` 精确比较。普通文件先独占创建硬链接，再核验设备和文件编号后移除源，失败时仅回收仍指向同一文件的链接。崩溃可能留下两个名称。目录和符号链接仍用系统 rename，检查后到调用前存在竞争窗口。
+
 - **多文件一致性与撤销**：跨文件操作和撤销都要使用同一个事务机制。确认后重新校验快照，目标写入并验证成功后才删除源内容。失败时逆序补偿，回滚也须检查当前版本和执行结果。发现冲突就停止，保留可恢复副本和撤销记录，报告受影响的路径。测试须注入写入及回滚失败，覆盖并发编辑和未保存缓冲区。
 - Org 的 Refile、归档和恢复共用 `org_store.transfer`，拒绝符号链接、未保存内容和磁盘与缓冲区不一致的操作。Refile 保存前后内容快照，Agenda 撤销栈跨面板保留最近 30 条，重载时清空。两个路径之间没有文件系统级原子提交。中途崩溃可能留下两份任务，重启后需核对两边再去重。
 - `core/file.lua` 在同目录用 `fs_mkstemp` 写完再替换，拒绝符号链接目标；新建文件赋予 POSIX 权限 `0644`，替换已有普通文件时保留原有权限位。未加载笔记保留 CRLF 和末行换行习惯。已加载且原本干净的笔记写回磁盘，已修改的缓冲区保留给用户保存。
-- 对话、分析和计时 JSON 写入用独占 `.lock` 和文件版本检查。版本过期、原件不可读或解析失败时拒绝覆盖。可再生成的模型缓存允许替换。异常退出遗留锁需确认没有写入者后手动清理。
+- 整篇笔记归档和撤销通过 `org_store.move_note` 向同一事务传递字节及权限快照，以独占创建保留原始换行和 BOM。已加载的干净缓冲区随文件改名，移除源之前复核两端；失败优先恢复缓冲区名称，再检查是否可以移除新副本。整篇和子树共用 20 条内存撤销记录。Agenda 编辑、归档删除与笔记 Picker 确认后校验原选择和快照，删除归档记录复核磁盘及已加载缓冲区。
+- 对话、分析、Dev 和计时 JSON 共用 `core.file.snapshot`。读取时验证版本及主要字段结构，对话与分析另检工作区。元数据不足以区分短时间内等长改写，因此同时比对内容摘要。写入用独占 `.lock`，发布前重检版本，读回与写入字节一致才更新写入器。未知版本、过期、原件不可读或解析失败时拒绝覆盖。可再生成的模型缓存允许替换。异常退出遗留锁需确认没有写入者后手动清理。
+- 会话命令和 Kaiju 使用同一套保存与恢复逻辑。会话脚本先由 `:mksession!` 在同目录生成，复核目标后发布，恢复 `sessionoptions` 和正确的 `v:this_session`。脚本执行错误会返回失败；执行到一半产生的窗口变化不会自动回滚。交互确认还绑定原 cwd 与脚本版本。
+- 文件树两种视图都以最后一次请求为准显示 Git 状态。重命名、删除时复核窗口、所选路径、文件类型、版本及未保存缓冲区。普通文件至多 1 MiB 时附加内容摘要，更大的文件和目录只核对元数据。普通文件禁止递归删除。目录复核不涵盖每个后代，文件系统也不保证校验到操作之间无并发写入。
 - **计时持久化**：改动任务前先核对快照版本，写入时在独占锁内复查。干净重载只读。失败时保留脏状态及原版本写入器，重试不会重复记账。退出仍失败时尝试写独立的 `clock.pending.*.json`，不自动合并。
 - 工作区建议在解析、恢复和应用时校验项目范围。AI 上下文按完整 UTF-8 字符截取字节预算。项目规则和活动计时按目录边界筛选。LSP 请求按源窗口及客户端编码生成位置，逐客户端、逐方法统计完成次数。
 - Git 单块操作核验索引、文件身份和 `changedtick`，保留索引行尾，状态路径按 NUL 分隔。Org 同步共享在途状态，分支或冲突查询失败即中止，单条 Git 命令超时 30 秒。
@@ -407,6 +420,8 @@ Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-
 - **切换其他 ACP Agent**：在 auto 模式设置 `vim.g.inkstone_acp_cmd = { "<agent>", "acp", "--stdio" }`。
 
 ### 推荐回归验证清单（每次重大修改后）
+
+Kaiju Go 测试与基准共用启动时的 Go 构建缓存。若已有目录只读，任务改用本轮临时目录中的新缓存，结束时清理。可显式指定可写的 `GOCACHE` 避免重复冷编译。
 
 每个 Neovim 任务拥有临时 HOME、独立 Git 用户配置与 256 色终端基线。配置加载前指定不可用的默认 ACP，自动发现测试在模拟 CLI 环境中显式恢复探测。嵌套 PTY 在启动前关闭自动分析。Go 测试沿用本机工具链及可用的构建缓存。以上隔离不构成网络沙箱。
 

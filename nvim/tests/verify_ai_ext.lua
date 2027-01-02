@@ -27,6 +27,156 @@ vim.g.inkstone_feedback_path = vim.fn.stdpath("state") .. "/ai_ext_feedback.md"
 local tmp_repo = helpers.tempdir()
 local git_repo = helpers.tempdir()
 
+do
+  local root = helpers.tempdir()
+  local path = root .. "/one.lua"
+  vim.fn.mkdir(root .. "/.git", "p", 0x1ed)
+  vim.cmd("edit " .. vim.fn.fnameescape(path))
+  local function set(title)
+    assert(astore.set_file_record(root, path, "hash", { { title = title } }))
+  end
+  set("initial")
+  local function ask()
+    vim.cmd("AI clear")
+    assert(require("inkstone.plugins.ui")._active_confirm(), "expected clear confirmation for " .. vim.api.nvim_buf_get_name(0))
+  end
+  local disk = astore.store_path(root)
+  ask()
+  vim.fn.writefile({ "busy" }, disk .. ".lock")
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(astore.get_file_record(root, path) and vim.fn.filereadable(disk) == 1, "single clear keeps suggestions on lock failure")
+  vim.fn.delete(disk .. ".lock")
+  set("before")
+  ask()
+  set("new")
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(astore.get_file_record(root, path) and vim.fn.filereadable(disk) == 1, "single clear rejects same-count replacement")
+  set("retry")
+  ask()
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(not astore.get_file_record(root, path) and not vim.uv.fs_stat(disk), "single clear retry commits to disk")
+  set("keep until confirmed")
+  local source = vim.api.nvim_get_current_buf()
+  ask()
+  vim.api.nvim_buf_set_lines(source, 0, -1, false, { "edited" })
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(astore.get_file_record(root, path) ~= nil, "single clear refuses an edited buffer")
+  local sibling, second = root .. "/two.lua", helpers.tempdir()
+  assert(astore.set_file_record(root, sibling, "hash", { { title = "sibling" } }))
+  assert(astore.set_review(second, "review", { { file = path, title = "review" } }))
+  local lock = astore.store_path(second) .. ".lock"
+  local original = vim.fn.readblob(disk)
+  vim.fn.writefile({ "busy" }, lock)
+  check(not astore.prepare_clear({ root, second }, path)() and vim.fn.readblob(disk) == original
+    and astore.get_file_record(root, path) ~= nil, "single clear rolls back an earlier workspace on review lock conflict")
+  vim.fn.delete(lock)
+  check(astore.prepare_clear({ root, second }, path)() and not astore.get_file_record(root, path)
+    and astore.get_file_record(root, sibling) and #astore.get_review(second).items == 0,
+    "single clear preserves sibling records and removes only matching reviews")
+  vim.cmd("bwipeout!")
+end
+
+do
+  local cwd, root = vim.fn.getcwd(), helpers.tempdir()
+  vim.api.nvim_set_current_dir(root)
+  assert(astore.set_review(root, "review", { { title = "Keep" } }))
+  local path = astore.store_path(root)
+  vim.cmd("AI clear!")
+  assert(require("inkstone.plugins.ui")._active_confirm())
+  vim.fn.writefile({ "busy" }, path .. ".lock")
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(#astore.get_review(root).items == 1 and vim.fn.filereadable(path) == 1,
+    "AI clear! preserves in-memory review when disk is locked")
+  vim.fn.delete(path .. ".lock")
+  vim.cmd("AI clear!")
+  vim.api.nvim_feedkeys("2", "mx", false)
+  check(#astore.get_review(root).items == 0 and not vim.uv.fs_stat(path), "AI clear! retry removes confirmed snapshot")
+  vim.api.nvim_set_current_dir(cwd)
+end
+
+do
+  local root = helpers.tempdir()
+  local agent = require("inkstone.plugins.agent_term")
+  local dev = vim.fs.joinpath(vim.fn.stdpath("state"), "inkstone_dev_sessions.json")
+  local sid = "11223344-1122-1122-1122-112233445566"
+  local original = vim.json.encode({ version = 2, sessions = {
+    [require("inkstone.core.platform").path_key(root)] = { conv_id = sid },
+  } })
+  vim.fn.writefile({ original }, dev)
+  check(not agent._load_saved_conv(root) and not agent._save_conv(root, sid, "dsh")
+    and vim.fn.readfile(dev)[1] == original, "Dev refuses unknown session versions for resume and save")
+  vim.fn.delete(dev)
+  for _, dir in ipairs({ chat._store_dir(), astore.store_dir() }) do
+    vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })
+  end
+  for _, case in ipairs({ "version", "workspace", "shape" }) do
+    local owner = case == "workspace" and tmp_repo or root
+    local version = case == "version" and 99 or 1
+    local conversation = vim.json.encode({ version = version, cwd = owner,
+      sessions = case == "shape" and { "invalid" } or { { id = 1, cwd = owner, draft = "other", history = {} } } })
+    local path = chat._store_path(root)
+    vim.fn.writefile({ conversation }, path)
+    chat.reload_workspace(root)
+    chat.flush()
+    check(chat.get_state().draft ~= "other" and vim.fn.readfile(path)[1] == conversation,
+      "Chat preserves incompatible snapshot: " .. case)
+    local findings = vim.json.encode({ version = version, root = owner, files = {}, review = { items = {} },
+      dismissed = case == "shape" and "invalid" or { { fp = "other" } } })
+    path = astore.store_path(root)
+    vim.fn.writefile({ findings }, path)
+    astore.load_workspace(root, { reload = true })
+    check(astore.dismissed_count(root) == 0 and not astore.prepare_clear({ root })()
+      and vim.fn.filereadable(path) == 1 and vim.fn.readfile(path)[1] == findings,
+      "AI findings preserve incompatible snapshot: " .. case)
+  end
+  chat.reload_workspace(tmp_repo)
+end
+
+do
+  local left, right = helpers.tempdir(), helpers.tempdir()
+  local roots = { left, right }
+  for _, root in ipairs(roots) do
+    assert(astore.set_review(root, "review", { { title = "Preserve", message = "Keep" } }))
+  end
+  local a, b = astore.store_path(left), astore.store_path(right)
+  local raw = vim.fn.readblob(a)
+  vim.fn.writefile({ "recovery" }, b .. ".clear-pending")
+  check(not astore.prepare_clear(roots)() and vim.fn.readfile(b .. ".clear-pending")[1] == "recovery"
+    and vim.fn.readblob(a) == raw and not vim.uv.fs_stat(a .. ".clear-pending"), "pending clear backup blocks replacement and preserves originals")
+  vim.fn.delete(b .. ".clear-pending")
+  local function clear_with_failure(failed, conflict)
+    local unlink = vim.uv.fs_unlink
+    vim.uv.fs_unlink = function(path)
+      if path == failed then
+        if conflict then vim.fn.writefile({ "other writer" }, a) end
+        return nil, "injected unlink failure: " .. path
+      end
+      return unlink(path)
+    end
+    local result, err = astore.prepare_clear(roots)()
+    vim.uv.fs_unlink = unlink
+    return not result and vim.fn.filereadable(b) == 1 and #astore.get_review(left).items == 1, tostring(err)
+  end
+  check(clear_with_failure(a) and vim.fn.readblob(a) == raw, "clear first failure preserves both snapshots")
+  check(clear_with_failure(b) and vim.fn.readblob(a) == raw, "clear second failure restores the first snapshot")
+  local stale = astore.prepare_clear(roots)
+  assert(astore.set_review(right, "review", { { title = "New" } }))
+  check(not stale() and vim.fn.readblob(a) == raw, "clear rejects newer review even when item count matches")
+  local dirty = vim.fn.bufadd(b)
+  vim.fn.bufload(dirty)
+  vim.api.nvim_buf_set_lines(dirty, 0, -1, false, { "unsaved" })
+  check(not astore.prepare_clear(roots)() and vim.fn.readblob(a) == raw, "clear preflights every participant before deleting")
+  vim.api.nvim_buf_delete(dirty, { force = true })
+  local kept, reason = clear_with_failure(b, true)
+  check(kept and vim.fn.readfile(a)[1] == "other writer" and vim.fn.readblob(a .. ".clear-pending") == raw
+    and reason:find(a, 1, true) and reason:find(b, 1, true), "clear rollback conflict preserves recovery copy and reports paths")
+  vim.fn.delete(a)
+  assert(vim.uv.fs_rename(a .. ".clear-pending", a))
+  astore.load_workspace(left, { reload = true })
+  check(astore.prepare_clear({ left, right, helpers.tempdir() })() and not vim.uv.fs_stat(a) and not vim.uv.fs_stat(b)
+    and #astore.get_review(left).items == 0 and not vim.uv.fs_stat(a .. ".clear-pending"), "clear retry commits disk and memory together")
+end
+
 local buf = vim.api.nvim_create_buf(true, false)
 vim.api.nvim_buf_set_name(buf, vim.fs.joinpath(tmp_repo, "mock_unsaved_test.c"))
 vim.api.nvim_buf_set_lines(buf, 0, -1, false, {

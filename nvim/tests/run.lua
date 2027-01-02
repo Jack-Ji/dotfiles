@@ -528,6 +528,7 @@ local ok_all, err_all = xpcall(function()
   -- A runner started by a Git hook must not redirect fixture writes to the
   -- caller's repository, alternate index or object database.
   for _, name in ipairs({
+    "LLS_LOG_PATH", "LLS_META_PATH",
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_NAMESPACE",
@@ -584,11 +585,18 @@ local ok_all, err_all = xpcall(function()
   end
 
   local go_bench_dir = nil
+  local go_env
   if matches_only(opts.only, "kaiju_go") then
     ran_any = true
     local go_ready, kaiju_dir, skip_reason = check_kaiju_go_ready()
     if go_ready then
-      local go_env = orig_gocache and { GOCACHE = orig_gocache } or nil
+      local cache = orig_gocache
+      if cache and vim.fn.isdirectory(cache) == 1 and not vim.uv.fs_access(cache, "W") then
+        cache = join(tmp_xdg, "go-build")
+        mkdir_p(cache)
+        io.stdout:write("=== Kaiju: read-only Go cache, using isolated temporary cache ===\n")
+      end
+      go_env = cache and { GOCACHE = cache } or nil
       phase1_tasks[#phase1_tasks + 1] = {
         name = "kaiju_go",
         cmd = { "go", "test", "-tags=editor,debug,rawsrc,filedrop", "./..." },
@@ -627,7 +635,6 @@ local ok_all, err_all = xpcall(function()
     local t0 = vim.uv.hrtime()
     io.stdout:write("=== Running nvim/kaiju Go benchmarks ===\n")
     io.stdout:flush()
-    local go_env = orig_gocache and { GOCACHE = orig_gocache } or nil
     local bres = run_cmd({ "go", "test", "-tags=editor,debug,rawsrc,filedrop", "-run=^$", "-bench=.", "-benchmem", "./..." }, { cwd = go_bench_dir, env = go_env })
     local bok = bres.code == 0
     local dt = (vim.uv.hrtime() - t0) / 1e9
