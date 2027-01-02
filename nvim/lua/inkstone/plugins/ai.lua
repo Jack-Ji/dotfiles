@@ -1511,6 +1511,18 @@ end
 
 local internal_buf_mutating = {}
 
+local function write_ai_lines(bufnr, first, last, lines)
+  if not vim.api.nvim_buf_is_loaded(bufnr) or vim.bo[bufnr].readonly or not vim.bo[bufnr].modifiable then
+    vim.notify("AI target is unavailable or read-only.", vim.log.levels.WARN)
+    return false
+  end
+  internal_buf_mutating[bufnr] = true
+  local ok, err = pcall(vim.api.nvim_buf_set_lines, bufnr, first, last, true, lines)
+  internal_buf_mutating[bufnr] = nil
+  if not ok then vim.notify("AI edit failed: " .. tostring(err), vim.log.levels.ERROR) end
+  return ok
+end
+
 local function buf_undo_seq(bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return 0
@@ -1551,9 +1563,7 @@ local function apply_finding_fix(bufnr, finding, idx)
   local delta = #new_lines - (old_end - old_start + 1)
   local seq_before = buf_undo_seq(bufnr)
 
-  internal_buf_mutating[bufnr] = true
-  vim.api.nvim_buf_set_lines(bufnr, old_start - 1, old_end, false, new_lines)
-  internal_buf_mutating[bufnr] = nil
+  if not write_ai_lines(bufnr, old_start - 1, old_end, new_lines) then return false end
   local seq_after = buf_undo_seq(bufnr)
 
   local s = get_state(bufnr)
@@ -1594,9 +1604,7 @@ local function revert_finding_fix(bufnr, finding)
 
   local orig_lines = vim.deepcopy(finding.orig_lines)
   local delta = #orig_lines - (old_end - old_start + 1)
-  internal_buf_mutating[bufnr] = true
-  vim.api.nvim_buf_set_lines(bufnr, old_start - 1, old_end, false, orig_lines)
-  internal_buf_mutating[bufnr] = nil
+  if not write_ai_lines(bufnr, old_start - 1, old_end, orig_lines) then return false end
 
   local s = get_state(bufnr)
   finding.accepted = false
@@ -1844,9 +1852,7 @@ local function open_diff_preview(bufnr, start_line, end_line, new_text, title, o
     if on_applied then
       on_applied()
     else
-      internal_buf_mutating[bufnr] = true
-      vim.api.nvim_buf_set_lines(bufnr, start_line - 1, end_line, false, new_lines)
-      internal_buf_mutating[bufnr] = nil
+      if not write_ai_lines(bufnr, start_line - 1, end_line, new_lines) then return end
       vim.notify("AI fix applied (press 'u' to undo).", vim.log.levels.INFO)
     end
   end
@@ -2523,74 +2529,53 @@ local function open_refactor_preview(bufnr, start_line, end_line, new_text, opts
     end
   end
 
-  local function shift_after(hunk_idx, delta)
-    if delta == 0 then return end
-    for j = hunk_idx + 1, #hunks do
-      hunks[j].cur_start = math.max(1, hunks[j].cur_start + delta)
+  -- Keep one snapshot of the preview range. Empty insertions and deleted
+  -- hunks have no target text of their own to compare against.
+  local expected = old_lines
+  local function change_hunks(apply, index)
+    if not vim.api.nvim_win_is_valid(list_win) or not vim.api.nvim_buf_is_loaded(bufnr) then return false end
+    local first = start_line - 1
+    local current = vim.api.nvim_buf_get_lines(bufnr, first, first + #expected, false)
+    if not lines_equal(current, expected) then
+      vim.notify("Refactor target changed. Retry.", vim.log.levels.WARN)
+      return false
     end
-  end
+    local edits, offsets, delta = {}, {}, 0
+    for i, h in ipairs(hunks) do
+      offsets[i] = h.cur_start + delta
+      if (not index or index == i) and h.applied ~= apply then
+        local before = apply and h.orig_lines or h.new_lines
+        local after = apply and h.new_lines or h.orig_lines
+        local from = h.cur_start - start_line
+        edits[#edits + 1] = { h = h, from = from, to = from + #before, lines = after }
+        delta = delta + #after - #before
+      end
+    end
+    if #edits == 0 then return false end
 
-  local function apply_hunk(idx)
-    local h = hunks[idx]
-    if not h or h.applied or not vim.api.nvim_buf_is_valid(bufnr) then
-      return false
+    -- Build the entire replacement before touching the buffer or the UI.
+    local from, to = edits[1].from, edits[#edits].to
+    local replacement, cursor = {}, from
+    for _, edit in ipairs(edits) do
+      for i = cursor + 1, edit.from do replacement[#replacement + 1] = expected[i] end
+      vim.list_extend(replacement, edit.lines)
+      cursor = edit.to
     end
-    local s0 = math.max(0, h.cur_start - 1)
-    local e0 = s0 + h.orig_count
-    local cur = vim.api.nvim_buf_get_lines(bufnr, s0, e0, false)
-    if h.orig_count > 0 and not lines_equal(cur, h.orig_lines) then
-      vim.notify(string.format("Hunk #%d skipped: target lines changed.", idx), vim.log.levels.WARN)
-      return false
-    end
-    internal_buf_mutating[bufnr] = true
-    vim.api.nvim_buf_set_lines(bufnr, s0, e0, false, h.new_lines)
-    internal_buf_mutating[bufnr] = nil
-    h.applied = true
-    shift_after(idx, #h.new_lines - h.orig_count)
+    if not write_ai_lines(bufnr, first + from, first + to, replacement) then return false end
+    expected = vim.api.nvim_buf_get_lines(bufnr, first, first + #expected + delta, false)
+    for i, h in ipairs(hunks) do h.cur_start = offsets[i] end
+    for _, edit in ipairs(edits) do edit.h.applied = apply end
     render(false)
+    if not index then
+      vim.notify(string.format("AI refactor %s %d hunk(s).", apply and "applied" or "reverted", #edits))
+    end
     return true
   end
 
-  local function revert_hunk(idx)
-    local h = hunks[idx]
-    if not h or not h.applied or not vim.api.nvim_buf_is_valid(bufnr) then
-      return false
-    end
-    local s0 = math.max(0, h.cur_start - 1)
-    local e0 = s0 + #h.new_lines
-    local cur = vim.api.nvim_buf_get_lines(bufnr, s0, e0, false)
-    if #h.new_lines > 0 and not lines_equal(cur, h.new_lines) then
-      vim.notify(string.format("Hunk #%d unable to revert: lines changed.", idx), vim.log.levels.WARN)
-      return false
-    end
-    internal_buf_mutating[bufnr] = true
-    vim.api.nvim_buf_set_lines(bufnr, s0, e0, false, h.orig_lines)
-    internal_buf_mutating[bufnr] = nil
-    h.applied = false
-    shift_after(idx, h.orig_count - #h.new_lines)
-    render(false)
-    return true
-  end
-
-  local function apply_all()
-    local n = 0
-    for i = 1, #hunks do
-      if apply_hunk(i) then n = n + 1 end
-    end
-    if n > 0 then
-      vim.notify(string.format("AI refactor applied %d hunk(s).", n), vim.log.levels.INFO)
-    end
-  end
-
-  local function revert_all()
-    local n = 0
-    for i = #hunks, 1, -1 do
-      if revert_hunk(i) then n = n + 1 end
-    end
-    if n > 0 then
-      vim.notify(string.format("AI refactor reverted %d hunk(s).", n), vim.log.levels.INFO)
-    end
-  end
+  local function apply_hunk(idx) return change_hunks(true, idx) end
+  local function revert_hunk(idx) return change_hunks(false, idx) end
+  local function apply_all() return change_hunks(true) end
+  local function revert_all() return change_hunks(false) end
 
   local function confirm_exit()
     ui.confirm("退出重构预览？退出后本次重构计划将无法找回", {
@@ -4822,7 +4807,7 @@ function M.list_suggestions(opts)
         cancel_msg = "[AI] 已取消应用修复",
       },
       function(confirmed)
-        if confirmed and active_popup == p then
+        if confirmed and active_popup == p and p.filtered[p.cursor] == rec then
           apply_selected_fix()
         end
       end
@@ -4841,7 +4826,7 @@ function M.list_suggestions(opts)
         danger = true,
       },
       function(confirmed)
-        if confirmed and active_popup == p then
+        if confirmed and active_popup == p and p.filtered[p.cursor] == rec then
           revert_selected_fix()
         end
       end
@@ -4860,7 +4845,7 @@ function M.list_suggestions(opts)
         danger = true,
       },
       function(confirmed)
-        if confirmed and active_popup == p then
+        if confirmed and active_popup == p and p.filtered[p.cursor] == rec then
           delete_selected_suggestion()
         end
       end

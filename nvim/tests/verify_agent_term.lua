@@ -968,6 +968,8 @@ do
   check(vim.bo[fwd_buf].buftype ~= "terminal",
     "<C-i> jumps forward from Dev terminal back to code buffer (#125)")
   check(vim.v.errmsg == "", "<C-i> emits no E1255/errmsg (got '" .. vim.v.errmsg .. "') (#64)")
+  local code_buf = vim.fn.bufnr(code_tmp)
+  if code_buf > 0 then vim.api.nvim_buf_delete(code_buf, { force = true }) end
   vim.fn.delete(code_tmp)
   vim.g.inkstone_dev_notify_idle_ms = nil
 end

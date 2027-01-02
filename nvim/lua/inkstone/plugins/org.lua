@@ -1288,26 +1288,51 @@ function M.unarchive_last()
   return true
 end
 
+local function confirm_new_note(relative, template, open)
+  local root = org_dir()
+  local path = platform.join(root, relative)
+  local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+  local tick = vim.b[buf].changedtick
+  require("inkstone.plugins.ui").confirm("创建笔记 " .. relative .. "？", { confirm_label = "创建" }, function(ok)
+    if not ok or vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= buf
+      or vim.b[buf].changedtick ~= tick or org_dir() ~= root then return end
+    local dir = root
+    for part in relative:gmatch("([^/]+)/") do
+      if part == ".." then return end
+      dir = platform.join(dir, part)
+      local st = vim.uv.fs_lstat(dir)
+      if st and st.type ~= "directory" then
+        vim.notify("无法创建笔记，请检查目录 " .. dir, vim.log.levels.WARN)
+        return
+      end
+    end
+    if find_loaded_buf(path) then
+      vim.notify("请检查笔记路径或已打开的缓冲区 " .. path, vim.log.levels.WARN)
+      return
+    end
+    local made, err = pcall(ensure_dir, dir)
+    if made then made, err = require("inkstone.core.file").create_lines(path, template) end
+    if not made then
+      vim.notify("笔记创建失败: " .. tostring(err), vim.log.levels.WARN)
+      return
+    end
+    open(path)
+  end)
+end
+
 function M.open_journal(offset_days)
-  local gdir = org_dir()
-  local jdir = platform.join(gdir, "journal")
-  ensure_dir(jdir)
   local date_str = org_parser.today_str(offset_days or 0)
-  local path = platform.join(jdir, date_str .. ".md")
-  if vim.fn.filereadable(path) == 0 then
-    local template = {
-      "# " .. date_str .. " 工作日志",
-      "",
-      "## 今日计划 [0/0]",
-      "",
-      "## 进展与记录",
-      "",
-      "## 明日待办",
-      "",
-    }
-    pcall(vim.fn.writefile, template, path)
+  local relative = "journal/" .. date_str .. ".md"
+  local path = platform.join(org_dir(), relative)
+  local function open(file) vim.cmd("edit " .. vim.fn.fnameescape(file)) end
+  if vim.fn.filereadable(path) == 1 then
+    open(path)
+  else
+    confirm_new_note(relative, {
+      "# " .. date_str .. " 工作日志", "", "## 今日计划 [0/0]", "",
+      "## 进展与记录", "", "## 明日待办", "",
+    }, open)
   end
-  vim.cmd("edit " .. vim.fn.fnameescape(path))
   return path
 end
 
@@ -1668,27 +1693,31 @@ function M.follow_link()
 
   local cur_dir = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(bufnr), ":p:h")
   local found = find_wiki_target(lk.target, cur_dir)
-  if not found then
-    local gdir = org_dir()
-    ensure_dir(gdir)
-    found = platform.join(gdir, lk.target:gsub("%.md$", "") .. ".md")
-    ensure_dir(vim.fn.fnamemodify(found, ":h"))
-    pcall(vim.fn.writefile, { "# " .. lk.target, "" }, found)
-    vim.notify("Created note: " .. found, vim.log.levels.INFO)
-  end
-  vim.cmd("normal! m'")
-  vim.cmd("edit " .. vim.fn.fnameescape(found))
-  if lk.heading then
-    local target_l = lk.heading:lower()
-    local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
-    for i, l in ipairs(lines) do
-      local txt = l:match("^#+%s+(.*)$")
-      if txt and txt:lower():find(target_l, 1, true) then
-        pcall(vim.api.nvim_win_set_cursor, 0, { i, 0 })
-        vim.cmd("normal! zz")
-        break
+  local function open_note(found)
+    vim.cmd("normal! m'")
+    vim.cmd("edit " .. vim.fn.fnameescape(found))
+    if lk.heading then
+      local target_l = lk.heading:lower()
+      local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+      for i, l in ipairs(lines) do
+        local txt = l:match("^#+%s+(.*)$")
+        if txt and txt:lower():find(target_l, 1, true) then
+          pcall(vim.api.nvim_win_set_cursor, 0, { i, 0 })
+          vim.cmd("normal! zz")
+          break
+        end
       end
     end
+  end
+  if found then
+    open_note(found)
+  else
+    local stem = lk.target:gsub("\\", "/"):gsub("%.md$", "")
+    if stem == "" or stem:match("^/") or stem:find(":", 1, true) or ("/" .. stem .. "/"):find("/../", 1, true) then
+      vim.notify("请输入笔记目录内的相对路径", vim.log.levels.WARN)
+      return true
+    end
+    confirm_new_note(stem .. ".md", { "# " .. lk.target, "" }, open_note)
   end
   return true
 end

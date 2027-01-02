@@ -256,7 +256,10 @@ end
   local term_buf = vim.api.nvim_create_buf(false, true)
   local prev_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(prev_win, term_buf)
-  local jid = vim.fn.jobstart({ vim.v.progpath, "-u", init_lua, "-S", inner_lua }, {
+  local jid = vim.fn.jobstart({
+    vim.v.progpath, "--cmd", "lua vim.g.inkstone_ai_auto = false; vim.g.inkstone_acp_cmd = { 'inkstone-test-disabled-acp' }",
+    "-u", init_lua, "-S", inner_lua,
+  }, {
     term = true,
     cwd = ws,
   })

@@ -276,6 +276,7 @@ local parallel_suites = {
   "verify_org_ext.lua",
   "verify_nvim.lua",
   "verify_directory.lua",
+  "verify_skills.lua",
 }
 
 local function check_kaiju_go_ready()
@@ -331,6 +332,8 @@ end
 
 local function make_job_env(safe_name)
   local jdir = join(jobs_root, safe_name)
+  local home = join(jdir, "home")
+  mkdir_p(home)
   local j_state = join(jdir, "state")
   local j_data = join(jdir, "data")
   local j_cache = join(jdir, "cache")
@@ -340,6 +343,12 @@ local function make_job_env(safe_name)
   local store = join(jdir, "mock_acp_store.json")
   pcall(vim.fn.delete, store)
   return {
+    HOME = home,
+    USERPROFILE = is_win and home or nil,
+    TERM = "xterm-256color",
+    GIT_CONFIG_NOSYSTEM = "1",
+    GIT_CONFIG_GLOBAL = join(home, ".gitconfig"),
+    GIT_TERMINAL_PROMPT = "0",
     XDG_CONFIG_HOME = cfg_dir,
     XDG_STATE_HOME = j_state,
     NVIM_LOG_FILE = join(j_state, "nvim.log"),
@@ -516,6 +525,15 @@ local ok_all, err_all = xpcall(function()
   link_dir(nvim_dir, cfg_link)
 
   -- Clear host-specific env once so all child jobs inherit a clean base environment.
+  -- A runner started by a Git hook must not redirect fixture writes to the
+  -- caller's repository, alternate index or object database.
+  for _, name in ipairs({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR", "GIT_NAMESPACE",
+  }) do
+    vim.env[name] = nil
+  end
   vim.env.KAIJU_EMBEDDED = nil
   vim.env.KAIJU_EDITOR = nil
   vim.env.KAIJU_PROJECT = nil
@@ -532,6 +550,13 @@ local ok_all, err_all = xpcall(function()
   end
 
   local init_lua = join(nvim_dir, "init.lua")
+  -- Configure the backend before setup, including in nested interactive PTYs.
+  local function suite_cmd(suite)
+    return {
+      nvim_bin, "--headless", "--cmd", "lua vim.g.inkstone_acp_cmd = { 'inkstone-test-disabled-acp' }",
+      "-u", init_lua, "-c", "lua dofile(" .. string.format("%q", join(tests_dir, suite)) .. ")",
+    }
+  end
   local timeout_ms = opts.soak and 300000 or 120000
   local ran_any = false
 
@@ -541,8 +566,10 @@ local ok_all, err_all = xpcall(function()
     if matches_only(opts.only, suite) then
       ran_any = true
       local safe = suite:gsub("%.lua$", "")
-      local cmd = { nvim_bin, "--headless", "-u", init_lua, "-c", "luafile " .. join(tests_dir, suite) }
-      if suite == "verify_directory.lua" then
+      local cmd = suite_cmd(suite)
+      if suite == "verify_skills.lua" then
+        cmd = { nvim_bin, "-l", join(tests_dir, suite) }
+      elseif suite == "verify_directory.lua" then
         cmd[#cmd + 1] = nvim_dir
       else
         cmd[#cmd + 1] = "-c"
@@ -617,7 +644,7 @@ local ok_all, err_all = xpcall(function()
     perf_env.INKSTONE_PERF_OUT = perf_out
     local t0 = vim.uv.hrtime()
     local pres = vim.system(
-      { nvim_bin, "--headless", "-u", init_lua, "-c", "luafile " .. join(tests_dir, "verify_perf.lua"), "-c", "cq 1" },
+      vim.list_extend(suite_cmd("verify_perf.lua"), { "-c", "cq 1" }),
       { env = perf_env, text = false, timeout = timeout_ms }
     ):wait()
     local dt = (vim.uv.hrtime() - t0) / 1e9

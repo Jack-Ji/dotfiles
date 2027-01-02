@@ -2,9 +2,10 @@
 local M = {}
 local uv = vim.uv
 
-function M.replace(path, data)
+local function publish(path, data, create_only)
   local st, err, code = uv.fs_lstat(path)
   if not st and code ~= "ENOENT" then return nil, err end
+  if st and create_only then return nil, "File already exists: " .. path end
   if st and st.type ~= "file" then return nil, "Not a regular file: " .. path end
   if st and vim.fn.filewritable(path) ~= 1 then return nil, "Read-only file: " .. path end
   local fd, tmp = uv.fs_mkstemp(path .. ".XXXXXX")
@@ -15,11 +16,25 @@ function M.replace(path, data)
     uv.fs_unlink(tmp)
     return nil, why or cerr or "Incomplete write"
   end
+  if create_only then
+    -- A same-directory link publishes complete contents only if the name is free.
+    local linked, reason = uv.fs_link(tmp, path)
+    uv.fs_unlink(tmp)
+    return linked, reason
+  end
   local ok = true
   if st then ok, why = uv.fs_chmod(tmp, st.mode % 512) end
   if ok then ok, why = uv.fs_rename(tmp, path) end
   if not ok then uv.fs_unlink(tmp) end
   return ok, why
+end
+
+function M.replace(path, data)
+  return publish(path, data, false)
+end
+
+function M.create_lines(path, lines)
+  return publish(path, table.concat(lines, "\n") .. (#lines > 0 and "\n" or ""), true)
 end
 
 function M.write_lines(path, lines)

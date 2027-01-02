@@ -208,7 +208,12 @@ vim.cmd("write!")
 
 -- Follow [[TargetNote#Section]] creates missing note cleanly & jumps
 vim.api.nvim_win_set_cursor(0, { 12, 10 })
+org.follow_link()
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+check(vim.api.nvim_get_current_buf() == mbuf and not vim.uv.fs_stat(notes_dir .. "/TargetNote.md"),
+  "missing wiki note defaults to Cancel without writing or jumping")
 local jumped = org.follow_link()
+vim.api.nvim_feedkeys("2", "mx", false)
 check(jumped and vim.api.nvim_buf_get_name(0):find("TargetNote.md", 1, true) ~= nil,
   "follow_link created and jumped to missing [[TargetNote]]")
 
@@ -233,6 +238,10 @@ org.capture({ text = "全局想法", target = "inbox" })
 check(vim.fn.filereadable(notes_dir .. "/inbox.md") == 1, "capture created inbox.md")
 
 local jpath = org.open_journal(0)
+vim.api.nvim_feedkeys(vim.keycode("<CR>"), "mx", false)
+check(not vim.uv.fs_stat(jpath), "journal creation defaults to Cancel")
+vim.cmd("Org journal")
+vim.api.nvim_feedkeys("2", "mx", false)
 check(vim.fn.filereadable(jpath) == 1 and helpers.check_dir_mode_0755(notes_dir .. "/journal"),
   "open_journal created daily journal with dir mode 0755")
 

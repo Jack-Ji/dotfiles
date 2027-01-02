@@ -1537,6 +1537,11 @@ end)()
       return vim.system(vim.list_extend({ "git", "-C", grepo }, args), { text = true }):wait()
     end
     gsys({ "init" })
+    local top = gsys({ "rev-parse", "--show-toplevel" })
+    assert(top.code == 0 and platform.path_key(vim.trim(top.stdout)) == platform.path_key(grepo),
+      "Git fixture must resolve to the isolated repository")
+    assert_ok(not vim.env.GIT_INDEX_FILE and not vim.env.GIT_OBJECT_DIRECTORY,
+      "Git fixtures do not inherit an external index or object directory")
     gsys({ "config", "user.email", "inkstone@test.local" })
     gsys({ "config", "user.name", "Inkstone Tester" })
     local gfile = vim.fs.joinpath(grepo, "sample.txt")
@@ -1546,6 +1551,37 @@ end)()
     gsys({ "add", "sample.txt" })
     local cres = gsys({ "commit", "-m", "initial sample commit" })
     assert_ok(cres.code == 0, "temp git repo initial commit succeeded")
+
+    do
+      -- Brackets are legal filenames and also Git pathspec metacharacters.
+      for _, name in ipairs({ "[a].txt", "a.txt" }) do
+        vim.fn.writefile({ name }, vim.fs.joinpath(grepo, name))
+      end
+      local cwd = vim.fn.getcwd()
+      vim.api.nvim_set_current_dir(grepo)
+      git_mod.status_panel()
+      local function select_file(prefix)
+        return vim.wait(2000, function()
+          if vim.bo.filetype ~= "inkstone_git" then return false end
+          for i, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+            if line == prefix .. " [a].txt" then
+              vim.api.nvim_win_set_cursor(0, { i, 0 })
+              return true
+            end
+          end
+        end, 10)
+      end
+      assert(select_file("??"))
+      vim.api.nvim_feedkeys("s2", "mx", false)
+      assert_ok(select_file("A ") and vim.trim(gsys({ "diff", "--cached", "--name-only" }).stdout) == "[a].txt",
+        "Git panel stages only the literal selected path")
+      gsys({ "add", "a.txt" })
+      vim.api.nvim_feedkeys("u2", "mx", false)
+      assert_ok(select_file("??") and vim.trim(gsys({ "diff", "--cached", "--name-only" }).stdout) == "a.txt",
+        "Git panel unstages only the literal selected path")
+      vim.api.nvim_feedkeys("q", "mx", false)
+      vim.api.nvim_set_current_dir(cwd)
+    end
 
     local mod_lines = vim.deepcopy(base_lines)
     mod_lines[2] = "line 2 MODIFIED"

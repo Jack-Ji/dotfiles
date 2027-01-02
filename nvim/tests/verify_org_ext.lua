@@ -492,6 +492,43 @@ local function test_transactions()
   check(org.unarchive_last() and vim.deep_equal(vim.fn.readfile(a), original), "archive undo succeeds on retry")
 end
 
+local function test_sync_lifecycle()
+  local sync = require("inkstone.plugins.org_sync")
+  local system, start = vim.system, sync.sync
+  local reply, started = nil, 0
+  vim.system = function(cmd, opts, cb)
+    if cmd[1] == "git" and cmd[3] == repo_dir then
+      reply = cb
+      return {}
+    end
+    return system(cmd, opts, cb)
+  end
+  sync.sync = function() started = started + 1 end
+  sync.schedule_auto_sync(repo_dir, 1)
+  assert(vim.wait(500, function() return reply ~= nil end))
+  sync.stop_timers()
+  reply({ code = 0, stdout = "origin" })
+  local drained = false
+  vim.schedule(function() drained = true end)
+  vim.wait(500, function() return drained end)
+  sync.sync = start
+  reply = nil
+  local result, blocked
+  sync.init_repo(repo_dir, nil, function(ok) result = ok end)
+  sync.init_repo(repo_dir, nil, function(ok) blocked = not ok end)
+  check(blocked and sync.is_syncing(), "initialization exposes activity and rejects a second request")
+  reply({ code = 0, stdout = "existing HEAD" })
+  vim.wait(500, function() return result ~= nil end)
+  check(result and not sync.is_syncing(), "initialization releases activity after reply")
+  vim.system = function() error("injected launch error") end
+  local failed
+  sync.sync(repo_dir, {}, function(ok) failed = not ok end)
+  vim.system = system
+  vim.wait(500, function() return failed ~= nil end)
+  check(failed and not sync.is_syncing(), "failed Git process start leaves OrgSync idle")
+  check(drained and started == 0, "late remote lookup after teardown cannot start an auto-sync")
+end
+
 local function test_review()
   local csv = tbl.from_delimited({ "a,b,c", '1,"hi', 'hello ""world""",', '2,"<br>",3' })
   local back = tbl.to_delimited(csv, 1, ",")
@@ -530,6 +567,13 @@ local function test_review()
   vb = org.capture_visual({ no_ref = true })
   check(table.concat(vim.api.nvim_buf_get_lines(vb, 0, -1, false), "\n"):find("ab\nef", 1, true), "block selection preserves columns")
   capture.teardown()
+
+  local journal = org.open_journal(92)
+  vim.fs.mkdir(vim.fs.dirname(journal), { parents = true, mode = 0x1ed })
+  vim.fn.writefile({ "other writer" }, journal)
+  keys("2")
+  check(vim.fn.readfile(journal)[1] == "other writer" and vim.api.nvim_buf_get_name(0) ~= journal,
+    "journal confirmation cannot overwrite or jump to a concurrently created file")
 
   local inbox = notes_dir .. "/inbox.md"
   local initial = vim.fn.readfile(inbox)
@@ -575,6 +619,7 @@ test_stage_3_table()
 test_stage_4_agenda()
 test_stage_5_capture()
 test_transactions()
+test_sync_lifecycle()
 test_review()
 
 vim.fn.delete(base, "rf")

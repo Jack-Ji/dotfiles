@@ -12,6 +12,10 @@ Follow these steps to safely sync Kaiju Engine upstream changes and adapt the
 Inkstone companion plugin (`nvim/kaiju/`) and Neovim integration
 (`nvim/lua/inkstone/plugins/kaiju.lua`).
 
+## Scope
+
+For a read-only audit, inspect local revisions and report missing evidence. Skip fetch, pull, installation, rebuild and feedback writes. For implementation, run only the steps covered by the request. An upstream change does not by itself authorize deployment.
+
 ## Steps
 
 1. **Locate and safely sync Kaiju source**
@@ -48,18 +52,19 @@ Inkstone companion plugin (`nvim/kaiju/`) and Neovim integration
      chars and display width).
 
 4. **Verify, sync plugin, and rebuild Kaiju Editor**
-   - Run Go tests using a temporary `GOWORK` file in `/tmp` (do not leave an
-     untracked `nvim/kaiju/go.work`):
+   - Keep the developer's existing `nvim/kaiju/go.work` intact. If absent,
+     use a temporary `GOWORK` in the platform temp directory for direct Go tests.
+     Check the runner summary separately because it detects the local go.work.
      `go -C nvim/kaiju test -v -tags=editor,debug,rawsrc,filedrop ./...`
    - Run the isolated regression suite: `./nvim/tests/run.sh`.
-   - Sync updated plugin sources: `./nvim/install.sh --kaiju`.
-   - Rebuild the Kaiju Editor binary (`kaijuengine.com` / `kaijuengine.com.exe`)
+   - When deployment is requested, sync updated plugin sources: `./nvim/install.sh --kaiju`.
+   - When a rebuild is requested, rebuild the Kaiju Editor binary (`kaijuengine.com` / `kaijuengine.com.exe`)
      with enabled local Go plugins embedded. The Lua helper uses Neovim built-ins
      on Linux, macOS and Windows. Append `-dry-run` to preview without Go.
      Only the build invokes Go and the Kaiju source checkout stays clean.
      `nvim -l .agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.lua`
 
-5. **Commit locally (per issue) and update `nvim/FEEDBACK.md`**
+5. **For a resolved feedback item only, commit locally and update `nvim/FEEDBACK.md`**
    - After verification passes, if any repository files (code, docs, or skill)
      changed for this item, create one standalone local `git commit` referencing
      `#<id>` (or `#<id> #F<n>`). Do NOT `git push` unless asked.
@@ -72,6 +77,6 @@ Inkstone companion plugin (`nvim/kaiju/`) and Neovim integration
      **已执行动作** (plugin sync + `kaijuengine.com` rebuild), **验证结果**,
      and **需人工操作** — do not dump long lists of unchanged upstream file
      paths.
-   - Remind the user to restart Kaiju Editor to load the rebuilt
+   - After a rebuild, remind the user to restart Kaiju Editor to load the rebuilt
      `kaijuengine.com` (and run `:InkstoneReload` in Neovim only if Lua or
      theme files changed).

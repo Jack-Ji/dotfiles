@@ -75,7 +75,7 @@
 | `<leader>aD` / `:AI diff` | 审查当前未提交的 Git Diff |
 | `<leader>af` | 预览并应用光标处的 AI 修复 |
 | `<leader>al` | 多文件四窗格 AI 建议，打开时定位到当前行的建议（`y` 应用 · `u` 回退 · `d` 忽略，均需确认 · `S` 切换范围 · `/` 检索） |
-| `<leader>ar`（n/v） | 语义块或选区重构（Diff 预览后应用） |
+| `<leader>ar`（n/v） | 语义块或选区重构（批量应用和撤销各写入一次，预览范围变化时需重新生成） |
 | `<leader>ac`（n/v） | 多会话持久对话（`<C-a>` 模式 · `S` 会话 · `N` 新建 · `F` 文件（`d` 移除） · `C` Tray · `M` 模型 · `<C-x>` 多选 `@file`） |
 | `:AI switch [服务]` | 省略参数打开服务列表，查看可用性、往返延时与剩余额度，选中后在后台复查 |
 | `<leader>am` / `:AI model` | 切换模型（按 ACP 后端顺序列出，`*` 标记当前模型） |
@@ -151,7 +151,7 @@ Dev 忙、有待发送内容或目标命令缺失时，会中止切换。不同�
 | `<leader>nc` / `:Org capture` | 多行模板捕获（Normal/Visual，`<C-s>` 确认保存、`<CR>` 换行，`<C-x>` 模板，`<C-d/g>` 日历，`<C-f>` 选标题，`<C-r>` 恢复草稿） |
 | `<leader>nT` / `:Org table` | 表格管理与安全公式（行列增删移、对齐、多类型排序、CSV 互转、`<!-- calc: -->` 重算） |
 | `<leader>nR` / `:Org refile` | 跨文件移动当前标题/列表子树（先保存两边，失败时尝试回滚，Agenda 按 `u` 撤销） |
-| `<leader>nj` / `<leader>n?` | 打开今日工作日志 / 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
+| `<leader>nj` / `<leader>n?` | 打开今日工作日志（首次创建需确认） / 打开 Org 专属速查卡片（兼容 `<leader>n？`） |
 | `<leader>fn` | 搜索笔记与标题（`:tag` 按标签 · `<C-a>` 归档 · `<C-d>` 删除） |
 | `<leader>nS` / `:Org sync status` | 异步 Git 双向同步（状态栏动画与 diff 统计）/ 查看同步状态（初始化用 `:Org sync init [remote]`） |
 | `<leader>nw` / `:Org report` | AI 生成周报 / 日报（`daily` / `weekly`，汇总任务、计时与 `git log`） |
@@ -205,7 +205,7 @@ Picker 预览标题和状态栏中的 `<M-h/j/k/l>` 表示按住 Alt，用 `j/k`
 | `]h` / `[h` | 跳转下 / 上一个 Git Hunk |
 | `<leader>gp` / `gs` / `gr` / `gb` / `gd` | 预览 / 确认暂存 / 确认重置 Hunk / Blame / 对比 Index |
 | `:Kaiju` | [Kaiju 工程、MCP 与工作区插件](KAIJU.md) |
-| `<leader>gg` / `:Git` | 交互式 Git 状态面板 |
+| `<leader>gg` / `:Git` | 交互式 Git 状态面板（`s` 暂存、`u` 取消暂存、`d` 查看差异，按所选路径操作） |
 | `<leader>ss` / `sl` / `sr` / `sd` | 会话保存 / 加载 / 恢复 cwd / 删除（均需确认，默认名含目录摘要，加载前请保存修改） |
 | Go `<leader>r` / Dart 保存 | 底部终端运行 Go 文件 / LSP 自动格式化 Dart |
 

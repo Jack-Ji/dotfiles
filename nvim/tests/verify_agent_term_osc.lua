@@ -733,7 +733,10 @@ vim.defer_fn(function() sample(1, vim.uv.now() + 2000) end, 20)
   local host_buf = vim.api.nvim_create_buf(false, true)
   local host_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(host_win, host_buf)
-  local jid = vim.fn.jobstart({ vim.v.progpath, "-u", init_lua, "-S", inner_lua }, { term = true })
+  local jid = vim.fn.jobstart({
+    vim.v.progpath, "--cmd", "lua vim.g.inkstone_ai_auto = false; vim.g.inkstone_acp_cmd = { 'inkstone-test-disabled-acp' }",
+    "-u", init_lua, "-S", inner_lua,
+  }, { term = true })
   vim.wait(9000, function() return vim.fn.filereadable(result_json) == 1 end, 30)
   pcall(vim.fn.jobstop, jid)
   pcall(vim.fn.jobwait, { jid }, 500)

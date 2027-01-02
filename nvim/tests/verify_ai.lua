@@ -50,7 +50,9 @@ do
   local path, dir = vim.env.PATH, helpers.tempdir()
   local sep = helpers.is_win and ";" or ":"
   local empty = helpers.tempdir()
+  local saved_cmd = vim.g.inkstone_acp_cmd
   vim.env.PATH = empty
+  vim.g.inkstone_acp_cmd = nil
   check(not acp.is_available() and vim.deep_equal(acp.status().cmd, { "agy", "acp", "--stdio" }),
     "no ACP installed defaults to agy without claiming availability")
   local ready = [=[
@@ -739,7 +741,7 @@ end
   vim.g.inkstone_acp_cmd = { "unavailable-inkstone-test-cli" }
   check(not acp.is_available() and acp.status().cmd[1] == "unavailable-inkstone-test-cli",
     "explicit ACP command overrides automatic selection even when missing")
-  vim.g.inkstone_acp_cmd = nil
+  vim.g.inkstone_acp_cmd = saved_cmd
   vim.env.PATH = path
 end
 do
@@ -2722,6 +2724,10 @@ do
   local f2 = { line = 3, end_line = 3, severity = "info", title = "Note c", message = "m", accepted = false }
   local st_b = ai._get_buf_state(real_b)
   st_b.suggestions = { f1, f2 }
+  vim.bo[real_b].readonly = true
+  check(not ai._apply_finding_fix(real_b, f1, 1) and not f1.accepted and f2.line == 3,
+    "read-only AI fix leaves finding state and sibling positions intact")
+  vim.bo[real_b].readonly = false
   ai._apply_finding_fix(real_b, f1, 1)
   local applied_ok = f1.accepted == true and f2.line == 4
   vim.cmd("normal! u")
@@ -2909,10 +2915,36 @@ end
   local l_all = vim.api.nvim_buf_get_lines(rb, 0, -1, false)
   check(l_all[1] == "local alpha_val = 10" and l_all[3] == "local gamma_val = 30",
     "apply_all applies both hunks cleanly (#62)")
+  vim.api.nvim_buf_set_lines(rb, 0, 1, false, { "external edit" })
+  ctrl.revert_all()
+  check(vim.api.nvim_buf_get_lines(rb, 2, 3, false)[1] == l_all[3] and ctrl.hunks[2].applied,
+    "conflicting revert leaves every applied hunk intact")
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, l_all)
+  ctrl.revert_all()
+  vim.api.nvim_buf_set_lines(rb, 2, 3, false, { "changed last hunk" })
+  ctrl.apply_all()
+  check(vim.api.nvim_buf_get_lines(rb, 0, 1, false)[1] == l_rev1[1] and not ctrl.hunks[1].applied,
+    "conflicting apply leaves every pending hunk intact")
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, l_rev1)
+  vim.bo[rb].modifiable = false
+  local ok, applied = pcall(ctrl.apply_hunk, 1)
+  vim.bo[rb].modifiable = true
+  check(ok and not applied and not ctrl.hunks[1].applied, "locked refactor target fails without changing preview state")
   pcall(vim.api.nvim_win_close, rfw, true)
   vim.wait(30, function() return false end)
   check(not vim.api.nvim_win_is_valid(ctrl.reason_win) and not vim.api.nvim_win_is_valid(ctrl.diff_win),
     "closing refactor hunk list cascades to close reasoning and diff panes (#62 #F3)")
+  local target = { "first", "second", "last" }
+  local lines = { "first", "last" }
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, lines)
+  local _, iw, ic = ai._open_refactor_preview(rb, 1, 2, table.concat(target, "\n"))
+  vim.api.nvim_buf_set_lines(rb, 1, 2, false, { "changed anchor" })
+  check(not ic.apply_all() and vim.api.nvim_buf_line_count(rb) == 2, "stale zero-length insertion refused")
+  vim.api.nvim_buf_set_lines(rb, 0, -1, false, lines)
+  check(ic.apply_all() and vim.deep_equal(vim.api.nvim_buf_get_lines(rb, 0, -1, false), target)
+    and ic.revert_all() and vim.deep_equal(vim.api.nvim_buf_get_lines(rb, 0, -1, false), lines),
+    "insertion and rollback preserve unchanged anchors")
+  vim.api.nvim_win_close(iw, true)
 end)()
 
 -- #126, #126 #F1 & #126 #F2: AI Chat multiline <M-CR>/<BS>/<C-k>, <C-p>/<C-n> vertical move, Insert-only <C-u> & block recall after reply

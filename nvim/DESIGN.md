@@ -10,7 +10,7 @@
 | --- | --- |
 | **零二次下载 / 100% 离线** | 不依赖 `lazy.nvim`、`vim-plug`、`coc.nvim`、Node.js 或任何 GitHub 插件拉取；clone 后软链即可使用。 |
 | **工具脚本统一使用 Lua** | 开发、测试、构建及技能脚本只使用 Neovim 内置 Lua 和原生 API，独立脚本通过 `nvim -l` 执行，不引入其他语言运行时或第三方脚本库。平台启动脚本保持精简。仅在具体操作需要时通过 `vim.system` 调用相应工具链，如编译或测试 Kaiju 原生插件时调用 Go。 |
-| **尽可能依托 Neovim 原生能力** | 使用内置 Lua、`vim.lsp`、`vim.diagnostic`、`vim.snippet`、`vim.diff`、`vim.system`、`vim.fs`、`vim.ui` 与 Treesitter。 |
+| **尽可能依托 Neovim 原生能力** | 使用内置 Lua、`vim.lsp`、`vim.diagnostic`、`vim.snippet`、`vim.text.diff`、`vim.system`、`vim.fs`、`vim.ui` 与 Treesitter。 |
 | **无强制外部 CLI / 字体依赖** | 不强制要求 `rg`、`fd`、`fzf` 或 Nerd Font；UI 使用通用 Unicode 符号（`▸` `▾` `▎` `┃` `│` `●`），搜索有则优先加速、无则自动回退。 |
 | **跨平台一致体验** | 同时支持 Linux、macOS（含 Bash 3.2 与 `Apple_Terminal`）及 Windows（PowerShell 5.1/7+、NTFS、CRLF、`.cmd`/`.bat` 包装器）。 |
 | **默认目录权限 `0755`** | 仓库内及代码运行时新建目录均显式保证 `0755`（`umask 022` / `mkdir -m 0755` / `vim.fs.mkdir(..., { parents = true, mode = 0x1ed })`）。 |
@@ -142,7 +142,7 @@ nvim/
         ├── picker.lua              # 浮窗模糊查找 + 预览（fd/rg/git/grep/纯 Lua 多级回退）
         ├── explorer.lua            # 左侧文件树（默认不抢焦点）+ 异步 Git 状态徽标
         ├── outline.lua             # 右侧 LSP 符号大纲（默认不抢焦点）+ ctags 回退
-        ├── git.lua                 # vim.diff 行内 Diff 槽、Hunk 操作、Blame、:Git 面板
+        ├── git.lua                 # vim.text.diff 行内 Diff 槽、Hunk 操作、Blame、:Git 面板
         ├── lsp.lua                 # 声明式原生 vim.lsp 多语言管理与诊断 UI
         ├── completion.lua          # 异步原生 PUM 补全 + 文档预览 + 自动导入 + Snippet
         ├── session.lua             # stdpath("state")/sessions 会话管理
@@ -172,7 +172,7 @@ nvim/
 1. **状态栏渲染期零子进程**：`statusline.render()` 只能读取内存缓存（Git 分支异步更新、AI 徽标读取 `buf_state`），严禁同步执行外部命令。
 2. **懒启动原则**：`lsp.lua` 按 `FileType` 且可执行文件存在时启动；`acp.lua` 仅在首次请求时启动子进程，保证冷启动 `< 100ms`。
 3. **无孤儿浮窗**：所有辅助浮窗（补全文档、滚动条）必须使用 `close_win_safe` 并在父窗口销毁或状态切换时清理。
-4. **可撤销修改**：AI 修复与重构必须先经 `vim.diff` 预览确认，并通过 `nvim_buf_set_lines` 写入缓冲区（支持 `u` 单步撤销），绝不在后台直接改磁盘。
+4. **可撤销修改**：AI 修复与重构必须先经 `vim.text.diff` 预览确认，并通过 `nvim_buf_set_lines` 写入缓冲区（支持 `u` 单步撤销），绝不在后台直接改磁盘。重构块共享预览范围快照，应用或回退前校验整个范围，包括纯插入的锚点。批量操作构建完整替换区间并一次写入，成功后才更新块状态与后续偏移。
 5. **非侵入式侧栏与安全 Leader**：`explorer.lua`（`<leader>e` / `<leader>E`，`inkstone_explorer`）与 `outline.lua` 默认仅展开不抢光标焦点（需交互时 `<C-h>` / `<C-l>` 切入），作为专门浏览当前工程/符号的工具栏；直接打开任意目录（`nvim <dir>` / `:e <dir>` / `:vsplit <dir>`）则会在**当前目标窗口内**就地打开独立目录树（`inkstone_dir`，支持展开子目录、`../`、`g<CR>` 进子目录、`<CR>` 在同窗打开文件），绝不强制抢占左侧分屏。`core/keymaps.lua` 在普通模式为 `<Space>` 注册未匹配兜底，经 `getchar(1)` + `getcharstr(0)` 吞掉误触的后续按键，避免回落成编辑或插入指令。
 6. **状态栏上下文快捷键提示基线**：所有交互面板、侧栏、浮窗或特殊视图均须通过 `statusline.lua`（`vim.b[buf].inkstone_status_hints` 或 `statusline.register_context()`）在底部状态栏按当前模式展示相关快捷键（`InkstoneStatusKey` + `InkstoneStatusMuted`），随终端宽度自适应裁剪且保持纯内存零子进程；命令行输入 `:` 时亦通过 `CmdlineEnter`/`CmdlineChanged`/`CmdlineLeave` 实时展示子命令提示与简要说明（`statusline.register_command_hints()`）。
 7. **功能与入口正交原则**：严控全局命令与 `<leader>` 快捷键数量；禁止为面板内已有操作或可由主命令子参数（Tab 补全）表达的行为新增碎片化命令或同义别名。
@@ -221,7 +221,7 @@ nvim/
   - 识别 `gui_running`、`COLORTERM=truecolor|24bit`、`WT_SESSION`（Windows Terminal）、iTerm2、WezTerm、Ghostty、Alacritty、VS Code 等。
   - macOS `Apple_Terminal` 默认返回 `false`（除非显式设置 `COLORTERM`）；`platform.term_colors()` 区分 `256`/`16`/`8` 色档位（支持 `vim.g.inkstone_term_colors` 覆盖），供 `inkstone.lua` 在非 GUI 下填充对应 `ctermfg`/`ctermbg`。
 - **CRLF 兼容**：
-  - `git.lua` 对 `git show :<rel>` 与 `vim.diff` 输入统一规范化 `\r\n -> \n`，防止 Windows 仓库整文件误报 diff。
+  - `git.lua` 对 `git show :<rel>` 与 `vim.text.diff` 输入统一规范化 `\r\n -> \n`，防止 Windows 仓库整文件误报 diff。
 - **搜索与文件遍历零依赖回退**：
   - `files`：`fd` → `rg --files` → `git ls-files` → 纯 Lua `vim.fs.dir`（上限 20,000）。
   - 复用的只读预览缓冲区仅设置 `syntax`，避免切换文件类型时 Markdown ftplugin 重复卸载 `[[` / `]]` 映射触发 E31。预览用独立的 `InkstonePickerPreview` namespace 标记目标行与行内范围，换项先清理。列为 1 起始、结束列不含，LSP 编码按客户端换算到字节。分屏、预览的状态栏提示与按键共用可用性判断。
@@ -288,8 +288,8 @@ nvim/
 
 ### 6.4 实时 Git Diff（`git.lua`）
 
-- 异步 `git show :<rel>` 缓存 index 文本，编辑时在进程内用 `vim.diff(..., { result_type = "indices" })` 防抖计算 Hunk，通过 extmark `sign_text` 渲染边栏。
-- 支持 `]h`/`[h` 跳转、`<leader>gp` 预览、`<leader>gs` 通过 `git apply --cached --unidiff-zero -` 暂存单块、`<leader>gr` 重置、`<leader>gb` 单行 Blame、`<leader>gd` 对比 Index、`:Git` 交互状态面板。暂存和重置单块时绑定原 Hunk，确认后核对文件名、缓冲区 changedtick 与缓存的索引内容，避免对新位置误操作。
+- 异步 `git show :<rel>` 缓存 index 文本，编辑时在进程内用 `vim.text.diff(..., { result_type = "indices" })` 防抖计算 Hunk，通过 extmark `sign_text` 渲染边栏。
+- 支持 `]h`/`[h` 跳转、`<leader>gp` 预览、`<leader>gs` 通过 `git apply --cached --unidiff-zero -` 暂存单块、`<leader>gr` 重置、`<leader>gb` 单行 Blame、`<leader>gd` 对比 Index、`:Git` 交互状态面板。面板确认后复核窗口与所选路径，暂存、取消暂存和查看差异均使用 `--literal-pathspecs`，防止方括号等文件名字符匹配到其他文件。暂存和重置单块时绑定原 Hunk，确认后核对文件名、缓冲区 changedtick 与缓存的索引内容，避免对新位置误操作。
 
 ### 6.5 标准 ACP 协议与实时 AI 助手（`acp.lua` / `ai.lua` / `ai_context.lua` / `ai_chat.lua` / `ai_store.lua` / `ai_quota.lua` / `ai_app_server.lua`）
 
@@ -333,8 +333,8 @@ nvim/
 - **多文件四窗格建议弹窗（`<leader>al`）**：
   - **诊断恢复与跨缓冲区发现**：打开前先从 `InkstoneAi` 命名空间恢复实时诊断（覆盖热重载/未落盘场景），并按缓冲区根目录判断 `review_findings` 归属；当前缓冲区有建议时优先展示当前缓冲区，当前缓冲区为空时自动回退至同工作区其他已加载缓冲区、已持久化文件（`ai_store.get_all_file_records`）及其他已打开缓冲区的建议（跨工作区仅作兜底展示）。
   - **交互与检索**：默认以 Normal 模式打开；按 `/` 进入 Insert 模式进行完整 Bash/Readline 检索（多词空格 AND 匹配 + 单关键词 `matchfuzzypos` 模糊回退），`<Esc>` 返回 Normal 操作态。兼容 L1 单文件 `buf_state` 与 L2 工作区 `review_findings`（按 `S` 在 `Buffer` / `Workspace` 范围间切换）。
-  - **列对齐与预览**：跨文件列表两遍计算列宽，优先保留文件名省略前缀并在 `[category]` 括号**外**填充空格对齐；搜索覆盖文件名，右侧预览按目标文件自身内容与 `filetype` 动态高亮，使用 `virt_text_pos = "inline"` + `line_hl_group` extmark：有 `suggestion` 时用 `vim.diff(..., { result_type = "indices" })` 渲染上下文 Diff（`DiffDelete`/`DiffAdd`），无 `suggestion` 时按严重度高亮目标行范围（`InkstoneAiTarget*`）。
-  - **应用、回退与删除**：有可执行 diff 且未应用时响应 `y`/`Y`（经 `ui.confirm` 确认后应用）；已应用且保留快照时响应 `u`/`U`（经 `ui.confirm(..., { danger = true })` 确认后回退，校验目标行未被外部改动）；`d`/`D` 删除始终经 `ui.confirm(..., { danger = true })` 确认。确认弹窗默认选中取消，不退出底层建议弹窗或透传到编辑区。操作通过 `bufadd` + `bufload` 在后台缓冲区就地修改并同步偏移同文件后续行号，全程保持弹窗焦点；已应用建议保持在列表中标绿（`InkstoneAiAccepted*`、`✓ ... [APPLIED]`）并清除对应诊断；状态栏在存在其他文件待处理建议时显示 `AI(model):本地/总数`。
+  - **列对齐与预览**：跨文件列表两遍计算列宽，优先保留文件名省略前缀并在 `[category]` 括号**外**填充空格对齐；搜索覆盖文件名，右侧预览按目标文件自身内容与 `filetype` 动态高亮，使用 `virt_text_pos = "inline"` + `line_hl_group` extmark：有 `suggestion` 时用 `vim.text.diff(..., { result_type = "indices" })` 渲染上下文 Diff（`DiffDelete`/`DiffAdd`），无 `suggestion` 时按严重度高亮目标行范围（`InkstoneAiTarget*`）。
+  - **应用、回退与删除**：有可执行 diff 且未应用时响应 `y`/`Y`（经 `ui.confirm` 确认后应用）；已应用且保留快照时响应 `u`/`U`（经 `ui.confirm(..., { danger = true })` 确认后回退，校验目标行未被外部改动）；`d`/`D` 删除始终经 `ui.confirm(..., { danger = true })` 确认。确认后复核当前记录身份，筛选或刷新改变选择时不执行操作。确认弹窗默认选中取消，不退出底层建议弹窗或透传到编辑区。操作通过 `bufadd` + `bufload` 在后台缓冲区就地修改并同步偏移同文件后续行号，全程保持弹窗焦点；已应用建议保持在列表中标绿（`InkstoneAiAccepted*`、`✓ ... [APPLIED]`）并清除对应诊断；状态栏在存在其他文件待处理建议时显示 `AI(model):本地/总数`。
 - **分析结果与建议状态持久化（`ai_store.lua`）**：
   - 按项目 `root` 将快照落盘至 `stdpath("state")/inkstone_ai_findings/<sha256_16>.json`（目录权限 `0755`，上限 `MAX_FILES = 80`、`MAX_DISMISSED = 200`）。
   - 持久化三类状态：① 单文件 L1 分析结果（`suggestions` + `lines_hash`）及 `Y`/`y` 应用快照（`accepted` / `orig_lines` / `applied_lines`），支持跨重启 0ms 恢复并保留 `U`/`u` 回退能力；② 工作区 L2 审查进度（`:AI review` / `:AI diff` 的 `review_findings`）；③ `D`/`d` 忽略指纹（`rel + category + title + snippet_hash`），同一代码未实质改动前自动屏蔽重复建议，目标行改动后指纹自动失效。
@@ -365,6 +365,7 @@ nvim/
 - **表格管理与安全公式（`org_table.lua`）**：提供 `insert_row`/`delete_row`/`move_row`/`insert_col`/`delete_col`/`move_col`/`cycle_col_align`/`create_table`、`sort_table`（`auto`/`alpha`/`alpha_case`/`num`/`date`/`duration`，剥离 Markdown 强调并自动保护 `@last` 汇总行）、CSV/TSV 双向转换（引号内换行映射为 `<br>`）与纯 Lua 递归下降公式求值器（读表格下方 `<!-- calc: ... -->`，支持 `$c`/`@r$c`/`@last$c`/`@-$c`、`SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`ROUND`/`ABS` 与 `%.2f` 格式化，零 `load`/`loadstring`，除零或语法错误输出 `#ERR`）。表内 `<M-h/l/j/k>` 自动映射为移列/移行；`<leader>nT` 与 `:Org table [menu|create|align|sort|calc|csv]` 提供统一入口。
 - **多视图 Agenda 与 Refile（`org_agenda.lua`）**：`:Org agenda [list|week|day|archived]`（`<leader>na`）支持 `v` / `1..4` / `<Tab>` 切换 4 视图（List 含摘要条与 `S` 分组，Week 7 天时间轴，Day 2 小时时间网格与 `NOW` 线，Archived 还原/删除），`[`/`]`/`. ` 翻期，`V` 切换内置及 `vim.g.inkstone_org_agenda_views` 预设。`/` 过滤保留空格 OR / 逗号 AND / `:tag`，新增 `-:tag`/`-word`/`prio=`/`state=`/`effort<=`/`due=none`/`sched=none`/`has:repeater`。`R`（Agenda）与 `<leader>nR` / `:Org refile`（Markdown）经 `picker.open` + `ui.confirm` + `_move_subtree_tx()` 跨文件移动子树并自动调整标题层级与支持双文件撤销。严禁绑定裸 `g`/`G`。
 - **多行模板 Capture（`org_capture.lua`）**：`:Org capture [task|heading|journal|meeting|code|<text>]`（Normal/Visual `<leader>nc`）支持静态安全占位符（`%?`、`%i` 去缩进、`%f`/`%F`/`%l`/`%L`/`%t`/`%T`/`%H:%M`，禁止任意代码执行）；**`<C-s>` 确认保存、`<CR>` 正常换行**，内置 `<C-x>` 切模板、`<C-t>`/`<C-f>` 选目标文件与标题、`<C-d>`/`<C-g>` L2 日历、`<C-p>` 优先级、`<C-k>` 标签、`<C-o>` 引用开关；有未保存编辑关闭时经 `ui.confirm` 确认并暂存 `last_draft` 供 `<C-r>` 恢复。
+- **创建与同步**：新建日志和双链笔记先确认，已有文件只跳转。`core.file.create_lines` 在同目录写完临时文件，再以硬链接独占发布，目标已存在或文件系统不支持时停止。初始化与同步共享活动状态，防抖计时器与远端查询回调都校验身份，重载使尚未启动同步的回调失效。
 - **大纲、双链、计时、AI 与 Git 同步**：折叠统一使用 `za`/`zA`/`<Right>` 与 `<S-Tab>`；`gd` 居中跳 `[[双链]]` 或 `file:line`；`<leader>fn` 支持 `:tag` 筛选及带确认归档/删除；`outline.lua` 无 LSP 时展示标题树；计时持久化于 `stdpath("state")/inkstone_org/clock.json`（目录权限 `0755`）；`:Org report [daily|weekly]` 与 `<leader>nB` 联动 AI；`org_sync.lua` 异步执行 `add → commit → pull --rebase --autostash → push`（状态栏 `ORG:sync`/`ORG:conflict`/`ORG:err`）。
 
 ### 6.8 内嵌 AI 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
@@ -376,7 +377,7 @@ nvim/
 - **Dev 视口与提交防丢**：直接按目标宽度挂载 PTY，避免中间宽度使输入区重排。终端窗口局部关闭折叠、换行和滚动边距。`effective_bottom()` 在末尾出现 `>= 2` 行连续空白（如 `/btw` 或 `<C-o>` 展开详情重绘后）时取最后非空行，`snap_to_bottom()` 将 `target_lnum` 钳制在 `[max_top, bottom]`，`TermEnter` 遇尾部空白时通过纯高度分屏抖动（`compact_trailing_blanks()`，不改列宽）裁掉 `libvterm` 残留空行；同时注册 `InkstoneAgentTermClamp` `nvim_set_decoration_provider`（`on_win`），在 `t`-mode 绘制前零 `SIGWINCH`、零 hit-enter 地将 `topline` 钉死在 `effective_bottom`（解决 `terminal.c` 在流式输出期间重置 `w_topline` 导致输入栏上浮），并在 Normal/未聚焦 `follow` 模式下防止节流窗口期闪现尾部空白而不影响手动回看（`gg`/`<C-u>`/`<C-y>`）。`moved_up()` 与 `CursorMoved`/`WinScrolled`/`on_lines`/`TermEnter`/`TermLeave`/`WinResized`/`VimResized` 均围绕 `max_top` 钳制。原生 `G` 或重新输入恢复跟随。冷启动 `agy` 发送提示时直接通过 `-c -i <prompt>`（`--prompt-interactive`）传入避免 TUI 启动竞态丢消息；热重载时归一 `ready_for_input`/`tui_mode` 防止旧会话卡死 `pending_sends`；已在运行的 TUI 会话将换行折叠为空格并延迟 `250ms` 补发 `\r`。若显式切换为 `codex`，交互命令附加 `--no-alt-screen` 保留回滚历史。
 - **跨重启续聊**：`inkstone_dev_sessions.json`（目录权限 `0755`）按 `cwd` 分别持久化 `agy`（`conv_id`）与 `dsh`（`dsh_conv_id`），互不覆盖。默认 `agy` 在未显式传入 `--settings` 时注入会话级 `--settings` 的 `title` 命令，经 `TermRequest` OSC 0/2（及重载时 `b:term_title`）捕获 `inkstone-dev:<UUID>`；`dsh` 按 `$DSH_HOME/sessions/<projectKey>` 扫描启动后新建的 UUID 会话目录（经 `acp.known_session_ids()` 排除 ACP 自建会话，优先带 `session.lock` 或 `.jsonl`/`.jsonl.zstd` 且 `mtime` 最新者）并在 `on_lines`（节流 1.5s）、`hide()`、`stop()` 与 `switch_service()` 时落盘。冷启动、`:AI dev!` 或冷启动后台派发均优先以 `agy -r <conv_id>` / `dsh-tui --resume <dsh_conv_id>` 精确续聊自身 Dev 会话（避免 `VimLeavePre` `SIGKILL` 未刷缓存及 ACP 同工作区会话干扰），无记录才新建或回退 `-c`；`new` 清除对应后端已存 UUID；若自动恢复的未确认 UUID 在启动初期异常非零退出，则自动清除过期记录并回退一次。`:AI dev!` 重启旧 PTY 前最多等待 `800ms` 再升级 `SIGKILL`。使用 `codex` 时，冷启动与 `!` 通过 `ai_app_server.lua` 异步分页查询 `thread/list`，按更新时间降序选择当前账号、Dev 工作目录下 `originator=codex-tui` 的未归档主会话并用 `codex resume <UUID>` 恢复，无匹配才新建、查询失败保留原 PTY。后台启动用 `nvim_buf_call` 绑定终端缓冲区。全屏 dsh 使用备用屏幕，普通模式下缓冲区不超过一屏时向 PTY 转发翻页键，有回滚区时保留本地滚动。`dsh-tui` 自身默认只渲染最近 120 行历史（上游 `RENDERED_ROW_CAP`，按 `Ctrl+E` 展开全部；会话日志完整），自动恢复 `dsh` 时会提示 `Ctrl+E` 并在 Dev 状态栏提供 `<C-e> dsh展开历史` 提示；`agent_term` 在首次 PTY 输出前通过 `is_starting()` 让状态栏显示 `Dev` 启动动画。`ai_chat.lua` 将 `session_writers` 保存在全局热重载状态表并在早返回分支兜底重建，确保 `:InkstoneReload` 后聊天记录继续可靠落盘。
 - **自动重载与热更新**：`options.lua` 启用 `autoread`，`autocmds.lua` 在 `FocusGained`/`TermLeave` 执行 `checktime`；`:InkstoneReload` 不接受参数，统一重载核心模块、已启用的插件及主题，保留 Dev 抽屉和聊天会话。先取消 ACP 候选切换；若仍有在途 RPC，整次重载延至空闲。重复请求共享一个空闲订阅，回调再次核对模块身份和忙闲状态。重载时停止旧 ACP 子进程并置 `acp_attached = false`，保留 `acp_sid` 和 `mode` 供下一回合恢复。补全模块在重载前取消计时器并关闭文档浮窗。
-- **跨机器开发上下文**：仓库根目录维护 `AGENTS.md`（AI 入口指令与硬性约束），`nvim/tests/` 收纳 **13 套**隔离 `XDG_*` 纯 Lua 回归测试（零 Python 依赖，`mock_acp.lua` + `test_helpers.lua` 经 `nvim -l` 跨平台运行；核心并发调度器 `nvim -l nvim/tests/run.lua` 配套 `run.sh` / `run.ps1` 与三平台 CI `.github/workflows/test.yml`，支持 `-j`/`--jobs`、`--only`、`--soak`、`--bench`、`--save-baseline`、`--compare-baseline`，其中 `verify_perf.lua` 在独占安静阶段执行）。`core/platform.lua` 提供 `platform.canonical()`（带界目录 realpath 缓存，统一 macOS `/var` <-> `/private/var` 符号链接与 Windows 8.3 短路径）；`acp.is_available()` 缓存 `executable()` 探测结果（5s TTL，`stop()` 时失效），确保状态栏渲染严格 O(1)。换机 `git pull` 即可完整接续 Inkstone 开发上下文。
+- **跨机器开发上下文**：仓库根目录维护 `AGENTS.md`（AI 入口指令与硬性约束），`nvim/tests/` 收纳 **14 套**隔离 `XDG_*` 纯 Lua 回归测试（零 Python 依赖，`mock_acp.lua` + `test_helpers.lua` 经 `nvim -l` 跨平台运行；核心并发调度器 `nvim -l nvim/tests/run.lua` 配套 `run.sh` / `run.ps1` 与三平台 CI `.github/workflows/test.yml`，支持 `-j`/`--jobs`、`--only`、`--soak`、`--bench`、`--save-baseline`、`--compare-baseline`，其中 `verify_perf.lua` 在独占安静阶段执行）。`core/platform.lua` 提供 `platform.canonical()`（带界目录 realpath 缓存，统一 macOS `/var` <-> `/private/var` 符号链接与 Windows 8.3 短路径）；`acp.is_available()` 缓存 `executable()` 探测结果（5s TTL，`stop()` 时失效），确保状态栏渲染严格 O(1)。换机 `git pull` 即可完整接续 Inkstone 开发上下文。
 
 ### 6.9 文件写入与异步操作安全边界（`core/file.lua` 等）
 
@@ -395,6 +396,8 @@ nvim/
 
 ### 仓库开发流程
 
+系统审核通过 [审核流程](../.agents/skills/inkstone-dev/playbooks/audit.md) 区分只读调查和实施。`verify_skills.lua` 从仓库研发入口检查技能名、文档可达性、相对链接、测试夹具与附属 Lua 脚本语法。技能行为对照需另外使用独立案例验证。
+
 Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-dev/SKILL.md`，以类型、编号和最新开放追问定位任务。Dev 按需读取流程，写回前复核 `FEEDBACK.md`。技能由开发代理读取，Neovim 不加载或执行这些文件。后台 ACP 自诊断仍只读。每条反馈在回归通过后单独本地 commit（标题关联 `#编号`），在 `FEEDBACK.md` 的 `**处理说明**` 中先给简明结论并附短 commit 号，仍不自动推送。
 
 ### 常见扩展方式
@@ -405,7 +408,9 @@ Feedback 单项与批量派发共用仓库相对路径 `.agents/skills/inkstone-
 
 ### 推荐回归验证清单（每次重大修改后）
 
-统一运行 `nvim -l nvim/tests/run.lua`（或 `./nvim/tests/run.sh` / `nvim/tests/run.ps1`，全套件零 Python 依赖；Phase 1 使用异步 `vim.system()` 任务池并发跑 12 套功能/Fuzz 套件及 Go 套件且每任务独立 `XDG_{STATE,DATA,CACHE}_HOME`，Phase 2 独占安静运行 `verify_perf.lua` 避免 CPU 争用；支持 `-j|--jobs <N>`、`--only <suite|install|kaiju_go>`、`--soak`、`--bench`、`--save-baseline <path>`、`--compare-baseline <path>`）：
+每个 Neovim 任务拥有临时 HOME、独立 Git 用户配置与 256 色终端基线。配置加载前指定不可用的默认 ACP，自动发现测试在模拟 CLI 环境中显式恢复探测。嵌套 PTY 在启动前关闭自动分析。Go 测试沿用本机工具链及可用的构建缓存。以上隔离不构成网络沙箱。
+
+统一运行 `nvim -l nvim/tests/run.lua`（或 `./nvim/tests/run.sh` / `nvim/tests/run.ps1`，全套件零 Python 依赖；Phase 1 使用异步 `vim.system()` 任务池并发跑 13 套功能、Fuzz 与技能检查套件及 Go 套件且每任务独立 `XDG_{STATE,DATA,CACHE}_HOME`，Phase 2 独占安静运行 `verify_perf.lua` 避免 CPU 争用；支持 `-j|--jobs <N>`、`--only <suite|install|kaiju_go>`、`--soak`、`--bench`、`--save-baseline <path>`、`--compare-baseline <path>`）：
 
 1. **命名空间与权限**：无残留 `require("core.*")` / `require("plugins.*")`；`nvim/` 下所有目录权限均为 `0755`。
 2. **冷启动检查**：`nvim --headless -c 'qa'` 零报错/零 `v:errmsg`。

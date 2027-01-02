@@ -11,7 +11,7 @@ local sync_state = _G._inkstone_org_sync_state or {
   conflict_files = {},
 }
 
-local sync_timer = nil
+local sync_timer, pending_probe
 _G._inkstone_org_sync_state = sync_state
 
 local function refresh_statusline()
@@ -53,11 +53,11 @@ local function run_git(dir, args, cb)
   for _, a in ipairs(args) do
     cmd[#cmd + 1] = a
   end
-  vim.system(platform.resolve_cmd(cmd), { text = true, timeout = 30000, env = { GIT_TERMINAL_PROMPT = "0", LC_ALL = "C" } }, function(res)
-    vim.schedule(function()
-      cb(res)
-    end)
-  end)
+  local done = vim.schedule_wrap(cb)
+  local ok, err = pcall(vim.system, platform.resolve_cmd(cmd), {
+    text = true, timeout = 30000, env = { GIT_TERMINAL_PROMPT = "0", LC_ALL = "C" },
+  }, done)
+  if not ok then done({ code = 127, stdout = "", stderr = tostring(err) }) end
 end
 
 local function check_unresolved_conflicts(org_dir, cb)
@@ -145,6 +145,7 @@ function M._format_sync_summary(local_stat, pull_stat, branch, has_remote)
 end
 
 function M.stop_timers()
+  pending_probe = nil
   if sync_timer then
     pcall(function()
       sync_timer:stop()
@@ -159,18 +160,31 @@ end
 ---@param remote_url string|nil
 ---@param cb function|nil  cb(ok, msg)
 function M.init_repo(org_dir, remote_url, cb)
+  if sync_state.in_flight then
+    if cb then cb(false, "Org sync already in progress.") end
+    return
+  end
   local function done(ok, msg)
+    sync_state.in_flight = false
+    refresh_statusline()
     if cb then
       cb(ok, msg)
     end
   end
 
   ensure_dir(org_dir)
+  M.stop_timers()
+  sync_state.in_flight = true
+  set_status("syncing", "initializing...")
   local function ensure_gitignore()
     local gi = platform.join(org_dir, ".gitignore")
-    if vim.fn.filereadable(gi) == 0 then
-      pcall(vim.fn.writefile, { ".DS_Store", "*.swp", "*.swo", "*~" }, gi)
+    if vim.fn.filereadable(gi) == 1 then return true end
+    local ok, err = require("inkstone.core.file").create_lines(gi, { ".DS_Store", "*.swp", "*.swo", "*~" })
+    if not ok then
+      set_status("error", tostring(err))
+      done(false, sync_state.last_msg)
     end
+    return ok
   end
 
   local function commit_initial(ok_status, ok_msg)
@@ -244,8 +258,7 @@ function M.init_repo(org_dir, remote_url, cb)
   end
 
   if has_git_dir(org_dir) then
-    ensure_gitignore()
-    configure_remote()
+    if ensure_gitignore() then configure_remote() end
     return
   end
 
@@ -258,13 +271,11 @@ function M.init_repo(org_dir, remote_url, cb)
           done(false, sync_state.last_msg)
           return
         end
-        ensure_gitignore()
-        configure_remote()
+        if ensure_gitignore() then configure_remote() end
       end)
       return
     end
-    ensure_gitignore()
-    configure_remote()
+    if ensure_gitignore() then configure_remote() end
   end)
 end
 
@@ -315,6 +326,7 @@ function M.sync(org_dir, opts, cb)
     return
   end
 
+  M.stop_timers()
   sync_state.in_flight = true
   sync_state.conflict_files = {}
   set_status("syncing", "syncing...")
@@ -474,13 +486,16 @@ function M.schedule_auto_sync(org_dir, debounce_ms)
     return
   end
   M.stop_timers()
-  sync_timer = vim.uv.new_timer()
-  sync_timer:start(debounce_ms or 5000, 0, vim.schedule_wrap(function()
+  local timer = assert(vim.uv.new_timer())
+  sync_timer = timer
+  timer:start(debounce_ms or 5000, 0, vim.schedule_wrap(function()
+    if sync_timer ~= timer then return end
     M.stop_timers()
+    pending_probe = timer
     run_git(org_dir, { "remote", "get-url", "origin" }, function(rres)
-      if rres.code == 0 then
-        M.sync(org_dir, { manual = false })
-      end
+      if pending_probe ~= timer then return end
+      pending_probe = nil
+      if rres.code == 0 then M.sync(org_dir, { manual = false }) end
     end)
   end))
 end

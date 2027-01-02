@@ -466,6 +466,22 @@ function M.status_panel()
         return entries[row]
       end
 
+      local function update_index(rel, action)
+        if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf or current_path() ~= rel then
+          vim.notify("Git 选择已变化，请重新选择。", vim.log.levels.WARN)
+          return
+        end
+        local cmd = { "git", "-C", git_root, "--literal-pathspecs", action }
+        if action == "reset" then cmd[#cmd + 1] = "HEAD" end
+        vim.list_extend(cmd, { "--", rel })
+        vim.system(cmd, { text = true }, vim.schedule_wrap(function(res)
+          if res.code ~= 0 then
+            vim.notify("Git " .. action .. " failed: " .. vim.trim(res.stderr or ""), vim.log.levels.ERROR)
+          end
+          if vim.api.nvim_buf_is_valid(buf) then reload() end
+        end))
+      end
+
       local o = { buf = buf, silent = true, nowait = true }
       vim.keymap.set("n", "s", function()
         local rel = current_path()
@@ -479,7 +495,7 @@ function M.status_panel()
           },
           function(confirmed)
             if not confirmed then return end
-            vim.system({ "git", "-C", git_root, "add", "--", rel }, {}, function() vim.schedule(reload) end)
+            update_index(rel, "add")
           end
         )
       end, o)
@@ -496,14 +512,14 @@ function M.status_panel()
           },
           function(confirmed)
             if not confirmed then return end
-            vim.system({ "git", "-C", git_root, "reset", "HEAD", "--", rel }, {}, function() vim.schedule(reload) end)
+            update_index(rel, "reset")
           end
         )
       end, o)
       vim.keymap.set("n", "d", function()
         local rel = current_path()
         if not rel then return end
-        vim.system({ "git", "-C", git_root, "diff", "--", rel }, { text = true }, function(dres)
+        vim.system({ "git", "-C", git_root, "--literal-pathspecs", "diff", "--", rel }, { text = true }, function(dres)
           vim.schedule(function()
             local dlines = split_lines(dres.stdout)
             if #dlines == 0 then dlines = { "(no unstaged diff)" } end

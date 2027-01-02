@@ -225,7 +225,8 @@ local function replace(path, before, after)
     if find_loaded_buf(path) then return false, "文件已打开: " .. path end
     return vim.uv.fs_unlink(path)
   end
-  local ok, written, err = pcall(write_file_lines, path, after)
+  local writer = before == false and require("inkstone.core.file").create_lines or write_file_lines
+  local ok, written, err = pcall(writer, path, after)
   if not ok then return false, tostring(written) end
   if not written then return false, tostring(err) end
   if not matches(path, after) then return false, "写后校验失败，请核对 " .. path end

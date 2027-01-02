@@ -36,6 +36,7 @@ Always run the isolated regression suite after code changes (it uses temporary `
 ./nvim/tests/run.sh
 ```
 
+- **Skill maintenance**: Run `./nvim/tests/run.sh --only skills` after editing the repository skills. Use a representative workflow to verify decision changes separately from link and fixture checks.
 - **CI diagnostics**: Retrieve failed job logs with `gh` to a temporary file. Use `grep` to extract failures and bounded context before analysis. Never pass full CI logs to an AI model.
 - **Test hygiene**: Tests must verify active contracts, invariants, and real regressions — do NOT accumulate one-time deletion/refactor archaeology (e.g. `"old :X removed"`, `"old module deleted"`), hardcoded machine paths, or unguarded POSIX-only permission checks. Whenever removing or refactoring features, prune superseded assertions in the same change.
 
