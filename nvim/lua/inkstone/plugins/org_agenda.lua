@@ -296,6 +296,7 @@ local function collect_matching_entries(bufnr, scope, filter_q, opts)
             if M.matches_agenda_filter(fq, hay, t.tags, t) then
               entries[#entries + 1] = {
                 task = t,
+                expected = idx.lines,
                 file = f.path,
                 rel = f.rel,
                 scope = f.scope,
@@ -390,6 +391,7 @@ local function collect_archived_items(bufnr, scope, filter_q)
             local s, e = org_parser.subtree_range(lines, h.lnum)
             items[#items + 1] = {
               is_archived = true,
+              expected = lines,
               task = h,
               file = af.path,
               rel = af.rel,
@@ -1225,11 +1227,10 @@ local function agenda_undo_last()
     return false
   end
   if snap.kind == "refile" then
-    local ok_dst = ctx.persist_lines(snap.dst_path, snap.orig_dst)
-    if not ok_dst then return false end
-    if not snap.same_file then
-      local ok_src = ctx.persist_lines(snap.src_path, snap.orig_src)
-      if not ok_src then return false end
+    local ok, err = ctx.undo_move(snap)
+    if not ok then
+      vim.notify("[Org] 无法撤销 Refile: " .. err, vim.log.levels.ERROR)
+      return false
     end
     table.remove(agenda_state.undo_stack)
     local b1 = ctx.find_loaded_buf(snap.src_path)
@@ -1276,9 +1277,10 @@ function M.refile_task(ctx, src_spec, on_done)
     }
   end
   local line_cnt = math.max(1, (src_spec.end_lnum or src_spec.start_lnum) - src_spec.start_lnum + 1)
-  picker.open(items, {
-    prompt = "Refile -> 目标位置",
-    on_select = function(item)
+  picker.open({
+    items = items,
+    title = "Refile -> 目标位置",
+    on_choice = function(item)
       if not item or not item.target then return end
       local dst = item.target
       ui.confirm(
@@ -1297,6 +1299,8 @@ function M.refile_task(ctx, src_spec, on_done)
             return
           end
           vim.notify("[Org] 已 Refile 至 " .. dst.label, vim.log.levels.INFO)
+          agenda_state.undo_stack[#agenda_state.undo_stack + 1] = rec_or_err
+          if #agenda_state.undo_stack > 30 then table.remove(agenda_state.undo_stack, 1) end
           if type(on_done) == "function" then on_done(rec_or_err, dst) end
         end
       )
@@ -1316,7 +1320,6 @@ function M.open(ctx, opts)
   end
   agenda_state.origin_win = vim.api.nvim_get_current_win()
   agenda_state.view_state = {}
-  agenda_state.undo_stack = {}
   agenda_state.show_done_days = nil
   agenda_state.anchor_date = opts.anchor_date or org_parser.today_str(0)
   if opts.scope then agenda_state.scope = opts.scope end
@@ -1630,6 +1633,10 @@ function M.open(ctx, opts)
     if not entry or not entry.task then return end
     local lines_cur = ctx.read_file_lines(entry.file)
     if not lines_cur or not lines_cur[entry.task.lnum] then return end
+    if not vim.deep_equal(lines_cur, entry.expected) then
+      refresh_agenda()
+      return
+    end
     local s, e
     if entry.task.kind == "heading" then
       s, e = org_parser.subtree_range(lines_cur, entry.task.lnum)
@@ -1638,12 +1645,8 @@ function M.open(ctx, opts)
     end
     if not s or not e then return end
     M.refile_task(ctx, {
-      file = entry.file, start_lnum = s, end_lnum = e, kind = entry.task.kind, title = entry.task.title,
-    }, function(rec)
-      if rec then
-        agenda_state.undo_stack[#agenda_state.undo_stack + 1] = rec
-        if #agenda_state.undo_stack > 30 then table.remove(agenda_state.undo_stack, 1) end
-      end
+      file = entry.file, expected = lines_cur, start_lnum = s, end_lnum = e, kind = entry.task.kind, title = entry.task.title,
+    }, function()
       refresh_agenda()
     end)
   end, o)
@@ -1704,13 +1707,16 @@ function M.open(ctx, opts)
     local line_cnt = (s_chk and e_chk) and (e_chk - s_chk + 1) or 1
     ui.confirm(string.format("归档子任务树 '%s'（共 %d 行）？", tostring(entry.task.title or ""), line_cnt), {
       confirm_label = "确认归档", cancel_label = "取消",
-      confirm_msg = string.format("[Org] 已归档子任务树 '%s'", tostring(entry.task.title or "")),
       cancel_msg = "[Org] 已取消归档",
       danger = true,
     }, function(confirmed)
       if not confirmed then return end
       local ls, loaded_b = ctx.read_file_lines(entry.file)
-      if not ls or not ls[entry.task.lnum] then return end
+      if not ls or not vim.deep_equal(ls, entry.expected) then
+        vim.notify("[Org] 任务已变化，请刷新后再归档", vim.log.levels.WARN)
+        refresh_agenda()
+        return
+      end
       local s, e = org_parser.subtree_range(ls, entry.task.lnum)
       if not s then return end
       if not ctx.archive_block_from_file(entry.file, ls, s, e, loaded_b) then return end
@@ -1829,6 +1835,7 @@ function M.refresh()
 end
 
 function M.teardown()
+  agenda_state.undo_stack = {}
   close_agenda_preview()
   if agenda_state.win and vim.api.nvim_win_is_valid(agenda_state.win) then
     pcall(vim.api.nvim_win_close, agenda_state.win, true)

@@ -31,7 +31,7 @@ M.DEFAULT_TEMPLATES = {
     name = "Meeting",
     target = "journal",
     section = "## 进展与记录",
-    template = "## TODO 会议：%? @due(%t)\n\n- 参与人：\n- 议题：\n- 行动项：\n  - [ ] ",
+    template = "### TODO 会议：%? @due(%t)\n\n- 参与人：\n- 议题：\n- 行动项：\n  - [ ] ",
   },
   {
     key = "code",
@@ -50,9 +50,6 @@ local capture_state = {
   template_key = "task",
   target = "inbox",         -- "inbox" | "journal" | "project" | "custom"
   custom_target = nil,      -- { file, heading_lnum, level, label }
-  prio = nil,
-  due = nil,
-  sched = nil,
   tags = {},
   ref = nil,
   no_ref = false,
@@ -214,11 +211,8 @@ local function apply_meta_to_block(lines, meta)
       first = first:gsub("%s+$", "") .. " " .. tag_str
     end
   end
-  if meta.due and meta.due ~= "" and not org_parser.extract_date_attr(first, "due") then
-    first = first:gsub("%s+$", "") .. " @due(" .. meta.due .. ")"
-  end
-  if meta.sched and meta.sched ~= "" and not org_parser.extract_date_attr(first, "sched") then
-    first = first:gsub("%s+$", "") .. " @sched(" .. meta.sched .. ")"
+  for _, kind in ipairs({ "due", "sched" }) do
+    if meta[kind] then first = org_parser.set_date_on_line(first, kind, meta[kind]) end
   end
   if meta.ref and meta.ref ~= "" and not meta.no_ref then
     local joined = table.concat(out, "\n")
@@ -256,6 +250,11 @@ local function write_capture_block(ctx, target_kind, custom_target, block_lines,
   local lines = ctx.read_or_create(path, initial_lines)
   if not lines then return nil end
 
+  if target_kind == "custom" and custom_target and custom_target.expected
+    and not vim.deep_equal(lines, custom_target.expected) then
+    vim.notify("[Org] 目标内容已变化，请重新选择", vim.log.levels.WARN)
+    return nil
+  end
   local insert_at = #lines + 1
   if target_kind == "custom" and custom_target and custom_target.heading_lnum then
     local hs, he = org_parser.subtree_range(lines, custom_target.heading_lnum)
@@ -282,6 +281,14 @@ local function write_capture_block(ctx, target_kind, custom_target, block_lines,
 
   local ins = vim.deepcopy(block_lines)
   while #ins > 1 and vim.trim(ins[#ins]) == "" do table.remove(ins) end
+  if target_kind == "custom" and custom_target and custom_target.heading_lnum then
+    local level = custom_target.level
+    if (ins[1] or ""):match("^#+%s+") and level >= 6 then
+      vim.notify("[Org] H6 下无法再插入子标题", vim.log.levels.WARN)
+      return nil
+    end
+    ins = require("inkstone.plugins.org_store").adjust_block(ins, "heading", level)
+  end
   local is_heading = (ins[1] or ""):match("^#+%s+") ~= nil
   if insert_at > 1 and vim.trim(lines[insert_at - 1] or "") ~= "" and is_heading then
     table.insert(ins, 1, "")
@@ -335,9 +342,6 @@ local function update_capture_chrome()
     "Tpl:" .. tpl.name,
     "-> " .. t_label,
   }
-  if capture_state.prio then meta_bits[#meta_bits + 1] = "[#" .. capture_state.prio .. "]" end
-  if capture_state.due then meta_bits[#meta_bits + 1] = "@due(" .. capture_state.due .. ")" end
-  if capture_state.sched then meta_bits[#meta_bits + 1] = "@sched(" .. capture_state.sched .. ")" end
   if #capture_state.tags > 0 then meta_bits[#meta_bits + 1] = ":" .. table.concat(capture_state.tags, ":") .. ":" end
   local title = " Capture | " .. table.concat(meta_bits, "  ") .. " "
 
@@ -368,9 +372,6 @@ local function save_current_to_draft()
     lines = vim.api.nvim_buf_get_lines(capture_state.buf, 0, -1, false),
     target = capture_state.target,
     custom_target = capture_state.custom_target and vim.deepcopy(capture_state.custom_target) or nil,
-    prio = capture_state.prio,
-    due = capture_state.due,
-    sched = capture_state.sched,
     tags = vim.deepcopy(capture_state.tags),
     ref = capture_state.ref,
     no_ref = capture_state.no_ref,
@@ -386,7 +387,7 @@ function M.open(ctx, opts)
   local init_target = opts.target or "inbox"
   local ref = not opts.no_ref and (opts.ref or ctx.code_ref_for_cursor(origin_buf, origin_win, { target = init_target })) or nil
 
-  -- Fast synchronous path: `:Org capture <text>`
+  -- Programmatic capture. Interactive callers confirm before dispatch.
   if opts.text and vim.trim(opts.text) ~= "" then
     local prio_str = opts.prio and (" [#" .. opts.prio .. "]") or ""
     local ref_str = (ref and ref ~= "") and (" (ref: " .. ref .. ")") or ""
@@ -413,9 +414,7 @@ function M.open(ctx, opts)
   capture_state.template_key = tpl.key
   capture_state.target = opts.target or tpl.target or "inbox"
   capture_state.custom_target = opts.custom_target
-  capture_state.prio = opts.prio
-  capture_state.due = opts.due
-  capture_state.sched = opts.sched
+  exp_lines = apply_meta_to_block(exp_lines, { prio = opts.prio, due = opts.due, sched = opts.sched })
   capture_state.tags = opts.tags and vim.deepcopy(opts.tags) or {}
   capture_state.ref = ref
   capture_state.no_ref = opts.no_ref == true
@@ -508,13 +507,17 @@ function M.open(ctx, opts)
     local _, bk = merged_templates()
     local cur_tpl = bk[capture_state.template_key]
     local block = apply_meta_to_block(raw_lines, {
-      prio = capture_state.prio,
-      due = capture_state.due,
-      sched = capture_state.sched,
       tags = capture_state.tags,
       ref = capture_state.ref,
       no_ref = capture_state.no_ref,
     })
+    local due = org_parser.extract_date_attr(block[1], "due")
+    local sched = org_parser.extract_date_attr(block[1], "sched")
+    local valid, err = org_parser.check_sched_vs_due(due and due.raw, sched and sched.raw)
+    if not valid then
+      vim.notify(err, vim.log.levels.WARN)
+      return
+    end
     local path, saved_line = write_capture_block(
       ctx,
       capture_state.target,
@@ -551,7 +554,12 @@ function M.open(ctx, opts)
   end
 
   local o = { buf = buf, silent = true, nowait = true }
-  vim.keymap.set({ "i", "n" }, "<C-s>", do_save, o)
+  vim.keymap.set({ "i", "n" }, "<C-s>", function()
+    local tick = vim.b[buf].changedtick
+    ui.confirm("保存 Capture 到所选目标？", { confirm_label = "保存" }, function(ok)
+      if ok and capture_state.buf == buf and tick == vim.b[buf].changedtick then do_save() end
+    end)
+  end, o)
   vim.keymap.set({ "i", "n" }, "<C-c>", request_close, o)
   vim.keymap.set("n", "<Esc>", request_close, o)
   vim.keymap.set("n", "q", request_close, o)
@@ -597,9 +605,10 @@ function M.open(ctx, opts)
     for _, t in ipairs(targets) do
       items[#items + 1] = { text = t.label, path = t.file, lnum = t.heading_lnum or 1, target = t }
     end
-    picker.open(items, {
-      prompt = "Capture -> 目标文件/标题",
-      on_select = function(item)
+    picker.open({
+      items = items,
+      title = "Capture -> 目标文件/标题",
+      on_choice = function(item)
         if item and item.target then
           capture_state.target = "custom"
           capture_state.custom_target = item.target
@@ -612,49 +621,34 @@ function M.open(ctx, opts)
     })
   end, o)
 
+  -- Keep template defaults, manual edits and picker changes in one place.
+  local function first_line()
+    return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
+  end
+
   vim.keymap.set({ "i", "n" }, "<C-p>", function()
-    if not capture_state.prio then capture_state.prio = "A"
-    elseif capture_state.prio == "A" then capture_state.prio = "B"
-    elseif capture_state.prio == "B" then capture_state.prio = "C"
-    else capture_state.prio = nil end
-    update_capture_chrome()
+    local line = org_parser.cycle_priority_line(first_line())
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { line })
   end, o)
 
-  vim.keymap.set({ "i", "n" }, "<C-d>", function()
-    ctx.open_date_picker(
-      "Capture Deadline: ",
-      capture_state.due or org_parser.today_str(0),
-      function(val)
+  local function edit_date(kind)
+    local line = first_line()
+    local own = org_parser.extract_date_attr(line, kind)
+    local other = org_parser.extract_date_attr(line, kind == "due" and "sched" or "due")
+    ctx.open_date_picker(kind == "due" and "Capture Deadline: " or "Capture Schedule: ",
+      own and own.raw or org_parser.today_str(0), function(val)
+        if capture_state.buf ~= buf or first_line() ~= line then return end
         if val ~= nil then
           local resolved = org_parser.resolve_date_input(val)
-          capture_state.due = (resolved and resolved ~= "") and resolved or nil
-          update_capture_chrome()
+          if resolved then
+            vim.api.nvim_buf_set_lines(buf, 0, 1, false, { org_parser.set_date_on_line(line, kind, resolved) })
+          end
         end
-        if capture_state.win and vim.api.nvim_win_is_valid(capture_state.win) then
-          pcall(vim.api.nvim_set_current_win, capture_state.win)
-        end
-      end,
-      { kind = "due", other_date = capture_state.sched }
-    )
-  end, o)
-
-  vim.keymap.set({ "i", "n" }, "<C-g>", function()
-    ctx.open_date_picker(
-      "Capture Schedule: ",
-      capture_state.sched or org_parser.today_str(0),
-      function(val)
-        if val ~= nil then
-          local resolved = org_parser.resolve_date_input(val)
-          capture_state.sched = (resolved and resolved ~= "") and resolved or nil
-          update_capture_chrome()
-        end
-        if capture_state.win and vim.api.nvim_win_is_valid(capture_state.win) then
-          pcall(vim.api.nvim_set_current_win, capture_state.win)
-        end
-      end,
-      { kind = "sched", other_date = capture_state.due }
-    )
-  end, o)
+        if vim.api.nvim_win_is_valid(win) then vim.api.nvim_set_current_win(win) end
+      end, { kind = kind, other_date = other and other.raw })
+  end
+  vim.keymap.set({ "i", "n" }, "<C-d>", function() edit_date("due") end, o)
+  vim.keymap.set({ "i", "n" }, "<C-g>", function() edit_date("sched") end, o)
 
   vim.keymap.set({ "i", "n" }, "<C-k>", function()
     local existing = table.concat(capture_state.tags, ",")
@@ -691,18 +685,18 @@ function M.open(ctx, opts)
       vim.notify("[Org] 当前无暂存草稿", vim.log.levels.INFO)
       return
     end
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, last_draft.lines)
-    capture_state.target = last_draft.target or "inbox"
-    capture_state.custom_target = last_draft.custom_target
-    capture_state.prio = last_draft.prio
-    capture_state.due = last_draft.due
-    capture_state.sched = last_draft.sched
-    capture_state.tags = vim.deepcopy(last_draft.tags or {})
-    capture_state.ref = last_draft.ref
-    capture_state.no_ref = last_draft.no_ref == true
-    capture_state.template_key = last_draft.template_key or "task"
-    update_capture_chrome()
-    vim.notify("[Org] 已恢复上次未保存的草稿", vim.log.levels.INFO)
+    ui.confirm("用上次草稿覆盖当前内容？", { confirm_label = "恢复", danger = true }, function(ok)
+      if not ok or capture_state.buf ~= buf or not last_draft then return end
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, last_draft.lines)
+      capture_state.target = last_draft.target or "inbox"
+      capture_state.custom_target = last_draft.custom_target
+      capture_state.tags = vim.deepcopy(last_draft.tags or {})
+      capture_state.ref = last_draft.ref
+      capture_state.no_ref = last_draft.no_ref == true
+      capture_state.template_key = last_draft.template_key or "task"
+      update_capture_chrome()
+      vim.notify("[Org] 已恢复上次未保存的草稿", vim.log.levels.INFO)
+    end)
   end, o)
 
   if #vim.api.nvim_list_uis() > 0 then

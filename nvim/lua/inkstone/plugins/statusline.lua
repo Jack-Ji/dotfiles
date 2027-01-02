@@ -828,13 +828,6 @@ local cmd_hints = {
         "快速捕获",
         usage = "capture [tpl|text]",
         key = "<leader>nc",
-        sub = {
-          { "task", "待办", default = true },
-          { "heading", "标题" },
-          { "journal", "日志" },
-          { "meeting", "会议" },
-          { "code", "代码" },
-        },
       },
       { "journal", "工作日志", usage = "journal [+/-天]", key = "<leader>nj" },
       { "refile", "跨文件移动子树", key = "<leader>nR" },
@@ -967,9 +960,23 @@ function M.register_command_hints(name, spec)
   end
 end
 
+local function sync_capture_hints()
+  local names = { task = "待办", heading = "标题", journal = "日志", meeting = "会议", code = "代码" }
+  for _, item in ipairs(cmd_hints.Org.subcommands) do
+    if item[1] == "capture" then
+      item.sub = {}
+      for _, key in ipairs(require("inkstone.plugins.org_capture").template_keys()) do
+        item.sub[#item.sub + 1] = { key, names[key] or "自定义模板", default = key == "task" }
+      end
+      break
+    end
+  end
+end
+
 --- Return a deep copy of registered command metadata & ordering (SSOT for Commands Cheat Sheet).
 ---@return table { order = string[], commands = table<string, table> }
 function M.get_command_hints()
+  sync_capture_hints()
   return {
     order = vim.deepcopy(cmd_order),
     commands = vim.deepcopy(cmd_hints),
@@ -1379,6 +1386,7 @@ function M._cmdline_context_spec(cmdline)
   if not cmd_name then
     return nil
   end
+  if cmd_name == "Org" then sync_capture_hints() end
   local spec = cmd_hints[cmd_name]
   if not spec or type(spec.subcommands) ~= "table" then
     return nil

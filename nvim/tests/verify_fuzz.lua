@@ -462,7 +462,7 @@ end)()
       elseif action <= 66 then
         record(i, "org:agenda")
         org.open_agenda()
-        vim.api.nvim_feedkeys(vim.keycode("jkggG<Tab>q"), "mx", false)
+        vim.api.nvim_feedkeys(vim.keycode("jkggG2]3[.v1<Tab>q"), "mx", false)
         close_all_overlays()
       elseif action <= 76 then
         record(i, "feedback:panel")

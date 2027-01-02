@@ -36,24 +36,6 @@ local function weekday_mon0(y, m, d)
   return (wd + 6) % 7 -- 0=Mon..6=Sun
 end
 
-local function check_sched_vs_due(due_str, sched_str)
-  if type(due_str) ~= "string" or due_str == "" or type(sched_str) ~= "string" or sched_str == "" then
-    return true, nil
-  end
-  local d_spec = org_parser.parse_date_spec(due_str)
-  local s_spec = org_parser.parse_date_spec(sched_str)
-  if not d_spec or not s_spec then
-    return true, nil
-  end
-  if s_spec.date > d_spec.date then
-    return false, string.format("计划日期 @sched(%s) 晚于截止日期 @due(%s)", s_spec.raw, d_spec.raw)
-  end
-  if s_spec.date == d_spec.date and s_spec.time and d_spec.time and s_spec.time > d_spec.time then
-    return false, string.format("计划时间 @sched(%s) 晚于截止时间 @due(%s)", s_spec.raw, d_spec.raw)
-  end
-  return true, nil
-end
-
 --- Validate a raw date input string and return preview status.
 ---@param raw string|nil
 ---@param opts table|nil { kind = "due"|"sched", other_date = string|nil, base_date = string|nil }
@@ -70,7 +52,7 @@ function M._validate(raw, opts)
   if opts.kind and opts.other_date and opts.other_date ~= "" then
     local due_v = opts.kind == "due" and resolved or opts.other_date
     local sched_v = opts.kind == "sched" and resolved or opts.other_date
-    local ok_order, order_msg = check_sched_vs_due(due_v, sched_v)
+    local ok_order, order_msg = org_parser.check_sched_vs_due(due_v, sched_v)
     if not ok_order then
       return false, resolved, order_msg
     end

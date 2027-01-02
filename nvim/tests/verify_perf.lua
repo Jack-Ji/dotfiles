@@ -190,9 +190,17 @@ end)()
     olines[#olines + 1] = string.format("| 项目%d | 进行中 | 第%d行中文对齐测试 |", i, i)
   end
   while #olines < 2000 do olines[#olines + 1] = "filler text line " .. (#olines + 1) end
+  local samples, parsed = {}, nil
+  for i = 1, 5 do
+    local start = vim.uv.hrtime()
+    parsed = org_parser.parse_lines(olines, "perf_test.md")
+    samples[i] = (vim.uv.hrtime() - start) / 1e6
+  end
+  table.sort(samples)
+  check(samples[3] < 15, string.format("org_parser_2000 median %.2fms < 15ms", samples[3]))
   local to0 = vim.uv.hrtime()
-  local parsed = org_parser.parse_lines(olines, "perf_test.md")
-  local formatted = org_parser.format_table(olines, tbl_start)
+  parsed = org_parser.parse_lines(olines, "perf_test.md")
+  local formatted = require("inkstone.plugins.org_table").format_table(olines, tbl_start)
   local dt_org = (vim.uv.hrtime() - to0) / 1e6
   local lim_org = is_win and 200 or 100
   metrics.org_2k_ms = tonumber(string.format("%.2f", dt_org))

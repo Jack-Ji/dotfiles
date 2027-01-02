@@ -11,9 +11,6 @@ local agenda_active_ns = vim.api.nvim_create_namespace("InkstoneOrgAgendaActiveI
 local agenda_preview_ns = vim.api.nvim_create_namespace("InkstoneOrgAgendaPreview")
 
 local buf_cache = {} -- bufnr -> { tick, fold_levels, words, todo_done, todo_total, timer }
-local file_index = {} -- path_key -> { path, mtime_sec, mtime_nsec, size, buf_tick, lines, parsed, heading_tree, accessed }
-local file_index_seq = 0
-local MAX_FILE_INDEX = 500
 local fold_overview_level = 99
 -- Only an unsaved clock crosses reloads. Its writer retains the original
 -- revision so a retry cannot adopt and overwrite another instance's save.
@@ -210,146 +207,13 @@ local function collect_source_files(bufnr, opts)
   return files
 end
 
-local function find_loaded_buf(abs_path)
-  local key = platform.path_key(abs_path)
-  for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(b) then
-      local name = vim.api.nvim_buf_get_name(b)
-      if name ~= "" and platform.path_key(name) == key then
-        return b
-      end
-    end
-  end
-  return nil
-end
-
-local function get_indexed_file(abs_path)
-  if not abs_path or abs_path == "" then
-    return nil
-  end
-  local norm = platform.normalize(abs_path)
-  local key = platform.path_key(norm)
-  local b = find_loaded_buf(norm)
-  file_index_seq = file_index_seq + 1
-  if b then
-    local tick = vim.b[b].changedtick
-    local cached = file_index[key]
-    if cached and cached.loaded_buf == b and cached.buf_tick == tick then
-      cached.accessed = file_index_seq
-      return cached
-    end
-    local lines = vim.api.nvim_buf_get_lines(b, 0, -1, false)
-    local entry = {
-      path = norm,
-      loaded_buf = b,
-      buf_tick = tick,
-      lines = lines,
-      parsed = org_parser.parse_lines(lines, norm),
-      heading_tree = nil,
-      accessed = file_index_seq,
-    }
-    file_index[key] = entry
-    return entry
-  end
-  local st = vim.uv.fs_stat(norm)
-  if not st or st.type ~= "file" then
-    file_index[key] = nil
-    return nil
-  end
-  local msec = st.mtime and st.mtime.sec or 0
-  local mnsec = st.mtime and st.mtime.nsec or 0
-  local fsize = st.size or 0
-  local cached = file_index[key]
-  if cached and not cached.loaded_buf and cached.mtime_sec == msec and cached.mtime_nsec == mnsec and cached.size == fsize then
-    cached.accessed = file_index_seq
-    return cached
-  end
-  local ok, lines = pcall(vim.fn.readfile, norm)
-  if not ok or type(lines) ~= "table" then
-    file_index[key] = nil
-    return nil
-  end
-  local count = 0
-  for _ in pairs(file_index) do count = count + 1 end
-  if count >= MAX_FILE_INDEX then
-    local oldest_k, oldest_seq = nil, math.huge
-    for k, v in pairs(file_index) do
-      if (v.accessed or 0) < oldest_seq then
-        oldest_seq = v.accessed or 0
-        oldest_k = k
-      end
-    end
-    if oldest_k then file_index[oldest_k] = nil end
-  end
-  local entry = {
-    path = norm,
-    mtime_sec = msec,
-    mtime_nsec = mnsec,
-    size = fsize,
-    lines = lines,
-    parsed = org_parser.parse_lines(lines, norm),
-    heading_tree = nil,
-    accessed = file_index_seq,
-  }
-  file_index[key] = entry
-  return entry
-end
-
-local function clear_file_index()
-  file_index = {}
-  file_index_seq = 0
-end
-
-local function read_file_lines(abs_path)
-  local b = find_loaded_buf(abs_path)
-  if b then
-    return vim.api.nvim_buf_get_lines(b, 0, -1, false), b
-  end
-  if vim.fn.filereadable(abs_path) == 1 then
-    local ok, lines = pcall(vim.fn.readfile, abs_path)
-    if ok and type(lines) == "table" then
-      return lines, nil
-    end
-  end
-  return nil, nil
-end
-
-local function write_file_lines(abs_path, lines)
-  local b = find_loaded_buf(abs_path)
-  if b then
-    local dirty = vim.bo[b].modified
-    if not vim.bo[b].modifiable or vim.bo[b].readonly then return false, "Read-only buffer" end
-    local before = vim.api.nvim_buf_get_lines(b, 0, -1, false)
-    local ok, err = pcall(vim.api.nvim_buf_set_lines, b, 0, -1, false, lines)
-    if not ok then return false, tostring(err) end
-    if dirty then
-      vim.notify("[Org] 已更新未保存的缓冲区，请保存后再同步: " .. abs_path, vim.log.levels.WARN)
-    else
-      ok, err = pcall(vim.api.nvim_buf_call, b, function() vim.cmd("silent write") end)
-      if not ok then
-        vim.api.nvim_buf_set_lines(b, 0, -1, false, before)
-        vim.bo[b].modified = false
-        return false, tostring(err)
-      end
-    end
-    return true
-  end
-  return require("inkstone.core.file").write_lines(abs_path, lines)
-end
-
-local function persist_lines(path, lines)
-  local ok, err = write_file_lines(path, lines)
-  if not ok then vim.notify("[Org] 写入失败: " .. tostring(err), vim.log.levels.ERROR) end
-  return ok
-end
-
-local function read_or_create(path, initial)
-  local lines = read_file_lines(path)
-  if lines then return lines end
-  local _, _, code = vim.uv.fs_lstat(path)
-  if code == "ENOENT" then return initial end
-  vim.notify("[Org] 无法读取，已停止写入: " .. path, vim.log.levels.ERROR)
-end
+local store = require("inkstone.plugins.org_store")
+local find_loaded_buf = store.find_loaded_buf
+local get_indexed_file = store.get_indexed_file
+local clear_file_index = store.clear_file_index
+local read_file_lines = store.read_file_lines
+local persist_lines = store.persist_lines
+local read_or_create = store.read_or_create
 
 local function state_hl_for(st)
   if st == "TODO" then return "InkstoneOrgTodo" end
@@ -1162,28 +1026,6 @@ function M._validate_date_preview(raw)
   return true, resolved, "✓ 合法日期 -> " .. resolved
 end
 
---- Check whether @sched is later than @due (#124), supporting optional HH:MM and repeaters.
----@param due_str string|nil
----@param sched_str string|nil
----@return boolean ok, string|nil err_msg
-function M._check_sched_vs_due(due_str, sched_str)
-  if type(due_str) ~= "string" or due_str == "" or type(sched_str) ~= "string" or sched_str == "" then
-    return true, nil
-  end
-  local d_spec = org_parser.parse_date_spec(due_str)
-  local s_spec = org_parser.parse_date_spec(sched_str)
-  if not d_spec or not s_spec then
-    return true, nil
-  end
-  if s_spec.date > d_spec.date then
-    return false, string.format("计划日期 @sched(%s) 晚于截止日期 @due(%s)", s_spec.raw, d_spec.raw)
-  end
-  if s_spec.date == d_spec.date and s_spec.time and d_spec.time and s_spec.time > d_spec.time then
-    return false, string.format("计划时间 @sched(%s) 晚于截止时间 @due(%s)", s_spec.raw, d_spec.raw)
-  end
-  return true, nil
-end
-
 local function date_input_validated(prompt, default_val, on_done, opts)
   opts = opts or {}
   local cur_buf = vim.api.nvim_get_current_buf()
@@ -1220,7 +1062,7 @@ local function apply_date(kind, raw_input)
     local updated = org_parser.task_line(lines, row)
     local due_sp = org_parser.extract_date_attr(updated, "due")
     local sched_sp = org_parser.extract_date_attr(updated, "sched")
-    local ok_order, order_msg = M._check_sched_vs_due(due_sp and due_sp.raw, sched_sp and sched_sp.raw)
+    local ok_order, order_msg = org_parser.check_sched_vs_due(due_sp and due_sp.raw, sched_sp and sched_sp.raw)
     vim.api.nvim_buf_set_lines(bufnr, row - 1, last, false, vim.list_slice(lines, row, last))
     refresh_buf_decorations(bufnr)
     if not ok_order then
@@ -1312,7 +1154,7 @@ function M.format_table()
   local bufnr = vim.api.nvim_get_current_buf()
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local s, e, formatted = org_parser.format_table(lines, row)
+  local s, e, formatted = require("inkstone.plugins.org_table").format_table(lines, row)
   if not s then
     vim.notify("Cursor is not inside a Markdown table.", vim.log.levels.INFO)
     return false
@@ -1365,54 +1207,21 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
   for _, l in ipairs(block) do
     existing[#existing + 1] = l
   end
-  local ok_arch, aerr = write_file_lines(arch_path, existing)
-  if not ok_arch then
-    vim.notify("[Org] 归档写入失败，已保留原任务: " .. tostring(aerr or arch_path), vim.log.levels.ERROR)
-    return nil, aerr
+  local undo_before = get_buf_undo_seq(src_bufnr)
+  local updated_src = vim.deepcopy(lines)
+  for i = e, s, -1 do table.remove(updated_src, i) end
+  local arch_ch = #updated_src > 0 and {
+    [math.max(1, math.min(#updated_src, s - 1))] = true,
+    [math.min(#updated_src, s)] = true,
+  } or nil
+  updated_src = org_parser.update_cookies(updated_src, { changed_lnums = arch_ch, renumber_lists = true })
+  local ok, err = store.transfer(arch_path, prev_existing, existing, src_path, lines, updated_src)
+  if not ok then
+    vim.notify("[Org] 归档失败: " .. tostring(err), vim.log.levels.ERROR)
+    return nil, err
   end
-
-  local undo_before, undo_after = nil, nil
-  if src_bufnr and vim.api.nvim_buf_is_valid(src_bufnr) then
-    pcall(function()
-      undo_before = vim.api.nvim_buf_call(src_bufnr, function()
-        return vim.fn.undotree().seq_cur
-      end)
-    end)
-    vim.api.nvim_buf_set_lines(src_bufnr, s - 1, e, false, {})
-    update_cookies_in_buf(src_bufnr, {
-      changed_lnums = { [math.max(1, s - 1)] = true, [math.max(1, math.min(vim.api.nvim_buf_line_count(src_bufnr), s))] = true },
-      renumber_lists = true,
-    })
-    pcall(function()
-      undo_after = vim.api.nvim_buf_call(src_bufnr, function()
-        return vim.fn.undotree().seq_cur
-      end)
-    end)
-    refresh_buf_decorations(src_bufnr)
-  else
-    local updated_src = vim.deepcopy(lines)
-    for i = e, s, -1 do
-      table.remove(updated_src, i)
-    end
-    local arch_ch = #updated_src > 0 and {
-      [math.max(1, math.min(#updated_src, s - 1))] = true,
-      [math.min(#updated_src, s)] = true,
-    } or nil
-    updated_src = org_parser.update_cookies(updated_src, { changed_lnums = arch_ch, renumber_lists = true })
-    local ok_src, serr = write_file_lines(src_path, updated_src)
-    if not ok_src then
-      if prev_existing then
-        pcall(write_file_lines, arch_path, prev_existing)
-      else
-        pcall(vim.uv.fs_unlink, arch_path)
-      end
-      vim.notify("[Org] 源文件更新失败，已回滚归档: " .. tostring(serr or src_path), vim.log.levels.ERROR)
-      return nil, serr
-    end
-    for i = e, s, -1 do
-      table.remove(lines, i)
-    end
-  end
+  local undo_after = get_buf_undo_seq(src_bufnr)
+  if src_bufnr then refresh_buf_decorations(src_bufnr) end
 
   archive_undo_stack[#archive_undo_stack + 1] = {
     src_path = src_path,
@@ -1420,6 +1229,9 @@ local function archive_block_from_file(src_path, lines, s, e, src_bufnr)
     arch_path = arch_path,
     arch_start = arch_start,
     arch_len = #block,
+    archived = block,
+    after_src = updated_src,
+    before_src = lines,
     first_line = first_line,
     orig_lines = orig_lines,
     undo_seq_before = undo_before,
@@ -1456,76 +1268,22 @@ function M.unarchive_last()
     return false
   end
 
-  -- `#10`: ONLY restore source buffer when the archived block was actually found & removed from archive.md.
-  local arch_lines = read_file_lines(rec.arch_path)
-  local rem_s, rem_e = nil, nil
-  if arch_lines then
-    if org_parser.task_line(arch_lines, rec.arch_start) == rec.first_line then
-      rem_s = rec.arch_start
-      rem_e = math.min(#arch_lines, rec.arch_start + rec.arch_len - 1)
-    else
-      for i = #arch_lines, 1, -1 do
-        if org_parser.task_line(arch_lines, i) == rec.first_line then
-          local hs, he = org_parser.subtree_range(arch_lines, i)
-          rem_s = hs or i
-          rem_e = he or i
-          break
-        end
-      end
-    end
-  end
-  if not (arch_lines and rem_s and rem_e) then
-    table.remove(archive_undo_stack)
-    vim.notify("[Org] 归档记录已不在 archive.md 中，已跳过重复回退。", vim.log.levels.WARN)
+  local arch = read_file_lines(rec.arch_path)
+  local last = rec.arch_start + rec.arch_len - 1
+  if not arch or not vim.deep_equal(vim.list_slice(arch, rec.arch_start, last), rec.archived) then
+    vim.notify("[Org] 归档内容已变化，请在 Agenda 中核对后恢复", vim.log.levels.WARN)
     return false
   end
-
-  local new_arch_lines = vim.deepcopy(arch_lines)
-  for i = rem_e, rem_s, -1 do
-    table.remove(new_arch_lines, i)
-  end
-
-  -- Transactional restore: commit destination first, then shrink archive.md (rollback destination on failure).
-  local restored_buf, restored_insert_at, prev_src_lines = nil, nil, nil
-  if rec.src_path and rec.src_path ~= "" then
-    local src_lines, src_buf = read_file_lines(rec.src_path)
-    if not src_lines then src_lines = read_or_create(rec.src_path, {}) end
-    if not src_lines then return false end
-    local insert_at = math.max(1, math.min(#src_lines + 1, rec.src_lnum or (#src_lines + 1)))
-    if src_buf and vim.api.nvim_buf_is_valid(src_buf) then
-      restored_buf = src_buf
-      restored_insert_at = insert_at
-      vim.api.nvim_buf_set_lines(src_buf, insert_at - 1, insert_at - 1, false, rec.orig_lines)
-      update_cookies_in_buf(src_buf, { changed_lnums = { [insert_at] = true } })
-      refresh_buf_decorations(src_buf)
-    else
-      prev_src_lines = vim.deepcopy(src_lines)
-      for i = #rec.orig_lines, 1, -1 do
-        table.insert(src_lines, insert_at, rec.orig_lines[i])
-      end
-      src_lines = org_parser.update_cookies(src_lines, { changed_lnums = { [insert_at] = true } })
-      local ok_src, serr = write_file_lines(rec.src_path, src_lines)
-      if not ok_src then
-        vim.notify("[Org] 回退恢复源文件失败，已保留归档记录: " .. tostring(serr or rec.src_path), vim.log.levels.ERROR)
-        return false
-      end
-    end
-  end
-
-  local ok_arch, aerr = write_file_lines(rec.arch_path, new_arch_lines)
-  if not ok_arch then
-    if restored_buf and vim.api.nvim_buf_is_valid(restored_buf) then
-      vim.api.nvim_buf_set_lines(restored_buf, restored_insert_at - 1, restored_insert_at - 1 + #rec.orig_lines, false, {})
-      update_cookies_in_buf(restored_buf)
-      refresh_buf_decorations(restored_buf)
-    elseif prev_src_lines and rec.src_path and rec.src_path ~= "" then
-      pcall(write_file_lines, rec.src_path, prev_src_lines)
-    end
-    vim.notify("[Org] 归档文件更新失败，已回滚回退操作: " .. tostring(aerr or rec.arch_path), vim.log.levels.ERROR)
+  local remaining = vim.deepcopy(arch)
+  for i = last, rec.arch_start, -1 do table.remove(remaining, i) end
+  local ok, err = store.transfer(rec.src_path, rec.after_src, rec.before_src, rec.arch_path, arch, remaining)
+  if not ok then
+    vim.notify("[Org] 撤销归档失败: " .. tostring(err), vim.log.levels.ERROR)
     return false
   end
-
   table.remove(archive_undo_stack)
+  local b = find_loaded_buf(rec.src_path)
+  if b then refresh_buf_decorations(b) end
   vim.notify("Restored archived subtree back to " .. vim.fn.fnamemodify(rec.src_path or "source", ":t"), vim.log.levels.INFO)
   return true
 end
@@ -1589,7 +1347,10 @@ end
 
 local function restore_archived_entry(entry)
   local arch_lines = read_file_lines(entry.file)
-  if not arch_lines then return false end
+  if not arch_lines or not vim.deep_equal(arch_lines, entry.expected) then
+    vim.notify("[Org] 归档已变化，请刷新后重试", vim.log.levels.WARN)
+    return false
+  end
   local s, e = entry.start_lnum, math.min(#arch_lines, entry.end_lnum)
   local raw_first = org_parser.task_line(arch_lines, s)
 
@@ -1602,7 +1363,15 @@ local function restore_archived_entry(entry)
       break
     end
   end
-  local matched_rec = matched_idx and table.remove(archive_undo_stack, matched_idx) or nil
+  local matched_rec = matched_idx and archive_undo_stack[matched_idx] or nil
+  if matched_rec then
+    local last = s + matched_rec.arch_len - 1
+    if not vim.deep_equal(vim.list_slice(arch_lines, s, last), matched_rec.archived) then
+      vim.notify("[Org] 归档正文已修改，保留当前内容", vim.log.levels.WARN)
+      return false
+    end
+    e = last
+  end
 
   local src_line = (matched_rec and matched_rec.src_lnum) or tonumber(raw_first:match("@src_line%((%d+)%)"))
   local restored
@@ -1622,7 +1391,7 @@ local function restore_archived_entry(entry)
   end
 
   local rem_e = e
-  while rem_e < #arch_lines and vim.trim(arch_lines[rem_e + 1] or "") == "" do
+  while not matched_rec and rem_e < #arch_lines and vim.trim(arch_lines[rem_e + 1] or "") == "" do
     rem_e = rem_e + 1
     break
   end
@@ -1643,7 +1412,7 @@ local function restore_archived_entry(entry)
     dst = platform.join(org_dir(), "inbox.md")
   end
   local dst_lines, dst_buf = read_file_lines(dst)
-  local prev_dst_lines = dst_lines and vim.deepcopy(dst_lines) or nil
+  local prev_dst_lines = dst_lines and vim.deepcopy(dst_lines) or false
   if not dst_lines then dst_lines = read_or_create(dst, { "# Inbox", "" }) end
   if not dst_lines then return false end
   local insert_at = (src_line and src_line >= 1) and math.max(1, math.min(#dst_lines + 1, src_line)) or (#dst_lines + 1)
@@ -1656,33 +1425,15 @@ local function restore_archived_entry(entry)
       restored[#restored + 1] = ""
     end
   end
-  if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
-    vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1, false, restored)
-    update_cookies_in_buf(dst_buf, { changed_lnums = { [insert_at] = true } })
-    refresh_buf_decorations(dst_buf)
-  else
-    for i = #restored, 1, -1 do
-      table.insert(dst_lines, insert_at, restored[i])
-    end
-    dst_lines = org_parser.update_cookies(dst_lines, { changed_lnums = { [insert_at] = true } })
-    local ok_dst, derr = write_file_lines(dst, dst_lines)
-    if not ok_dst then
-      vim.notify("[Org] 恢复目标文件写入失败，已保留归档记录: " .. tostring(derr or dst), vim.log.levels.ERROR)
-      return false
-    end
-  end
-  local ok_arch, aerr = write_file_lines(entry.file, arch_lines)
-  if not ok_arch then
-    if dst_buf and vim.api.nvim_buf_is_valid(dst_buf) then
-      vim.api.nvim_buf_set_lines(dst_buf, insert_at - 1, insert_at - 1 + #restored, false, {})
-      update_cookies_in_buf(dst_buf)
-      refresh_buf_decorations(dst_buf)
-    elseif prev_dst_lines then
-      pcall(write_file_lines, dst, prev_dst_lines)
-    end
-    vim.notify("[Org] 归档文件更新失败，已回滚恢复操作: " .. tostring(aerr or entry.file), vim.log.levels.ERROR)
+  for i = #restored, 1, -1 do table.insert(dst_lines, insert_at, restored[i]) end
+  dst_lines = org_parser.update_cookies(dst_lines, { changed_lnums = { [insert_at] = true } })
+  local ok, err = store.transfer(dst, prev_dst_lines, dst_lines, entry.file, entry.expected, arch_lines)
+  if not ok then
+    vim.notify("[Org] 恢复失败: " .. tostring(err), vim.log.levels.ERROR)
     return false
   end
+  if matched_idx then table.remove(archive_undo_stack, matched_idx) end
+  if dst_buf then refresh_buf_decorations(dst_buf) end
   vim.notify("Restored to " .. vim.fn.fnamemodify(dst, ":t"), vim.log.levels.INFO)
   return true
 end
@@ -1737,9 +1488,10 @@ local function make_agenda_ctx()
       if auto_clock_out_if_done then return auto_clock_out_if_done(f, ls, lb, opts) end
       return false, ls
     end,
-    check_sched_vs_due = function(d, s) return M._check_sched_vs_due(d, s) end,
+    check_sched_vs_due = function(d, s) return org_parser.check_sched_vs_due(d, s) end,
     archive_block_from_file = archive_block_from_file,
     restore_archived_entry = restore_archived_entry,
+    undo_move = store.undo_move,
     move_subtree_tx = function(src, dst) return M._move_subtree_tx(src, dst) end,
     collect_refile_targets = function(bufnr, ex) return M._collect_refile_targets(bufnr, ex) end,
     collect_all_tags = function(bufnr) return M.collect_all_tags(bufnr) end,
@@ -1771,7 +1523,9 @@ function M.capture_visual(opts)
   local e_pos = vim.fn.getpos("'>")
   local l1 = math.max(1, math.min(s_pos[2], e_pos[2]))
   local l2 = math.max(l1, math.max(s_pos[2], e_pos[2]))
-  local sel_lines = vim.api.nvim_buf_get_lines(bufnr, l1 - 1, l2, false)
+  local sel_lines = vim.fn.getregion(s_pos, e_pos, {
+    type = vim.fn.visualmode(), exclusive = vim.o.selection == "exclusive",
+  })
   local base_ref = code_ref_for_cursor(bufnr, vim.api.nvim_get_current_win(), { target = "project" })
   local ref = nil
   if base_ref then
@@ -1813,7 +1567,7 @@ function M.refile_subtree(bufnr)
   local parsed_h = org_parser.parse_lines({ lines[s] }, bname).tasks[1]
   local title = (parsed_h and parsed_h.title) or vim.trim(lines[s])
   return require("inkstone.plugins.org_agenda").refile_task(make_agenda_ctx(), {
-    file = bname, start_lnum = s, end_lnum = e, kind = kind, title = title,
+    file = bname, expected = lines, start_lnum = s, end_lnum = e, kind = kind, title = title,
   })
 end
 
@@ -2731,7 +2485,7 @@ function M.ai_report(period, opts)
       return
     end
     local rlines = vim.split((text or ""):gsub("\r\n", "\n"), "\n", { plain = true })
-    rlines = org_parser.format_all_tables(rlines)
+    rlines = require("inkstone.plugins.org_table").format_all_tables(rlines)
     local ok_ui, ui = pcall(require, "inkstone.plugins.ui")
     local buf, win
     if ok_ui then
@@ -2982,7 +2736,7 @@ local function attach_markdown_buffer(bufnr)
     local row = vim.api.nvim_win_get_cursor(0)[1]
     local col0 = vim.api.nvim_win_get_cursor(0)[2]
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    local nl, tl, tc, changed = org_parser.table_cell_step(lines, row, col0, dir, opts)
+    local nl, tl, tc, changed = require("inkstone.plugins.org_table").table_cell_step(lines, row, col0, dir, opts)
     if changed then
       vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, nl)
     end
@@ -3236,7 +2990,7 @@ local function attach_markdown_buffer(bufnr)
         local indent = (cur:match("^(%s*)") or "")
         local all_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
         table.insert(all_lines, insert_at + 1, indent .. tpl)
-        local ts, te, tfmt = org_parser.format_table(all_lines, insert_at + 1)
+        local ts, te, tfmt = require("inkstone.plugins.org_table").format_table(all_lines, insert_at + 1)
         if ts and te and tfmt then
           -- `all_lines` has 1 newly inserted row, so original buffer spans [ts-1, te-1) (half-open).
           vim.api.nvim_buf_set_lines(bufnr, ts - 1, te - 1, false, tfmt)
@@ -3271,16 +3025,7 @@ local function attach_markdown_buffer(bufnr)
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     if org_parser.is_table_line(lines[row] or "") and not is_line_in_fence(lines, row) then
       local org_table = require("inkstone.plugins.org_table")
-      local nl, tl, tc, ch
-      if fn_name == "move_col" then
-        nl, tl, tc, ch = org_table.move_col(lines, row, col0, delta)
-      else
-        nl, tl, tc, ch = org_table.move_row(lines, row, delta)
-      end
-      if ch then
-        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, nl)
-        pcall(vim.api.nvim_win_set_cursor, 0, { tl, tc })
-      end
+      org_table.move(bufnr, fn_name, delta)
       return true
     end
     return false
@@ -3500,14 +3245,12 @@ function M.setup()
   local org_subcmds = { "agenda", "capture", "journal", "refile", "table", "report", "clock", "sync", "help" }
   local org_sub2 = {
     agenda = { "list", "week", "day", "archived" },
-    capture = { "task", "heading", "journal", "meeting", "code" },
     table = { "menu", "create", "align", "sort", "calc", "csv" },
     report = { "daily", "weekly" },
     clock = { "report", "in", "out" },
     sync = { "init", "status" },
   }
   local agenda_views = { list = true, week = true, day = true, archived = true }
-  local capture_tpls = { task = true, heading = true, journal = true, meeting = true, code = true }
   vim.api.nvim_create_user_command("Org", function(args)
     local raw = vim.trim(args.args or "")
     local sub, rest = raw:match("^(%S+)%s*(.*)$")
@@ -3523,10 +3266,13 @@ function M.setup()
     elseif sub == "capture" then
       if rest == "" then
         M.capture({})
-      elseif capture_tpls[rest] then
+      elseif vim.tbl_contains(require("inkstone.plugins.org_capture").template_keys(), rest) then
         M.capture({ template = rest })
       else
-        M.capture({ text = rest })
+        local origin = vim.api.nvim_get_current_buf()
+        require("inkstone.plugins.ui").confirm("保存至 Inbox: " .. rest, { confirm_label = "保存" }, function(ok)
+          if ok and vim.api.nvim_get_current_buf() == origin then M.capture({ text = rest }) end
+        end)
       end
     elseif sub == "journal" then
       M.open_journal(tonumber(rest) or 0)
@@ -3581,7 +3327,7 @@ function M.setup()
           return s:sub(1, #arg_lead) == arg_lead
         end, org_subcmds)
       end
-      local list2 = org_sub2[words[2]]
+      local list2 = words[2] == "capture" and require("inkstone.plugins.org_capture").template_keys() or org_sub2[words[2]]
       if list2 and (#words == 2 or (#words == 3 and arg_lead ~= "")) then
         return vim.tbl_filter(function(s)
           return s:sub(1, #arg_lead) == arg_lead
@@ -3774,6 +3520,7 @@ function M._collect_refile_targets(bufnr, exclude_spec)
       if can_eof then
         targets[#targets + 1] = {
           file = f.path,
+          expected = idx.lines,
           rel = f.rel,
           scope = f.scope,
           heading_lnum = nil,
@@ -3795,6 +3542,7 @@ function M._collect_refile_targets(bufnr, exclude_spec)
           end
           targets[#targets + 1] = {
             file = f.path,
+            expected = idx.lines,
             rel = f.rel,
             scope = f.scope,
             heading_lnum = h.lnum,
@@ -3808,198 +3556,16 @@ function M._collect_refile_targets(bufnr, exclude_spec)
   return targets
 end
 
-local function is_symlink_path(abs_path)
-  local st = vim.uv.fs_lstat(abs_path)
-  return st ~= nil and st.type == "link"
-end
-
-local function adjust_block_for_target(block, src_kind, dst_level)
-  local out = vim.deepcopy(block)
-  if #out == 0 then return out end
-  if src_kind == "heading" then
-    local base_hashes = out[1]:match("^(#+)%s+")
-    if base_hashes then
-      local target_lvl = (dst_level and dst_level > 0) and math.min(6, dst_level + 1) or math.min(2, #base_hashes)
-      local delta = target_lvl - #base_hashes
-      if delta ~= 0 then
-        for i, line in ipairs(out) do
-          local h, rest = line:match("^(#+)%s+(.*)$")
-          if h and #h <= 6 and not org_parser.is_ignored_line(out, i) then
-            local nl = math.max(1, math.min(6, #h + delta))
-            out[i] = string.rep("#", nl) .. " " .. rest
-          end
-        end
-      end
-    end
-  elseif src_kind == "checkbox" then
-    local base_ws = (out[1]:match("^(%s*)") or ""):gsub("\t", "    ")
-    local drop = #base_ws
-    if drop > 0 then
-      for i, line in ipairs(out) do
-        if vim.trim(line) ~= "" then
-          local ws, rest = line:match("^(%s*)(.*)$")
-          local exp = (ws or ""):gsub("\t", "    ")
-          if #exp <= drop then
-            out[i] = rest
-          else
-            out[i] = string.rep(" ", #exp - drop) .. rest
-          end
-        end
-      end
+function M._move_subtree_tx(src, dst)
+  local ok, result = store.move_subtree(src, dst)
+  if ok then
+    for _, path in ipairs({ result.src_path, result.dst_path }) do
+      local b = find_loaded_buf(path)
+      if b then refresh_buf_decorations(b) end
+      if result.same_file then break end
     end
   end
-  return out
-end
-
---- Atomic two-file subtree move transaction (supports heading & checkbox subtrees).
---- src_spec: { file, start_lnum, end_lnum, kind }
---- dst_spec: { file, heading_lnum (nil = EOF), level (0 = EOF) }
----@return boolean ok, table|string undo_rec_or_err
-function M._move_subtree_tx(src_spec, dst_spec)
-  if not src_spec or not dst_spec or not src_spec.file or not dst_spec.file then
-    return false, "invalid refile spec"
-  end
-  local src_path = platform.normalize(src_spec.file)
-  local dst_path = platform.normalize(dst_spec.file)
-  if is_symlink_path(src_path) or is_symlink_path(dst_path) then
-    return false, "拒绝写入符号链接文件"
-  end
-  local src_lines, src_buf = read_file_lines(src_path)
-  if not src_lines then
-    return false, "源文件不可读: " .. src_path
-  end
-  local s = math.max(1, tonumber(src_spec.start_lnum) or 1)
-  local e = math.min(#src_lines, tonumber(src_spec.end_lnum) or s)
-  if s > e or not src_lines[s] then
-    return false, "源子树范围无效"
-  end
-  local src_kind = src_spec.kind or (src_lines[s]:match("^#+%s+") and "heading" or "checkbox")
-  local same_file = platform.path_key(src_path) == platform.path_key(dst_path)
-  local dst_h = dst_spec.heading_lnum and tonumber(dst_spec.heading_lnum) or nil
-  if same_file and dst_h and dst_h >= s and dst_h <= e then
-    return false, "不能将任务移动至自身子树内部"
-  end
-  local dst_lines, dst_buf = same_file and src_lines or read_file_lines(dst_path)
-  if not dst_lines then
-    dst_lines = read_or_create(dst_path, {})
-    if not dst_lines then
-      return false, "目标文件不可读: " .. dst_path
-    end
-  end
-  local orig_src = vim.deepcopy(src_lines)
-  local orig_dst = vim.deepcopy(dst_lines)
-
-  local raw_block = {}
-  for i = s, e do
-    raw_block[#raw_block + 1] = src_lines[i]
-  end
-  while #raw_block > 1 and vim.trim(raw_block[#raw_block]) == "" do
-    table.remove(raw_block)
-  end
-  local dst_level = dst_spec.level or 0
-  if dst_h and dst_lines[dst_h] then
-    local hs = dst_lines[dst_h]:match("^(#+)%s+")
-    if hs then dst_level = #hs end
-  end
-  local moved_block = adjust_block_for_target(raw_block, src_kind, dst_level)
-
-  local function compute_insert_at(lines_tbl, h_lnum)
-    if not h_lnum then
-      return #lines_tbl + 1
-    end
-    local hs, he = org_parser.subtree_range(lines_tbl, h_lnum)
-    if hs and he then
-      local pos = he + 1
-      while pos > hs + 1 and vim.trim(lines_tbl[pos - 1] or "") == "" do
-        pos = pos - 1
-      end
-      return pos
-    end
-    return math.min(#lines_tbl + 1, h_lnum + 1)
-  end
-
-  if same_file then
-    local working = vim.deepcopy(src_lines)
-    local insert_at = compute_insert_at(working, dst_h)
-    local adj_insert = insert_at
-    for i = e, s, -1 do
-      table.remove(working, i)
-      if i < adj_insert then adj_insert = adj_insert - 1 end
-    end
-    local ins = {}
-    if adj_insert > 1 and vim.trim(working[adj_insert - 1] or "") ~= "" and src_kind == "heading" then
-      ins[#ins + 1] = ""
-    end
-    for _, l in ipairs(moved_block) do ins[#ins + 1] = l end
-    if adj_insert <= #working and vim.trim(working[adj_insert] or "") ~= "" and src_kind == "heading" then
-      ins[#ins + 1] = ""
-    end
-    for i = #ins, 1, -1 do
-      table.insert(working, adj_insert, ins[i])
-    end
-    working = org_parser.update_cookies(working, { renumber_lists = true })
-    local ok_w, werr = write_file_lines(src_path, working)
-    if not ok_w then
-      return false, tostring(werr)
-    end
-    if src_buf then refresh_buf_decorations(src_buf) end
-    return true, {
-      kind = "refile",
-      same_file = true,
-      src_path = src_path,
-      dst_path = dst_path,
-      orig_src = orig_src,
-      orig_dst = orig_src,
-    }
-  end
-
-  -- Cross-file: write destination FIRST, then source; rollback destination on source write failure.
-  local new_dst = vim.deepcopy(dst_lines)
-  local insert_at = compute_insert_at(new_dst, dst_h)
-  local ins = {}
-  if insert_at > 1 and vim.trim(new_dst[insert_at - 1] or "") ~= "" and src_kind == "heading" then
-    ins[#ins + 1] = ""
-  end
-  for _, l in ipairs(moved_block) do ins[#ins + 1] = l end
-  if insert_at <= #new_dst and vim.trim(new_dst[insert_at] or "") ~= "" and src_kind == "heading" then
-    ins[#ins + 1] = ""
-  end
-  for i = #ins, 1, -1 do
-    table.insert(new_dst, insert_at, ins[i])
-  end
-  new_dst = org_parser.update_cookies(new_dst, {
-    changed_lnums = { [math.max(1, insert_at - 1)] = true, [math.min(#new_dst, insert_at)] = true },
-    renumber_lists = true,
-  })
-  local ok_dst, derr = write_file_lines(dst_path, new_dst)
-  if not ok_dst then
-    return false, "目标写入失败: " .. tostring(derr)
-  end
-
-  local new_src = vim.deepcopy(src_lines)
-  for i = e, s, -1 do
-    table.remove(new_src, i)
-  end
-  local src_ch = #new_src > 0 and {
-    [math.max(1, math.min(#new_src, s - 1))] = true,
-    [math.min(#new_src, s)] = true,
-  } or nil
-  new_src = org_parser.update_cookies(new_src, { changed_lnums = src_ch, renumber_lists = true })
-  local ok_src, serr = write_file_lines(src_path, new_src)
-  if not ok_src then
-    pcall(write_file_lines, dst_path, orig_dst)
-    return false, "源文件更新失败，已回滚目标: " .. tostring(serr)
-  end
-  if dst_buf then refresh_buf_decorations(dst_buf) end
-  if src_buf then refresh_buf_decorations(src_buf) end
-  return true, {
-    kind = "refile",
-    same_file = false,
-    src_path = src_path,
-    dst_path = dst_path,
-    orig_src = orig_src,
-    orig_dst = orig_dst,
-  }
+  return ok, result
 end
 
 return M

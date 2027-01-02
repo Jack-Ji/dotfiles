@@ -340,6 +340,8 @@ local function test_stage_5_capture()
   check(cs_map and cs_map.callback ~= nil and (not cr_map or cr_map.buffer ~= 1),
     "Capture binds <C-s> to save and does not override <CR> with buffer-local submit")
   cs_map.callback()
+  check(vim.api.nvim_win_is_valid(cw), "Capture waits for save confirmation")
+  vim.api.nvim_feedkeys("2", "tx", false)
   local inbox_txt = table.concat(vim.fn.readfile(notes_dir .. "/inbox.md"), "\n")
   check(not vim.api.nvim_win_is_valid(cw)
     and inbox_txt:find("First Capture Line", 1, true) ~= nil
@@ -358,10 +360,213 @@ local function test_stage_5_capture()
   local cb3, cw3 = org.capture({ template = "task", target = "inbox", no_ref = true })
   local cr_rec = vim.api.nvim_buf_call(cb3, function() return vim.fn.maparg("<C-r>", "i", false, true) end)
   cr_rec.callback()
+  vim.api.nvim_feedkeys("2", "tx", false)
   local recovered = vim.api.nvim_buf_get_lines(cb3, 0, 1, false)[1] or ""
   check(recovered == "- [ ] Draft To Recover", "Capture <C-r> restores previous draft cleanly")
   capture.teardown()
   check(not vim.api.nvim_win_is_valid(cw3), "capture.teardown closes active capture window")
+end
+
+local function keys(seq)
+  vim.api.nvim_feedkeys(vim.keycode(seq), "mx", false)
+end
+
+local function choose_heading()
+  local picker = require("inkstone.plugins.picker")._active()
+  assert(picker and picker.on_choice, "Picker must receive on_choice")
+  for i, item in ipairs(picker.filtered) do
+    if item.text:find("ReviewTarget", 1, true) then
+      picker.cursor = i
+      keys("<CR>")
+      return
+    end
+  end
+  error("Missing target in real Picker")
+end
+
+local function test_transactions()
+  local file = require("inkstone.core.file")
+  local store = require("inkstone.plugins.org_store")
+  local a, b = notes_dir .. "/source.md", notes_dir .. "/destination.md"
+  local original, target = { "# Source", "## TODO ReviewMove" }, { "# ReviewTarget" }
+  vim.fn.writefile(original, a)
+  vim.fn.writefile(target, b)
+  local src = { file = a, start_lnum = 2, end_lnum = 2, expected = original }
+  local dst = { file = b, heading_lnum = 1, expected = target }
+  local write = file.write_lines
+  local function fail(path, rollback)
+    local count = 0
+    file.write_lines = function(p, lines)
+      count = count + 1
+      if p == path or (rollback and count == 3) then return false, "injected" end
+      return write(p, lines)
+    end
+  end
+  fail(b)
+  check(not store.move_subtree(src, dst) and vim.deep_equal(vim.fn.readfile(a), original), "first write failure preserves source")
+  fail(a)
+  local fresh = notes_dir .. "/fresh.md"
+  check(not store.transfer(fresh, false, target, a, original, {}) and not vim.uv.fs_stat(fresh),
+    "rollback removes only the newly created destination")
+  local ok, err = store.move_subtree(src, dst)
+  check(not ok and err:find("已回滚") and vim.deep_equal(vim.fn.readfile(b), target), "move restores destination after source failure")
+  fail(a, true)
+  ok, err = store.move_subtree(src, dst)
+  check(not ok and err:find("回滚失败") and vim.fn.readfile(b)[3] == "## TODO ReviewMove", "failed rollback is explicitly reported")
+  file.write_lines = write
+  vim.fn.writefile(target, b)
+  file.write_lines = function(path, lines)
+    local success, why = write(path, lines)
+    if path == a then vim.fn.writefile({ "concurrent" }, b) end
+    return success, why
+  end
+  ok, err = store.move_subtree(src, dst)
+  file.write_lines = write
+  check(not ok and vim.deep_equal(vim.fn.readfile(a), original) and vim.fn.readfile(b)[1] == "concurrent",
+    "concurrent destination edit survives and source is restored")
+  vim.fn.writefile(target, b)
+  local moved, rec = store.move_subtree(src, dst)
+  assert(moved, rec)
+  fail(b)
+  ok, err = store.undo_move(rec)
+  check(not ok and err:find("已回滚") and #vim.fn.readfile(a) == 1 and vim.fn.readfile(b)[3] == "## TODO ReviewMove", "undo compensates second write failure")
+  file.write_lines = write
+  vim.fn.writefile({ "later" }, b, "a")
+  check(not store.undo_move(rec) and vim.fn.readfile(b)[4] == "later", "undo preserves later changes")
+  vim.fn.writefile(target, b)
+  check(not store.move_subtree(src, dst), "stale source snapshot rejected")
+  vim.fn.writefile(original, a)
+  local db = vim.fn.bufadd(b)
+  vim.fn.bufload(db)
+  vim.api.nvim_buf_set_lines(db, -1, -1, false, { "dirty" })
+  check(not store.move_subtree(src, dst) and #vim.fn.readfile(a) == 2, "dirty destination blocks source removal")
+  vim.api.nvim_buf_delete(db, { force = true })
+
+  org.open_agenda({ view = "list", scope = "global", filter = "ReviewMove" })
+  local win = org._agenda_win()
+  for i, entry in pairs(agenda._state().rows) do
+    if entry.file == a then vim.api.nvim_win_set_cursor(win, { i, 0 }); break end
+  end
+  keys("R")
+  choose_heading()
+  keys("<CR>")
+  check(#vim.fn.readfile(a) == 2, "Refile defaults to Cancel")
+  keys("R")
+  choose_heading()
+  keys("2")
+  check(#vim.fn.readfile(a) == 1 and vim.fn.readfile(b)[3] == "## TODO ReviewMove", "Agenda R through Picker moves the selected task")
+  keys("u2")
+  check(vim.deep_equal(vim.fn.readfile(a), original) and vim.deep_equal(vim.fn.readfile(b), target), "Agenda u restores both files")
+  keys("q")
+
+  vim.g.inkstone_org_capture_templates = { review = { template = "## TODO ReviewCapture%?" } }
+  check(vim.tbl_contains(vim.fn.getcompletion("Org capture rev", "cmdline"), "review"), "custom template completion")
+  vim.cmd("Org capture review")
+  local buf = vim.api.nvim_get_current_buf()
+  keys("<C-f>")
+  choose_heading()
+  check(vim.api.nvim_get_current_buf() == buf, "Picker restores Capture focus")
+  keys("<C-s>2")
+  check(table.concat(vim.fn.readfile(b)):find("## TODO ReviewCapture", 1, true), "Capture saves under picked heading")
+  local hints = require("inkstone.plugins.statusline").get_command_hints().commands.Org.subcommands
+  check(vim.inspect(hints):find('"review"', 1, true), "custom capture template in command hints")
+  vim.g.inkstone_org_capture_templates = nil
+
+  vim.cmd("edit! " .. vim.fn.fnameescape(a))
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd("Org refile")
+  choose_heading()
+  keys("2")
+  check(#vim.fn.readfile(a) == 1, "Markdown Refile writes source")
+  org.open_agenda({ view = "list" })
+  keys("u2q")
+  check(vim.deep_equal(vim.fn.readfile(a), original), "Markdown Refile can be undone after opening Agenda")
+
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  assert(org.archive_subtree())
+  local record = org._archive_undo_top()
+  fail(record.arch_path)
+  check(not org.unarchive_last() and org._archive_undo_top() == record and #vim.fn.readfile(a) == 1,
+    "failed archive undo rolls back restored source and retains history")
+  file.write_lines = write
+  check(org.unarchive_last() and vim.deep_equal(vim.fn.readfile(a), original), "archive undo succeeds on retry")
+end
+
+local function test_review()
+  local csv = tbl.from_delimited({ "a,b,c", '1,"hi', 'hello ""world""",', '2,"<br>",3' })
+  local back = tbl.to_delimited(csv, 1, ",")
+  check(#back == 3 and back[2] == '1,"hi\nhello ""world""",' and back[3] == "2,<br>,3", "CSV preserves multiline fields, quotes, literal breaks and empty cells")
+  check(not tbl.from_delimited({ "a,b", '1,"open' }), "reject incomplete CSV")
+  local before = #vim.api.nvim_list_wins()
+  for _ = 1, 20 do
+    cal.open({ default_val = "2027-01-01" }, function() end)
+    cal.close()
+  end
+  check(not cal._active() and #vim.api.nvim_list_wins() == before, "20 calendar cycles release floats")
+  local buf = org.capture({ template = "code", no_ref = true })
+  keys("<C-p>")
+  check(vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]:find("[#C]", 1, true), "Code priority cycles from template B to C")
+  capture.teardown()
+  buf = org.capture({ template = "meeting", no_ref = true })
+  keys("<C-d>")
+  local input = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(input, 0, -1, false, { "2030-12-24" })
+  keys("<CR>")
+  vim.wait(300, function()
+    return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]:find("2030-12-24", 1, true) ~= nil
+  end, 5)
+  local line = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+  check(line:match("^### ") and line:match("@due%(2030%-12%-24%)") and select(2, line:gsub("@due", "")) == 1,
+    "Meeting replaces default deadline and nests under journal section")
+  capture.teardown()
+
+  vim.cmd("enew!")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "ab中文cd", "ef中文gh" })
+  keys("gg02lv1l<Esc>")
+  local vb = org.capture_visual({ no_ref = true })
+  check(vim.tbl_contains(vim.api.nvim_buf_get_lines(vb, 0, -1, false), "中文"), "character selection captures only selected CJK text")
+  capture.teardown()
+  keys("gg0<C-v>jl<Esc>")
+  vb = org.capture_visual({ no_ref = true })
+  check(table.concat(vim.api.nvim_buf_get_lines(vb, 0, -1, false), "\n"):find("ab\nef", 1, true), "block selection preserves columns")
+  capture.teardown()
+
+  local inbox = notes_dir .. "/inbox.md"
+  local initial = vim.fn.readfile(inbox)
+  vim.cmd("Org capture ReviewText")
+  keys("<CR>")
+  check(vim.deep_equal(initial, vim.fn.readfile(inbox)), "text capture defaults to Cancel")
+  vim.cmd("Org capture ReviewText")
+  keys("2")
+  check(table.concat(vim.fn.readfile(inbox)):find("ReviewText", 1, true), "confirmed text capture persists")
+
+  local count = vim.api.nvim_buf_line_count(0)
+  vim.cmd("Org table create 2x2")
+  keys("<CR>")
+  check(vim.api.nvim_buf_line_count(0) == count, "table create cancels by default")
+  vim.cmd("Org table create 2x2")
+  keys("2")
+  check(vim.api.nvim_buf_line_count(0) > count, "confirmed table create edits original buffer")
+  local pos = vim.api.nvim_win_get_cursor(0)
+  vim.api.nvim_win_set_cursor(0, { pos[1] + 2, 2 })
+  local previous = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+  vim.cmd("Org table menu")
+  keys("4<CR>")
+  check(vim.deep_equal(previous, vim.api.nvim_buf_get_lines(0, 0, -1, false)), "delete row defaults to Cancel")
+  vim.cmd("Org table menu")
+  keys("42")
+  check(vim.api.nvim_buf_line_count(0) == #previous - 1, "confirmed row deletion applies once")
+
+  local draft = org.capture({ template = "task", no_ref = true })
+  vim.api.nvim_buf_set_lines(draft, 0, -1, false, { "- [ ] retry" })
+  local file = require("inkstone.core.file")
+  local write = file.write_lines
+  file.write_lines = function() return false, "injected" end
+  keys("<C-s>2")
+  file.write_lines = write
+  check(vim.api.nvim_buf_is_valid(draft) and capture._last_draft().lines[1] == "- [ ] retry",
+    "failed Capture keeps both editor and recoverable draft")
+  capture.teardown()
 end
 
 test_stage_1_5()
@@ -369,6 +574,8 @@ test_stage_2_calendar()
 test_stage_3_table()
 test_stage_4_agenda()
 test_stage_5_capture()
+test_transactions()
+test_review()
 
 vim.fn.delete(base, "rf")
 io.stdout:write("ORG EXT E2E SUMMARY: " .. #failures .. " failure(s)\n")

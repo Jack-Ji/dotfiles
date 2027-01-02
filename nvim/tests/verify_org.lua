@@ -125,7 +125,7 @@ check(mv_ok and moved[3]:find("Beta Task", 1, true) ~= nil and new_l == 3,
   "move_subtree(-1) swapped Beta above Alpha (new_l=" .. tostring(new_l) .. ")")
 
 -- CJK-safe table formatter
-local ts, te, tfmt = parser.format_table(sample, 16)
+local ts, te, tfmt = require("inkstone.plugins.org_table").format_table(sample, 16)
 check(ts == 16 and te == 19 and #tfmt == 4, "format_table detected table bounds 16..19")
 local w_hdr = vim.fn.strdisplaywidth(tfmt[1])
 local w_row = vim.fn.strdisplaywidth(tfmt[3])
@@ -153,7 +153,7 @@ local multi_doc = {
   "联调 | 完成",
   "fix | ok",
 }
-local mfmt, mchanged = parser.format_all_tables(multi_doc)
+local mfmt, mchanged = require("inkstone.plugins.org_table").format_all_tables(multi_doc)
 check(mchanged, "format_all_tables reported changed=true")
 check(mfmt[1] == "说明：a | b 不是表格", "format_all_tables left prose with pipe untouched")
 check(mfmt[9] == "| raw | unaligned |" and mfmt[11] == "| keep | untouched |",
@@ -588,7 +588,7 @@ do
   check(vim.fn.getline(2) == "        补充", "#198: Normal o uses the same continuation indent")
   vim.cmd("edit!")
 end
-local tbl_out, _, tbl_col, tbl_ch = parser.table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
+local tbl_out, _, tbl_col, tbl_ch = require("inkstone.plugins.org_table").table_cell_step({ "| a | b |", "| --- | --- |", "| 1 | 2 |" }, 3, 6, 1)
 check(tbl_ch and select(2, tbl_out[3]:gsub("|", "")) == 4 and tbl_col > 0,
   "org_parser.table_cell_step formatted and added column past last cell (#27)")
 do
@@ -632,16 +632,16 @@ end
 -- #101: Normal-mode table <Tab>/<S-Tab> wraps across non-separator rows without extending columns
 do
   local t3 = { "| a   | b   |", "| --- | --- |", "| 1   | 2   |", "| 3   | 4   |" }
-  local o1, r1, c1 = parser.table_cell_step(t3, 1, 7, 1, { extend_col = false })
+  local o1, r1, c1 = require("inkstone.plugins.org_table").table_cell_step(t3, 1, 7, 1, { extend_col = false })
   check(r1 == 3 and c1 == 2 and select(2, o1[1]:gsub("|", "")) == 3,
     string.format("Normal <Tab> from header last col skips sep to row 3 cell 1 without adding col (r=%d c=%d) (#101)", r1, c1))
-  local o2, r2, c2 = parser.table_cell_step(t3, 3, 7, 1, { extend_col = false })
+  local o2, r2, c2 = require("inkstone.plugins.org_table").table_cell_step(t3, 3, 7, 1, { extend_col = false })
   check(r2 == 4 and c2 == 2 and select(2, o2[3]:gsub("|", "")) == 3,
     string.format("Normal <Tab> from row 3 last col moves to row 4 cell 1 (r=%d c=%d) (#101)", r2, c2))
-  local o3, r3, c3 = parser.table_cell_step(t3, 4, 7, 1, { extend_col = false })
+  local o3, r3, c3 = require("inkstone.plugins.org_table").table_cell_step(t3, 4, 7, 1, { extend_col = false })
   check(r3 == 1 and c3 == 2 and select(2, o3[4]:gsub("|", "")) == 3,
     string.format("Normal <Tab> from last row last col wraps to row 1 cell 1 (r=%d c=%d) (#101)", r3, c3))
-  local o4, r4, c4 = parser.table_cell_step(t3, 3, 2, -1, { extend_col = false })
+  local o4, r4, c4 = require("inkstone.plugins.org_table").table_cell_step(t3, 3, 2, -1, { extend_col = false })
   check(r4 == 1 and c4 > 5 and select(2, o4[1]:gsub("|", "")) == 3,
     string.format("Normal <S-Tab> from row 3 cell 1 skips sep to row 1 last col (r=%d c=%d) (#101)", r4, c4))
 
@@ -1136,7 +1136,7 @@ do
     string.format("Normal <CR> outside table falls back to native <CR> (got %d,%d) (#101 #F1)", p4[1], p4[2]))
 
   -- Indented line right below table lands on first non-blank; table at EOF stays on last row (#101 #F2)
-  local _, ind_l, ind_c = parser.table_cell_step({
+  local _, ind_l, ind_c = require("inkstone.plugins.org_table").table_cell_step({
     "| Aaa | Bbb |",
     "| --- | --- |",
     "| 111 | 222 |",
@@ -1144,7 +1144,7 @@ do
   }, 3, 2, 1, { extend_col = false, next_row = true })
   check(ind_l == 4 and ind_c == 2,
     string.format("table_cell_step next_row exits to first non-blank of line below (got %d,%d) (#101 #F2)", ind_l, ind_c))
-  local _, eof_l, eof_c = parser.table_cell_step({
+  local _, eof_l, eof_c = require("inkstone.plugins.org_table").table_cell_step({
     "| Aaa | Bbb |",
     "| --- | --- |",
     "| 111 | 222 |",
@@ -1326,9 +1326,9 @@ end
 
 -- #124: _check_sched_vs_due warns when @sched is later than @due
 do
-  local ok1, msg1 = org._check_sched_vs_due("2026-12-20", "2026-12-25")
-  local ok2 = org._check_sched_vs_due("2026-12-25", "2026-12-20")
-  local ok3 = org._check_sched_vs_due("2026-12-25", "2026-12-25")
+  local ok1, msg1 = parser.check_sched_vs_due("2026-12-20", "2026-12-25")
+  local ok2 = parser.check_sched_vs_due("2026-12-25", "2026-12-20")
+  local ok3 = parser.check_sched_vs_due("2026-12-25", "2026-12-25")
   check(not ok1 and msg1 ~= nil and msg1:find("晚于截止日期", 1, true) ~= nil and ok2 and ok3,
     "_check_sched_vs_due flags sched > due and allows sched <= due (#124)")
 end
@@ -2428,7 +2428,7 @@ end
   check(hr_parsed.frontmatter == nil and #hr_parsed.headings == 1 and #hr_parsed.tasks == 2,
     "unclosed leading --- treated as horizontal rule, does not swallow document")
   local fm_tbl_lines = { "---", "| a | b |", "| --- | --- |", "| 1 | 2 |", "---", "| c|d |", "| ---|--- |", "| 3|4 |" }
-  local fm_tbl_out, fm_tbl_ch = parser.format_all_tables(fm_tbl_lines)
+  local fm_tbl_out, fm_tbl_ch = require("inkstone.plugins.org_table").format_all_tables(fm_tbl_lines)
   check(fm_tbl_ch and fm_tbl_out[2] == "| a | b |" and fm_tbl_out[6] == "| c   | d   |",
     "format_all_tables skips frontmatter and formats body table")
   local fm_wc = parser.count_words({ "---", "ignored words here", "---", "hi 你好" })
@@ -2534,8 +2534,8 @@ end
   check(err_tm ~= nil, "invalid time 25:00 rejected")
   local _, err_rep = parser.resolve_date_input("2027-02-10 +0d", base_d)
   check(err_rep ~= nil, "invalid repeater +0d rejected")
-  local ok_t1 = org._check_sched_vs_due("2027-02-10 14:00", "2027-02-10 15:00")
-  local ok_t2 = org._check_sched_vs_due("2027-02-10 14:00", "2027-02-10 13:00")
+  local ok_t1 = parser.check_sched_vs_due("2027-02-10 14:00", "2027-02-10 15:00")
+  local ok_t2 = parser.check_sched_vs_due("2027-02-10 14:00", "2027-02-10 13:00")
   check(ok_t1 == false and ok_t2 == true, "_check_sched_vs_due compares same-day HH:MM times")
 
   -- 8) Repeater advancement (+, .+, ++) & empty checkbox cycling

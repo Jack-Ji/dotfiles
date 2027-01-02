@@ -2603,16 +2603,6 @@ function M.update_cookies(lines, opts)
   return copy, changed
 end
 
-local function is_table_line(line)
-  local t = vim.trim(line or "")
-  return t:sub(1, 1) == "|" and t:find("|", 2, true) ~= nil
-end
-
-local function is_pipe_candidate(line)
-  local t = vim.trim(line or "")
-  return t ~= "" and t:find("|", 1, true) ~= nil
-end
-
 local function pipe_positions(line)
   local pos, escaped, ticks = {}, false, 0
   local i = 1
@@ -2656,111 +2646,30 @@ local function is_sep_row(cells)
   return true
 end
 
-local function cell_align(sep_cell)
-  local l = sep_cell:sub(1, 1) == ":"
-  local r = sep_cell:sub(-1) == ":"
-  if l and r then return "center" end
-  if r then return "right" end
-  return "left"
-end
+M.pipe_positions = pipe_positions
+M.split_table_cells = split_table_cells
+M.is_sep_row = is_sep_row
 
-local function pad_cell(text, target_w, align)
-  local w = vim.fn.strdisplaywidth(text)
-  local gap = math.max(0, target_w - w)
-  if align == "right" then
-    return string.rep(" ", gap) .. text
-  elseif align == "center" then
-    local left_g = math.floor(gap / 2)
-    return string.rep(" ", left_g) .. text .. string.rep(" ", gap - left_g)
+--- Check whether @sched is later than @due (#124), supporting optional HH:MM and repeaters.
+---@param due_str string|nil
+---@param sched_str string|nil
+---@return boolean ok, string|nil err_msg
+function M.check_sched_vs_due(due_str, sched_str)
+  if type(due_str) ~= "string" or due_str == "" or type(sched_str) ~= "string" or sched_str == "" then
+    return true, nil
   end
-  return text .. string.rep(" ", gap)
-end
-
-local function format_table_block(block_lines, indent)
-  indent = indent or ""
-  local rows = {}
-  local cols = 0
-  for _, line in ipairs(block_lines) do
-    local cells = split_table_cells(line)
-    local sep = is_sep_row(cells)
-    rows[#rows + 1] = { cells = cells, is_sep = sep }
-    if #cells > cols then cols = #cells end
+  local d_spec = M.parse_date_spec(due_str)
+  local s_spec = M.parse_date_spec(sched_str)
+  if not d_spec or not s_spec then
+    return true, nil
   end
-
-  local widths = {}
-  local aligns = {}
-  for c = 1, cols do
-    widths[c] = 3
-    aligns[c] = "left"
+  if s_spec.date > d_spec.date then
+    return false, string.format("计划日期 @sched(%s) 晚于截止日期 @due(%s)", s_spec.raw, d_spec.raw)
   end
-
-  for _, r in ipairs(rows) do
-    for c = 1, cols do
-      local val = r.cells[c] or ""
-      if r.is_sep then
-        if val ~= "" then
-          aligns[c] = cell_align(val)
-        end
-      else
-        local w = vim.fn.strdisplaywidth(val)
-        if w > widths[c] then widths[c] = w end
-      end
-    end
+  if s_spec.date == d_spec.date and s_spec.time and d_spec.time and s_spec.time > d_spec.time then
+    return false, string.format("计划时间 @sched(%s) 晚于截止时间 @due(%s)", s_spec.raw, d_spec.raw)
   end
-
-  local out = {}
-  for _, r in ipairs(rows) do
-    local parts = {}
-    for c = 1, cols do
-      if r.is_sep then
-        local a = aligns[c]
-        local inner = string.rep("-", widths[c])
-        if a == "center" then
-          parts[#parts + 1] = ":" .. string.rep("-", math.max(1, widths[c] - 2)) .. ":"
-        elseif a == "right" then
-          parts[#parts + 1] = string.rep("-", math.max(1, widths[c] - 1)) .. ":"
-        else
-          parts[#parts + 1] = inner
-        end
-      else
-        parts[#parts + 1] = pad_cell(r.cells[c] or "", widths[c], aligns[c])
-      end
-    end
-    out[#out + 1] = indent .. "| " .. table.concat(parts, " | ") .. " |"
-  end
-  return out
-end
-
-local function block_has_sep_row(block_lines)
-  if #block_lines < 2 then
-    return false
-  end
-  for i = 2, #block_lines do
-    local cells = split_table_cells(block_lines[i])
-    if is_sep_row(cells) then
-      local hdr = split_table_cells(block_lines[i - 1])
-      local hdr_trim = vim.trim(block_lines[i - 1] or "")
-      if #hdr >= 2 or hdr_trim:sub(1, 1) == "|" then
-        return true
-      end
-    end
-  end
-  return false
-end
-
---- Format the Markdown pipe table containing lnum (delegates to org_table).
----@param lines string[]
----@param lnum integer 1-indexed
----@return integer|nil start_lnum, integer|nil end_lnum, string[]|nil formatted_lines
-function M.format_table(lines, lnum)
-  return require("inkstone.plugins.org_table").format_table(lines, lnum)
-end
-
---- Format all Markdown tables in lines (delegates to org_table).
----@param lines string[]
----@return string[] formatted_lines, boolean changed
-function M.format_all_tables(lines)
-  return require("inkstone.plugins.org_table").format_all_tables(lines)
+  return true, nil
 end
 
 --- Return link/reference descriptor at cursor column (0-indexed) on line.
@@ -3130,25 +3039,6 @@ function M.smart_newline_template(line)
     return qi
   end
   return nil
-end
-
---- Format the table at `lnum` and compute cursor column for next/prev cell (`#27`).
---- When stepping forward past the last column, appends a new empty column across the table.
----@param lines string[]
----@param lnum integer  1-indexed
----@param col0 integer  0-indexed
----@param dir integer   1 = next cell, -1 = previous cell
----@return string[] new_lines, integer target_lnum, integer target_col0, boolean changed
---- Move to the next/previous cell in a Markdown table.
---- By default (`extend_col = true`), Insert `<Tab>` past the last column extends a new column.
---- With `extend_col = false` (Normal mode `#101`), `<Tab>`/`<S-Tab>` wraps across non-separator rows without mutating columns.
----@param lines string[]
----@param lnum integer 1-indexed
----@param col0 integer 0-indexed
----@param dir integer 1 or -1
----@param opts table|nil { extend_col = boolean|nil }
-function M.table_cell_step(lines, lnum, col0, dir, opts)
-  return require("inkstone.plugins.org_table").table_cell_step(lines, lnum, col0, dir, opts)
 end
 
 --- Return supported date candidates matching `resolve_date_input()` (`#17` / `#28`).

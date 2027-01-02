@@ -158,12 +158,13 @@ nvim/
         ├── ai_store.lua            # 工作区分析结果持久化（单文件建议、已应用回退快照、L2 审查进度、忽略指纹）
         ├── ai.lua                  # AI 编排入口（L1 分析、L2 深度/Diff 审查、重构、多文件四窗格建议弹窗）
         ├── org_parser.lua          # 纯 Lua Org-flavored Markdown 解析、日期/周期/自然周、折叠与子树操纵
+        ├── org_store.lua           # 索引、文件读写、跨文件事务与撤销
         ├── org_table.lua           # Markdown 表格管理（行列增删移、对齐、多类型排序、CSV/TSV、安全公式求值）
         ├── org_calendar.lua        # 单焦点输入 + 纯 ASCII 月历网格联动日期选择器
         ├── org_sync.lua            # 异步 Git 私有仓库双向同步引擎（add/commit/pull --rebase/push）
         ├── org_agenda.lua          # 多视图 Agenda（List/Week/Day/Archived）、预设筛选与跨文件 Refile
         ├── org_capture.lua         # 多行模板 Capture（Visual 选区、L2 日期/目标/标签、草稿防丢）
-        └── org.lua                 # 共享底座（mtime/changedtick 索引缓存、双文件原子事务、Clock、双链、AI）
+        └── org.lua                 # 工作流编排、缓冲区装饰、Clock、双链、AI
 ```
 
 ### 关键架构不变量
@@ -358,12 +359,12 @@ nvim/
 
 ### 6.7 Org-flavored Markdown 工作流与 Git 同步（`org*.lua`）
 
-- **模块 DAG 与共享底座**：严格单向无循环依赖 `org_parser -> org_table / org_calendar / org_sync -> org_agenda / org_capture -> org`（热重载按拓扑顺序执行），`org_agenda` / `org_capture` 通过注入 `ctx` 回调解耦 `org.lua`。`org.lua` 维护 `mtime + size` 与已加载缓冲区 `changedtick` 的增量文件索引（上限 500 项，供月历负载点、多视图 Agenda、Refile 目标树共享），并提供原子双文件子树移动事务 `_move_subtree_tx()`（拒绝 symlink 与自吞，先写目标再写源、失败自动回滚目标）。部分纯 Lua 算法参考自 `xheisenbugx/org.nvim`（MIT License，无 `.org` 语法或 `load`/`loadstring` 引入）。
+- **模块依赖与共享底座**：热重载顺序为 `org_parser -> org_store -> org_table -> org_calendar -> org_sync -> org_agenda -> org_capture -> org`。解析器提供日期顺序校验和 Markdown 语法，调用方直接使用表格模块。Agenda 与 Capture 通过注入的上下文访问工作流。月历、Agenda、目标选择器共用 `org_store` 索引，按 `mtime + size` 或缓冲区 `changedtick` 失效，最多 500 项。部分纯 Lua 算法参考自 `xheisenbugx/org.nvim`（MIT License，无 `.org` 语法或 `load`/`loadstring` 引入）。
 - **格式与双范围聚合**：100% 兼容标准 Markdown，支持标题任务（`TODO`/`DOING`/`WAIT`/`DONE`/`CANCEL`）、复选框（`[ ]`/`[/]`/`[x]`/`[-]`，含空复选框 `- [ ]`）、优先级（`[#A/#B/#C]`）、中英文标签（`:tag:` / `:工作:后端:`，拒绝中文全角标点误判）、扩展日期（`@due`/`@sched` 支持 `YYYY-MM-DD [HH:MM] [+|.+|++<N><d|w|m|y>]` 周期语法与 `@effort(...)` 预估工时）、完成时间戳（`@done`）与进度计数（`[x/y]`、`[p%]`，含复选框及同行多计数）。统一免疫 YAML Frontmatter（仅闭合 `---`/`...` 视为 Frontmatter，未闭合 `---` 视为水平线）、CommonMark 围栏代码块（行首单行多反引号 span 不再误开围栏）与字节偏移保持的行内反引号代码遮罩（`mask_inline_code()`，确保代码内 `` `@due(...)` ``、`[[...]]`、`[0/3]`、`path:line` 不被解析、高亮或改写）。`parse_lines()` 单遍合并多行续行任务的末行元数据并输出 `parsed.spans`（0-based 精确字节区间），`apply_buf_highlights()` 直接消费 `parsed.spans`（单一真相源）。周期任务转为 `DONE`（含 `<leader>nt`、Agenda `t`、`clock_out` 及手改 `[x]`/`DONE`）时按 Emacs Org 语义（`+` 原基准顺延、`.+` 按完成日顺延、`++` 追赶至未来）自动推进日期并回到 `TODO`（不附加 `@done`）。缩进统一经 `line_indent_cols()`（`\t` 按 4 列展开）供解析、联动、折叠与子树操作共享。`org_parser.update_cookies(lines, opts)` 单遍构建标题与复选框任务树并逆序自底向上联动父任务状态；`renumber_ordered_lists()` 自动修复受影响的编号列表序号；`skip_lnum` 保护直接修改的父行状态不被回滚；`update_cookies_in_buf` 经 `undojoin` 并入前一次用户编辑撤销块并保持光标列。默认同时聚合全局 `vim.g.inkstone_org_dir`（`~/notes`）与当前工程根目录的 `TODO.md` / `NOTES.md`。
 - **日期选择器（`org_calendar.lua`）**：单焦点 1 行输入框 + 下方非聚焦纯 ASCII 5 字符列宽月历网格（零 EAW=A 错位，含 ISO 周号、今日/选中/任务负载标记、鼠标滚轮切月与点击选日）。支持自然输入（`yesterday`/`mon`/`next fri`/`sep 15`/`w39`/`2027-w05`/`+1m`/`+1y`、可选 `HH:MM` 与周期），Insert 模式 `<M-h/j/k/l>`/`<M-[>/<M-]>`/`<M-r>`/`<M-t>` 与 Normal 模式 `h/j/k/l`/`[/]`/`{/}`/`t`/`r`/`T`/`c` 导览均保留既有时间与周期，实时执行 `@sched <= @due`（含同日时间）联合校验。
-- **表格管理与安全公式（`org_table.lua`）**：将表格对齐与导航从 `org_parser.lua` 迁出（保留薄转发），新增 `insert_row`/`delete_row`/`move_row`/`insert_col`/`delete_col`/`move_col`/`cycle_col_align`/`create_table`、`sort_table`（`auto`/`alpha`/`alpha_case`/`num`/`date`/`duration`，剥离 Markdown 强调并自动保护 `@last` 汇总行）、RFC4180 CSV/TSV 双向转换与纯 Lua 递归下降公式求值器（读表格下方 `<!-- calc: ... -->`，支持 `$c`/`@r$c`/`@last$c`/`@-$c`、`SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`ROUND`/`ABS` 与 `%.2f` 格式化，零 `load`/`loadstring`，除零或语法错误输出 `#ERR`）。表内 `<M-h/l/j/k>` 自动映射为移列/移行；`<leader>nT` 与 `:Org table [menu|create|align|sort|calc|csv]` 提供统一入口。
+- **表格管理与安全公式（`org_table.lua`）**：提供 `insert_row`/`delete_row`/`move_row`/`insert_col`/`delete_col`/`move_col`/`cycle_col_align`/`create_table`、`sort_table`（`auto`/`alpha`/`alpha_case`/`num`/`date`/`duration`，剥离 Markdown 强调并自动保护 `@last` 汇总行）、CSV/TSV 双向转换（引号内换行映射为 `<br>`）与纯 Lua 递归下降公式求值器（读表格下方 `<!-- calc: ... -->`，支持 `$c`/`@r$c`/`@last$c`/`@-$c`、`SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`ROUND`/`ABS` 与 `%.2f` 格式化，零 `load`/`loadstring`，除零或语法错误输出 `#ERR`）。表内 `<M-h/l/j/k>` 自动映射为移列/移行；`<leader>nT` 与 `:Org table [menu|create|align|sort|calc|csv]` 提供统一入口。
 - **多视图 Agenda 与 Refile（`org_agenda.lua`）**：`:Org agenda [list|week|day|archived]`（`<leader>na`）支持 `v` / `1..4` / `<Tab>` 切换 4 视图（List 含摘要条与 `S` 分组，Week 7 天时间轴，Day 2 小时时间网格与 `NOW` 线，Archived 还原/删除），`[`/`]`/`. ` 翻期，`V` 切换内置及 `vim.g.inkstone_org_agenda_views` 预设。`/` 过滤保留空格 OR / 逗号 AND / `:tag`，新增 `-:tag`/`-word`/`prio=`/`state=`/`effort<=`/`due=none`/`sched=none`/`has:repeater`。`R`（Agenda）与 `<leader>nR` / `:Org refile`（Markdown）经 `picker.open` + `ui.confirm` + `_move_subtree_tx()` 跨文件移动子树并自动调整标题层级与支持双文件撤销。严禁绑定裸 `g`/`G`。
-- **多行模板 Capture（`org_capture.lua`）**：`:Org capture [task|heading|journal|meeting|code|<text>]`（Normal/Visual `<leader>nc`）支持静态安全占位符（`%?`、`%i` 去缩进、`%f`/`%F`/`%l`/`%L`/`%t`/`%T`/`%H:%M`，禁止任意代码执行）；**`<C-s>` 保存、`<CR>` 正常换行**，内置 `<C-x>` 切模板、`<C-t>`/`<C-f>` 选目标文件与标题、`<C-d>`/`<C-g>` L2 日历、`<C-p>` 优先级、`<C-k>` 标签、`<C-o>` 引用开关；有未保存编辑关闭时经 `ui.confirm` 确认并暂存 `last_draft` 供 `<C-r>` 恢复。
+- **多行模板 Capture（`org_capture.lua`）**：`:Org capture [task|heading|journal|meeting|code|<text>]`（Normal/Visual `<leader>nc`）支持静态安全占位符（`%?`、`%i` 去缩进、`%f`/`%F`/`%l`/`%L`/`%t`/`%T`/`%H:%M`，禁止任意代码执行）；**`<C-s>` 确认保存、`<CR>` 正常换行**，内置 `<C-x>` 切模板、`<C-t>`/`<C-f>` 选目标文件与标题、`<C-d>`/`<C-g>` L2 日历、`<C-p>` 优先级、`<C-k>` 标签、`<C-o>` 引用开关；有未保存编辑关闭时经 `ui.confirm` 确认并暂存 `last_draft` 供 `<C-r>` 恢复。
 - **大纲、双链、计时、AI 与 Git 同步**：折叠统一使用 `za`/`zA`/`<Right>` 与 `<S-Tab>`；`gd` 居中跳 `[[双链]]` 或 `file:line`；`<leader>fn` 支持 `:tag` 筛选及带确认归档/删除；`outline.lua` 无 LSP 时展示标题树；计时持久化于 `stdpath("state")/inkstone_org/clock.json`（目录权限 `0755`）；`:Org report [daily|weekly]` 与 `<leader>nB` 联动 AI；`org_sync.lua` 异步执行 `add → commit → pull --rebase --autostash → push`（状态栏 `ORG:sync`/`ORG:conflict`/`ORG:err`）。
 
 ### 6.8 内嵌 AI 开发抽屉与热重载（`agent_term.lua` / `:InkstoneReload`）
@@ -379,6 +380,8 @@ nvim/
 
 ### 6.9 文件写入与异步操作安全边界（`core/file.lua` 等）
 
+- **多文件一致性与撤销**：跨文件操作和撤销都要使用同一个事务机制。确认后重新校验快照，目标写入并验证成功后才删除源内容。失败时逆序补偿，回滚也须检查当前版本和执行结果。发现冲突就停止，保留可恢复副本和撤销记录，报告受影响的路径。测试须注入写入及回滚失败，覆盖并发编辑和未保存缓冲区。
+- Org 的 Refile、归档和恢复共用 `org_store.transfer`，拒绝符号链接、未保存内容和磁盘与缓冲区不一致的操作。Refile 保存前后内容快照，Agenda 撤销栈跨面板保留最近 30 条，重载时清空。两个路径之间没有文件系统级原子提交。中途崩溃可能留下两份任务，重启后需核对两边再去重。
 - `core/file.lua` 在同目录用 `fs_mkstemp` 写完再替换，拒绝符号链接目标，保留已有普通文件的 POSIX 权限位。未加载笔记保留 CRLF 和末行换行习惯。已加载且原本干净的笔记写回磁盘，已修改的缓冲区保留给用户保存。
 - 对话、分析和计时 JSON 写入用独占 `.lock` 和文件版本检查。版本过期、原件不可读或解析失败时拒绝覆盖。可再生成的模型缓存允许替换。异常退出遗留锁需确认没有写入者后手动清理。
 - **计时持久化**：改动任务前先核对快照版本，写入时在独占锁内复查。干净重载只读。失败时保留脏状态及原版本写入器，重试不会重复记账。退出仍失败时尝试写独立的 `clock.pending.*.json`，不自动合并。

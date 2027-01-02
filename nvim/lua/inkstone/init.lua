@@ -57,6 +57,7 @@ local reloadable_modules = {
   "ai_chat",
   "ai",
   "org_parser",
+  "org_store",
   "org_table",
   "org_calendar",
   "org_sync",
