@@ -1175,7 +1175,17 @@ end
 -- #171: Systematic consistency audit across SSOT, Ex commands, Tab completion,
 -- Commands Cheat Sheet, Command Palette, Statusline cmdline hints, and Keymaps Cheat Sheet.
 do
-  require("inkstone").reload("statusline")
+  local command = vim.api.nvim_get_commands({}).InkstoneReload
+  assert_ok(command.nargs == "0" and #vim.fn.getcompletion("InkstoneReload ", "cmdline") == 0,
+    "InkstoneReload takes no arguments or completions")
+  local before = {}
+  for _, name in ipairs({ "completion", "ai_backend", "statusline", "org" }) do
+    before[name] = require("inkstone.plugins." .. name)
+  end
+  vim.cmd("InkstoneReload")
+  for name, previous in pairs(before) do
+    assert_ok(require("inkstone.plugins." .. name) ~= previous, "full reload refreshes " .. name)
+  end
   local stl_audit = require("inkstone.plugins.statusline")
   local audit = stl_audit.audit_command_surfaces()
   assert_ok(audit.ok == true, "command surfaces audit failed:\n  " .. table.concat(audit.errors or {}, "\n  "))

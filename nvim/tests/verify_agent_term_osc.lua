@@ -399,7 +399,7 @@ end
     "Dev spinner stays alive silently beyond notify_idle_ms while OSC 7501 state=working (#170)")
 
   -- Hot reload keeps OSC 7501 working state intact.
-  require("inkstone").reload("agent_term")
+  require("inkstone").reload()
   local at_reloaded = require("inkstone.plugins.agent_term")
   check(at_reloaded.is_busy() and at_reloaded._state().osc_status == "working",
     "hot reload preserves OSC 7501 working state (#170)")

@@ -782,11 +782,10 @@ local cmd_hints = {
   },
   InkstoneReload = {
     category = "Inkstone 元命令",
-    sig = ":InkstoneReload [module]",
-    desc = "热重载模块与主题（保活开发抽屉）",
+    sig = ":InkstoneReload",
+    desc = "全量重载模块与主题（保留开发抽屉）",
     subcommands = {
       { "(空)", "热重载全部模块与主题", default = true },
-      { "[module]", "重载指定模块" },
     },
   },
   AI = {

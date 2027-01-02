@@ -59,9 +59,76 @@ local function check_discovery()
   press("q")
 end
 
+local function check_rebuild_tool()
+  local join = vim.fs.joinpath
+  local script = join(vim.fs.dirname(vim.fs.dirname(tests_dir)), ".agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.lua")
+  local root = helpers.tempdir()
+  local src, plugins = join(root, "src"), join(root, "local plugins")
+  local function put(path, text)
+    vim.fs.mkdir(vim.fs.dirname(path), { parents = true, mode = 0x1ed })
+    assert(vim.fn.writefile({ text }, path, "b") == 0)
+  end
+  put(join(src, "go.mod"), "module example.org/editor")
+  put(join(src, "generators/embed_src/main.go"), "package main")
+  put(join(src, ".cache/stale"), "old")
+  put(join(src, "src.zip"), "old")
+  for _, name in ipairs({ "enabled", "disabled" }) do
+    put(join(plugins, name, "plugin.json"), vim.json.encode({ Enabled = name == "enabled", PackageName = name }))
+    put(join(plugins, name, "go.mod"), "module example.org/" .. name)
+  end
+  local dry = vim.system({ vim.v.progpath, "-l", script, "--dry-run", "-plugins-dir", plugins, root },
+    { text = true, env = { PATH = "" } }):wait()
+  assert(dry.code == 0, dry.stderr)
+  assert(dry.stdout:find("EnabledLocalGoPlugins=[example.org/enabled]", 1, true), dry.stdout)
+  assert(dry.stdout:find(vim.json.encode(join(plugins, "enabled")), 1, true), dry.stdout)
+
+  local build = assert(loadfile(script))
+  local args = { "-dir=" .. root, "-plugins-dir", plugins, "-tags=editor" }
+  local output = join(root, require("inkstone.core.platform").is_win and "kaijuengine.com.exe" or "kaijuengine.com")
+  local file = "editor/editor_plugin_data.go"
+  local cmd = 'gobuild.Command("run", "./generators/embed_src", tags, "build", "-ldflags="+flags, ".")'
+  local patched = cmd:gsub('"build",', '"build", "-buildvcs=false",')
+  local system, exepath = vim.system, vim.fn.exepath
+  local fail, stage
+  vim.fn.exepath = function(name) return name == "go" and "go" or exepath(name) end
+  vim.system = function(argv, opts)
+    stage = opts.cwd
+    assert(opts.env.GOWORK == "off" and not vim.uv.fs_stat(join(stage, ".cache")) and not vim.uv.fs_stat(join(stage, "src.zip")))
+    assert(vim.fn.readfile(join(stage, file))[1] == patched)
+    assert(table.concat(vim.fn.readfile(join(stage, "editor_plugin_registry.go"))):find('_ "example.org/enabled"', 1, true))
+    if argv[2] == "run" then
+      assert(argv[4] == "-tags=editor" and argv[5] == "build" and argv[6] == "-buildvcs=false")
+      put(argv[8], fail and "partial" or "rebuilt")
+    else
+      assert(argv[2] == "mod" and argv[3] == "tidy")
+    end
+    return { wait = function() return { code = fail and argv[2] == "run" and 1 or 0, signal = 0 } end }
+  end
+  local ok, err = pcall(function()
+    for _, input in ipairs({ cmd, patched }) do
+      put(join(src, file), input)
+      build(args)
+      assert(not vim.uv.fs_stat(stage) and vim.fn.readfile(join(src, file))[1] == input)
+      assert(vim.fn.readfile(output)[1] == "rebuilt")
+    end
+    fail = true
+    assert(not pcall(build, args) and not vim.uv.fs_stat(stage))
+    fail = false
+    for _, input in ipairs({ "unknown", cmd .. cmd }) do
+      put(join(src, file), input)
+      assert(not pcall(build, args))
+    end
+    assert(vim.fn.readfile(output)[1] == "rebuilt")
+  end)
+  vim.system, vim.fn.exepath = system, exepath
+  vim.fs.rm(root, { recursive = true })
+  assert(ok, err)
+end
+
 local function test()
+  check_rebuild_tool()
   check_discovery()
-  assert(require("inkstone").reload("kaiju"))
+  assert(require("inkstone").reload())
   check_discovery()
   assert(vim.fn.exists(":Kaiju") == 2)
   assert(vim.deep_equal(vim.fn.getcompletion("Kaiju p", "cmdline"), { "play", "playtest" }))
@@ -1077,6 +1144,10 @@ local function test()
     -- 8. #195: no strict timeout on fetch/merge, never calls git pull, live streaming progress,
     --    q keeps background sync running, reopen avoids duplicate, and c cancels cleanly without fetch_error.
     local orig_sys_sync = vim.system
+    local platform = require("inkstone.core.platform")
+    local resolve = platform.resolve_cmd
+    -- Exercise Windows executable resolution on Unix runners too.
+    platform.resolve_cmd = function(cmd) return resolve(cmd, cmd[1] == "git") end
     local git_calls = {}
     local held_fetch = nil
     local held_merge = nil
@@ -1085,7 +1156,9 @@ local function test()
     local h_old = h_plug
     local h_new = h_dirty
     vim.system = function(cmd, opts, cb)
-      if cmd[1] ~= "git" then
+      -- Windows resolves Git to an absolute path before calling vim.system.
+      local exe = vim.fs.basename(cmd[1]):lower()
+      if exe ~= "git" and exe ~= "git.exe" then
         return orig_sys_sync(cmd, opts, cb)
       end
       local subcmd = table.concat(cmd, " ", 2)
@@ -1245,6 +1318,7 @@ local function test()
     press("q")
     assert(merge_kills == 0)
     vim.system = orig_sys_sync
+    platform.resolve_cmd = resolve
 
     vim.notify = orig_notify
     vim.g.inkstone_kaiju_source_dir = orig_src

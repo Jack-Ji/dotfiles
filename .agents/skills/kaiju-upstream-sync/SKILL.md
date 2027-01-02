@@ -54,10 +54,10 @@ Inkstone companion plugin (`nvim/kaiju/`) and Neovim integration
    - Run the isolated regression suite: `./nvim/tests/run.sh`.
    - Sync updated plugin sources: `./nvim/install.sh --kaiju`.
    - Rebuild the Kaiju Editor binary (`kaijuengine.com` / `kaijuengine.com.exe`)
-     with enabled local Go plugins embedded using the cross-platform pure-Go
-     helper (Linux, macOS, Windows; supports `-dry-run`; keeps the Kaiju source
-     repo git-clean):
-     `go run .agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.go`
+     with enabled local Go plugins embedded. The Lua helper uses Neovim built-ins
+     on Linux, macOS and Windows. Append `-dry-run` to preview without Go.
+     Only the build invokes Go and the Kaiju source checkout stays clean.
+     `nvim -l .agents/skills/kaiju-upstream-sync/scripts/rebuild_kaiju_editor.lua`
 
 5. **Commit locally (per issue) and update `nvim/FEEDBACK.md`**
    - After verification passes, if any repository files (code, docs, or skill)

@@ -306,6 +306,11 @@ local function scroll_doc(direction)
   return false
 end
 
+function M.teardown()
+  cancel_trigger()
+  close_doc()
+end
+
 function M.setup()
   local group = vim.api.nvim_create_augroup("InkstoneCompletion", { clear = true })
 
@@ -340,13 +345,11 @@ function M.setup()
         return
       end
       cancel_trigger()
-      trigger_timer = vim.uv.new_timer()
-      trigger_timer:start(80, 0, vim.schedule_wrap(function()
-        if trigger_timer then
-          trigger_timer:stop()
-          trigger_timer:close()
-          trigger_timer = nil
-        end
+      local timer = vim.uv.new_timer()
+      trigger_timer = timer
+      timer:start(80, 0, vim.schedule_wrap(function()
+        if trigger_timer ~= timer then return end
+        cancel_trigger()
         M.trigger(false)
       end))
     end,

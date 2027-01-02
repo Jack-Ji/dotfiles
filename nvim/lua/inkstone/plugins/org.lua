@@ -3293,7 +3293,7 @@ local function can_change_clock()
   if not save_clock() then return false end
   local ok, why = clock_state.check()
   if not ok then
-    vim.notify("[Org] " .. why .. "，请检查文件后执行 :InkstoneReload org", vim.log.levels.ERROR)
+    vim.notify("[Org] " .. why .. "，请检查文件后执行 :InkstoneReload", vim.log.levels.ERROR)
   end
   return ok
 end

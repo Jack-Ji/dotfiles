@@ -84,7 +84,7 @@
 | `:InkstoneFeedback [sub]` | 反馈面板（`analyze`/`clear`；`<C-d>` 后台 Dev 解决全部 · `<C-n>` 笔记 · `a/<Tab>` 归档 · `x` 确认 `[?]` · `f` 退回意见 · `R` 同步） |
 | `:InkstoneNote [text]` | 随手记录体验笔记（8 行宽框支持 `<C-n>/<C-p>` 换行，自动同步 `FEEDBACK.md`） |
 | `:AI dev[!] [sub\|UUID]` | 开关 AI 开发抽屉，`dev!` 确认后强制重启，`new` 新建，`send` 发送，指定 UUID 恢复会话 |
-| `:InkstoneReload [mod]` | 热重载模块与主题，保留 Dev 抽屉。全量或指定 acp 时取消候选切换，若有在途请求则等 ACP 空闲后自动重载 |
+| `:InkstoneReload` | 全量重载模块与主题，保留 Dev 抽屉。取消候选切换，若有在途请求则等 ACP 空闲后自动重载 |
 
 工作区建议仅可作用于当前项目内的文件。预览后原文有变动时，请核对刷新后的内容再确认。
 
@@ -159,7 +159,7 @@ Dev 忙、有待发送内容或目标命令缺失时，会中止切换。不同�
 | `md`: `<leader>ni` · 全局 `<leader>no` | 开始计时（仅 TODO 行） / 停止计时（可选取消继续计时） |
 | `md`: `gd` / `<leader>nb` / `<leader>nB` | 跳双链或源码 / 查反链 / AI 拆解子任务 |
 
-状态栏出现 `! 计时未保存` 时，检查计时目录的写入权限和其他实例的改动，再执行 `:InkstoneReload org` 重试。详见 [计时恢复](ORG.md)。
+状态栏出现 `! 计时未保存` 时，检查计时目录的写入权限和其他实例的改动，再执行 `:InkstoneReload` 重试。详见 [计时恢复](ORG.md)。
 
 ### 基础、窗口与面板
 

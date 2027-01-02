@@ -70,10 +70,10 @@ local function verify()
     local function start()
       return org.clock_in_entry({ file = task, task = parser.parse_lines(vim.fn.readfile(task), task).tasks[1] })
     end
-    local messages, notify = {}, vim.notify
-    vim.notify = function(msg) messages[#messages + 1] = msg end
+    local messages, notify = {}, _G._inkstone_telemetry_orig_notify
+    _G._inkstone_telemetry_orig_notify = function(msg) messages[#messages + 1] = msg end
     local function reload()
-      vim.cmd("InkstoneReload org")
+      vim.cmd("InkstoneReload")
       org = plugin("org")
     end
     local valid = vim.json.encode({ version = 1, entries = {} })
@@ -131,7 +131,7 @@ local function verify()
     local saved = file.snapshot(path)
     check(not saved.active and #saved.entries == 1 and not org._clock_state().dirty,
       "recovery commits exactly one clock entry (#124)")
-    vim.notify = notify
+    _G._inkstone_telemetry_orig_notify = notify
   end
   local ctx = plugin("ai_context")
   check(#ctx.parse_mentions("@/ @~ @dir:/", dir).items == 0, "no implicit root directory enumeration")
@@ -465,7 +465,8 @@ local function verify()
     vim.g.inkstone_ai_headless = true
     vim.g.inkstone_telemetry_headless = true
     vim.g.inkstone_telemetry_auto_analyze = false
-    vim.cmd("InkstoneReload ai")
+    vim.cmd("InkstoneReload")
+    tel = plugin("telemetry")
     local ai, acp = plugin("ai"), plugin("acp")
     local b = api.nvim_get_current_buf()
     vim.bo[b].filetype = "odin"

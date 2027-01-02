@@ -34,8 +34,10 @@ local plugin_modules = {
   "agent_term",
 }
 
--- ACP reload order depends on active requests. Completion stays live.
+-- Load providers before their consumers.
 local reloadable_modules = {
+  "ai_backend",
+  "acp",
   "telemetry",
   "ui",
   "editing",
@@ -46,6 +48,7 @@ local reloadable_modules = {
   "git",
   "lsp",
   "kaiju",
+  "completion",
   "session",
   "ai_context",
   "ai_store",
@@ -130,16 +133,9 @@ local function setup_plugin_tracked(short_name, mod, cfg)
 end
 
 local function register_reload_command()
-  local completion_modules = vim.list_extend({ "acp" }, reloadable_modules)
-  vim.api.nvim_create_user_command("InkstoneReload", function(args)
-    require("inkstone").reload(args.args ~= "" and args.args or nil)
+  vim.api.nvim_create_user_command("InkstoneReload", function()
+    require("inkstone").reload()
   end, {
-    nargs = "?",
-    complete = function(arg_lead)
-      return vim.tbl_filter(function(s)
-        return s:sub(1, #arg_lead) == arg_lead
-      end, completion_modules)
-    end,
     desc = "Hot-reload Inkstone plugin modules, prune stale commands, and reload colorscheme",
   })
 end
@@ -169,13 +165,9 @@ end
 
 -- The entrypoint itself is re-required on each reload. Keep one subscription
 -- across invocations and wait until RPC callbacks have finished dispatching.
-local function defer_busy_reload(acp, full)
-  local pending = _G._inkstone_pending_reload
-  if pending then
-    pending.full = pending.full or full
-    return
-  end
-  pending = { full = full }
+local function defer_busy_reload(acp)
+  if _G._inkstone_pending_reload then return end
+  local pending = {}
   _G._inkstone_pending_reload = pending
   pending.unsubscribe = acp.on_busy_change(function(busy)
     if busy then return end
@@ -184,82 +176,59 @@ local function defer_busy_reload(acp, full)
       pending.unsubscribe()
       _G._inkstone_pending_reload = nil
       if package.loaded["inkstone.plugins.acp"] ~= acp or vim.v.exiting ~= vim.NIL then return end
-      if pending.full then require("inkstone").reload() else require("inkstone").reload("acp") end
+      require("inkstone").reload()
     end)
   end)
   vim.notify("[InkstoneReload] ACP 正忙，请求结束后自动重载")
 end
 
-function M._reload_impl(target)
+function M._reload_impl()
   cleanup_legacy_cursor_anim()
-  local is_full = not (type(target) == "string" and vim.trim(target) ~= "")
-  local list = is_full and vim.deepcopy(reloadable_modules) or { vim.trim(target) }
   local configs = _G._inkstone_plugin_options or {}
-  if (is_full or list[1] == "acp") and configs.acp ~= false then
+  if configs.acp ~= false then
     local acp = package.loaded["inkstone.plugins.acp"]
     if acp and acp.switch_target() then acp.cancel_switch() end
     if acp and acp.is_busy() then
-      defer_busy_reload(acp, is_full)
+      defer_busy_reload(acp)
       return true
     end
     local pending = _G._inkstone_pending_reload
     if pending then
       pending.unsubscribe()
       _G._inkstone_pending_reload = nil
-      if pending.full and not is_full then return M._reload_impl() end
     end
-    if is_full then table.insert(list, 1, "acp") end
   end
-  if not is_full and list[1] == "acp" then
-    for _, dep in ipairs({ "telemetry", "ai_chat", "ai", "org" }) do
-      list[#list + 1] = dep
-    end
-  elseif list[1]:match("^ai_") then
-    if list[1] == "ai_app_server" then list[#list + 1] = "ai_quota" end
-    if list[1] == "ai_context" then list[#list + 1] = "ai_chat" end
-    list[#list + 1] = "ai"
-  elseif list[1] == "org_parser" or list[1] == "org_sync" then
-    list[#list + 1] = "org"
-  end
-  list = vim.tbl_filter(function(name) return configs[name] ~= false end, list)
+  local list = vim.tbl_filter(function(name) return configs[name] ~= false end, reloadable_modules)
   local removed = {}
 
-  if is_full then
-    -- Sweep commands previously tracked by Inkstone modules plus any stale legacy commands.
-    for mod_name, cmds in pairs(_G._inkstone_module_commands) do
-      if type(cmds) == "table" then
-        for name in pairs(cmds) do
-          if name ~= "InkstoneReload" and vim.fn.exists(":" .. name) == 2 then
-            del_command_safe(name)
-            removed[name] = true
-          end
+  -- Sweep commands previously tracked by Inkstone modules plus any stale legacy commands.
+  for mod_name, cmds in pairs(_G._inkstone_module_commands) do
+    if type(cmds) == "table" then
+      for name in pairs(cmds) do
+        if name ~= "InkstoneReload" and vim.fn.exists(":" .. name) == 2 then
+          del_command_safe(name)
+          removed[name] = true
         end
       end
-      _G._inkstone_module_commands[mod_name] = {}
     end
-    for name in pairs(snapshot_commands()) do
-      if is_inkstone_managed_command(name) then
-        del_command_safe(name)
-        removed[name] = true
-      end
+    _G._inkstone_module_commands[mod_name] = {}
+  end
+  for name in pairs(snapshot_commands()) do
+    if is_inkstone_managed_command(name) then
+      del_command_safe(name)
+      removed[name] = true
     end
-  else
-    for _, name in ipairs(list) do clear_module_commands(name) end
   end
 
   local reloaded = {}
   local failed = {}
-  if is_full then
-    -- Idempotent core modules (augroups clear=true, keymaps overwrite) so option/keymap/autocmd
-    -- fixes such as guicursor blink and coalesced <A-Left>/<A-Right> resize take effect immediately.
-    for _, core_name in ipairs({ "inkstone.core.platform", "inkstone.core.options", "inkstone.core.keymaps", "inkstone.core.autocmds" }) do
-      package.loaded[core_name] = nil
-      local cok, cerr = xpcall(require, debug.traceback, core_name)
-      if cok then
-        reloaded[#reloaded + 1] = core_name:gsub("^inkstone%.", "")
-      else
-        failed[#failed + 1] = core_name .. ": " .. tostring(cerr)
-      end
+  for _, core_name in ipairs(vim.list_extend({ "inkstone.core.platform", "inkstone.core.file" }, core_modules)) do
+    package.loaded[core_name] = nil
+    local cok, cerr = xpcall(require, debug.traceback, core_name)
+    if cok then
+      reloaded[#reloaded + 1] = core_name:gsub("^inkstone%.", "")
+    else
+      failed[#failed + 1] = core_name .. ": " .. tostring(cerr)
     end
   end
   for _, short_name in ipairs(list) do
@@ -267,9 +236,6 @@ function M._reload_impl(target)
     if short_name == "org_sync" and package.loaded[full_name] then package.loaded[full_name].stop_timers() end
     local old = package.loaded[full_name]
     if type(old) == "table" and old.teardown then old.teardown() end
-    -- New clock readers need the current snapshot API. Pending writers keep
-    -- their own revision and module closure until their save succeeds.
-    if short_name == "org" then package.loaded["inkstone.core.file"] = nil end
     package.loaded[full_name] = nil
     local ok, mod = xpcall(require, debug.traceback, full_name)
     if not ok then
@@ -318,11 +284,10 @@ function M._reload_impl(target)
   return true
 end
 
----@param target string|nil  Optional short plugin module name to reload.
-function M.reload(target)
+function M.reload()
   -- Re-load inkstone entrypoint itself so edits to init.lua take effect on :InkstoneReload.
   package.loaded["inkstone"] = nil
-  return require("inkstone")._reload_impl(target)
+  return require("inkstone")._reload_impl()
 end
 
 ---@param opts table|nil  Optional per-plugin setup options table, keyed by plugin name.

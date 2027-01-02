@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（诊断事件保留原始路径、错误、调用栈和建议标题，近期样本用于 AI 自诊）。
 
-- **更新时间**：2027-01-01 17:40:47
-- **累计会话**：235 次（上次 AI 分析：2027-01-01 17:09:09）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 301
+- **更新时间**：2027-01-02 01:04:56
+- **累计会话**：239 次（上次 AI 分析：2027-01-01 22:43:09）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 305
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待处理 Bug
@@ -21,15 +21,37 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `56ms` / 峰值 `80ms`（采样 20 次）
-- **AI 调用**：analyze=85 · review=4 · chat=50 · cancel=7 · parse_fail=9 · acp_err=7 · quota=0（平均耗时 `131474ms` / 峰值 `360527ms`）
-- **AI 建议采纳**：采纳 3 (38%) · 回退 3 (38%) · 忽略 2 (25%)
-- **LSP**：attach=183 · 异常退出=0
-- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x10)、`<Space>;` (x6)、`<Space><C-P>` (x4)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)、`<Space>n|` (x3)
+- **启动耗时**：平均 `57ms` / 峰值 `113ms`（采样 20 次）
+- **AI 调用**：analyze=104 · review=4 · chat=50 · cancel=7 · parse_fail=9 · acp_err=7 · quota=1（平均耗时 `78900ms` / 峰值 `360527ms`）
+- **AI 建议采纳**：采纳 13 (54%) · 回退 9 (38%) · 忽略 2 (8%)
+- **LSP**：attach=186 · 异常退出=0
+- **高频未匹配 `<Space>` 组合**：`<Space>ng` (x10)、`<Space>;` (x6)、`<Space><C-P>` (x4)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>ai` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)
 - **模块错误分布**：`core` (x60)、`ui` (x35)、`ai` (x11)、`lsp` (x10)、`org` (x9)、`cursor` (x4)、`git` (x3)、`acp` (x2)、`telemetry` (x1)
-- **高频功能使用**：`ai_chat` (x140)、`ai_list` (x131)、`ai_refactor` (x19)
+- **高频功能使用**：`ai_list` (x162)、`ai_chat` (x140)、`ai_refactor` (x19)
 
 ## 已处理归档
+
+### [x] #144 [P1] `kaiju` Kaiju 上游接口/MCP 更新待适配 (5165cfe..ed1a1ff)
+- **依据**：已自动快进更新 (ff-only)（+21 commits，5165cfe..ed1a1ff）；MCP/Actions: src/editor/automation/extension_api.go, src/editor/automation/operation_schema.go, src/editor/automation/operations.go, src/editor/automation/preview.go, src/editor/automation/production.go, src/editor/automation/workspace.go, ...(+3)；Plugin/API: src/editor/editor.go, src/editor/editor_game_interface.go, src/editor/editor_plugin_validation.go, src/editor/editor_workspace/animation_workspace/assets.go, src/editor/editor_workspace/animation_workspace/checks.go, src/editor/editor_workspace/animation_workspace/cue_trace.go, ...(+223)；Commits: ed1a1ff30 Fix localized editor layouts across all built-in workspaces, 19d5ecfe9 Localize editor tooltips, preset metadata, diagnostics and generated reports, b3b2794c0 Localize Stage, shared dialogs and all built-in editor workspaces for EPHIGS, cc6f74bbe Add shared localization, EPHIGS editor pilot and desktop text input, 528145978 Open assets in their workspaces from the Content and Stage context menus, ...(+7)；#F1（合并 #145，2027-01-01 22:43:09）：1798814489 的 rebuild failed 事件显示源码打包成功，随后 embed_src 报 error obtaining VCS status: exit status 128。25 秒后，上游适配条目 (5165cfe..ed1a1ff) 新增未处理追问 #F1「:kaiju rebuild失败」。
+- **原因分析**：本地 Kaiju 源码已快进更新，上游改动涉及 MCP 或 Go 插件/输入接口，请复核 Inkstone 适配。
+- **建议方案**：使用 kaiju-upstream-sync 技能核对变更并适配 nvim/kaiju/ 与 nvim/lua/inkstone/plugins/kaiju.lua，跑完 Go/Lua 回归后执行 ./nvim/install.sh --kaiju 并在 Kaiju 编辑器中重编译。
+  - **处理说明**：`:Kaiju info` 显示实际渲染器及重启偏好（commit 0033869）。现有 Go 工作区与按键接口可用。Go 插件测试及全量回归 14/14 通过，已同步插件并以 `-buildvcs=false` 重编译编辑器。请重启 Kaiju 后核对显示。
+- **追问记录**：
+  - [x] #F1 [2027-01-01 22:41:54] :kaiju rebuild失败
+    - 处理 [2027-01-01 22:48:53]：外部构建和编辑器内插件重编译均对临时源码传入 `-buildvcs=false`，避免 Git 版本戳读取失败（commit b259e92）。已同步插件并重编译，提取内置源码后二次构建通过，Go 专项及全量回归 14/14 通过。请重启 Kaiju 后验收 `:Kaiju rebuild` 的自动重启流程。 自诊重复项 #145 已合并，新增父问题和追问关联校验（commit 6a96f26）。已验证重复证据、歧义及验收状态保护，全量回归 14/14 通过。
+  - [x] #F2 [2027-01-02 00:55:54] 经过KinstoneReload，rebuild仍然失败
+    - 处理 [2027-01-02 01:01:55]：Linux 嵌入模式检测到宿主已被替换时会拦截重编译，其他环境遇到 VCS 状态错误也会提示重启（commit bd50b79）。已核实运行中的旧宿主缺少 `-buildvcs=false`，Lua 重载无法更新宿主。插件已同步，编辑器已重编译并核验内置参数。Go 专项及全量回归 14/14 通过。请保存工作、完全退出并重启 Kaiju，再验收 `:Kaiju rebuild` 自动重启。
+- **状态**：`done` · 类型 `improvement` · 出现 2 次 · 更新于 2027-01-02 01:04:56
+
+### [x] #146 [P2] `ai` L1 首轮聚焦后续分析恢复全量生成，编辑期间结果仍频繁过期
+- **依据**：具备完整分类字段的自动 L1 中，聚焦首轮成功 4 次、额度耗尽 1 次，无 edited 过期；非聚焦后续轮次 10 次中 4 次因编辑过期。会话 3bbfc305b6909c24 第 2、3、5、8 轮成功生成耗时分别为 15871、14612、16026、16221 ms，缓存读取从 16554 增...
+- **原因分析**：后续轮次在缓存持续增长时仍需约 15 至 16 秒生成，连续过期后的防抖进一步增加反馈等待。现有首轮聚焦优化尚未覆盖这一场景。仅有一次完整轮换，缺乏调整会话轮数的依据。
+- **建议方案**：对连续 edited 过期后的自动重试尝试局部聚焦，稳定停顿后再恢复全量分析。按相近输入规模、后端、推理强度及缓存状态对照过期率、编辑至结果耗时和建议实际操作，保留手动分析策略及现有 l1_max_turns=8。
+  - **处理说明**：连续两次因编辑过期后，自动 L1 重试聚焦最近修改的 120 行，停稳后按常规范围补查，手动分析及 8 轮上限不变（commit 10618a5）。全量回归 ./nvim/tests/run.sh 14/14 通过，500 行样本验证输入缩小、范围恢复及新编辑替换补查。已区分聚焦重试和补查样本，真实过期率、编辑至结果耗时及建议采纳效果待同条件样本验证。
+- **历史记录**：
+  - [2027-01-01 23:14:14] 提出: L1 首轮聚焦后续分析恢复全量生成，编辑期间结果仍频繁过期
+  - [2027-01-01 23:14:14] 修复: 连续两次因编辑过期后，自动 L1 重试聚焦最近修改的 120 行，停稳后按常规范围补查，手动分析及 8 轮上限不变（commit 10618a5）。全量回归 ./nvim/tests/run.sh 14/14 通过，500 行样本验证输入缩小、范围恢复及新编辑替换补查。已区分聚焦重试和补查样本，真实过期率、编辑至结果耗时及建议采纳效果待同条件样本验证。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2027-01-02 00:53:22
 
 ### [x] #143 [P2] `agent_term` 将 Dev 终端入口统一收敛至 :AI dev
 - **依据**：笔记 #196 明确要求将 :InkstoneDev 调整为 :AI dev。agent_term.lua:2621 独立注册现有命令，ai.lua:6557 已提供统一 AI 命令分派入口。
@@ -1470,6 +1492,14 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#200` [2027-01-01 18:13:17] (`done`, 更新于 2027-01-02 00:53:36, `ft=go`): inkstone ci失败了，通过gh获取失败日志，分析并修复相关问题；注意使用grep抽取错误信息然后进行分析，不要直接将整个ci运行日志送给ai，后续修复ci问题要注意这一点
+  - **处理说明**：macOS 的中文输入框测试在握手前截断历史输出。已延后 TTY 初始化并检查写入结果，CI 排查约定先用 grep 提取错误（commit 7150bc0）。Linux 全量回归 14/14 通过。Windows 托管运行器失联且日志不可用，两个平台均待远端复验。
+  - **历史** [2027-01-01 18:13:17] 提出: inkstone ci失败了，通过gh获取失败日志，分析并修复相关问题；注意使用grep抽取错误信息然后进行分析，不要直接将整个ci运行日志送给ai，后续修复ci问题要注意这一点
+  - **历史** [2027-01-01 18:13:17] 修复: macOS 的中文输入框测试在握手前截断历史输出。已延后 TTY 初始化并检查写入结果，CI 排查约定先用 grep 提取错误（commit 7150bc0）。Linux 全量回归 14/14 通过。Windows 托管运行器失联且日志不可用，两个平台均待远端复验。
+- [x] `#199` [2027-01-01 17:51:30] (`done`, 更新于 2027-01-01 22:39:42, `ft=inkstone_agent_term`): <leader>al没有自动定位到光标当前所在代码行的建议
+  - **处理说明**：打开 <leader>al 时优先选中当前文件中起始于光标行的建议，其次匹配覆盖该行的建议，无匹配时保留首项（commit ebe376f）。按键及列表光标测试通过，全量回归 14/14 通过。
+  - **历史** [2027-01-01 17:51:30] 提出: <leader>al没有自动定位到光标当前所在代码行的建议
+  - **历史** [2027-01-01 17:51:30] 修复: 打开 <leader>al 时优先选中当前文件中起始于光标行的建议，其次匹配覆盖该行的建议，无匹配时保留首项（commit ebe376f）。按键及列表光标测试通过，全量回归 14/14 通过。
 - [x] `#198` [2027-01-01 17:20:15] (`done`, 更新于 2027-01-01 17:40:47, `ft=markdown`): org中编辑待办任务时没有考虑多行情况（未完的行尾添加\），此时在下一行不应该自动增加对应的项目符号，而应该是自动缩进
   - **处理说明**：任务行末用单个反斜杠续写时，插入模式回车和普通模式 o 会保留原行标记，下一行对齐正文，不重复添加项目符号（commit dcf5ac6）。已验证连续续写、嵌套与编号任务、任务标题和双反斜杠，全量回归 14/14 通过。
   - **追问** [x] #F1 [2027-01-01 17:27:17] 在多行的末尾o或ret添加新行时应该添加新的项目符号

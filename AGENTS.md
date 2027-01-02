@@ -13,6 +13,7 @@ For non-trivial Inkstone development, follow [.agents/skills/inkstone-dev/SKILL.
 ## Hard Constraints
 
 - **Personal project**: No backward-compatibility shims or legacy aliases needed; keep code clean and concise.
+- **Lua-only tooling**: Write Inkstone development, test, build, and skill scripts exclusively in Lua. Run standalone scripts with `nvim -l` using only Neovim's bundled Lua and built-in APIs. Do not introduce separate language runtimes or third-party script libraries. Keep platform launchers minimal. Use `vim.system` for tools required by the target operation, such as Go when compiling or testing the native Kaiju plugin.
 - **Zero external downloads / pure Lua**: The Neovim configuration (`nvim/lua/inkstone/`) relies only on built-in Neovim APIs (`vim.lsp`, `vim.diagnostic`, `vim.text.diff`, `vim.system`, `vim.fs`, `vim.ui`, Treesitter). Always prefer built-in Neovim APIs over custom wrappers; whenever upgrading the baseline Neovim version, audit runtime `news.txt` and `deprecated.txt`, migrate deprecated APIs, remove obsolete wrappers, and keep the static deprecation check in `nvim/tests/verify_nvim.lua` up to date. `nvim/kaiju/` is the optional Go plugin for Kaiju Engine (`go.work` is machine-local and gitignored).
 - **Cross-platform**: Linux, macOS (Bash 3.2 / `Apple_Terminal`), and Windows (PowerShell / NTFS / CRLF / `.cmd`/`.bat`) via `inkstone.core.platform`.
 - **Directory permissions**: All newly created directories MUST be mode `0755` (`mkdir -m 0755` / `vim.fs.mkdir(dir, { parents = true, mode = 0x1ed })`).

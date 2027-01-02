@@ -461,8 +461,9 @@ local uv = vim.uv
 -- Keep stdout blocking through the handshake. A libuv TTY can make
 -- stdio writes short on macOS when the PTY output queue fills.
 local out
+-- Keep all 100 rows and the marker below the 1 KiB boundary observed on macOS.
 for i = 0, 99 do
-  assert(io.write("history " .. i .. "\r\n"))
+  assert(io.write("H" .. i .. "\r\n"))
 end
 assert(io.flush())
 local function draw()
@@ -500,7 +501,7 @@ uv.run()
   local b, w = agent_term.open({ enter = true })
   local ready = vim.wait(4000, function()
     local text = table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "")
-    return text:find("history 99", 1, true) and text:find("COMPOSER_READY", 1, true)
+    return text:find("H99", 1, true) and text:find("COMPOSER_READY", 1, true)
   end, 15)
   check(ready, "composer started and history rendered" ..
     (ready and "" or " tail=" .. vim.inspect(api.nvim_buf_get_lines(b, -6, -1, false))))
