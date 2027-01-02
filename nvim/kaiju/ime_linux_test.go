@@ -10,8 +10,52 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"kaijuengine.com/engine"
+	"kaijuengine.com/localization"
 	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/platform/windowing"
 )
+
+func TestLinuxLayoutInput(t *testing.T) {
+	exe, err := findNvim()
+	if err != nil {
+		t.Skip(err)
+	}
+	w := Workspace{cols: 80, rows: 25, active: true}
+	w.Host = &engine.Host{Window: &windowing.Window{Keyboard: hid.NewKeyboard()}, Localization: localization.AmericanEnglish{}}
+	if err := w.attach(exe, t.TempDir(), os.Environ(), []string{"--embed", "--clean", "-i", "NONE"}); err != nil {
+		t.Fatal(err)
+	}
+	defer w.client.Close()
+	kb := &w.Host.Window.Keyboard
+	w.listenKeys(kb)
+	kb.CommitText("iSTALE")
+	w.unlistenKeys()
+	kb.CommitText("iCLOSED")
+	w.listenKeys(kb)
+	defer w.unlistenKeys()
+	w.listenKeys(kb)
+	w.IsBlurred = true
+	kb.CommitText("iBLURRED")
+	w.IsBlurred = false
+	kb.SetKeyDownUp(hid.KeyboardKeyI)
+	kb.NativeKeyDown(hid.KeyboardKeyA)
+	kb.CommitKeysym(0xfe51) // dead acute
+	kb.CommitKeysym('e')
+	kb.CommitText("中<")
+	kb.NativeKeyDown(hid.KeyboardKeySpace)
+	kb.CommitKeysym(' ')
+	kb.NativeKeyDown(hid.KeyboardKeyLeftCtrl)
+	kb.NativeKeyDown(hid.KeyboardKeyH) // remove the single space
+	kb.SetKeyUp(hid.KeyboardKeyLeftCtrl)
+	kb.NativeKeyDown(hid.KeyboardKeyEscape)
+	w.input()
+	var line string
+	if err := w.client.ExecLua(`vim.wait(1000, function() return vim.api.nvim_get_current_line() == "é中<" and vim.fn.mode() == "n" end)
+return vim.api.nvim_get_current_line()`, &line); err != nil || line != "é中<" {
+		t.Fatalf("layout text and shortcuts: got %q, err=%v", line, err)
+	}
+}
 
 func TestIBusInsert(t *testing.T) {
 	if os.Getenv("KAIJU_TEST_IBUS") != "1" {

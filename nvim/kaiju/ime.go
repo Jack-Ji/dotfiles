@@ -57,6 +57,7 @@ func (w *Workspace) closeIME() {
 }
 
 func (w *Workspace) Blur() {
+	w.keyEvents = w.keyEvents[:0]
 	w.resetMouse()
 	w.imeFocus(false)
 	w.CommonWorkspace.Blur()

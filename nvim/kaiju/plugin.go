@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,8 +42,10 @@ func (*Plugin) Launch(editor_plugin.EditorInterface) error { return nil }
 
 type Workspace struct {
 	common_workspace.CommonWorkspace
-	ime      inputMethod
-	shiftTap hid.KeyboardKey
+	ime       inputMethod
+	shiftTap  hid.KeyboardKey
+	keyEvents []keyEvent
+	stopKeys  func()
 	metrics
 	ed              editor_workspace.WorkspaceEditorInterface
 	client          *nvim.Nvim
@@ -295,6 +298,9 @@ func (w *Workspace) Open() {
 			return
 		}
 	}
+	if runtime.GOOS == "linux" {
+		w.listenKeys(&w.Host.Window.Keyboard)
+	}
 	m := w.ed.Settings().MCP
 	token := ""
 	if m.Enabled {
@@ -309,6 +315,7 @@ func (w *Workspace) Open() {
 }
 
 func (w *Workspace) Close() {
+	w.unlistenKeys()
 	w.active = false
 	w.yieldInputUntil.Store(0)
 	w.resetMouse()
@@ -320,6 +327,7 @@ func (w *Workspace) Close() {
 }
 
 func (w *Workspace) shutdownClient() {
+	w.unlistenKeys()
 	w.closeIME()
 	v, exited, root := w.client, w.exited, w.projectRoot
 	w.client = nil
@@ -403,6 +411,7 @@ func (w *Workspace) Update(float64) {
 		return
 	}
 	if w.exited.Load() {
+		w.unlistenKeys()
 		w.closeIME()
 		go w.client.Close()
 		w.client = nil
@@ -422,6 +431,7 @@ func (w *Workspace) Update(float64) {
 	if !w.IsBlurred && !ui.AnyInputFocused() && w.Host.Window.IsFocused() {
 		w.input()
 	} else {
+		w.keyEvents = w.keyEvents[:0]
 		w.imeFocus(false)
 	}
 	if err := w.draw(); err != nil {
@@ -479,6 +489,49 @@ var special = map[hid.KeyboardKey]string{
 	hid.KeyboardKeySpace:     "Space",
 }
 
+type keyEvent struct {
+	press hid.KeyPress
+	text  rune
+}
+
+// Linux XKB commits can arrive without a HID key (or after a dead key).
+// Preserve their order with shortcuts, deferring all RPCs to Update.
+func (w *Workspace) listenKeys(kb *hid.Keyboard) {
+	if w.stopKeys != nil {
+		return
+	}
+	id := kb.AddTextKeyCallback(func(key int, state hid.KeyState) {
+		if (state != hid.KeyStateDown && state != hid.KeyStatePressedAndReleased) || !w.IsFocusedOnInput() {
+			return
+		}
+		// XKB commits printable keys (including Space), except Ctrl chords.
+		shift := key == hid.KeyboardKeyLeftShift || key == hid.KeyboardKeyRightShift
+		functionKey := key >= hid.KeyboardKeyF1 && key <= hid.KeyboardKeyF12
+		if kb.NativeText() && !kb.HasCtrl() && !shift && !functionKey && (special[key] == "" || key == hid.KeyboardKeySpace) {
+			return
+		}
+		p := hid.KeyPress{Key: key, Shift: kb.HasShift(), Ctrl: kb.HasCtrl(), Alt: kb.HasAlt(), Meta: kb.HasMeta()}
+		w.keyEvents = append(w.keyEvents, keyEvent{press: p})
+	}, func(text string) {
+		if !w.IsFocusedOnInput() {
+			return
+		}
+		p := hid.KeyPress{Key: hid.KeyBoardKeyInvalid, Shift: kb.HasShift(), Alt: kb.HasAlt(), Meta: kb.HasMeta()}
+		for _, r := range text {
+			w.keyEvents = append(w.keyEvents, keyEvent{press: p, text: r})
+		}
+	})
+	w.stopKeys = func() { kb.RemoveKeyCallback(id) }
+}
+
+func (w *Workspace) unlistenKeys() {
+	if w.stopKeys != nil {
+		w.stopKeys()
+		w.stopKeys = nil
+	}
+	w.keyEvents = nil
+}
+
 func (w *Workspace) input() {
 	win := w.Host.Window
 	kb := &win.Keyboard
@@ -486,7 +539,13 @@ func (w *Workspace) input() {
 	editing := w.grid.editing
 	w.grid.Unlock()
 	w.imeFocus(editing)
-	for _, p := range kb.KeyPresses() {
+	if w.stopKeys == nil {
+		for _, p := range kb.KeyPresses() {
+			w.keyEvents = append(w.keyEvents, keyEvent{press: p})
+		}
+	}
+	for _, event := range w.keyEvents {
+		p := event.press
 		if p.Key == hid.KeyboardKeyLeftShift || p.Key == hid.KeyboardKeyRightShift {
 			if editing {
 				w.shiftTap = p.Key
@@ -494,6 +553,10 @@ func (w *Workspace) input() {
 			continue
 		}
 		w.shiftTap = hid.KeyBoardKeyInvalid
+		if event.text != 0 {
+			w.press(p, event.text)
+			continue
+		}
 		if p.Key == hid.KeyboardKeyV && p.Ctrl && p.Shift && !p.Alt && !p.Meta {
 			w.paste(win.ClipboardContents())
 			continue
@@ -505,6 +568,7 @@ func (w *Workspace) input() {
 		r := w.Host.Localization.KeyToRune(&modifiers, p.Key)
 		w.press(p, r)
 	}
+	w.keyEvents = w.keyEvents[:0]
 	// Only forward a standalone Shift tap to the input method. Shifted
 	// punctuation and capital letters must not toggle the engine.
 	if w.shiftTap != hid.KeyBoardKeyInvalid && kb.KeyUp(w.shiftTap) {

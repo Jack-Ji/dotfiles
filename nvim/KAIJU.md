@@ -161,6 +161,7 @@ kaijuengine.com.exe
 
 ### Linux 中文输入（IBus）
 
+- Wayland 和 X11 下，可打印字符跟随系统当前键盘布局，支持组合重音。Ctrl 快捷键和方向键仍按物理按键处理。
 - 选择中文输入法（如 SunPinyin）后，进入 Insert、Replace、命令行（`/`、`?`、`:`）或 Terminal 模式（含 `:AI dev` 与 `:terminal`）即可直接拼音输入，Normal 模式保持 Vim 命令。
 - 预编辑与候选窗由 IBus 自身绘制；连接使用 `IBUS_ADDRESS` 或 `ibus address` 输出，单次超时仅回退当前按键不断开，断开或 IBus 重启后会在进入输入时自动节流重连（2s 冷却）。
 - 可设置 `KAIJU_NVIM_IME=ibus` 强制启用或 `KAIJU_NVIM_IME=off` 禁用。
