@@ -2,9 +2,9 @@
 
 > 由 `inkstone.plugins.telemetry` 自动收集与分析生成（诊断事件保留原始路径、错误、调用栈和建议标题，近期样本用于 AI 自诊）。
 
-- **更新时间**：2027-01-02 01:04:56
-- **累计会话**：239 次（上次 AI 分析：2027-01-01 22:43:09）
-- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 305
+- **更新时间**：2027-01-02 11:48:10
+- **累计会话**：243 次（上次 AI 分析：2027-01-02 11:26:32）
+- **修复进度**：待处理 0（Bug 0 · 改进 0 · 笔记 0）｜待确认 0｜已修复 308
 - **自动分析阈值**：errors ≥ 3 · frictions ≥ 8 · notes ≥ 2 · sessions ≥ 5（冷却 1800s）
 
 ## 待处理 Bug
@@ -21,15 +21,35 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ## 关键使用指标摘要
 
-- **启动耗时**：平均 `57ms` / 峰值 `113ms`（采样 20 次）
-- **AI 调用**：analyze=104 · review=4 · chat=50 · cancel=7 · parse_fail=9 · acp_err=7 · quota=1（平均耗时 `78900ms` / 峰值 `360527ms`）
+- **启动耗时**：平均 `59ms` / 峰值 `113ms`（采样 20 次）
+- **AI 调用**：analyze=106 · review=4 · chat=50 · cancel=7 · parse_fail=9 · acp_err=7 · quota=1（平均耗时 `62696ms` / 峰值 `334165ms`）
 - **AI 建议采纳**：采纳 13 (54%) · 回退 9 (38%) · 忽略 2 (8%)
-- **LSP**：attach=186 · 异常退出=0
+- **LSP**：attach=188 · 异常退出=0
 - **高频未匹配 `<Space>` 组合**：`<Space>ng` (x10)、`<Space>;` (x6)、`<Space><C-P>` (x4)、`<Space>ao` (x4)、`<Space>no` (x4)、`<Space>a` (x3)、`<Space>ad` (x3)、`<Space>ai` (x3)、`<Space>f:` (x3)、`<Space>n` (x3)
 - **模块错误分布**：`core` (x60)、`ui` (x35)、`ai` (x11)、`lsp` (x10)、`org` (x9)、`cursor` (x4)、`git` (x3)、`acp` (x2)、`telemetry` (x1)
-- **高频功能使用**：`ai_list` (x162)、`ai_chat` (x140)、`ai_refactor` (x19)
+- **高频功能使用**：`ai_list` (x163)、`ai_chat` (x140)、`ai_refactor` (x19)
 
 ## 已处理归档
+
+### [x] #147 [P1] `kaiju` Kaiju 上游接口/MCP 更新待适配 (ed1a1ff..6a000ba)
+- **依据**：已自动快进更新 (ff-only)（+45 commits，ed1a1ff..6a000ba）；Plugin/API: src/engine/ui/panel.go, src/engine/ui/scroll_nodes.go, src/engine/ui/ui.go, src/platform/windowing/backend_linux.go, src/platform/windowing/clipboard_linux.go, src/platform/windowing/drag_data.go, ...(+21)；Commits: 6a000bab7 Merge pull request #1039 from Jsewill/test/embedded-shaders, 9ce5dd5f6 Merge pull request #1040 from Jsewill/fix/cinematic-motion-descriptors, f9f703c97 Merge Kaiju master into the particle motion descriptor fix, 68f3e2630 Merge pull request #1030 from Jsewill/fix/temporal-upscale-stability, c4b0bf2cf Match cinematic particle motion descriptors to color draws, ...(+7)
+- **原因分析**：本地 Kaiju 源码已快进更新，上游改动涉及 MCP 或 Go 插件/输入接口，请复核 Inkstone 适配。
+- **建议方案**：使用 kaiju-upstream-sync 技能核对变更并适配 nvim/kaiju/ 与 nvim/lua/inkstone/plugins/kaiju.lua，跑完 Go/Lua 回归后执行 ./nvim/install.sh --kaiju 并在 Kaiju 编辑器中重编译。
+  - **处理说明**：已适配 Linux Wayland/X11 的 XKB 文本输入，保留快捷键顺序并避免重复上屏，MCP 无需调整（commit 775cf8f）。已同步插件并重编译 kaijuengine.com。嵌入式 Neovim 输入回归及全套 14 项通过，真实 IBus 测试跳过。请重启 Kaiju 编辑器，验收组合重音、中文输入和 Ctrl 快捷键。
+- **历史记录**：
+  - [2027-01-02 11:33:22] 提出: Kaiju 上游接口/MCP 更新待适配 (ed1a1ff..6a000ba)
+  - [2027-01-02 11:33:22] 修复: 已适配 Linux Wayland/X11 的 XKB 文本输入，保留快捷键顺序并避免重复上屏，MCP 无需调整（commit 775cf8f）。已同步插件并重编译 kaijuengine.com。嵌入式 Neovim 输入回归及全套 14 项通过，真实 IBus 测试跳过。请重启 Kaiju 编辑器，验收组合重音、中文输入和 Ctrl 快捷键。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2027-01-02 11:45:09
+
+### [x] #148 [P2] `ai` L1 聚焦首轮等待首响应耗时偏高
+- **依据**：codex-acp 自动聚焦首轮中，4 次 low 推理、6055 字符提示、输入 10126–10535 tokens、缓存读取 6144 tokens 的成功请求，首响应耗时 6289–9982 ms，生成仅 50–694 ms，排队均为 0，编辑至结果耗时 12672–16965 ms。对应其中 3 个会话的第二轮首...
+- **原因分析**：这些首轮请求的主要耗时集中在首响应之前，继续压缩生成内容的收益有限。第二轮输入规模和缓存条件不同，目前无法区分会话初始化、提示处理与后端等待各自的影响。
+- **建议方案**：细分记录 ACP 会话准备、请求发送及首个有效响应的耗时，按相同后端、推理档位、输入规模和缓存条件比较首轮表现。确认初始化开销后再评估会话预热或复用，暂时保持现有轮换和上下文上限。
+  - **处理说明**：已分开记录会话准备与复用、排队、派发准备、发送和首个有效响应，忽略空分片（commit 7e46398）。4 条同条件历史样本首响应中位数 8927 ms，排队均为 0。模拟 ACP 与完整回归 14/14 通过。保留轮换和上下文上限，待新样本确认耗时分布。
+- **历史记录**：
+  - [2027-01-02 11:42:20] 提出: L1 聚焦首轮等待首响应耗时偏高
+  - [2027-01-02 11:42:20] 修复: 已分开记录会话准备与复用、排队、派发准备、发送和首个有效响应，忽略空分片（commit 7e46398）。4 条同条件历史样本首响应中位数 8927 ms，排队均为 0。模拟 ACP 与完整回归 14/14 通过。保留轮换和上下文上限，待新样本确认耗时分布。
+- **状态**：`done` · 类型 `improvement` · 出现 1 次 · 更新于 2027-01-02 11:45:06
 
 ### [x] #144 [P1] `kaiju` Kaiju 上游接口/MCP 更新待适配 (5165cfe..ed1a1ff)
 - **依据**：已自动快进更新 (ff-only)（+21 commits，5165cfe..ed1a1ff）；MCP/Actions: src/editor/automation/extension_api.go, src/editor/automation/operation_schema.go, src/editor/automation/operations.go, src/editor/automation/preview.go, src/editor/automation/production.go, src/editor/automation/workspace.go, ...(+3)；Plugin/API: src/editor/editor.go, src/editor/editor_game_interface.go, src/editor/editor_plugin_validation.go, src/editor/editor_workspace/animation_workspace/assets.go, src/editor/editor_workspace/animation_workspace/checks.go, src/editor/editor_workspace/animation_workspace/cue_trace.go, ...(+223)；Commits: ed1a1ff30 Fix localized editor layouts across all built-in workspaces, 19d5ecfe9 Localize editor tooltips, preset metadata, diagnostics and generated reports, b3b2794c0 Localize Stage, shared dialogs and all built-in editor workspaces for EPHIGS, cc6f74bbe Add shared localization, EPHIGS editor pilot and desktop text input, 528145978 Open assets in their workspaces from the Content and Stage context menus, ...(+7)；#F1（合并 #145，2027-01-01 22:43:09）：1798814489 的 rebuild failed 事件显示源码打包成功，随后 embed_src 报 error obtaining VCS status: exit status 128。25 秒后，上游适配条目 (5165cfe..ed1a1ff) 新增未处理追问 #F1「:kaiju rebuild失败」。
@@ -1492,6 +1512,10 @@ _暂无待处理笔记（使用 `:InkstoneNote <一句话>` 记录）。_
 
 ### 已归档体验笔记
 
+- [x] `#201` [2027-01-02 11:36:45] (`done`, 更新于 2027-01-02 11:48:10, `ft=go`): 当前状态栏出现三个提示（dev新回复、改进:1、待确认:1），提示的闪烁效果会停滞下来，是否与提示数量多有关系？分析并修复
+  - **处理说明**：状态栏默认持续闪烁至提醒清空（commit 2678338）。原先固定闪 3 轮后常亮，与提示数量无关。仍可指定轮数或关闭动画。三提示同步闪烁、后台动画切换和完整回归 14/14 通过。
+  - **追问** [x] #F1 [2027-01-02 11:45:01] 明白了，恢复原有机制
+    - **处理** [2027-01-02 11:47:12]：已恢复默认闪烁 3 轮后停表常亮（commit 12c1445）。未读标记或反馈数量变化时重新闪烁。三提示同步、后台动画切换与完整回归 14/14 通过。
 - [x] `#200` [2027-01-01 18:13:17] (`done`, 更新于 2027-01-02 00:53:36, `ft=go`): inkstone ci失败了，通过gh获取失败日志，分析并修复相关问题；注意使用grep抽取错误信息然后进行分析，不要直接将整个ci运行日志送给ai，后续修复ci问题要注意这一点
   - **处理说明**：macOS 的中文输入框测试在握手前截断历史输出。已延后 TTY 初始化并检查写入结果，CI 排查约定先用 grep 提取错误（commit 7150bc0）。Linux 全量回归 14/14 通过。Windows 托管运行器失联且日志不可用，两个平台均待远端复验。
   - **历史** [2027-01-01 18:13:17] 提出: inkstone ci失败了，通过gh获取失败日志，分析并修复相关问题；注意使用grep抽取错误信息然后进行分析，不要直接将整个ci运行日志送给ai，后续修复ci问题要注意这一点
