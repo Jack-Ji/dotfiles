@@ -553,6 +553,9 @@ local function main()
         elseif text:sub(1, 13) == "METRICS_TEST_" then
           local result
           if text:sub(-5) == "FIRST" then
+            send({ jsonrpc = "2.0", method = "session/update", params = {
+              sessionId = sid, update = { sessionUpdate = "agent_message_chunk", content = { text = "" } },
+            } })
             vim.uv.sleep(40)
             for _, pair in ipairs({
               { sid, { inputTokens = 101, cachedReadTokens = 52 } },

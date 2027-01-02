@@ -504,15 +504,17 @@ local function handle_update(params)
   if turn.req_id and (kind == "agent_message_chunk" or kind == "agent_thought_chunk" or kind == "tool_call" or kind == "tool_call_update" or kind == "usage_update") then
     touch_req_timer(turn.req_id)
   end
+  local chunk = extract_text_from_content(upd.content)
   if turn.metrics then
     merge_usage(turn.metrics, upd)
     if ctx_used ~= nil then turn.metrics.ctx_used = ctx_used end
     if ctx_size ~= nil then turn.metrics.ctx_size = ctx_size end
-    if not turn.first and (kind == "agent_message_chunk" or kind == "agent_thought_chunk" or kind == "tool_call") then
+    local has_text = (kind == "agent_message_chunk" or kind == "agent_thought_chunk") and chunk and chunk:find("%S")
+    if turn.sent_at and not turn.first and (has_text or kind == "tool_call") then
       turn.first = vim.uv.hrtime()
+      turn.metrics.first_response_kind = kind
     end
   end
-  local chunk = extract_text_from_content(upd.content)
   if kind == "agent_message_chunk" and chunk and chunk ~= "" then
     turn.text[#turn.text + 1] = chunk
   end
@@ -1361,6 +1363,9 @@ function M.request(method, params, cb, opts)
     end
     return nil
   end
+  if method == "session/prompt" and pending[id] then
+    pending[id].sent_at = vim.uv.hrtime()
+  end
   notify_busy()
   return id
 end
@@ -1773,8 +1778,9 @@ function M.models()
 end
 
 local function dispatch_prompt(session_id, text, opts, queued_at)
-  local started = vim.uv.hrtime()
-  local metrics = { queue_ms = (started - queued_at) / 1e6 }
+  local dispatched = vim.uv.hrtime()
+  local started = dispatched
+  local metrics = { queue_ms = (dispatched - queued_at) / 1e6 }
   metrics.backend = active_cmd and vim.fn.fnamemodify(active_cmd[1], ":t")
   if opts.on_dispatch then pcall(opts.on_dispatch) end
   next_turn_token = next_turn_token + 1
@@ -1802,6 +1808,7 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
     metrics.request_ms = (finished - started) / 1e6
     if turn.first then
       metrics.first_response_ms = (turn.first - started) / 1e6
+      metrics.backend_wait_ms = (turn.first - turn.sent_at) / 1e6
       metrics.generation_ms = (finished - turn.first) / 1e6
     end
     merge_usage(metrics, res)
@@ -1862,12 +1869,17 @@ local function dispatch_prompt(session_id, text, opts, queued_at)
     end
     if turn.cancelled then return complete(nil, {}) end
     started = vim.uv.hrtime()
+    metrics.dispatch_prepare_ms = (started - dispatched) / 1e6
     turn.sent = true
     local req_id = M.request("session/prompt", {
       sessionId = session_id, prompt = { { type = "text", text = text } },
     }, complete, rpc_opts)
     turn.req_id = req_id
-    if pending[req_id] then metrics.timeout_ms = math.max(0, pending[req_id].timeout_ms) end
+    if pending[req_id] then
+      turn.sent_at = pending[req_id].sent_at
+      metrics.send_ms = (turn.sent_at - started) / 1e6
+      metrics.timeout_ms = math.max(0, pending[req_id].timeout_ms)
+    end
     return req_id
   end
   if effort and effort.invalid then

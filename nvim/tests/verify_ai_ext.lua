@@ -460,6 +460,11 @@ end)()
     acp.prompt(sid_q, "METRICS_TEST_FIRST", { on_done = function(_, _, _, m) first = m end })
     acp.prompt(sid_q, "METRICS_TEST_SECOND", { on_done = function(_, _, _, m) second = m end })
     vim.wait(2500, function() return second ~= nil end)
+    check(first and first.first_response_kind == "agent_thought_chunk" and first.backend_wait_ms >= 30
+      and first.send_ms >= 0 and first.dispatch_prepare_ms >= 0
+      and math.abs(first.send_ms + first.backend_wait_ms - first.first_response_ms) < 0.001
+      and second and second.send_ms >= 0 and second.backend_wait_ms == nil and second.first_response_kind == nil,
+      "ACP separates local send from the first substantive update and ignores empty chunks")
     check(first and first.input_tokens == 102 and first.cache_read_tokens == 52 and first.output_tokens == 3
       and first.first_response_ms >= 30 and first.generation_ms >= 10 and acp.status().usage.input_tokens == before + 102,
       "ACP merges usage snapshots once per turn with final response precedence (#112)")

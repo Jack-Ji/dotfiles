@@ -3027,7 +3027,10 @@ function M.analyze(bufnr, opts)
     background = not opts.manual,
     label = opts.manual and "手动代码分析" or "自动代码分析",
   }
+  local session_reused = not will_rotate_l1(cwd)
+  local session_start = vim.uv.hrtime()
   ensure_session(analysis_session, cwd, config.max_turns_per_session, function(serr, sid)
+    local session_prepare_ms = (vim.uv.hrtime() - session_start) / 1e6
     if s.req_seq ~= my_seq then
       return
     end
@@ -3100,6 +3103,8 @@ function M.analyze(bufnr, opts)
         local function record(outcome)
           if not this_turn then return end
           local sample = metrics or {}
+          sample.session_reused = session_reused
+          sample.session_prepare_ms = session_prepare_ms
           sample.focused = focus ~= nil
           sample.focus_reason = focus and (first_turn and "first_turn" or "edited_retry")
           sample.settled = opts.settled

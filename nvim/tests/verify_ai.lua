@@ -979,6 +979,10 @@ vim.wait(80, function() return false end)
 do
   local samples = require("inkstone.plugins.telemetry")._state().stats.ai.l1_turn_latency
   local sample = samples[#samples]
+  check(sample and sample.session_prepare_ms and sample.session_prepare_ms >= 0
+    and sample.session_reused == false and sample.dispatch_prepare_ms >= 0 and sample.send_ms >= 0
+    and sample.backend_wait_ms >= 400 and sample.first_response_kind == "agent_message_chunk",
+    "L1 persists session preparation, dispatch, send and first meaningful response separately")
   check(sample and sample.session and #sample.session == 16 and sample.turn == 1 and sample.input == 123
     and sample.cache_read == 0 and sample.first_response_ms >= 400 and sample.generation_ms >= 0
     and sample.queue_ms >= 0 and sample.outcome == "ok", "L1 end-to-end records hashed session, phases and explicit zero (#112)")
