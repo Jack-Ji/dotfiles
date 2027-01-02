@@ -206,7 +206,14 @@ if arg[1] == "app-server" then
 end
 ]=]
   local function tui(name)
-    return helpers.pty_io_preamble() .. "pty_write('任务：修复切换\\n进度：验证中\\n" .. name .. "_READY\\n')\nwhile pty_readline() do end\n"
+    return helpers.pty_io_preamble() .. ([=[
+-- CONOUT$ decodes narrow writes using the console's output code page.
+if vim.fn.has("win32") == 1 then
+  assert(os.execute("chcp 65001 >nul") == 0, "cannot enable UTF-8 in mock Dev console")
+end
+pty_write("任务：修复切换\n进度：验证中\n%s_READY\n")
+while pty_readline() do end
+]=]):format(name)
   end
   helpers.make_mock_cli(other, "dsh", login)
   helpers.make_mock_cli(other, "dsh-tui", tui("DSH"))
@@ -424,10 +431,16 @@ io.read("*a")
   local origin = vim.api.nvim_get_current_win()
   dev.open({ mode = "new", enter = false, cwd = other })
   local function ready(label)
-    return vim.wait(4000, function()
+    local started = vim.wait(4000, function()
       local st = dev._state()
       return st.buf and vim.tbl_contains(vim.api.nvim_buf_get_lines(st.buf, 0, -1, false), label) and not st.busy
     end, 20)
+    if started then
+      local lines = vim.api.nvim_buf_get_lines(dev._state().buf, 0, -1, false)
+      local intact = vim.tbl_contains(lines, "任务：修复切换") and vim.tbl_contains(lines, "进度：验证中")
+      check(intact, label .. " preserves UTF-8 handoff text" .. (intact and "" or " got " .. vim.inspect(lines)))
+    end
+    return started
   end
   check(ready("CODEX_READY"), "opens Codex drawer before changing service")
   local initial = dev._state()
